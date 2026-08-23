@@ -5,8 +5,11 @@ import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,10 +17,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.Alarm
-import androidx.compose.material.icons.filled.Snooze
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -29,40 +34,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.signal.receiver.SignalApp
-import com.signal.receiver.ui.theme.AlarmMessageStyle
-import com.signal.receiver.ui.theme.AlarmTitleStyle
 import com.signal.receiver.ui.theme.EmergencyTheme
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-/**
- * Full-screen alarm overlay. Launched from the alarm channel's full-screen
- * intent when a signal of type "alarm" or "both" is received.
- *
- * Window flags set in onCreate:
- *  - SHOW_WHEN_LOCKED: show even if the screen is locked.
- *  - TURN_SCREEN_ON: turn the screen on if it was off.
- *  - KEEP_SCREEN_ON: don't sleep while this activity is visible.
- *  - DISMISS_KEYGUARD: dismiss any non-secure keyguard.
- *
- * The activity is also marked `singleInstance` in the manifest, so multiple
- * alarms reuse this instance (good — we don't want a stack of alarm screens).
- *
- * STOP button: directly calls AlarmEngine.stop(), then finishes this activity.
- * SNOOZE button: calls AlarmEngine.snooze(), then finishes this activity.
- */
 class AlarmActivity : ComponentActivity() {
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // Set window flags for emergency overlay.
+        
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
@@ -75,13 +62,10 @@ class AlarmActivity : ComponentActivity() {
                     WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
             )
         }
-        // On Android 10+ keyguardDismissStarted needs the new APIs; ignore for simplicity.
 
-        val title = intent?.getStringExtra(Constants.EXTRA_TITLE) ?: "ALARM"
+        val title = intent?.getStringExtra(Constants.EXTRA_TITLE) ?: "Urgent Alert"
         val message = intent?.getStringExtra(Constants.EXTRA_MESSAGE) ?: ""
-        val sender = intent?.getStringExtra(Constants.EXTRA_SENDER) ?: ""
-        val createdAt = intent?.getLongExtra(Constants.EXTRA_TIMESTAMP, System.currentTimeMillis())
-            ?: System.currentTimeMillis()
+        val type = intent?.getStringExtra(Constants.EXTRA_SIGNAL_TYPE) ?: "alarm"
         val isTest = intent?.getBooleanExtra(Constants.EXTRA_TEST, false) ?: false
 
         setContent {
@@ -89,8 +73,7 @@ class AlarmActivity : ComponentActivity() {
                 AlarmScreen(
                     title = title,
                     message = message,
-                    sender = sender,
-                    createdAt = createdAt,
+                    type = type,
                     isTest = isTest,
                     onStop = { stopAlarmAndFinish() },
                     onSnooze = { snoozeAndFinish() },
@@ -114,111 +97,140 @@ class AlarmActivity : ComponentActivity() {
 private fun AlarmScreen(
     title: String,
     message: String,
-    sender: String,
-    createdAt: Long,
+    type: String,
     isTest: Boolean,
     onStop: () -> Unit,
     onSnooze: () -> Unit,
 ) {
+    val isMessageOnly = type == "message"
+    val bgColor = if (isMessageOnly) Color(0xFF0A101A) else Color(0xFF1A0A0A)
+    val accentColor = if (isMessageOnly) Color(0xFF1976D2) else Color(0xFFD32F2F)
+    val glowColor = accentColor.copy(alpha = 0.15f)
+    
+    val timeFormat = SimpleDateFormat("hh:mm:ss a", Locale.getDefault())
+    val currentTime = timeFormat.format(Date())
+
     Surface(
         modifier = Modifier.fillMaxSize(),
-        color = Color.Black,
+        color = Color(0xFF0A0D14), // Main dark background
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 24.dp, vertical = 48.dp),
+                .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.Center
         ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                if (isTest) {
-                    Text(
-                        "TEST",
-                        style = AlarmTitleStyle.copy(color = Amber),
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                }
-                Icon(
-                    imageVector = Icons.Filled.Alarm,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(120.dp),
+            if (isTest) {
+                Text(
+                    text = "TEST MODE",
+                    color = Color(0xFFFFB300),
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(bottom = 16.dp)
                 )
+            }
+            
+            // Main Card Body
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(bgColor, shape = RoundedCornerShape(24.dp))
+                    .border(1.dp, accentColor.copy(alpha = 0.4f), RoundedCornerShape(24.dp))
+                    .padding(32.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                // Glowing Icon Placeholder
+                Box(
+                    modifier = Modifier
+                        .size(110.dp)
+                        .background(glowColor, shape = CircleShape)
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isMessageOnly) Icons.Default.Message else Icons.Default.Notifications,
+                        contentDescription = "Alert Icon",
+                        tint = accentColor,
+                        modifier = Modifier.size(54.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(28.dp))
+
+                Text(
+                    text = if (isMessageOnly) "MESSAGE" else "ALARM",
+                    color = accentColor,
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 2.sp
+                )
+
                 Spacer(modifier = Modifier.height(16.dp))
-                Text(
-                    title.ifBlank { "ALARM" }.uppercase(),
-                    style = AlarmTitleStyle,
-                    color = MaterialTheme.colorScheme.primary,
-                    textAlign = TextAlign.Center,
-                )
-            }
 
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
                 Text(
-                    Extensions.fullDateTime(createdAt),
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = MaterialTheme.colorScheme.onBackground,
-                    fontWeight = FontWeight.Medium,
+                    text = title.ifEmpty { if(isMessageOnly) "Message" else "Alarm" },
+                    color = Color.White,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center
                 )
-                if (message.isNotBlank()) {
+
+                if (message.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(12.dp))
                     Text(
-                        message,
-                        style = AlarmMessageStyle,
-                        color = MaterialTheme.colorScheme.onBackground,
+                        text = message,
+                        color = Color.LightGray,
+                        fontSize = 16.sp,
                         textAlign = TextAlign.Center,
+                        lineHeight = 24.sp
                     )
                 }
-                if (sender.isNotBlank()) {
-                    Text(
-                        "Sender: $sender",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
 
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+                Spacer(modifier = Modifier.height(16.dp))
+                
+                Text(
+                    text = currentTime,
+                    color = Color.White.copy(alpha = 0.7f),
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Medium
+                )
+
+                Spacer(modifier = Modifier.height(40.dp))
+
+                // Stop / OK Button
                 Button(
                     onClick = onStop,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = Color.Black,
-                    ),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(80.dp),
-                ) {
-                    Text(
-                        "STOP ALARM",
-                        fontWeight = FontWeight.Black,
-                        fontSize = 24.sp,
-                        letterSpacing = 2.sp,
-                    )
-                }
-                OutlinedButton(
-                    onClick = onSnooze,
-                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = accentColor),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(56.dp),
+                    shape = RoundedCornerShape(14.dp)
                 ) {
-                    Icon(Icons.Filled.Snooze, contentDescription = null)
-                    Spacer(modifier = Modifier.size(8.dp))
-                    Text("SNOOZE 5 MIN", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = if(isMessageOnly) "OK" else "■ STOP ALARM", 
+                        fontSize = 16.sp, 
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                }
+
+                // Snooze Button (Only for Alarm)
+                if (!isMessageOnly) {
+                    Spacer(modifier = Modifier.height(16.dp))
+                    OutlinedButton(
+                        onClick = onSnooze,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                        border = BorderStroke(1.dp, Color(0xFF333333)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("⏰ SNOOZE (5 MIN)", fontSize = 16.sp)
+                    }
                 }
             }
         }
     }
 }
-
-private val Amber = Color(0xFFFFB300)
