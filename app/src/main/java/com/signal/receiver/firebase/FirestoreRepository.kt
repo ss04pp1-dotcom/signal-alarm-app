@@ -69,12 +69,12 @@ class FirestoreRepository(
             "signalId" to signalId,
             "title" to title.take(Constants.MAX_TITLE_LENGTH),
             "message" to message.take(Constants.MAX_MESSAGE_LENGTH),
-            "type" to type.wire,
+            "type" to type.name.lowercase(),
             Constants.FS_FIELD_TARGET_DEVICE_ID to targetDeviceId,
             "senderUid" to uid,
             "senderName" to (senderName ?: auth.currentUser?.displayName ?: "owner"),
             Constants.FS_FIELD_CREATED_AT to Timestamp.now(),
-            Constants.FS_FIELD_STATUS to SignalStatus.sent.wire,
+            Constants.FS_FIELD_STATUS to SignalStatus.sent.name.lowercase(),
             "expiresAt" to Timestamp(java.util.Date(System.currentTimeMillis() + Constants.SIGNAL_TTL_MS)),
         )
         fs.collection(Constants.FS_COLLECTION_SIGNALS)
@@ -89,7 +89,7 @@ class FirestoreRepository(
         if (!Extensions.isOnline(context)) return@runCatching
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update(
-                Constants.FS_FIELD_STATUS, SignalStatus.delivered.wire,
+                Constants.FS_FIELD_STATUS, SignalStatus.delivered.name.lowercase(),
                 "deliveredAt", Timestamp.now(),
             )
             .await()

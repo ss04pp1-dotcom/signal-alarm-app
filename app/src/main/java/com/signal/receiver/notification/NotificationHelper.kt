@@ -130,7 +130,7 @@ class NotificationHelper(
             .addAction(0, context.getString(R.string.service_stop), stopPi)
             .setContentIntent(fullScreenPi)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            builder.setFgKind(NotificationCompat.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            builder.setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFAULT)
         }
         return builder.build()
     }

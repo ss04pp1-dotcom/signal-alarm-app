@@ -3,7 +3,6 @@ package com.signal.receiver
 import android.app.Application
 import android.content.Context
 import android.util.Log
-import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import com.signal.receiver.alarm.AlarmEngine
