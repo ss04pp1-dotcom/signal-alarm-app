@@ -54,16 +54,8 @@ object SignalHandler {
             SignalType.message -> {
                 if (settings.fullscreenMessageEnabled) {
                     // Open the full-screen alarm activity in "message" mode.
-                    val intent = android.content.Intent(context, com.signal.receiver.ui.alarm.AlarmActivity::class.java).apply {
-                        flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK
-                        putExtra(com.signal.receiver.util.Constants.EXTRA_SIGNAL_ID, signal.signalId)
-                        putExtra(com.signal.receiver.util.Constants.EXTRA_SIGNAL_TYPE, signal.type.name)
-                        putExtra(com.signal.receiver.util.Constants.EXTRA_TITLE, signal.title)
-                        putExtra(com.signal.receiver.util.Constants.EXTRA_MESSAGE, signal.message)
-                        putExtra(com.signal.receiver.util.Constants.EXTRA_SENDER, signal.sender)
-                        putExtra(com.signal.receiver.util.Constants.EXTRA_TIMESTAMP, signal.createdAt)
-                    }
-                    context.startActivity(intent)
+                    // Use NotificationHelper for messages as starting Activities from background is restricted in Android 10+
+                    notification.showMessageNotification(signal)
                 } else {
                     notification.showMessageNotification(signal)
                 }

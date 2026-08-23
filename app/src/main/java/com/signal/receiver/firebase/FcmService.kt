@@ -54,7 +54,7 @@ class FcmService : FirebaseMessagingService() {
             return
         }
         val app = SignalApp.get(this)
-        scope.launch {
+        kotlinx.coroutines.runBlocking {
             app.alarmEngine // ensure init order is fine
             SignalHandler.handle(applicationContext as android.content.Context, signal)
         }

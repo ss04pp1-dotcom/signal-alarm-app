@@ -141,11 +141,15 @@ class AlarmService : LifecycleService() {
         )
         val am = getSystemService<android.app.AlarmManager>()!!
         val triggerAt = System.currentTimeMillis() + Constants.SNOOZE_DURATION_MS
-        am.setExactAndAllowWhileIdle(
-            android.app.AlarmManager.RTC_WAKEUP,
-            triggerAt,
-            pending,
-        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()) {
+            am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pending)
+        } else {
+            am.setExactAndAllowWhileIdle(
+                android.app.AlarmManager.RTC_WAKEUP,
+                triggerAt,
+                pending,
+            )
+        }
         Log.i(tag, "Snoozed; will re-fire at $triggerAt")
         _running.value = false
         stopSelfSafely()
@@ -167,7 +171,6 @@ class AlarmService : LifecycleService() {
         val pm = getSystemService<PowerManager>() ?: return
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK or
-                PowerManager.ACQUIRE_CAUSES_WAKEUP or
                 PowerManager.ON_AFTER_RELEASE,
             "SignalReceiver::AlarmService",
         ).apply { acquire(60_000L * 10) /* 10 minutes cap */ }
