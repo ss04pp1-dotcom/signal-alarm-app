@@ -38,7 +38,6 @@ class SettingsStore(private val context: Context) {
         val FCM_REGISTERED = booleanPreferencesKey("fcm_registered")
         val OWNER_UID = stringPreferencesKey("owner_uid")
         val ALARM_SOUND_URI = stringPreferencesKey("alarm_sound_uri")
-        val BACKEND_URL = stringPreferencesKey("backend_url")
         val ALARM_VOLUME = intPreferencesKey("alarm_volume")     // 0-100 (we map to 0-7 stream volume)
         val VIBRATION_ENABLED = booleanPreferencesKey("vibration_enabled")
         val FULLSCREEN_MESSAGE_ENABLED = booleanPreferencesKey("fullscreen_message_enabled")
@@ -60,7 +59,6 @@ class SettingsStore(private val context: Context) {
             fullscreenMessageEnabled = p[Keys.FULLSCREEN_MESSAGE_ENABLED] ?: true,
             defaultBehavior = SignalType.fromWire(p[Keys.DEFAULT_BEHAVIOR]) ?: SignalType.both,
             onboardingDone = p[Keys.ONBOARDING_DONE] ?: false,
-            backendUrl = p[Keys.BACKEND_URL] ?: "",
             lastSignalAt = p[Keys.LAST_SIGNAL_AT]?.toLong() ?: 0L,
         )
     }
@@ -99,6 +97,5 @@ data class AppSettings(
     val fullscreenMessageEnabled: Boolean,
     val defaultBehavior: SignalType,
     val onboardingDone: Boolean,
-    val backendUrl: String,
     val lastSignalAt: Long = 0L,
 )
