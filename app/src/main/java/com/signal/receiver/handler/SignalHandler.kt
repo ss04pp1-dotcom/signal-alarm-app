@@ -60,6 +60,9 @@ object SignalHandler {
                     notification.showMessageNotification(signal)
                 }
             }
+            SignalType.stop -> {
+                engine.stop()
+            }
             SignalType.alarm, SignalType.both -> {
                 engine.startForSignal(signal)
                 // The AlarmService builds the foreground notification with the

@@ -156,6 +156,7 @@ class AlarmService : LifecycleService() {
     }
 
     private fun stopSelfSafely() {
+        sendBroadcast(Intent(Constants.ACTION_ALARM_STOPPED).setPackage(packageName))
         runCatching { audio.stop() }
         runCatching { vibration.stop() }
         runCatching { wakeLock?.release() }

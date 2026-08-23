@@ -12,7 +12,8 @@ import kotlinx.serialization.Serializable
 enum class SignalType {
     message,   // Show notification (and optionally full-screen message UI).
     alarm,     // Start alarm engine + show full-screen alarm UI.
-    both;      // Start alarm engine + show full-screen alarm UI that also displays the message.
+    both,
+    stop;      // Start alarm engine + show full-screen alarm UI that also displays the message.
 
     val wire: String get() = name.lowercase()
 
