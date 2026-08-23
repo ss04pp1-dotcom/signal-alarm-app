@@ -85,6 +85,9 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[Keys.DEFAULT_BEHAVIOR] = type.wire }
     suspend fun setOnboardingDone(done: Boolean) =
         context.dataStore.edit { it[Keys.ONBOARDING_DONE] = done }
+
+    suspend fun setBackendUrl(url: String) =
+        context.dataStore.edit { it[Keys.BACKEND_URL] = url }
 }
 
 data class AppSettings(
