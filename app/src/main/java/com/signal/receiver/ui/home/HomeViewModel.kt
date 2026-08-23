@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 
 data class HomeUiState(
     val fcmRegistered: Boolean = false,
+    val fcmError: String = "",
     val deviceId: String = "",
     val ownerUid: String? = null,
     val online: Boolean = true,
@@ -28,7 +29,7 @@ data class HomeUiState(
     val lastSignalPreview: String = "",
 ) {
     val allCritical: Boolean get() = permNotifications && permFullScreen && permBattery
-    val fcmStatusText: String get() = if (fcmRegistered) "Registered" else "Pending"
+    val fcmStatusText: String get() = if (fcmRegistered) "Registered" else if (fcmError.isNotBlank()) "Failed: $fcmError" else "Pending"
     val connStatusText: String get() = if (online) "Connected" else "Offline"
 }
 
@@ -46,6 +47,7 @@ class HomeViewModel(
                 val lastAlarm = history.firstOrNull { it.type.name != "message" }
                 HomeUiState(
                     fcmRegistered = settings.fcmRegistered,
+                    fcmError = settings.fcmError,
                     deviceId = settings.deviceId,
                     ownerUid = settings.ownerUid,
                     online = true, // refreshed by refresh()

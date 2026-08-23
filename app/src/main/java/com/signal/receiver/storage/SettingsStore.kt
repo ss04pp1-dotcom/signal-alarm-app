@@ -36,6 +36,7 @@ class SettingsStore(private val context: Context) {
         val DEVICE_NAME = stringPreferencesKey("device_name")
         val FCM_TOKEN = stringPreferencesKey("fcm_token")
         val FCM_REGISTERED = booleanPreferencesKey("fcm_registered")
+        val FCM_ERROR = stringPreferencesKey("fcm_error")
         val OWNER_UID = stringPreferencesKey("owner_uid")
         val ALARM_SOUND_URI = stringPreferencesKey("alarm_sound_uri")
         val BACKEND_URL = stringPreferencesKey("backend_url")
@@ -53,6 +54,7 @@ class SettingsStore(private val context: Context) {
             deviceName = p[Keys.DEVICE_NAME] ?: android.os.Build.MODEL ?: "Android",
             fcmToken = p[Keys.FCM_TOKEN] ?: "",
             fcmRegistered = p[Keys.FCM_REGISTERED] ?: false,
+            fcmError = p[Keys.FCM_ERROR] ?: "",
             ownerUid = p[Keys.OWNER_UID],
             alarmSoundUri = p[Keys.ALARM_SOUND_URI] ?: "", // "" = system default
             alarmVolume = p[Keys.ALARM_VOLUME].takeIf { it in 0..100 } ?: 70,
@@ -70,6 +72,9 @@ class SettingsStore(private val context: Context) {
     suspend fun setFcmToken(token: String) = context.dataStore.edit { it[Keys.FCM_TOKEN] = token }
     suspend fun setFcmRegistered(registered: Boolean) =
         context.dataStore.edit { it[Keys.FCM_REGISTERED] = registered }
+
+    suspend fun setFcmError(error: String) =
+        context.dataStore.edit { it[Keys.FCM_ERROR] = error }
     suspend fun setOwnerUid(uid: String?) = context.dataStore.edit {
         if (uid == null) it.remove(Keys.OWNER_UID) else it[Keys.OWNER_UID] = uid
     }
@@ -95,6 +100,7 @@ data class AppSettings(
     val deviceName: String,
     val fcmToken: String,
     val fcmRegistered: Boolean,
+    val fcmError: String,
     val ownerUid: String?,
     val alarmSoundUri: String,
     val alarmVolume: Int,             // 0..100

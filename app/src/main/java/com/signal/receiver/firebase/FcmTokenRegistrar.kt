@@ -40,6 +40,7 @@ class FcmTokenRegistrar(
      * @param force if true, bypass the local cache and re-fetch (used after boot).
      */
     suspend fun ensureRegistered(force: Boolean = false): Result<String> = runCatching {
+        try {
         val settings = settingsStore.data.first()
 
         val cached = settings.fcmToken
@@ -63,9 +64,11 @@ class FcmTokenRegistrar(
             )
             firestoreRepository.registerDevice(device).onFailure {
                 Log.w(tag, "Firestore device registration failed: ${it.message}")
-                return@runCatching token // at least the local token is cached; retry later
+                settingsStore.setFcmError("Firestore Error: ${it.message}")
+                return@runCatching token
             }
             settingsStore.setFcmRegistered(true)
+            settingsStore.setFcmError("")
         }
         token
     }
