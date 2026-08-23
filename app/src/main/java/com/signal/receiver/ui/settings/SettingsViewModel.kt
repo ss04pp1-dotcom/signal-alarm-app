@@ -36,9 +36,10 @@ class SettingsViewModel(
 ) : ViewModel() {
 
     private val _message = MutableStateFlow<String?>(null)
+    private val _refreshTrigger = MutableStateFlow(0)
 
     val ui: StateFlow<SettingsUiState> =
-        combine(app.settingsStore.data, _message) { s: AppSettings, msg: String? ->
+        combine(app.settingsStore.data, _message, _refreshTrigger) { s: AppSettings, msg: String?, _ ->
             SettingsUiState(
                 deviceId = s.deviceId,
                 deviceName = s.deviceName,
@@ -58,6 +59,13 @@ class SettingsViewModel(
             )
         }.stateIn(viewModelScope, SharingStarted.Eagerly, SettingsUiState())
 
+    
+    fun refresh() {
+        viewModelScope.launch {
+            runCatching { app.fcmRegistrar.ensureRegistered() }
+            _refreshTrigger.value += 1
+        }
+    }
     fun setVibration(v: Boolean) = viewModelScope.launch { app.settingsStore.setVibrationEnabled(v) }
     fun setFullscreen(v: Boolean) = viewModelScope.launch { app.settingsStore.setFullscreenMessageEnabled(v) }
     fun setVolume(v: Int) = viewModelScope.launch { app.settingsStore.setAlarmVolume(v) }
