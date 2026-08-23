@@ -45,7 +45,7 @@ class ProcessedSignalsStore(private val context: Context) {
     private fun load() {
         runCatching {
             val raw = file.takeIf { it.exists() }?.readText() ?: return@runCatching
-            val env = json.decodeFromString<Envelope>(raw)
+            val env = json.decodeFromString(Envelope.serializer(), raw)
             // Drop expired on load.
             val now = System.currentTimeMillis()
             entries.addAll(env.entries.filter { now - it.ts <= Constants.DEDUP_WINDOW_MS })
@@ -75,6 +75,6 @@ class ProcessedSignalsStore(private val context: Context) {
     }
 
     private suspend fun persist() = withContext(Dispatchers.IO) {
-        file.writeText(json.encodeToString(Envelope(entries.toList())))
+        file.writeText(json.encodeToString(Envelope.serializer(), Envelope(entries.toList())))
     }
 }
