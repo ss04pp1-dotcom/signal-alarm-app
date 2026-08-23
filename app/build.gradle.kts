@@ -7,7 +7,7 @@ plugins {
 }
 
 android {
-    namespace = "com.self.signalalarm"
+    namespace = "com.signal.receiver"
     compileSdk = 34
 
     defaultConfig {
