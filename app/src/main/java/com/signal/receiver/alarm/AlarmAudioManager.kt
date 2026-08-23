@@ -107,19 +107,17 @@ class AlarmAudioManager(
     }
 
     /**
-     * If the alarm stream volume is at 0, raise it to ~1/3 of max.
-     * We do NOT raise it to full volume because that would override the user's
-     * intentional choice silently. 1/3 is "audible but not deafening".
+     * Force the alarm stream to maximum volume so it acts like a "Find My Device" alarm.
+     * Even if the phone is on silent or volume is lowered, it will ring at full volume.
      */
     private fun ensureAlarmStreamVolumeUp() {
         val am = audioManager
         val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-        val cur = am.getStreamVolume(AudioManager.STREAM_ALARM)
-        if (cur == 0 && max > 0) {
+        if (max > 0) {
             runCatching {
                 am.setStreamVolume(
                     AudioManager.STREAM_ALARM,
-                    (max / 3).coerceAtLeast(1),
+                    max, // Force to MAX volume
                     0, // no UI flag (silent)
                 )
             }
