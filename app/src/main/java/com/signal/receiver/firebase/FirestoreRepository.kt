@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.first
  */
 class FirestoreRepository(
     private val context: Context,
+    private val settingsStore: com.signal.receiver.storage.SettingsStore
 ) {
     private val fs: FirebaseFirestore by lazy { FirebaseFirestore.getInstance() }
     private val auth: FirebaseAuth by lazy { FirebaseAuth.getInstance() }
@@ -102,7 +103,28 @@ class FirestoreRepository(
             .set(payload)
             .await()
 
-        
+        // Trigger Vercel webhook if configured
+        val backendUrl = settingsStore.data.first().backendUrl
+        if (backendUrl.isNotBlank()) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val url = URL(backendUrl)
+                    val conn = url.openConnection() as HttpURLConnection
+                    conn.requestMethod = "POST"
+                    conn.setRequestProperty("Content-Type", "application/json")
+                    conn.doOutput = true
+                    val json = JSONObject().apply { put("signalId", signalId) }
+                    conn.outputStream.use { os ->
+                        os.write(json.toString().toByteArray())
+                    }
+                    val code = conn.responseCode
+                    Log.d("FirestoreRepository", "Vercel API trigger response: $code")
+                    conn.disconnect()
+                }.onFailure {
+                    Log.e("FirestoreRepository", "Vercel API trigger failed", it)
+                }
+            }
+        }
         signalId
     }
 
