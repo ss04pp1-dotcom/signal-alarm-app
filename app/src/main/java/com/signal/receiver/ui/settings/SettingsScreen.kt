@@ -143,7 +143,7 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
         SettingsCard("Device") {
             InfoRow("Device ID", state.deviceId.ifBlank { "—" })
             InfoRow("Device Name", state.deviceName)
-            InfoRow("FCM", if (state.fcmRegistered) "Registered" else if (state.fcmError.isNotBlank()) "Failed: ${state.fcmError}" else "Pending")
+            InfoRow("FCM", if (state.fcmRegistered) "Registered" else if (state.fcmError.isNotBlank()) "Failed: ${state.fcmError.replace("Firestore Error: ", "")}" else "Pending")
             InfoRow("Owner UID", state.ownerUid ?: "—")
         }
 
