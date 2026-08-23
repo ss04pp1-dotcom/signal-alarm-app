@@ -1,0 +1,112 @@
+rules_version = '2';
+
+// =============================================================================
+// Signal Receiver — Firestore Security Rules
+//
+// This file is deployed to your Firebase project. After copying your real
+// google-services.json, deploy these rules with:
+//
+//   firebase deploy --only firestore:rules
+//
+// (from the project root containing firebase.json)
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // Devices collection: devices/{deviceId}
+    //
+    // Each document holds the device's FCM token, owner, and lastSeen.
+    // -------------------------------------------------------------------------
+
+    match /devices/{deviceId} {
+      // Anyone signed in can read a device by its id (so senders can read the
+      // fcm token of their own devices). The owner check below ensures that
+      // only the rightful owner can WRITE the document.
+      allow read: if request.auth.uid != null;
+
+      // Create: caller must be signed in. If ownerUid is provided, it must be
+      // the caller's uid. If not provided, we default to the caller's uid.
+      allow create: if request.auth.uid != null
+        && (request.resource.data.ownerUid == null
+            || request.resource.data.ownerUid == request.auth.uid)
+        && isDeviceDataValid(request.resource.data);
+
+      // Update: only the device owner can update.
+      allow update: if request.auth.uid != null
+        && request.auth.uid == resource.data.ownerUid
+        && isDeviceDataValid(request.resource.data);
+    }
+
+    // -------------------------------------------------------------------------
+    // Signals collection: signals/{signalId}
+    //
+    // Each signal is written by a sender (must be authenticated as the owner
+    // of the target device). Receivers read them via FCM (delivered by Cloud
+    // Function) — they don't need direct read access.
+    // -------------------------------------------------------------------------
+
+    match /signals/{signalId} {
+      // Senders can read the signals they own (for sender-screen history).
+      // Receivers don't read Firestore directly — the Cloud Function delivers
+      // FCM. (If you'd rather allow receiver devices to read their signals
+      // for an in-app history, replace the rule below with a function that
+      // resolves the device's ownerUid and compares.)
+      allow read: if request.auth.uid != null
+        && request.auth.uid == resource.data.senderUid;
+
+      // CREATE: caller must own the target device.
+      allow create: if request.auth.uid != null
+        && isSignalValid(request.resource.data)
+        && ownsTargetDevice(request.resource.data.targetDeviceId, request.auth.uid);
+
+      // UPDATE (status changes only): only the sender who wrote the signal.
+      allow update: if request.auth.uid != null
+        && request.auth.uid == resource.data.senderUid
+        && signalStatusUpdateOnly(request.resource.data, resource.data);
+    }
+
+    // -------------------------------------------------------------------------
+    // Helper functions
+    // -------------------------------------------------------------------------
+
+    // Device document shape validation.
+    function isDeviceDataValid(data) {
+      return data.keys().hasAll(['deviceId', 'deviceName', 'fcmToken'])
+        && data.deviceId is string
+        && data.deviceName is string
+        && data.fcmToken is string
+        && data.fcmToken.size() <= 512
+        && (!('platform' in data.keys()) || data.platform == 'android');
+    }
+
+    // Signal document shape + size + type validation.
+    function isSignalValid(data) {
+      return data.keys().hasAll(['title', 'message', 'type', 'targetDeviceId'])
+        && data.title is string
+        && data.title.size() <= 120
+        && data.message is string
+        && data.message.size() <= 1000
+        && data.type in ['message', 'alarm', 'both']
+        && data.targetDeviceId is string
+        && data.targetDeviceId.size() <= 64
+        && (data.senderUid == request.auth.uid);
+    }
+
+    // Verify the target device belongs to the caller. Uses a get() to read
+    // the devices collection — that read is billed against your project's reads.
+    function ownsTargetDevice(deviceId, uid) {
+      return get(/databases/$(database)/documents/devices/$(deviceId)).data.ownerUid == uid;
+    }
+
+    // Allow only the "status" field to change on update.
+    function signalStatusUpdateOnly(newData, oldData) {
+      return newData.title == oldData.title
+        && newData.message == oldData.message
+        && newData.type == oldData.type
+        && newData.targetDeviceId == oldData.targetDeviceId
+        && newData.senderUid == oldData.senderUid;
+    }
+  }
+}

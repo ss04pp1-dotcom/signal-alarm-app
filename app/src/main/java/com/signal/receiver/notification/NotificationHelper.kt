@@ -1,0 +1,185 @@
+package com.signal.receiver.notification
+
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.getSystemService
+import com.signal.receiver.MainActivity
+import com.signal.receiver.R
+import com.signal.receiver.model.Signal
+import com.signal.receiver.model.SignalType
+import com.signal.receiver.storage.SettingsStore
+import com.signal.receiver.ui.alarm.AlarmActivity
+import com.signal.receiver.util.Constants
+import com.signal.receiver.util.Extensions
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Centralized notification posting for the app.
+ *
+ * Notes on Android 13+ (API 33+):
+ *  - We MUST have POST_NOTIFICATIONS granted before posting. The
+ *    PermissionManager checks this; we also no-op silently if not granted
+ *    (because posting without permission is a SecurityException on 13+).
+ *  - Full-screen intents: Use setFullScreenIntent. Pre-14, granted
+ *    automatically with POST_NOTIFICATIONS. On 14+, the user must opt in via
+ *    the system "Display over other apps" → full-screen intent permission.
+ */
+class NotificationHelper(
+    private val context: Context,
+    private val settingsStore: SettingsStore,
+) {
+
+    private val counter = AtomicInteger(0)
+
+    private val notificationManager: NotificationManager
+        get() = context.getSystemService<NotificationManager>()
+            ?: error("NotificationManager unavailable")
+
+    /** Show a normal message notification (for type=message, or the "info" half of "both"). */
+    fun showMessageNotification(signal: Signal) {
+        if (!hasPostPermission()) return
+
+        val notificationId = baseNid(signal.signalId.hashCode())
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            context, notificationId, openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val notification: Notification = NotificationCompat.Builder(context, Constants.CHANNEL_MESSAGE)
+            .setSmallIcon(R.drawable.ic_alarm)
+            .setContentTitle(signal.title.ifBlank { context.getString(R.string.app_name) })
+            .setContentText(Extensions.truncate(signal.message, 80))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(signal.message))
+            .setContentIntent(contentPi)
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .build()
+
+        notifySafe(notificationId, notification)
+    }
+
+    /**
+     * Post the foreground-service notification for the running alarm, AND wire
+     * a full-screen intent that launches AlarmActivity. The full-screen intent
+     * only fires when the screen is off or locked (per Android rules).
+     */
+    fun postAlarmForeground(
+        signal: Signal,
+        fromTest: Boolean = false,
+    ) {
+        if (!hasPostPermission()) return
+        notifySafe(
+            Constants.NID_ALARM_FOREGROUND,
+            buildAlarmForegroundForService(signal, fromTest),
+        )
+    }
+
+    /** Cancel the alarm foreground notification (e.g. when STOP fires). */
+    fun cancelAlarmForeground() {
+        NotificationManagerCompat.from(context)
+            .cancel(Constants.NID_ALARM_FOREGROUND)
+    }
+
+    /**
+     * Build (but do not post) the foreground notification for the running
+     * alarm. Used by AlarmService when it calls startForeground.
+     *
+     * We expose this separately because startForeground requires us to pass
+     * the Notification object directly; posting it again via notify() would
+     * double-fire.
+     */
+    fun buildAlarmForegroundForService(signal: Signal, isTest: Boolean = false): Notification {
+        val alarmIntent = Intent(context, com.signal.receiver.ui.alarm.AlarmActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+            putExtra(Constants.EXTRA_SIGNAL_ID, signal.signalId)
+            putExtra(Constants.EXTRA_SIGNAL_TYPE, signal.type.name)
+            putExtra(Constants.EXTRA_TITLE, signal.title)
+            putExtra(Constants.EXTRA_MESSAGE, signal.message)
+            putExtra(Constants.EXTRA_SENDER, signal.sender)
+            putExtra(Constants.EXTRA_TIMESTAMP, signal.createdAt)
+            putExtra(Constants.EXTRA_FROM_NOTIFICATION, true)
+            if (isTest) putExtra(Constants.EXTRA_TEST, true)
+        }
+        val fullScreenPi = PendingIntent.getActivity(
+            context, 0, alarmIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopPi = com.signal.receiver.receiver.AlarmActionReceiver.pendingIntent(
+            context, Constants.ACTION_STOP_ALARM, signal.signalId
+        )
+        val builder = NotificationCompat.Builder(context, Constants.CHANNEL_ALARM)
+            .setSmallIcon(R.drawable.ic_alarm)
+            .setContentTitle(signal.title.ifBlank { context.getString(R.string.service_alarm_title) })
+            .setContentText(signal.message.ifBlank { context.getString(R.string.service_alarm_text) })
+            .setOngoing(true)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setFullScreenIntent(fullScreenPi, true)
+            .addAction(0, context.getString(R.string.service_stop), stopPi)
+            .setContentIntent(fullScreenPi)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            builder.setFgKind(NotificationCompat.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        }
+        return builder.build()
+    }
+
+    /** Post a one-off test notification (Settings → Test Notification). */
+    fun postTestNotification() {
+        if (!hasPostPermission()) return
+        val openIntent = Intent(context, MainActivity::class.java)
+        val pi = PendingIntent.getActivity(
+            context, 0, openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val n = NotificationCompat.Builder(context, Constants.CHANNEL_MESSAGE)
+            .setSmallIcon(R.drawable.ic_check_circle)
+            .setContentTitle("Test notification")
+            .setContentText("If you can see this, notifications are working.")
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        notifySafe(Constants.NID_TEST_NOTIFICATION, n)
+    }
+
+    private fun hasPostPermission(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        } else true
+
+    private fun notifySafe(id: Int, n: Notification) {
+        try {
+            NotificationManagerCompat.from(context).notify(id, n)
+        } catch (t: SecurityException) {
+            // Most likely: POST_NOTIFICATIONS revoked between check and post.
+        } catch (t: Throwable) {
+            // Never let notification posting crash the app.
+        }
+    }
+
+    private fun baseNid(seed: Int): Int {
+        // Map negative hashCode to positive, and combine with a counter so two
+        // different signals with same hashCode do not overwrite each other.
+        val positive = if (seed < 0) -seed else seed
+        return Constants.NID_MESSAGE_BASE + (positive % 0x0FFF) + counter.getAndIncrement()
+    }
+
+    /** Quickly check the high-level intent permission (used by UI). */
+    fun canUseFullScreenIntent(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            NotificationManagerCompat.from(context).canUseFullScreenIntent()
+        } else true
+    }
+}

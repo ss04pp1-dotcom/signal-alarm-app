@@ -1,0 +1,124 @@
+# Signal Receiver — Production-Ready Android Alarm App
+
+A lightweight but production-ready Android application whose primary purpose
+is to receive remote signals (via Firebase Cloud Messaging) and trigger
+either a message, an alarm, or both.
+
+The receiver runs in the background, plays alarms through Android's dedicated
+alarm audio stream (independent of media volume), shows a full-screen alarm
+overlay that beats past the lock screen, and exposes an in-app Sender screen
+for testing.
+
+## Quick navigation
+
+| Topic | File |
+|-------|------|
+| Initial setup (clone, open in Android Studio, run) | [docs/SETUP.md](docs/SETUP.md) |
+| Firebase project + Cloud Function + security rules | [docs/FIREBASE_SETUP.md](docs/FIREBASE_SETUP.md) |
+| Build a signed release APK | [docs/BUILD_RELEASE.md](docs/BUILD_RELEASE.md) |
+| What the app CANNOT guarantee and why | [docs/LIMITATIONS.md](docs/LIMITATIONS.md) |
+| Architecture overview | inline in the source — `SignalApp.kt`, `AlarmService.kt`, `FcmService.kt` |
+
+## At a glance
+
+- **Language:** Kotlin 2.0
+- **UI:** Jetpack Compose + Material 3
+- **Min SDK:** 26 (Android 8.0) — required for notification channels + foreground service
+- **Target SDK:** 34 (Android 14)
+- **Dependencies:** Firebase (FCM, Firestore, Auth, Installations), DataStore,
+  kotlinx.serialization, WorkManager, Accompanist permissions
+- **No DI framework** — manual DI through the Application class keeps the
+  APK small and the build fast
+- **No ads. No analytics. No unnecessary permissions.**
+
+## What the app does
+
+1. Receives high-priority FCM data messages from a Cloud Function.
+2. Parses the payload (`signalId`, `type`, `title`, `message`, `sender`, `ts`).
+3. Deduplicates by `signalId` (5-minute window) so duplicate FCM delivery
+   doesn't trigger the alarm twice.
+4. Routes by `type`:
+   - `message` → notification (+ optional full-screen message activity)
+   - `alarm` → foreground AlarmService + AlarmActivity overlay
+   - `both` → foreground AlarmService + AlarmActivity overlay with the message
+5. The AlarmService uses `STREAM_ALARM` + `USAGE_ALARM` audio attributes so the
+   alarm routes through the alarm audio path (independent of media volume).
+6. The AlarmActivity overlay shows on top of the lock screen with a giant
+   STOP button.
+7. STOP is callable from:
+   - The activity's STOP ALARM button
+   - The foreground notification's STOP action
+   - Any future broadcast that uses the `ACTION_STOP_ALARM` intent action
+
+## What the app does NOT do
+
+- It cannot bypass Silent Mode, Do Not Disturb (without policy access),
+  force-stop, power-off, or manufacturer battery restrictions. See
+  [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+- It does not run a foreground service indefinitely when no alarm is firing
+  (that would be wasteful and would draw battery). The service is started
+  only when an alarm signal arrives.
+- It does not guarantee FCM delivery. FCM is a best-effort push channel under
+  the rules of Android Doze + the carrier network.
+
+## Repository layout
+
+```
+SignalReceiver/
+├── app/                      ← the Android app
+│   ├── build.gradle.kts
+│   ├── google-services.json.template   ← rename to google-services.json after download
+│   ├── proguard-rules.pro
+│   └── src/main/
+│       ├── AndroidManifest.xml
+│       ├── java/com/signal/receiver/
+│       │   ├── SignalApp.kt           ← Application + manual DI container
+│       │   ├── MainActivity.kt        ← Compose host
+│       │   ├── ui/                    ← Home, Alarm, Sender, Settings, History, Onboarding, theme, nav
+│       │   ├── alarm/                 ← AlarmService, AlarmEngine, AlarmAudioManager, VibrationManager
+│       │   ├── firebase/              ← FcmService, FirestoreRepository, FcmTokenRegistrar, FirebaseAuthGate
+│       │   ├── notification/          ← NotificationChannels, NotificationHelper
+│       │   ├── permission/            ← PermissionManager
+│       │   ├── storage/               ← SettingsStore, SignalHistoryStore, ProcessedSignalsStore
+│       │   ├── receiver/              ← BootReceiver, AlarmActionReceiver, TestAlarmReceiver
+│       │   ├── handler/               ← SignalHandler (central dispatch)
+│       │   ├── model/                 ← Signal, SignalType, DeviceInfo
+│       │   └── util/                  ← Constants, Extensions
+│       └── res/
+├── firestore-rules/          ← firestore.rules + storage.rules + indexes.json
+├── functions/                ← Cloud Functions (Node 20, Admin SDK)
+│   ├── package.json
+│   └── src/index.js          ← onSignalCreated trigger
+├── docs/
+│   ├── SETUP.md
+│   ├── FIREBASE_SETUP.md
+│   ├── BUILD_RELEASE.md
+│   └── LIMITATIONS.md
+├── build.gradle.kts
+├── settings.gradle.kts
+├── gradle.properties
+├── gradle/libs.versions.toml
+├── gradle/wrapper/gradle-wrapper.properties
+└── firebase.json
+```
+
+## First-time user checklist
+
+1. Read [docs/SETUP.md](docs/SETUP.md) to clone and open the project.
+2. Follow [docs/FIREBASE_SETUP.md](docs/FIREBASE_SETUP.md) to:
+   - Create the Firebase project
+   - Drop your real `google-services.json` into `app/`
+   - Deploy the security rules
+   - Deploy the Cloud Function
+3. Build and install the app on your receiver device.
+4. Run the onboarding flow (tappable from the Home screen) and grant each
+   permission.
+5. Use the Home screen's **TEST ALARM** button to verify the alarm works
+   end-to-end without involving Firebase.
+6. Open the **Sender** tab and send a real signal to your own device.
+7. Verify the alarm fires.
+
+## License
+
+This project is provided as-is. You are free to use, modify, and distribute
+it for your own use. No warranty is expressed or implied.

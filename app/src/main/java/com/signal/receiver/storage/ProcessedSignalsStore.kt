@@ -1,0 +1,78 @@
+package com.signal.receiver.storage
+
+import android.content.Context
+import com.signal.receiver.util.Constants
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import java.io.File
+
+/**
+ * De-duplication ring buffer for processed signal IDs.
+ *
+ * FCM can deliver the same data message twice (e.g. high-latency retries). We
+ * must NOT trigger the alarm twice for the same signalId. So we record each
+ * processed signalId with a timestamp; on arrival we reject duplicates that
+ * fall within [Constants.DEDUP_WINDOW_MS].
+ *
+ * In-memory ring buffer backed by a JSON file on disk (so the dedupe
+ * survives process death).
+ */
+class ProcessedSignalsStore(private val context: Context) {
+
+    private val mutex = Mutex()
+    private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
+
+    @Serializable
+    private data class Entry(val signalId: String, val ts: Long)
+
+    @Serializable
+    private data class Envelope(val entries: List<Entry>)
+
+    private val file: File
+        get() = File(context.filesDir, "${Constants.DIR_PROCESSED}/${Constants.FILE_PROCESSED}")
+            .also { it.parentFile?.mkdirs() }
+
+    private val entries: ArrayDeque<Entry> = ArrayDeque()
+
+    init { load() }
+
+    private fun load() {
+        runCatching {
+            val raw = file.takeIf { it.exists() }?.readText() ?: return@runCatching
+            val env = json.decodeFromString<Envelope>(raw)
+            // Drop expired on load.
+            val now = System.currentTimeMillis()
+            entries.addAll(env.entries.filter { now - it.ts <= Constants.DEDUP_WINDOW_MS })
+            trim()
+        }
+    }
+
+    /**
+     * Mark a signal as processed. Returns true if this was a NEW entry (i.e.
+     * the caller should proceed with processing), false if it was a duplicate.
+     */
+    suspend fun markProcessed(signalId: String): Boolean = mutex.withLock {
+        val now = System.currentTimeMillis()
+        // Drop expired entries (lightweight GC).
+        entries.removeAll { now - it.ts > Constants.DEDUP_WINDOW_MS }
+        if (entries.any { it.signalId == signalId }) {
+            return@withLock false   // duplicate
+        }
+        entries.addLast(Entry(signalId, now))
+        trim()
+        persist()
+        true
+    }
+
+    private fun trim() {
+        while (entries.size > Constants.DEDUP_KEEP_N) entries.removeFirst()
+    }
+
+    private suspend fun persist() = withContext(Dispatchers.IO) {
+        file.writeText(json.encodeToString(Envelope(entries.toList())))
+    }
+}

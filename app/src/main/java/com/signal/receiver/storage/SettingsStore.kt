@@ -1,0 +1,101 @@
+package com.signal.receiver.storage
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.signal.receiver.model.SignalType
+import com.signal.receiver.util.Constants
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "signal_receiver_settings"
+)
+
+/**
+ * Persistent app settings backed by Jetpack DataStore.
+ *
+ * Stored locally on-device. Used by:
+ *  - AlarmAudioManager (sound uri, volume)
+ *  - VibrationManager (on/off)
+ *  - SignalHandler (full-screen message toggle)
+ *  - UI screens (default behavior, device id)
+ *
+ * Why DataStore: type-safe, async-first, avoids StrictMode + ANR issues that
+ * SharedPreferences causes on background reads.
+ */
+class SettingsStore(private val context: Context) {
+
+    private object Keys {
+        val DEVICE_ID = stringPreferencesKey("device_id")
+        val DEVICE_NAME = stringPreferencesKey("device_name")
+        val FCM_TOKEN = stringPreferencesKey("fcm_token")
+        val FCM_REGISTERED = booleanPreferencesKey("fcm_registered")
+        val OWNER_UID = stringPreferencesKey("owner_uid")
+        val ALARM_SOUND_URI = stringPreferencesKey("alarm_sound_uri")
+        val ALARM_VOLUME = intPreferencesKey("alarm_volume")     // 0-100 (we map to 0-7 stream volume)
+        val VIBRATION_ENABLED = booleanPreferencesKey("vibration_enabled")
+        val FULLSCREEN_MESSAGE_ENABLED = booleanPreferencesKey("fullscreen_message_enabled")
+        val DEFAULT_BEHAVIOR = stringPreferencesKey("default_behavior")
+        val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
+        val LAST_SIGNAL_AT = intPreferencesKey("last_signal_at") // not actually used; keep optional
+    }
+
+    val data: Flow<AppSettings> = context.dataStore.data.map { p ->
+        AppSettings(
+            deviceId = p[Keys.DEVICE_ID] ?: "",
+            deviceName = p[Keys.DEVICE_NAME] ?: android.os.Build.MODEL ?: "Android",
+            fcmToken = p[Keys.FCM_TOKEN] ?: "",
+            fcmRegistered = p[Keys.FCM_REGISTERED] ?: false,
+            ownerUid = p[Keys.OWNER_UID],
+            alarmSoundUri = p[Keys.ALARM_SOUND_URI] ?: "", // "" = system default
+            alarmVolume = p[Keys.ALARM_VOLUME].takeIf { it in 0..100 } ?: 70,
+            vibrationEnabled = p[Keys.VIBRATION_ENABLED] ?: true,
+            fullscreenMessageEnabled = p[Keys.FULLSCREEN_MESSAGE_ENABLED] ?: true,
+            defaultBehavior = SignalType.fromWire(p[Keys.DEFAULT_BEHAVIOR]) ?: SignalType.both,
+            onboardingDone = p[Keys.ONBOARDING_DONE] ?: false,
+            lastSignalAt = p[Keys.LAST_SIGNAL_AT]?.toLong() ?: 0L,
+        )
+    }
+
+    suspend fun setDeviceId(id: String) = context.dataStore.edit { it[Keys.DEVICE_ID] = id }
+    suspend fun setDeviceName(name: String) = context.dataStore.edit { it[Keys.DEVICE_NAME] = name }
+    suspend fun setFcmToken(token: String) = context.dataStore.edit { it[Keys.FCM_TOKEN] = token }
+    suspend fun setFcmRegistered(registered: Boolean) =
+        context.dataStore.edit { it[Keys.FCM_REGISTERED] = registered }
+    suspend fun setOwnerUid(uid: String?) = context.dataStore.edit {
+        if (uid == null) it.remove(Keys.OWNER_UID) else it[Keys.OWNER_UID] = uid
+    }
+    suspend fun setAlarmSoundUri(uri: String) =
+        context.dataStore.edit { it[Keys.ALARM_SOUND_URI] = uri }
+    suspend fun setAlarmVolume(vol: Int) =
+        context.dataStore.edit { it[Keys.ALARM_VOLUME] = vol.coerceIn(0, 100) }
+    suspend fun setVibrationEnabled(enabled: Boolean) =
+        context.dataStore.edit { it[Keys.VIBRATION_ENABLED] = enabled }
+    suspend fun setFullscreenMessageEnabled(enabled: Boolean) =
+        context.dataStore.edit { it[Keys.FULLSCREEN_MESSAGE_ENABLED] = enabled }
+    suspend fun setDefaultBehavior(type: SignalType) =
+        context.dataStore.edit { it[Keys.DEFAULT_BEHAVIOR] = type.wire }
+    suspend fun setOnboardingDone(done: Boolean) =
+        context.dataStore.edit { it[Keys.ONBOARDING_DONE] = done }
+}
+
+data class AppSettings(
+    val deviceId: String,
+    val deviceName: String,
+    val fcmToken: String,
+    val fcmRegistered: Boolean,
+    val ownerUid: String?,
+    val alarmSoundUri: String,
+    val alarmVolume: Int,             // 0..100
+    val vibrationEnabled: Boolean,
+    val fullscreenMessageEnabled: Boolean,
+    val defaultBehavior: SignalType,
+    val onboardingDone: Boolean,
+    val lastSignalAt: Long = 0L,
+)

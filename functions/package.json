@@ -1,0 +1,19 @@
+{
+  "name": "signal-receiver-functions",
+  "description": "Cloud Functions that send FCM when a signal is written to Firestore.",
+  "main": "src/index.js",
+  "scripts": {
+    "lint": "eslint .",
+    "serve": "firebase emulators:start --only functions",
+    "deploy": "firebase deploy --only functions"
+  },
+  "engines": { "node": "20" },
+  "dependencies": {
+    "firebase-admin": "^12.5.0",
+    "firebase-functions": "^5.1.1"
+  },
+  "devDependencies": {
+    "eslint": "^9.9.0"
+  },
+  "private": true
+}

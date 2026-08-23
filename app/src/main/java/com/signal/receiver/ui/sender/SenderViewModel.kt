@@ -1,0 +1,82 @@
+package com.signal.receiver.ui.sender
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.signal.receiver.SignalApp
+import com.signal.receiver.model.SignalType
+import com.signal.receiver.util.Extensions
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+data class SenderUiState(
+    val title: String = "",
+    val message: String = "",
+    val type: SignalType = SignalType.both,
+    val targetDeviceId: String = "",
+    val sending: Boolean = false,
+    val resultText: String = "",
+    val isError: Boolean = false,
+)
+
+class SenderViewModel(
+    private val app: SignalApp = SignalApp.get(),
+) : ViewModel() {
+    private val _ui = MutableStateFlow(SenderUiState())
+    val ui: StateFlow<SenderUiState> = _ui
+
+    init {
+        viewModelScope.launch {
+            val s = app.settingsStore.data.first()
+            _ui.value = _ui.value.copy(targetDeviceId = s.deviceId)
+        }
+    }
+
+    fun setTitle(v: String) { _ui.value = _ui.value.copy(title = v) }
+    fun setMessage(v: String) { _ui.value = _ui.value.copy(message = v) }
+    fun setType(v: SignalType) { _ui.value = _ui.value.copy(type = v) }
+
+    fun send() {
+        val current = _ui.value
+        if (current.sending) return
+        if (current.targetDeviceId.isBlank()) {
+            _ui.value = current.copy(
+                isError = true,
+                resultText = "No target device ID. Open the app once to register.",
+            )
+            return
+        }
+        if (!Extensions.isOnline(app)) {
+            _ui.value = current.copy(
+                isError = true,
+                resultText = "No internet connection.",
+            )
+            return
+        }
+        viewModelScope.launch {
+            _ui.value = current.copy(sending = true, isError = false, resultText = "")
+            val result = app.firestoreRepository.sendSignal(
+                title = current.title.ifBlank { "Signal" },
+                message = current.message,
+                type = current.type,
+                targetDeviceId = current.targetDeviceId,
+            )
+            result.onSuccess {
+                _ui.value = current.copy(
+                    sending = false,
+                    isError = false,
+                    resultText = "Signal sent successfully (id: $it).",
+                    title = "",
+                    message = "",
+                )
+            }.onFailure { t ->
+                _ui.value = current.copy(
+                    sending = false,
+                    isError = true,
+                    resultText = "Failed to send signal: ${t.message ?: "unknown error"}",
+                )
+            }
+        }
+    }
+}

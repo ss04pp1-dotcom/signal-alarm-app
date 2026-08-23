@@ -1,0 +1,195 @@
+package com.signal.receiver.ui.onboarding
+
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.signal.receiver.SignalApp
+import com.signal.receiver.ui.home.HomeViewModel
+import com.signal.receiver.ui.theme.Amber
+import com.signal.receiver.ui.theme.DarkCard
+import com.signal.receiver.ui.theme.Error
+import com.signal.receiver.ui.theme.Success
+import kotlinx.coroutines.launch
+
+/**
+ * Onboarding screen — explains each permission and links to the OS settings
+ * page that grants it. Marked done once all critical permissions are granted.
+ *
+ * Note: this screen is intentionally simple and is reachable from a Setup
+ * button on Home (or auto-shown if [AppSettings.onboardingDone] is false).
+ * We don't block app launch on it because the user might need to receive an
+ * alarm during onboarding.
+ */
+@Composable
+fun OnboardingScreen(
+    onCompleted: () -> Unit,
+    homeViewModel: HomeViewModel = viewModel(),
+) {
+    val state by homeViewModel.ui.collectAsState()
+    val context = LocalContext.current
+    val permissionManager = remember { SignalApp.get(context).permissionManager }
+    val coroutineScope = rememberCoroutineScope()
+
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> if (granted) homeViewModel.refresh() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Setup", style = MaterialTheme.typography.headlineMedium, color = Amber)
+        Text(
+            "This app needs a few permissions to ensure alarms fire even when the screen is off or the app is closed. " +
+                "Tap each item to grant it.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        OnboardingCard(
+            title = "1. Notifications",
+            description = "Required to show the alarm foreground notification on Android 13+.",
+            status = state.permNotifications,
+            buttonLabel = "Grant",
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                permissionManager.openAppSettings()
+            }
+        }
+
+        OnboardingCard(
+            title = "2. Full-Screen Intent",
+            description = "Allows the alarm to overlay the lock screen with the alarm UI. On Android 14+ this opens the system page where you must toggle the permission on.",
+            status = state.permFullScreen,
+            buttonLabel = "Open Settings",
+        ) {
+            permissionManager.openFullScreenIntentSettings()
+        }
+
+        OnboardingCard(
+            title = "3. Do Not Disturb Access",
+            description = "Lets the alarm stream bypass DND. (Recommended, not strictly required.)",
+            status = state.permDnd,
+            buttonLabel = "Open Settings",
+        ) {
+            permissionManager.openDndSettings()
+        }
+
+        OnboardingCard(
+            title = "4. Battery Optimization",
+            description = "Exempt this app from battery optimization so the system doesn't kill it during Doze.",
+            status = state.permBattery,
+            buttonLabel = "Exempt",
+        ) {
+            permissionManager.requestBatteryOptimizationExemption()
+        }
+
+        OnboardingCard(
+            title = "5. Manufacturer Background Settings",
+            description = "On some ROMs (Xiaomi, Huawei, Oppo, Vivo, Samsung) you also need to enable autostart in their system settings. We'll try to open the right page.",
+            status = true, // no API to reliably detect; can't be auto-checked
+            buttonLabel = "Open ROM Settings",
+        ) {
+            permissionManager.openManufacturerBackgroundSettings()
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        Button(
+            onClick = {
+                coroutineScope.launch {
+                    SignalApp.get(context).settingsStore.setOnboardingDone(true)
+                }
+                onCompleted()
+            },
+            enabled = state.allCritical,
+            colors = ButtonDefaults.buttonColors(containerColor = Amber),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+        ) {
+            Text("CONTINUE", color = Color.Black, fontWeight = FontWeight.Bold)
+        }
+        if (!state.allCritical) {
+            Text(
+                "Grant all critical permissions (Notifications, Full-Screen, Battery) to continue.",
+                color = Error,
+            )
+        }
+    }
+}
+
+@Composable
+private fun OnboardingCard(
+    title: String,
+    description: String,
+    status: Boolean,
+    buttonLabel: String,
+    onOpen: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = DarkCard),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(title, fontWeight = FontWeight.SemiBold, color = Amber)
+                Text(
+                    if (status) "OK" else "Pending",
+                    color = if (status) Success else Error,
+                )
+            }
+            Text(description, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Button(
+                onClick = onOpen,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(buttonLabel) }
+        }
+    }
+}

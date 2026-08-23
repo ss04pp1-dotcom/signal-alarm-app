@@ -1,0 +1,183 @@
+package com.signal.receiver.permission
+
+import android.app.NotificationManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.core.content.getSystemService
+
+/**
+ * Centralized helper for all the permissions the app needs. Each permission is
+ * wrapped in (a) a *check* function (true if granted) and (b) a *launch*
+ * function that opens the corresponding system Settings page.
+ *
+ * The app NEVER attempts to silently grant or bypass any of these. The user
+ * must visit each Settings page and tap "Allow" themselves. This matches the
+ * Android security contract and the project's "document the limits" rule.
+ */
+class PermissionManager(private val context: Context) {
+
+    // --- Notifications (Android 13+) ---
+
+    fun hasNotificationPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    // --- Full-screen intent (Android 14+) ---
+
+    fun canUseFullScreenIntent(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
+        val nm = context.getSystemService<NotificationManager>() ?: return false
+        return nm.canUseFullScreenIntent()
+    }
+
+    fun openFullScreenIntentSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+            data = Uri.parse("package:${context.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
+    // --- Do Not Disturb / Notification Policy access ---
+
+    fun hasDndAccess(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val nm = context.getSystemService<NotificationManager>() ?: return false
+        return nm.isNotificationPolicyAccessGranted
+    }
+
+    fun openDndSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
+    // --- Battery optimization exemption ---
+
+    fun isBatteryOptimizationExempt(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val pm = context.getSystemService<PowerManager>() ?: return false
+        return pm.isIgnoringBatteryOptimizations(context.packageName)
+    }
+
+    fun requestBatteryOptimizationExemption() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:${context.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
+    // --- Manufacturer-specific background execution (no direct grant path) ---
+
+    /**
+     * On many manufacturer ROMs (Xiaomi, Huawei, Oppo, etc.), even ignoring
+     * battery optimizations is not enough — the user must additionally mark the
+     * app as "autostart allowed" or "protected app". There is no standard
+     * Intent for these, but we attempt the best-known paths.
+     */
+    fun openManufacturerBackgroundSettings(): Boolean {
+        val intents = listOf(
+            // Xiaomi
+            Intent().setComponent(
+                ComponentName(
+                    "com.miui.securitycenter",
+                    "com.miui.permcenter.autostart.AutoStartManagementActivity"
+                )
+            ),
+            // Huawei
+            Intent().setComponent(
+                ComponentName(
+                    "com.huawei.systemmanager",
+                    "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"
+                )
+            ),
+            // Oppo
+            Intent().setComponent(
+                ComponentName(
+                    "com.coloros.safecenter",
+                    "com.coloros.safecenter.permission.startup.StartupAppListActivity"
+                )
+            ),
+            // Vivo
+            Intent().setComponent(
+                ComponentName(
+                    "com.vivo.permissionmanager",
+                    "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"
+                )
+            ),
+            // Samsung
+            Intent().setComponent(
+                ComponentName(
+                    "com.samsung.android.lool",
+                    "com.samsung.android.lool.activity.LiteActivity"
+                )
+            ),
+            // Asus
+            Intent().setComponent(
+                ComponentName(
+                    "com.asus.mobilemanager",
+                    "com.asus.mobilemanager.entry.EntryActivity"
+                )
+            ),
+        )
+
+        val pm = context.packageManager
+        for (i in intents) {
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (i.resolveActivity(pm) != null) {
+                runCatching { context.startActivity(i) }
+                return true
+            }
+        }
+        // Fallback to the generic battery optimization list.
+        val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(fallback) }
+        return false
+    }
+
+    // --- App settings shortcut ---
+
+    fun openAppSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:${context.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
+    // --- Aggregate summary used by Home/Onboarding ---
+
+    data class Status(
+        val notifications: Boolean,
+        val fullScreen: Boolean,
+        val dnd: Boolean,
+        val battery: Boolean,
+    )
+
+    fun snapshot(): Status = Status(
+        notifications = hasNotificationPermission(),
+        fullScreen = canUseFullScreenIntent(),
+        dnd = hasDndAccess(),
+        battery = isBatteryOptimizationExempt(),
+    )
+
+    /** True when all critical permissions are granted (used to dismiss onboarding). */
+    fun allCriticalGranted(): Boolean = snapshot().let {
+        // DND is optional (improves reliability, not strictly required).
+        it.notifications && it.fullScreen && it.battery
+    }
+}

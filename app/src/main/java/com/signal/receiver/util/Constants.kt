@@ -1,0 +1,85 @@
+package com.signal.receiver.util
+
+import com.signal.receiver.BuildConfig
+
+/**
+ * App-wide constants. Single source of truth for keys, channel IDs, intent actions,
+ * Firestore collections, and FCM payload keys.
+ *
+ * Kept in a Kotlin object so changes here ripple to the rest of the codebase
+ * without copy-pasting string literals (a common source of subtle bugs).
+ */
+object Constants {
+
+    // --- Notification channels ---
+    const val CHANNEL_MESSAGE = "channel.message"
+    const val CHANNEL_ALARM = "channel.alarm"
+    const val CHANNEL_SERVICE = "channel.service"
+
+    // --- Notification IDs ---
+    const val NID_MESSAGE_BASE = 0x1000   // base; +signalHash for uniqueness
+    const val NID_ALARM_FOREGROUND = 0x7001
+    const val NID_TEST_NOTIFICATION = 0x7002
+
+    // --- Intent actions (internal broadcast + service control) ---
+    const val ACTION_START_ALARM = "com.signal.receiver.action.START_ALARM"
+    const val ACTION_STOP_ALARM = "com.signal.receiver.action.STOP_ALARM"
+    const val ACTION_SNOOZE_ALARM = "com.signal.receiver.action.SNOOZE_ALARM"
+    const val ACTION_TEST_ALARM = "com.signal.receiver.action.TEST_ALARM"
+    const val ACTION_ALARM_STOPPED = "com.signal.receiver.action.ALARM_STOPPED"
+
+    // --- Intent extras ---
+    const val EXTRA_SIGNAL_ID = "extra.signal_id"
+    const val EXTRA_SIGNAL_TYPE = "extra.signal_type"
+    const val EXTRA_TITLE = "extra.title"
+    const val EXTRA_MESSAGE = "extra.message"
+    const val EXTRA_SENDER = "extra.sender"
+    const val EXTRA_TIMESTAMP = "extra.timestamp"
+    const val EXTRA_FROM_NOTIFICATION = "extra.from_notification"
+    const val EXTRA_TEST = "extra.test"
+
+    // --- Firestore collections / docs ---
+    const val FS_COLLECTION_DEVICES = "devices"
+    const val FS_COLLECTION_SIGNALS = "signals"
+    const val FS_FIELD_FCM_TOKEN = "fcmToken"
+    const val FS_FIELD_OWNER_UID = "ownerUid"
+    const val FS_FIELD_TARGET_DEVICE_ID = "targetDeviceId"
+    const val FS_FIELD_TYPE = "type"
+    const val FS_FIELD_STATUS = "status"
+    const val FS_FIELD_CREATED_AT = "createdAt"
+
+    // --- FCM data payload keys (sent by Cloud Function) ---
+    const val FCM_KEY_SIGNAL_ID = "signalId"
+    const val FCM_KEY_TYPE = "type"
+    const val FCM_KEY_TITLE = "title"
+    const val FCM_KEY_MESSAGE = "message"
+    const val FCM_KEY_SENDER = "sender"
+    const val FCM_KEY_TIMESTAMP = "ts"
+
+    // --- Limits / sizing ---
+    const val MAX_MESSAGE_LENGTH = 1000
+    const val MAX_TITLE_LENGTH = 120
+    const val DEDUP_WINDOW_MS = 5 * 60 * 1000L           // 5 min
+    const val DEDUP_KEEP_N = 200                          // ring buffer cap
+    const val SIGNAL_TTL_MS = 24 * 60 * 60 * 1000L        // 24h
+    const val SNOOZE_DURATION_MS = 5 * 60 * 1000L        // 5 min
+
+    // --- Local storage file names ---
+    const val DIR_PROCESSED = "processed_signals"
+    const val DIR_HISTORY = "history"
+    const val DIR_SETTINGS = "settings"
+    const val FILE_PROCESSED = "processed.json"
+    const val FILE_HISTORY = "history.json"
+
+    // --- SharedPreferences (only for tiny boot-time flags) ---
+    const val PREFS_BOOT = "boot_prefs"
+    const val PREF_KEY_FCM_REGISTERED = "fcm_registered_v1"
+
+    // --- WorkManager tags ---
+    const val WORK_TAG_TOKEN_REFRESH = "token_refresh"
+    const val WORK_NAME_TOKEN_REFRESH = "token_refresh_work"
+
+    // --- Build config exposure (so non-Gradle callers can read) ---
+    val DEBUG = BuildConfig.DEBUG
+    const val APP_VERSION = "1.0.0"
+}

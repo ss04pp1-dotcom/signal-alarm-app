@@ -1,0 +1,12 @@
+{
+  "functions": {
+    "source": "functions"
+  },
+  "firestore": {
+    "rules": "firestore-rules/firestore.rules",
+    "indexes": "firestore-rules/firestore.indexes.json"
+  },
+  "storage": {
+    "rules": "firestore-rules/storage.rules"
+  }
+}

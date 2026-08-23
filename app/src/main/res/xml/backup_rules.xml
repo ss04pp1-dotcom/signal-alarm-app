@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <include domain="sharedpref" path="." />
+    <include domain="file" path="settings/" />
+    <exclude domain="file" path="processed_signals/" />
+    <exclude domain="file" path="history/" />
+</full-backup-content>

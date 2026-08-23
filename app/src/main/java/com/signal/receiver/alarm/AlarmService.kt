@@ -1,0 +1,189 @@
+package com.signal.receiver.alarm
+
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.content.getSystemService
+import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
+import com.signal.receiver.R
+import com.signal.receiver.SignalApp
+import com.signal.receiver.model.Signal
+import com.signal.receiver.model.SignalType
+import com.signal.receiver.notification.NotificationHelper
+import com.signal.receiver.receiver.AlarmActionReceiver
+import com.signal.receiver.storage.SettingsStore
+import com.signal.receiver.util.Constants
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+/**
+ * Foreground service that drives the alarm while the user is being alerted.
+ *
+ * Why a foreground service:
+ *  - The alarm must continue playing even when the app is in the background
+ *    or the screen is off. A foreground service, with a sticky notification,
+ *    is the only Android-blessed way to keep audio + vibration running
+ *    indefinitely without the OS killing us under Doze.
+ *  - The foreground service type is "mediaPlayback" so on Android 14+ the
+ *    runtime still allows us to play audio while in the background.
+ *
+ * Lifecycle:
+ *  - startForegroundService(Intent) → onStartCommand with START_ALARM action
+ *  - We immediately call startForeground with the alarm notification. The
+ *    notification carries a full-screen intent that launches AlarmActivity,
+ *    plus a STOP action button.
+ *  - Audio + vibration run until STOP_ALARM or SNOOZE_ALARM is received
+ *    (from the activity button, the notification button, or a broadcast).
+ *  - On STOP, we release audio, cancel vibration, cancel the notification,
+ *    and stopSelf() — the service terminates and the user sees nothing.
+ *
+ * Concurrency: the service holds a wake lock so the CPU does not go to sleep
+ * mid-alarm. Released in stop().
+ */
+class AlarmService : LifecycleService() {
+
+    private val tag = "AlarmService"
+    private lateinit var audio: AlarmAudioManager
+    private lateinit var vibration: VibrationManager
+    private lateinit var notificationHelper: NotificationHelper
+    private lateinit var settingsStore: SettingsStore
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var currentSignal: Signal? = null
+
+    // Exposed for testing/inspector.
+    private val _running = MutableStateFlow(false)
+    val running: StateFlow<Boolean> = _running
+
+    override fun onCreate() {
+        super.onCreate()
+        val app = (application as SignalApp)
+        audio = app.alarmEngine.audioManager
+        vibration = app.alarmEngine.vibrationManager
+        notificationHelper = app.notificationHelper
+        settingsStore = app.settingsStore
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        intent ?: run {
+            // Service was restarted by the system; no signal attached. We can't
+            // continue without a signal payload — stop.
+            stopSelfSafely()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
+            Constants.ACTION_START_ALARM -> startAlarm(intent)
+            Constants.ACTION_STOP_ALARM -> stopSelfSafely()
+            Constants.ACTION_SNOOZE_ALARM -> snoozeAlarm()
+            else -> stopSelfSafely()
+        }
+        return START_STICKY
+    }
+
+    private fun startAlarm(intent: Intent) {
+        val signal = Signal(
+            signalId = intent.getStringExtra(Constants.EXTRA_SIGNAL_ID)
+                ?: "local_${System.currentTimeMillis()}",
+            type = SignalType.fromWire(intent.getStringExtra(Constants.EXTRA_SIGNAL_TYPE))
+                ?: SignalType.alarm,
+            title = intent.getStringExtra(Constants.EXTRA_TITLE) ?: getString(R.string.alarm_title),
+            message = intent.getStringExtra(Constants.EXTRA_MESSAGE) ?: "",
+            sender = intent.getStringExtra(Constants.EXTRA_SENDER),
+            createdAt = intent.getLongExtra(Constants.EXTRA_TIMESTAMP, System.currentTimeMillis()),
+            targetDeviceId = "", // local start — no device id needed
+        )
+        currentSignal = signal
+        val isTest = intent.getBooleanExtra(Constants.EXTRA_TEST, false)
+
+        // Acquire wake lock for the duration of the alarm.
+        acquireWakeLock()
+
+        // Start foreground officially with mediaPlayback service type.
+        // The notification carries the full-screen intent that launches
+        // AlarmActivity. This is the canonical pattern on Android 14+.
+        val n = notificationHelper.buildAlarmForegroundForService(signal, isTest)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                Constants.NID_ALARM_FOREGROUND,
+                n,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            )
+        } else {
+            startForeground(Constants.NID_ALARM_FOREGROUND, n)
+        }
+
+        // Run audio + vibration.
+        lifecycleScope.launch {
+            val settings = settingsStore.data.first()
+            audio.start(settings.alarmSoundUri.ifBlank { null })
+            vibration.start(settings.vibrationEnabled)
+        }
+        _running.value = true
+    }
+
+    private fun snoozeAlarm() {
+        // Stop the sound + vibration but keep the foreground notification
+        // (it will be re-armed by a future scheduled restart).
+        audio.stop()
+        vibration.stop()
+        // Schedule a re-fire in SNOOZE_DURATION_MS via exact alarm (allowed: alarm permission).
+        val pending = AlarmActionReceiver.pendingIntent(
+            this, Constants.ACTION_START_ALARM,
+            signalId = currentSignal?.signalId ?: ""
+        )
+        val am = getSystemService<android.app.AlarmManager>()!!
+        val triggerAt = System.currentTimeMillis() + Constants.SNOOZE_DURATION_MS
+        am.setExactAndAllowWhileIdle(
+            android.app.AlarmManager.RTC_WAKEUP,
+            triggerAt,
+            pending,
+        )
+        Log.i(tag, "Snoozed; will re-fire at $triggerAt")
+        _running.value = false
+        stopSelfSafely()
+    }
+
+    private fun stopSelfSafely() {
+        runCatching { audio.stop() }
+        runCatching { vibration.stop() }
+        runCatching { wakeLock?.release() }
+        wakeLock = null
+        notificationHelper.cancelAlarmForeground()
+        _running.value = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService<PowerManager>() ?: return
+        wakeLock = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK or
+                PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                PowerManager.ON_AFTER_RELEASE,
+            "SignalReceiver::AlarmService",
+        ).apply { acquire(60_000L * 10) /* 10 minutes cap */ }
+    }
+
+    override fun onDestroy() {
+        runCatching { audio.stop() }
+        runCatching { vibration.stop() }
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+        wakeLock = null
+        _running.value = false
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent): IBinder? {
+        super.onBind(intent)
+        return null // not bindable
+    }
+}

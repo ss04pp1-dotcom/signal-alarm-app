@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Signal Receiver</string>
+    <string name="app_short_name">Signal</string>
+
+    <!-- Channels -->
+    <string name="channel_message">Messages</string>
+    <string name="channel_message_desc">Incoming signal messages</string>
+    <string name="channel_alarm">Alarms</string>
+    <string name="channel_alarm_desc">Emergency alarms that override DND where allowed</string>
+    <string name="channel_service">Background Service</string>
+    <string name="channel_service_desc">Foreground service for ongoing alarm</string>
+
+    <!-- Home -->
+    <string name="home_title">Signal Receiver</string>
+    <string name="home_status_connected">Connected</string>
+    <string name="home_status_disconnected">Disconnected</string>
+    <string name="home_permissions">Permissions</string>
+    <string name="home_perm_notifications">Notifications</string>
+    <string name="home_perm_full_screen">Full Screen</string>
+    <string name="home_perm_alarm">Alarm</string>
+    <string name="home_perm_dnd">DND</string>
+    <string name="home_perm_battery">Battery Optimization</string>
+    <string name="home_last_signal">Last Signal</string>
+    <string name="home_no_signal">No signal received yet</string>
+    <string name="home_last_alarm">Last Alarm</string>
+    <string name="home_no_alarm">No alarm triggered yet</string>
+    <string name="home_test_alarm">Test Alarm</string>
+    <string name="home_settings">Settings</string>
+    <string name="home_sender">Sender</string>
+    <string name="home_history">History</string>
+    <string name="home_onboarding">Setup</string>
+
+    <!-- Alarm screen -->
+    <string name="alarm_title">ALARM</string>
+    <string name="alarm_stop">STOP ALARM</string>
+    <string name="alarm_snooze">SNOOZE 5 MIN</string>
+    <string name="alarm_dismiss">DISMISS</string>
+
+    <!-- Sender -->
+    <string name="sender_title">Send Signal</string>
+    <string name="sender_field_title">Title</string>
+    <string name="sender_field_message">Message</string>
+    <string name="sender_type_message">Message Only</string>
+    <string name="sender_type_alarm">Alarm Only</string>
+    <string name="sender_type_both">Message + Alarm</string>
+    <string name="sender_target">Target Device</string>
+    <string name="sender_send">Send Signal</string>
+    <string name="sender_sending">Sending…</string>
+    <string name="sender_success">Signal sent successfully.</string>
+    <string name="sender_failed">Failed to send signal: %1$s</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_alarm_sound">Alarm Sound</string>
+    <string name="settings_alarm_volume">Alarm Volume</string>
+    <string name="settings_test_volume">Test Volume</string>
+    <string name="settings_vibration">Vibration</string>
+    <string name="settings_fullscreen_message">Full-Screen Message</string>
+    <string name="settings_default_behavior">Default Signal Behavior</string>
+    <string name="settings_device_id">Device ID</string>
+    <string name="settings_fcm_status">FCM Registration</string>
+    <string name="settings_permission_status">Permission Status</string>
+    <string name="settings_test_notification">Test Notification</string>
+    <string name="settings_test_alarm">Test Alarm</string>
+    <string name="settings_clear_history">Clear Signal History</string>
+    <string name="settings_cleared">History cleared.</string>
+
+    <!-- Onboarding -->
+    <string name="onboarding_title">Setup</string>
+    <string name="onboarding_intro">This app needs a few permissions to ensure alarms fire even when the screen is off or the app is closed. Tap each item to grant it.</string>
+    <string name="onboarding_notifications">Notification permission (Android 13+)</string>
+    <string name="onboarding_full_screen">Full-screen intent permission (so the alarm overlay shows)</string>
+    <string name="onboarding_dnd">Do Not Disturb access (lets alarms bypass DND on the alarm stream)</string>
+    <string name="onboarding_battery">Battery optimization exemption (prevents the system from killing the receiver)</string>
+    <string name="onboarding_done">Continue</string>
+    <string name="onboarding_grant">Grant</string>
+    <string name="onboarding_open_settings">Open Settings</string>
+
+    <!-- Foreground service notification -->
+    <string name="service_alarm_title">Alarm is sounding</string>
+    <string name="service_alarm_text">Tap to view the alarm screen.</string>
+    <string name="service_stop">STOP</string>
+
+    <!-- Errors -->
+    <string name="err_no_internet">No internet connection.</string>
+    <string name="err_no_token">FCM token unavailable. Reopen the app to retry.</string>
+    <string name="err_firebase_unavailable">Firebase unavailable. Try again later.</string>
+    <string name="err_permission_denied">A required permission was denied.</string>
+    <string name="err_dnd_unavailable">DND access not granted. Alarms may be silenced by DND.</string>
+    <string name="err_battery_enabled">Battery optimization is enabled for this app. Reliability may suffer.</string>
+    <string name="err_fullscreen_unavailable">Full-screen intent permission unavailable. Alarm UI will show as a normal notification.</string>
+    <string name="err_invalid_signal">Received an invalid signal payload.</string>
+    <string name="err_duplicate_signal">Duplicate signal — already processed.</string>
+    <string name="err_expired_signal">Signal expired before delivery.</string>
+    <string name="err_unknown">Unknown error: %1$s</string>
+
+    <!-- Misc -->
+    <string name="action_stop">STOP</string>
+    <string name="action_snooze">SNOOZE</string>
+    <string name="ok">OK</string>
+    <string name="cancel">Cancel</string>
+    <string name="close">Close</string>
+</resources>

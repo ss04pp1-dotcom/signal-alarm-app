@@ -1,0 +1,64 @@
+package com.signal.receiver.receiver
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import com.signal.receiver.SignalApp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+/**
+ * Boot + package-replaced receiver.
+ *
+ * What we do on boot:
+ *  - Re-register the FCM token. Firebase SDK persists the token across reboots,
+ *    but the registration step also re-publishes it to Firestore in case the
+ *    device id changed or the previous token was invalidated.
+ *  - Restore any necessary configuration (channels are recreated by the
+ *    Application class, so nothing else is needed).
+ *
+ * What we DO NOT do on boot:
+ *  - We do NOT start any alarm automatically. The system restart kills any
+ *    in-flight AlarmService instance. If a signal arrived before the reboot but
+ *    was not yet processed (e.g. FCM was buffered), the buffered high-priority
+ *    FCM will fire onMessageReceived once the device is back online and the
+ *    Android system dispatches pending push messages. If a buffered FCM was
+ *    dropped due to system FCM TTL expiry, that signal is lost — this is a
+ *    documented Android limitation.
+ *
+ * The receiver must complete quickly (under ~5s for a manifest-registered
+ * receiver). We offload real work to a coroutine scope and return.
+ */
+class BootReceiver : BroadcastReceiver() {
+
+    override fun onReceive(context: Context, intent: Intent) {
+        val action = intent.action
+        if (action !in setOf(
+                Intent.ACTION_BOOT_COMPLETED,
+                Intent.ACTION_MY_PACKAGE_REPLACED,
+                Intent.ACTION_LOCKED_BOOT_COMPLETED,
+            )
+        ) return
+
+        Log.i(TAG, "Boot/replaced event: $action — re-registering FCM token")
+
+        val pending = goAsync()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope.launch {
+            try {
+                val app = SignalApp.get(context)
+                runCatching { app.authGate.silentSignIn() }
+                runCatching { app.fcmRegistrar.ensureRegistered(force = true) }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Boot re-registration failed: ${t.message}")
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+
+    companion object { private const val TAG = "BootReceiver" }
+}

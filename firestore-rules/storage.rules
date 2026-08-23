@@ -1,0 +1,13 @@
+rules_version = '2';
+// =============================================================================
+// Storage rules — we don't use Cloud Storage in this app, but you must deploy
+// a rules file or your project will use the test rules. This empty default
+// denies all writes.
+// =============================================================================
+service firebase.storage {
+  match /buckets/{bucket}/objects {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

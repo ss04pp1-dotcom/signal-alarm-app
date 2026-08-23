@@ -1,0 +1,246 @@
+package com.signal.receiver.ui.settings
+
+import android.content.Intent
+import android.media.RingtoneManager
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.signal.receiver.model.SignalType
+import com.signal.receiver.ui.theme.Amber
+import com.signal.receiver.ui.theme.DarkCard
+import com.signal.receiver.ui.theme.Error
+import com.signal.receiver.ui.theme.Success
+
+private const val RINGTONE_PICKER_REQUEST = 1001
+
+@Composable
+fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
+    val state by viewModel.ui.collectAsState()
+    val context = LocalContext.current
+
+    val ringtoneLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val dataUri = result.data?.getParcelableExtra<Uri>(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+        if (dataUri != null) {
+            viewModel.setAlarmSound(dataUri.toString())
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Settings", style = MaterialTheme.typography.headlineMedium, color = Amber)
+
+        // --- Alarm sound ---
+        SettingsCard("Alarm Sound") {
+            Text(
+                if (state.alarmSoundUri.isBlank())
+                    "Using system default alarm sound"
+                else
+                    "Custom: ${state.alarmSoundUri.takeLast(30)}",
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = {
+                    val intent = Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
+                        putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALARM)
+                        putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Select Alarm Sound")
+                    }
+                    ringtoneLauncher.launch(intent)
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            ) { Text("Select Sound") }
+        }
+
+        // --- Volume ---
+        SettingsCard("Alarm Volume (${state.alarmVolume}%)") {
+            Slider(
+                value = state.alarmVolume.toFloat(),
+                onValueChange = { viewModel.setVolume(it.toInt()) },
+                valueRange = 0f..100f,
+            )
+            Text(
+                "This sets the saved preference. The actual alarm stream volume is the device-level STREAM_ALARM — " +
+                    "set it in your device's sound settings.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        // --- Toggles ---
+        SettingsCard("Behavior") {
+            ToggleRow("Vibration", state.vibrationEnabled) { viewModel.setVibration(it) }
+            ToggleRow("Full-Screen Message", state.fullscreenMessageEnabled) { viewModel.setFullscreen(it) }
+        }
+
+        // --- Default behavior ---
+        SettingsCard("Default Signal Behavior") {
+            BehaviorRow("Message Only", SignalType.message, state.defaultBehavior, viewModel::setDefaultBehavior)
+            BehaviorRow("Alarm Only", SignalType.alarm, state.defaultBehavior, viewModel::setDefaultBehavior)
+            BehaviorRow("Message + Alarm", SignalType.both, state.defaultBehavior, viewModel::setDefaultBehavior)
+        }
+
+        // --- Device info ---
+        SettingsCard("Device") {
+            InfoRow("Device ID", state.deviceId.ifBlank { "—" })
+            InfoRow("Device Name", state.deviceName)
+            InfoRow("FCM", if (state.fcmRegistered) "Registered" else "Pending")
+            InfoRow("Owner UID", state.ownerUid ?: "—")
+        }
+
+        // --- Permissions status ---
+        SettingsCard("Permission Status") {
+            StatusRow("Notifications", state.permNotifications) {
+                viewModel.permissionManager.openAppSettings()
+            }
+            StatusRow("Full-Screen Intent", state.permFullScreen) {
+                viewModel.permissionManager.openFullScreenIntentSettings()
+            }
+            StatusRow("DND Access", state.permDnd) {
+                viewModel.permissionManager.openDndSettings()
+            }
+            StatusRow("Battery Optimization", state.permBattery) {
+                viewModel.permissionManager.requestBatteryOptimizationExemption()
+            }
+        }
+
+        // --- Test actions ---
+        SettingsCard("Tests") {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { viewModel.testNotification() },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text("Test Notification") }
+                OutlinedButton(
+                    onClick = { viewModel.testAlarm() },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text("Test Alarm") }
+            }
+        }
+
+        // --- Clear history ---
+        Button(
+            onClick = { viewModel.clearHistory() },
+            colors = ButtonDefaults.buttonColors(containerColor = Error),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(56.dp),
+        ) { Text("CLEAR SIGNAL HISTORY", color = androidx.compose.ui.graphics.Color.White, fontWeight = FontWeight.Bold) }
+
+        state.message?.let { msg ->
+            Text(msg, color = Success)
+        }
+    }
+}
+
+@Composable
+private fun SettingsCard(title: String, content: @Composable () -> Unit) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = DarkCard),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(title, fontWeight = FontWeight.SemiBold, color = Amber)
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = MaterialTheme.colorScheme.onSurface)
+        Switch(checked = value, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun BehaviorRow(
+    label: String,
+    type: SignalType,
+    selected: SignalType,
+    onSelect: (SignalType) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        androidx.compose.material3.RadioButton(selected = selected == type, onClick = { onSelect(type) })
+        Text(label, color = MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+@Composable
+private fun InfoRow(k: String, v: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(k, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(v, color = MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+@Composable
+private fun StatusRow(label: String, granted: Boolean, onOpen: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("$label: ", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(if (granted) "Granted" else "Missing", color = if (granted) Success else Error)
+        }
+        OutlinedButton(
+            onClick = onOpen,
+            shape = RoundedCornerShape(8.dp),
+        ) { Text("Open") }
+    }
+}

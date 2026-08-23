@@ -1,0 +1,91 @@
+package com.signal.receiver.firebase
+
+import android.util.Log
+import com.google.firebase.messaging.FirebaseMessagingService
+import com.google.firebase.messaging.RemoteMessage
+import com.signal.receiver.SignalApp
+import com.signal.receiver.handler.SignalHandler
+import com.signal.receiver.model.Signal
+import com.signal.receiver.model.SignalType
+import com.signal.receiver.util.Constants
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+/**
+ * Firebase Cloud Messaging entry point. Receives high-priority data messages
+ * sent by the Cloud Function when a new signal is written to Firestore.
+ *
+ * CRITICAL: This service is instantiated by the system, NOT by us. It runs on
+ * the main thread; all real work must happen on a coroutine scope.
+ *
+ * The payload keys (signalId, type, title, message, sender, ts) are defined
+ * in [Constants] under the FCM_KEY_* prefix. The Cloud Function must use the
+ * same keys.
+ *
+ * Behaviour:
+ *  - Parse the data payload defensively. Any malformed payload is dropped
+ *    (do not crash the system service).
+ *  - Defer to SignalHandler which performs dedupe + dispatch.
+ *
+ * LIMITATION: FCM does NOT guarantee delivery. If the device is offline for
+ * longer than the FCM TTL (default 4 weeks for high priority, but Doze may
+ * defer delivery), the message may never arrive. Use Firestore history as the
+ * source-of-truth; FCM is the real-time wake-up channel.
+ */
+class FcmService : FirebaseMessagingService() {
+
+    private val tag = "FcmService"
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun onMessageReceived(message: RemoteMessage) {
+        val data = message.data
+        if (data.isNullOrEmpty()) {
+            Log.w(tag, "Empty data payload; ignoring.")
+            return
+        }
+        val signal = parse(data) ?: run {
+            Log.w(tag, "Invalid signal payload: $data")
+            return
+        }
+        if (signal.isExpired()) {
+            Log.w(tag, "Signal ${signal.signalId} expired; dropping.")
+            return
+        }
+        val app = SignalApp.get(this)
+        scope.launch {
+            app.alarmEngine // ensure init order is fine
+            SignalHandler.handle(applicationContext as android.content.Context, signal)
+        }
+    }
+
+    /** Token was rotated by the FCM server. Re-publish to Firestore. */
+    override fun onNewToken(token: String) {
+        Log.i(tag, "FCM token rotated")
+        val app = SignalApp.get(this)
+        scope.launch {
+            runCatching { app.fcmRegistrar.onNewToken(token) }
+                .onFailure { Log.w(tag, "Token re-publish failed: ${it.message}") }
+        }
+    }
+
+    private fun parse(data: Map<String, String>): Signal? {
+        val id = data[Constants.FCM_KEY_SIGNAL_ID]?.takeIf { it.isNotBlank() } ?: return null
+        val type = SignalType.fromWire(data[Constants.FCM_KEY_TYPE]) ?: return null
+        val title = data[Constants.FCM_KEY_TITLE] ?: ""
+        val message = data[Constants.FCM_KEY_MESSAGE] ?: ""
+        val sender = data[Constants.FCM_KEY_SENDER]
+        val ts = data[Constants.FCM_KEY_TIMESTAMP]?.toLongOrNull() ?: System.currentTimeMillis()
+        val targetDeviceId = "" // not required for receiver-side handling
+        return Signal(
+            signalId = id,
+            type = type,
+            title = title,
+            message = message,
+            sender = sender,
+            createdAt = ts,
+            targetDeviceId = targetDeviceId,
+        )
+    }
+}

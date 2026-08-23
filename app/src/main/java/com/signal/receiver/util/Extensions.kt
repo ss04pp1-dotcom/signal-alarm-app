@@ -1,0 +1,59 @@
+package com.signal.receiver.util
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import java.util.UUID
+
+/** Small extension/utility helpers shared across the codebase. */
+object Extensions {
+
+    /** True if the device currently has any usable network. */
+    @Suppress("DEPRECATION")
+    fun isOnline(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val nw = cm.activeNetwork ?: return false
+            val cap = cm.getNetworkCapabilities(nw) ?: return false
+            cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                (cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    cap.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                    cap.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+        } else {
+            val info = cm.activeNetworkInfo
+            info != null && info.isConnected
+        }
+    }
+
+    /** Generate a stable device id (UUID v4) — call once, persist forever. */
+    fun newDeviceId(): String = "dev_" + UUID.randomUUID().toString().replace("-", "").take(20)
+
+    /** Truncate to a maximum length (defensive display helper). */
+    fun truncate(value: String, max: Int): String =
+        if (value.length <= max) value else value.take(max - 1) + "…"
+
+    /** Format epoch ms as a relative time label, e.g. "5 min ago". */
+    fun relativeTime(epochMs: Long, now: Long = System.currentTimeMillis()): String {
+        val diff = now - epochMs
+        return when {
+            diff < 60_000 -> "just now"
+            diff < 3_600_000 -> "${diff / 60_000} min ago"
+            diff < 86_400_000 -> "${diff / 3_600_000} h ago"
+            else -> "${diff / 86_400_000} d ago"
+        }
+    }
+
+    /** Format epoch ms as a wall-clock time (HH:MM:SS). */
+    fun timeOfDay(epochMs: Long): String {
+        val sdf = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+        return sdf.format(java.util.Date(epochMs))
+    }
+
+    /** Format epoch ms as a full date-time (yyyy-MM-dd HH:mm:ss). */
+    fun fullDateTime(epochMs: Long): String {
+        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
+        return sdf.format(java.util.Date(epochMs))
+    }
+}

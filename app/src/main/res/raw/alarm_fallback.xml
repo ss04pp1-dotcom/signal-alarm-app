@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Reference to the alarm sound used by AlarmAudioManager.
+  RingtoneManager.getActualDefaultRingtoneUri(TYPE_ALARM) is used by default;
+  this file provides a bundled fallback so an alarm always has audio
+  even on devices whose system alarm sound is broken/missing.
+  Replace res/raw/alarm_fallback with any short loud .ogg/.mp3 clip.
+-->
+<resources>
+    <item name="alarm_fallback" type="raw">@raw/alarm_fallback</item>
+</resources>

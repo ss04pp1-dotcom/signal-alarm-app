@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Brand: signal/emergency. Amber/red/orange against dark surface. -->
+    <color name="brand_amber">#FFFFB300</color>
+    <color name="brand_red">#FFFF5252</color>
+    <color name="brand_dark">#FF0B0B0F</color>
+    <color name="brand_dark_elevated">#FF161620</color>
+    <color name="brand_dark_card">#FF1F1F2E</color>
+    <color name="brand_light">#FFFAFAFA</color>
+    <color name="brand_light_elevated">#FFFFFFFF</color>
+    <color name="brand_light_card">#FFEFF0F5</color>
+    <color name="brand_on_dark">#FFFAFAFA</color>
+    <color name="brand_on_light">#FF111114</color>
+    <color name="brand_secondary">#FFB0B0C0</color>
+    <color name="brand_success">#FF34D399</color>
+    <color name="brand_warning">#FFFFB300</color>
+    <color name="brand_error">#FFFF5252</color>
+    <color name="brand_info">#FF60A5FA</color>
+
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

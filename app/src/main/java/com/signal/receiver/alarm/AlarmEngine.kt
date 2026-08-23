@@ -1,0 +1,92 @@
+package com.signal.receiver.alarm
+
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.core.content.ContextCompat
+import com.signal.receiver.model.Signal
+import com.signal.receiver.storage.SettingsStore
+import com.signal.receiver.util.Constants
+
+/**
+ * Thin facade for triggering and stopping alarms.
+ *
+ * UI components (HomeScreen "Test Alarm" button, AlarmActivity STOP button,
+ * Settings screen, signal handler) all go through here so the wiring for
+ * foreground service start + intent extras lives in one place.
+ *
+ * This is intentionally a non-Coroutine, plain-old-object API: callers
+ * frequently use it from button onClick handlers where we don't want the
+ * caller to manage a scope.
+ */
+class AlarmEngine(
+    private val context: Context,
+    val settingsStore: SettingsStore,
+) {
+
+    /** Lazy singletons so the service can share the same instances. */
+    val audioManager: AlarmAudioManager by lazy { AlarmAudioManager(context) }
+    val vibrationManager: VibrationManager by lazy { VibrationManager(context) }
+
+    /** Start the alarm for a real (received) signal. */
+    fun startForSignal(signal: Signal) {
+        val intent = baseStartIntent(signal).apply {
+            action = Constants.ACTION_START_ALARM
+            removeExtra(Constants.EXTRA_TEST)
+        }
+        ContextCompat.startForegroundService(context, intent)
+    }
+
+    /** Start the alarm for a local TEST — does not contact Firebase. */
+    fun startForTest() {
+        val testSignal = Signal(
+            signalId = "test_${System.currentTimeMillis()}",
+            type = com.signal.receiver.model.SignalType.both,
+            title = "TEST ALARM",
+            message = "This is a local test. Tap STOP to silence.",
+            sender = "Local",
+            createdAt = System.currentTimeMillis(),
+            targetDeviceId = "",
+        )
+        val intent = baseStartIntent(testSignal).apply {
+            action = Constants.ACTION_START_ALARM
+            putExtra(Constants.EXTRA_TEST, true)
+        }
+        ContextCompat.startForegroundService(context, intent)
+    }
+
+    /** Stop any running alarm immediately. */
+    fun stop() {
+        // Send a stop intent to the service.
+        val stopIntent = Intent(context, AlarmService::class.java).apply {
+            action = Constants.ACTION_STOP_ALARM
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ContextCompat.startForegroundService(context, stopIntent)
+        } else {
+            context.startService(stopIntent)
+        }
+    }
+
+    /** Snooze the running alarm (re-fires after SNOOZE_DURATION_MS). */
+    fun snooze() {
+        val snoozeIntent = Intent(context, AlarmService::class.java).apply {
+            action = Constants.ACTION_SNOOZE_ALARM
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ContextCompat.startForegroundService(context, snoozeIntent)
+        } else {
+            context.startService(snoozeIntent)
+        }
+    }
+
+    private fun baseStartIntent(signal: Signal): Intent =
+        Intent(context, AlarmService::class.java).apply {
+            putExtra(Constants.EXTRA_SIGNAL_ID, signal.signalId)
+            putExtra(Constants.EXTRA_SIGNAL_TYPE, signal.type.name)
+            putExtra(Constants.EXTRA_TITLE, signal.title)
+            putExtra(Constants.EXTRA_MESSAGE, signal.message)
+            putExtra(Constants.EXTRA_SENDER, signal.sender)
+            putExtra(Constants.EXTRA_TIMESTAMP, signal.createdAt)
+        }
+}

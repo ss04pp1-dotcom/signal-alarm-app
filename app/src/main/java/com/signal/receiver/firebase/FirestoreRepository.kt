@@ -1,0 +1,133 @@
+package com.signal.receiver.firebase
+
+import android.content.Context
+import android.util.Log
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FirebaseFirestore
+import com.signal.receiver.model.DeviceInfo
+import com.signal.receiver.model.Signal
+import com.signal.receiver.model.SignalStatus
+import com.signal.receiver.model.SignalType
+import com.signal.receiver.util.Constants
+import com.signal.receiver.util.Extensions
+import kotlinx.coroutines.tasks.await
+
+/**
+ * Thin async wrapper around FirebaseFirestore. All network operations are
+ * suspend so the caller (a ViewModel or SignalHandler) can manage the scope.
+ *
+ * What's here:
+ *  - registerDevice(deviceInfo): writes /devices/{deviceId}
+ *  - sendSignal(payload): writes /signals/{signalId} from a sender device
+ *  - markSignalDelivered(signalId): updates status to "delivered" — called
+ *    by SignalHandler when an incoming signal is processed
+ *  - listHistory: optionally paginated fetch — used by the history screen
+ *
+ * What's NOT here:
+ *  - Authentication. FirebaseAuthGate handles sign-in.
+ *  - Sending FCM. The Cloud Function handles FCM dispatch.
+ *  - Realtime listener. FCM is the reliable wake-up path; Firestore listeners
+ *    are for foreground history viewing only.
+ */
+class FirestoreRepository(
+    private val context: Context,
+) {
+    private val fs: FirebaseFirestore by lazy { FirebaseFirestore.getInstance() }
+    private val auth: FirebaseAuth by lazy { FirebaseAuth.getInstance() }
+
+    suspend fun registerDevice(device: DeviceInfo): Result<Unit> = runCatching {
+        val doc = fs.collection(Constants.FS_COLLECTION_DEVICES).document(device.deviceId)
+        val data = mapOf(
+            "deviceId" to device.deviceId,
+            "deviceName" to device.deviceName,
+            Constants.FS_FIELD_FCM_TOKEN to device.fcmToken,
+            Constants.FS_FIELD_OWNER_UID to (device.ownerUid ?: auth.currentUser?.uid),
+            "platform" to device.platform,
+            "appVersion" to device.appVersion,
+            "createdAt" to Timestamp.now(),
+            "updatedAt" to Timestamp.now(),
+            "lastSeen" to Timestamp.now(),
+        )
+        // merge() so the createdAt field is preserved across re-registrations
+        doc.set(data, com.google.firebase.firestore.SetOptions.merge()).await()
+    }
+
+    /** Send a new signal from a sender device. Returns the signalId. */
+    suspend fun sendSignal(
+        title: String,
+        message: String,
+        type: SignalType,
+        targetDeviceId: String,
+        senderName: String? = null,
+    ): Result<String> = runCatching {
+        val uid = auth.currentUser?.uid
+            ?: error("Cannot send signal: not signed in")
+
+        val signalId = fs.collection(Constants.FS_COLLECTION_SIGNALS).document().id
+        val payload = mapOf(
+            "signalId" to signalId,
+            "title" to title.take(Constants.MAX_TITLE_LENGTH),
+            "message" to message.take(Constants.MAX_MESSAGE_LENGTH),
+            "type" to type.wire,
+            Constants.FS_FIELD_TARGET_DEVICE_ID to targetDeviceId,
+            "senderUid" to uid,
+            "senderName" to (senderName ?: auth.currentUser?.displayName ?: "owner"),
+            Constants.FS_FIELD_CREATED_AT to Timestamp.now(),
+            Constants.FS_FIELD_STATUS to SignalStatus.sent.wire,
+            "expiresAt" to Timestamp(java.util.Date(System.currentTimeMillis() + Constants.SIGNAL_TTL_MS)),
+        )
+        fs.collection(Constants.FS_COLLECTION_SIGNALS)
+            .document(signalId)
+            .set(payload)
+            .await()
+        signalId
+    }
+
+    /** Mark a received signal as delivered (called by SignalHandler). */
+    suspend fun markSignalDelivered(signalId: String) = runCatching {
+        if (!Extensions.isOnline(context)) return@runCatching
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update(
+                Constants.FS_FIELD_STATUS, SignalStatus.delivered.wire,
+                "deliveredAt", Timestamp.now(),
+            )
+            .await()
+    }
+
+    /** Read the most recent N signals targeted at this device. */
+    suspend fun listHistory(targetDeviceId: String, limit: Long = 50): Result<List<Signal>> = runCatching {
+        val snapshot = fs.collection(Constants.FS_COLLECTION_SIGNALS)
+            .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
+            .orderBy(Constants.FS_FIELD_CREATED_AT, com.google.firebase.firestore.Query.Direction.DESCENDING)
+            .limit(limit)
+            .get()
+            .await()
+
+        snapshot.documents.mapNotNull { doc ->
+            try {
+                Signal(
+                    signalId = doc.getString("signalId") ?: doc.id,
+                    type = SignalType.fromWire(doc.getString(Constants.FS_FIELD_TYPE))
+                        ?: SignalType.message,
+                    title = doc.getString("title") ?: "",
+                    message = doc.getString("message") ?: "",
+                    sender = doc.getString("senderName"),
+                    createdAt = (doc.get(Constants.FS_FIELD_CREATED_AT) as? Timestamp)?.toDate()?.time
+                        ?: System.currentTimeMillis(),
+                    targetDeviceId = doc.getString(Constants.FS_FIELD_TARGET_DEVICE_ID) ?: "",
+                    status = runCatching {
+                        SignalStatus.valueOf(
+                            (doc.getString(Constants.FS_FIELD_STATUS) ?: SignalStatus.sent.name).lowercase()
+                        )
+                    }.getOrDefault(SignalStatus.sent),
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "Skipping malformed history entry ${doc.id}: ${t.message}")
+                null
+            }
+        }
+    }
+
+    companion object { private const val TAG = "FirestoreRepository" }
+}

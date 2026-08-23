@@ -1,0 +1,86 @@
+package com.signal.receiver.ui.home
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.signal.receiver.SignalApp
+import com.signal.receiver.permission.PermissionManager
+import com.signal.receiver.storage.AppSettings
+import com.signal.receiver.util.Extensions
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+data class HomeUiState(
+    val fcmRegistered: Boolean = false,
+    val deviceId: String = "",
+    val ownerUid: String? = null,
+    val online: Boolean = true,
+    val permNotifications: Boolean = false,
+    val permFullScreen: Boolean = false,
+    val permDnd: Boolean = false,
+    val permBattery: Boolean = false,
+    val onboardingDone: Boolean = false,
+    val lastSignalAt: Long? = null,
+    val lastAlarmAt: Long? = null,
+    val lastSignalPreview: String = "",
+) {
+    val allCritical: Boolean get() = permNotifications && permFullScreen && permBattery
+    val fcmStatusText: String get() = if (fcmRegistered) "Registered" else "Pending"
+    val connStatusText: String get() = if (online) "Connected" else "Offline"
+}
+
+class HomeViewModel(
+    private val app: SignalApp = SignalApp.get(),
+) : ViewModel() {
+
+    private val _ui = MutableStateFlow(HomeUiState())
+    val ui: StateFlow<HomeUiState> = _ui
+
+    init {
+        viewModelScope.launch {
+            app.settingsStore.data.combine(app.historyStore.history) { settings, history ->
+                val lastSignal = history.firstOrNull()
+                val lastAlarm = history.firstOrNull { it.type.name != "message" }
+                HomeUiState(
+                    fcmRegistered = settings.fcmRegistered,
+                    deviceId = settings.deviceId,
+                    ownerUid = settings.ownerUid,
+                    online = true, // refreshed by refresh()
+                    permNotifications = app.permissionManager.hasNotificationPermission(),
+                    permFullScreen = app.permissionManager.canUseFullScreenIntent(),
+                    permDnd = app.permissionManager.hasDndAccess(),
+                    permBattery = app.permissionManager.isBatteryOptimizationExempt(),
+                    onboardingDone = settings.onboardingDone,
+                    lastSignalAt = lastSignal?.receivedAt,
+                    lastAlarmAt = lastAlarm?.receivedAt,
+                    lastSignalPreview = lastSignal?.message?.let { Extensions.truncate(it, 60) } ?: "",
+                )
+            }.collect { state ->
+                // Refresh the online flag quickly (cheap).
+                _ui.value = state.copy(online = Extensions.isOnline(app))
+            }
+        }
+    }
+
+    fun refresh() {
+        viewModelScope.launch {
+            // Re-register FCM token if needed.
+            runCatching { app.fcmRegistrar.ensureRegistered() }
+            // Force a re-emit of the UI state.
+            _ui.value = _ui.value.copy(
+                permNotifications = app.permissionManager.hasNotificationPermission(),
+                permFullScreen = app.permissionManager.canUseFullScreenIntent(),
+                permDnd = app.permissionManager.hasDndAccess(),
+                permBattery = app.permissionManager.isBatteryOptimizationExempt(),
+                online = Extensions.isOnline(app),
+            )
+        }
+    }
+
+    fun triggerTestAlarm() {
+        app.alarmEngine.startForTest()
+    }
+}

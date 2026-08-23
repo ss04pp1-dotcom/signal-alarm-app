@@ -1,0 +1,103 @@
+# Setup — First-Time Install
+
+This guide walks you through cloning the project, opening it in Android
+Studio, and running it on a physical device.
+
+> **Why a physical device?** Emulators cannot accurately reproduce lock
+> screen, Doze mode, alarm stream behavior, or manufacturer background
+> restrictions. Test on a real device for any meaningful verification.
+
+## 1. Prerequisites
+
+| Tool | Version | Notes |
+|------|---------|-------|
+| Android Studio | Hedgehog 2023.1.1 or newer | with Kotlin 2.0 + Compose plugin |
+| JDK | 17 (bundled with Studio) | sourceCompatibility = 17 |
+| Android SDK | Platform 34 + Build Tools 34.0.0 | install via SDK Manager |
+| Gradle | 8.7 (auto-downloaded by wrapper) | do NOT use system Gradle |
+| A physical Android device | Android 8.0+ (API 26+) | with USB debugging on |
+
+Verify the device has USB debugging enabled (Settings → Developer Options).
+
+## 2. Clone & Open
+
+```bash
+# (You already have the project as a zip / directory.)
+# Open the directory in Android Studio:
+#   File → Open → select SignalReceiver/
+```
+
+When Android Studio asks to sync Gradle, accept. The first sync will
+download the Gradle 8.7 distribution and all dependencies — this takes
+a few minutes.
+
+If you see `Google-services plugin failed: missing file`, you skipped step 5
+of [FIREBASE_SETUP.md](FIREBASE_SETUP.md). Drop `google-services.json` into
+`app/` first.
+
+## 3. Place your `google-services.json`
+
+```bash
+# After downloading from Firebase console:
+cp ~/Downloads/google-services.json app/google-services.json
+```
+
+The repo ships a template at `app/google-services.json.template`. Do NOT
+use the template directly — it has placeholder values that won't authenticate.
+
+## 4. Build the debug APK and install
+
+```bash
+cd SignalReceiver
+
+# On macOS/Linux:
+./gradlew :app:assembleDebug
+
+# Install on the connected device:
+./gradlew :app:installDebug
+```
+
+Or, in Android Studio:
+1. Connect your device via USB.
+2. Select the `app` configuration in the toolbar.
+3. Choose your device in the device dropdown.
+4. Click ▶ Run.
+
+## 5. Grant permissions on first launch
+
+When the app starts, you'll see the Home screen. Tap **Setup** (or it will
+auto-prompt if onboarding hasn't been done yet) and follow each step:
+
+| Step | What opens | What you do |
+|------|------------|-------------|
+| 1. Notifications | System dialog | Tap **Allow** |
+| 2. Full-Screen Intent | Settings → Display over other apps (Android 14+) | Toggle the app ON |
+| 3. DND Access | Settings → Do Not Disturb access | Toggle the app ON |
+| 4. Battery Optimization | Battery opt-out dialog | Tap **Allow** |
+| 5. Manufacturer Background | ROM-specific settings (Xiaomi, Huawei, …) | Enable autostart for the app |
+
+Steps 1–4 are critical. Step 5 only appears on certain ROMs.
+
+After granting, return to the Home screen. All permission chips should show
+green **Granted**.
+
+## 6. Test the alarm locally
+
+On the Home screen, tap **TEST ALARM**. You should hear:
+- A loud sound on the alarm stream
+- Vibration
+- A full-screen overlay with a giant STOP ALARM button
+- A foreground notification with a STOP action
+
+Tap **STOP ALARM** to silence it.
+
+If you don't hear sound:
+- Check the device's alarm volume (Settings → Sound → Alarms).
+- Drop a real `alarm_fallback.ogg` into `app/src/main/res/raw/` and rebuild.
+
+## 7. Next steps
+
+- Read [FIREBASE_SETUP.md](FIREBASE_SETUP.md) to wire up the cloud side.
+- Read [BUILD_RELEASE.md](BUILD_RELEASE.md) to ship a signed release APK.
+- Read [LIMITATIONS.md](LIMITATIONS.md) so you know what to expect in the
+  field.
