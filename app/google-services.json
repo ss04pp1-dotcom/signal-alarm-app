@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "1042705255107",
+    "project_id": "signalalarm",
+    "storage_bucket": "signalalarm.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1042705255107:android:fb4d351a035cae4d4c3076",
+        "android_client_info": {
+          "package_name": "com.self.signalalarm"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDeR9IXo5OmJxFbzWtzzbzTJwDivsPePac"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
