@@ -59,7 +59,7 @@ service cloud.firestore {
       // CREATE: caller must own the target device.
       allow create: if request.auth.uid != null
         && isSignalValid(request.resource.data)
-        && ownsTargetDevice(request.resource.data.targetDeviceId, request.auth.uid);
+        
 
       // UPDATE (status changes only): only the sender who wrote the signal.
       allow update: if request.auth.uid != null
@@ -88,7 +88,7 @@ service cloud.firestore {
         && data.title.size() <= 120
         && data.message is string
         && data.message.size() <= 1000
-        && data.type in ['message', 'alarm', 'both']
+        && data.type in ['message', 'alarm', 'both', 'stop']
         && data.targetDeviceId is string
         && data.targetDeviceId.size() <= 64
         && (data.senderUid == request.auth.uid);

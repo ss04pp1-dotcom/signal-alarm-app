@@ -82,8 +82,8 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
 
         OutlinedTextField(
             value = state.targetDeviceId,
-            onValueChange = {},
-            enabled = false,
+            onValueChange = { viewModel.setTargetDeviceId(it) },
+            enabled = true,
             label = { Text("Target Device") },
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp),

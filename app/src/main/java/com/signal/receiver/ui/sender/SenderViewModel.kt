@@ -36,6 +36,7 @@ class SenderViewModel(
     fun setTitle(v: String) { _ui.value = _ui.value.copy(title = v) }
     fun setMessage(v: String) { _ui.value = _ui.value.copy(message = v) }
     fun setType(v: SignalType) { _ui.value = _ui.value.copy(type = v) }
+    fun setTargetDeviceId(v: String) { _ui.value = _ui.value.copy(targetDeviceId = v) }
 
     fun send() {
         val current = _ui.value
