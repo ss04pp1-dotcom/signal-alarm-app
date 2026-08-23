@@ -128,6 +128,24 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
             InfoRow("Owner UID", state.ownerUid ?: "—")
         }
 
+        // --- Backend Configuration ---
+        SettingsCard("Vercel Backend URL") {
+            OutlinedTextField(
+                value = state.backendUrl,
+                onValueChange = { viewModel.setBackendUrl(it) },
+                label = { Text("https://your-vercel-app.vercel.app/api/send") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                "Required to send push notifications to other devices.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        
         // --- Permissions status ---
         SettingsCard("Permission Status") {
             StatusRow("Notifications", state.permNotifications) {

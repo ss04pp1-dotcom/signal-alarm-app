@@ -79,7 +79,7 @@ class SignalApp : Application(), Configuration.Provider {
 
         // Firebase.
         authGate = FirebaseAuthGate(this, settingsStore)
-        firestoreRepository = FirestoreRepository(this)
+        firestoreRepository = FirestoreRepository(this, settingsStore)
         fcmRegistrar = FcmTokenRegistrar(this, settingsStore, firestoreRepository)
 
         // Fire-and-forget: register FCM token on launch + on lifecycle resume.
