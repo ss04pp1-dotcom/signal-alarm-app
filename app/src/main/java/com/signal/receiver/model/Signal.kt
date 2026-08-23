@@ -35,6 +35,7 @@ data class Signal(
         SignalType.message -> "Message"
         SignalType.alarm -> "Alarm"
         SignalType.both -> "Message + Alarm"
+        SignalType.stop -> "Stop"
     }
 }
 
