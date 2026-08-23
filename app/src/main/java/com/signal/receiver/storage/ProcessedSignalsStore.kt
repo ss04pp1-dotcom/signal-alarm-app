@@ -29,10 +29,10 @@ class ProcessedSignalsStore(private val context: Context) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
 
     @Serializable
-    private data class Entry(val signalId: String, val ts: Long)
+    data class Entry(val signalId: String, val ts: Long)
 
     @Serializable
-    private data class Envelope(val entries: List<Entry>)
+    data class Envelope(val entries: List<Entry>)
 
     private val file: File
         get() = File(context.filesDir, "${Constants.DIR_PROCESSED}/${Constants.FILE_PROCESSED}")
@@ -45,7 +45,7 @@ class ProcessedSignalsStore(private val context: Context) {
     private fun load() {
         runCatching {
             val raw = file.takeIf { it.exists() }?.readText() ?: return@runCatching
-            val env = json.decodeFromString(Envelope.serializer(), raw)
+            val env = json.decodeFromString<Envelope>(raw)
             // Drop expired on load.
             val now = System.currentTimeMillis()
             entries.addAll(env.entries.filter { now - it.ts <= Constants.DEDUP_WINDOW_MS })
@@ -75,6 +75,6 @@ class ProcessedSignalsStore(private val context: Context) {
     }
 
     private suspend fun persist() = withContext(Dispatchers.IO) {
-        file.writeText(json.encodeToString(Envelope.serializer(), Envelope(entries.toList())))
+        file.writeText(json.encodeToString(Envelope(entries.toList())))
     }
 }

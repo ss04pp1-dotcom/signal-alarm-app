@@ -35,7 +35,7 @@ class SignalHistoryStore(private val context: Context) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
 
     @Serializable
-    private data class Envelope(val items: List<Signal>)
+    data class Envelope(val items: List<Signal>)
 
     private val file: File
         get() = File(context.filesDir, "${Constants.DIR_HISTORY}/${Constants.FILE_HISTORY}")
@@ -49,7 +49,7 @@ class SignalHistoryStore(private val context: Context) {
     private fun load() {
         runCatching {
             val raw = file.takeIf { it.exists() }?.readText() ?: return@runCatching
-            val env = json.decodeFromString(Envelope.serializer(), raw)
+            val env = json.decodeFromString<Envelope>(raw)
             _history.value = env.items.sortedByDescending { it.receivedAt }
         }
     }
@@ -61,7 +61,7 @@ class SignalHistoryStore(private val context: Context) {
             // Cap to N most-recent entries to bound file size.
             while (list.size > Constants.DEDUP_KEEP_N) list.removeAt(list.lastIndex)
             _history.value = list
-            file.writeText(json.encodeToString(Envelope.serializer(), Envelope(list)))
+            file.writeText(json.encodeToString(Envelope(list)))
         }
     }
 
