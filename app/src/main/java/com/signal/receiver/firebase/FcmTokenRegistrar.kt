@@ -71,6 +71,10 @@ class FcmTokenRegistrar(
             settingsStore.setFcmError("")
         }
         token
+        } catch(e: Exception) {
+            settingsStore.setFcmError(e.message ?: "Error fetching token")
+            throw e
+        }
     }
 
     /** Called by FcmService.onNewToken — re-publish. */
