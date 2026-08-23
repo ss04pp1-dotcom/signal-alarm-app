@@ -36,6 +36,20 @@ class FirestoreRepository(
     private val fs: FirebaseFirestore by lazy { FirebaseFirestore.getInstance() }
     private val auth: FirebaseAuth by lazy { FirebaseAuth.getInstance() }
 
+        suspend fun getDevices(): Result<List<DeviceInfo>> = runCatching {
+        val snapshot = fs.collection(Constants.FS_COLLECTION_DEVICES)
+            .get()
+            .await()
+        snapshot.documents.mapNotNull { doc ->
+            DeviceInfo(
+                deviceId = doc.getString("deviceId") ?: return@mapNotNull null,
+                deviceName = doc.getString("deviceName") ?: "Unknown",
+                fcmToken = doc.getString(Constants.FS_FIELD_FCM_TOKEN) ?: "",
+                ownerUid = doc.getString(Constants.FS_FIELD_OWNER_UID)
+            )
+        }
+    }
+
     suspend fun registerDevice(device: DeviceInfo): Result<Unit> = runCatching {
         val doc = fs.collection(Constants.FS_COLLECTION_DEVICES).document(device.deviceId)
         val data = mapOf(

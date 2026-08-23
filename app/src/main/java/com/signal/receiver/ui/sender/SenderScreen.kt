@@ -20,6 +20,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -35,6 +42,7 @@ import com.signal.receiver.ui.theme.DarkCard
 import com.signal.receiver.ui.theme.Error
 import com.signal.receiver.ui.theme.Success
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
     val state by viewModel.ui.collectAsState()
@@ -80,14 +88,37 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             }
         }
 
-        OutlinedTextField(
-            value = state.targetDeviceId,
-            onValueChange = { viewModel.setTargetDeviceId(it) },
-            enabled = true,
-            label = { Text("Target Device") },
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-        )
+        var expanded by remember { mutableStateOf(false) }
+        ExposedDropdownMenuBox(
+            expanded = expanded,
+            onExpandedChange = { expanded = !expanded }
+        ) {
+            OutlinedTextField(
+                value = state.targetDeviceId,
+                onValueChange = { viewModel.setTargetDeviceId(it) },
+                label = { Text(if (state.loadingDevices) "Loading devices..." else "Target Device") },
+                modifier = Modifier.fillMaxWidth().menuAnchor(),
+                shape = RoundedCornerShape(12.dp),
+                trailingIcon = {
+                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded)
+                },
+                colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+            )
+            ExposedDropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false }
+            ) {
+                state.devices.forEach { device ->
+                    DropdownMenuItem(
+                        text = { Text("${device.deviceName} (${device.deviceId})") },
+                        onClick = {
+                            viewModel.setTargetDeviceId(device.deviceId)
+                            expanded = false
+                        }
+                    )
+                }
+            }
+        }
 
         if (state.resultText.isNotBlank()) {
             Card(

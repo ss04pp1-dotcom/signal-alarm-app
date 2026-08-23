@@ -10,11 +10,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
+import com.signal.receiver.model.DeviceInfo
+
 data class SenderUiState(
     val title: String = "",
     val message: String = "",
     val type: SignalType = SignalType.both,
     val targetDeviceId: String = "",
+    val devices: List<DeviceInfo> = emptyList(),
+    val loadingDevices: Boolean = true,
     val sending: Boolean = false,
     val resultText: String = "",
     val isError: Boolean = false,
@@ -29,7 +33,12 @@ class SenderViewModel(
     init {
         viewModelScope.launch {
             val s = app.settingsStore.data.first()
-            _ui.value = _ui.value.copy(targetDeviceId = s.deviceId)
+            _ui.value = _ui.value.copy(targetDeviceId = s.deviceId, loadingDevices = true)
+            app.firestoreRepository.getDevices().onSuccess { devs ->
+                _ui.value = _ui.value.copy(devices = devs, loadingDevices = false)
+            }.onFailure {
+                _ui.value = _ui.value.copy(loadingDevices = false)
+            }
         }
     }
 
