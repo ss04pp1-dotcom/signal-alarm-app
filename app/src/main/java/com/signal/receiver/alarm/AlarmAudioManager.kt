@@ -72,7 +72,7 @@ class AlarmAudioManager(
                     setVolume(1f, 1f)
                     prepare()
                     start()
-                    setOnErrorHandler { _, what, extra ->
+                    setOnErrorListener { _, what, extra ->
                         Log.w(TAG, "MediaPlayer error what=$what extra=$extra — switching to ToneGenerator")
                         fallbackTone()
                         true

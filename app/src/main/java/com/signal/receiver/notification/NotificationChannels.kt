@@ -50,7 +50,7 @@ class NotificationChannels(private val context: Context) {
             enableVibration(true)
             vibrationPattern = longArrayOf(0, 500, 200, 500)
             lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
-            bypassDnd = true
+            setBypassDnd(true)
             // Force the alarm stream — this is the KEY choice that decouples
             // alarm volume from media volume as much as Android permits.
             val attrs = AudioAttributes.Builder()
