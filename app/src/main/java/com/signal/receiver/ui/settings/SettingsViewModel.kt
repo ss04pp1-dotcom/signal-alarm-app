@@ -61,6 +61,7 @@ class SettingsViewModel(
     fun setVibration(v: Boolean) = viewModelScope.launch { app.settingsStore.setVibrationEnabled(v) }
     fun setFullscreen(v: Boolean) = viewModelScope.launch { app.settingsStore.setFullscreenMessageEnabled(v) }
     fun setVolume(v: Int) = viewModelScope.launch { app.settingsStore.setAlarmVolume(v) }
+    fun setBackendUrl(url: String) = viewModelScope.launch { app.settingsStore.setBackendUrl(url) }
     fun setDefaultBehavior(t: SignalType) = viewModelScope.launch { app.settingsStore.setDefaultBehavior(t) }
     fun setAlarmSound(uri: String) = viewModelScope.launch { app.settingsStore.setAlarmSoundUri(uri) }
 

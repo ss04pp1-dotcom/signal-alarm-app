@@ -153,6 +153,27 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 fontWeight = FontWeight.Bold,
             )
         }
+        
+        Spacer(modifier = Modifier.height(16.dp))
+        
+        Button(
+            onClick = { 
+                viewModel.setType(SignalType.stop)
+                viewModel.send()
+            },
+            enabled = !state.sending,
+            colors = ButtonDefaults.buttonColors(containerColor = Error),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+        ) {
+            Text(
+                "STOP REMOTE ALARM",
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+            )
+        }
     }
 }
 
