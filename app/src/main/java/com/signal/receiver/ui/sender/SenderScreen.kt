@@ -329,7 +329,20 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             }
         }
         
-        if (state.trackingActive && state.targetLat != null && state.targetLng != null) {
+        if (state.trackingActive) {
+            if (state.targetLat == null || state.targetLng == null) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = DarkCard),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text("📍 Live Location Updates", color = Amber, fontWeight = FontWeight.SemiBold)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text("Tracking started. Waiting for receiver's GPS signal...", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            } else {
             Card(
                 colors = CardDefaults.cardColors(containerColor = DarkCard),
                 shape = RoundedCornerShape(12.dp),
@@ -357,6 +370,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         Text("OPEN IN GOOGLE MAPS", color = Color.Black)
                     }
                 }
+            }
             }
         }
     }

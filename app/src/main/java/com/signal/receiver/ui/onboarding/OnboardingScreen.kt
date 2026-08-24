@@ -80,6 +80,25 @@ fun OnboardingScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
+        
+        OnboardingCard(
+            title = "0. Location (Allow all the time)",
+            description = "Required for anti-theft live tracking. On the next screen, select 'Allow all the time'.",
+            status = state.permLocation,
+            buttonLabel = "Grant in Settings",
+        ) {
+            permissionManager.launchLocationSettings()
+        }
+        
+        OnboardingCard(
+            title = "0.1 Camera & Microphone",
+            description = "Required for stealth photos and ambient audio recording.",
+            status = state.permCamera && state.permMicrophone,
+            buttonLabel = "Grant in Settings",
+        ) {
+            permissionManager.launchCameraSettings()
+        }
+
         OnboardingCard(
             title = "1. Notifications",
             description = "Required to show the alarm foreground notification on Android 13+.",
