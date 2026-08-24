@@ -75,7 +75,7 @@ fun HomeScreen(
         ))
 
         // Permissions
-        PermissionsCard(state)
+        PermissionsCard(state, onSetupClick = { navController?.navigate(Routes.ONBOARDING) })
 
         // Last signal / last alarm
         LastActivityCard(state)
@@ -168,7 +168,7 @@ private fun StatusCard(title: String, rows: List<Pair<String, String>>) {
 }
 
 @Composable
-private fun PermissionsCard(state: HomeUiState) {
+private fun PermissionsCard(state: HomeUiState, onSetupClick: () -> Unit) {
     Card(
         colors = CardDefaults.cardColors(containerColor = DarkCard),
         shape = RoundedCornerShape(16.dp),
@@ -183,6 +183,12 @@ private fun PermissionsCard(state: HomeUiState) {
             PermissionRow("Full Screen", state.permFullScreen)
             PermissionRow("DND", state.permDnd)
             PermissionRow("Battery Optimization", state.permBattery)
+            Spacer(modifier = Modifier.height(4.dp))
+            OutlinedButton(
+                onClick = onSetupClick,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("SETUP PERMISSIONS") }
         }
     }
 }

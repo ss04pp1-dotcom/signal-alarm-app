@@ -26,6 +26,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.signal.receiver.ui.history.HistoryScreen
 import com.signal.receiver.ui.home.HomeScreen
+import com.signal.receiver.ui.onboarding.OnboardingScreen
 import com.signal.receiver.ui.sender.SenderScreen
 import com.signal.receiver.ui.settings.SettingsScreen
 
@@ -103,6 +104,13 @@ fun AppNavHost() {
             composable(Routes.SENDER) { SenderScreen() }
             composable(Routes.HISTORY) { HistoryScreen() }
             composable(Routes.SETTINGS) { SettingsScreen() }
+            composable(Routes.ONBOARDING) { 
+                OnboardingScreen(onCompleted = { 
+                    navController.navigate(Routes.HOME) {
+                        popUpTo(Routes.HOME) { inclusive = true }
+                    }
+                }) 
+            }
         }
     }
 }
