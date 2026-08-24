@@ -76,10 +76,11 @@ class SenderViewModel(
                 _ui.value = current.copy(
                     sending = false,
                     isError = false,
-                    resultText = "Signal sent successfully (id: $it).",
+                    resultText = "Signal sent successfully. Waiting...",
                     title = "",
                     message = "",
                 )
+                observeStatus(it)
             }.onFailure { t ->
                 _ui.value = current.copy(
                     sending = false,
@@ -89,4 +90,22 @@ class SenderViewModel(
             }
         }
     }
+
+    private fun observeStatus(signalId: String) {
+        viewModelScope.launch {
+            app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
+                val current = _ui.value
+                val newText = when(status) {
+                    com.signal.receiver.model.SignalStatus.sent -> "Signal sent. Waiting for delivery..."
+                    com.signal.receiver.model.SignalStatus.delivered -> "Signal delivered. Ringing..."
+                    com.signal.receiver.model.SignalStatus.stopped -> "Receiver has STOPPED the alarm!"
+                    com.signal.receiver.model.SignalStatus.failed -> "Failed to deliver signal."
+                    com.signal.receiver.model.SignalStatus.expired -> "Signal expired (device not found)."
+                    else -> "Status: ${status.name}"
+                }
+                _ui.value = current.copy(resultText = newText, isError = status == com.signal.receiver.model.SignalStatus.failed)
+            }
+        }
+    }
 }
+

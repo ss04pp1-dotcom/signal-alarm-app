@@ -40,4 +40,4 @@ data class Signal(
 }
 
 @Serializable
-enum class SignalStatus { sent, delivered, received, expired, failed, duplicate }
+enum class SignalStatus { sent, delivered, received, expired, failed, duplicate, stopped }

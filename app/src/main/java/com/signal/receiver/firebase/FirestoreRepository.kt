@@ -129,6 +129,35 @@ class FirestoreRepository(
     }
 
     /** Mark a received signal as delivered (called by SignalHandler). */
+    suspend fun markSignalStopped(signalId: String) = runCatching {
+        if (!Extensions.isOnline(context)) return@runCatching
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update(
+                Constants.FS_FIELD_STATUS, SignalStatus.stopped.name.lowercase(),
+                "stoppedAt", Timestamp.now(),
+            )
+            .await()
+    }
+
+    fun observeSignalStatus(signalId: String): kotlinx.coroutines.flow.Flow<SignalStatus> = kotlinx.coroutines.flow.callbackFlow {
+        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null && snapshot.exists()) {
+                    val statusStr = snapshot.getString(Constants.FS_FIELD_STATUS) ?: SignalStatus.sent.name
+                    try {
+                        trySend(SignalStatus.valueOf(statusStr.lowercase()))
+                    } catch(e: Exception) {
+                        trySend(SignalStatus.sent)
+                    }
+                }
+            }
+        kotlinx.coroutines.channels.awaitClose { listener.remove() }
+    }
+
     suspend fun markSignalDelivered(signalId: String) = runCatching {
         if (!Extensions.isOnline(context)) return@runCatching
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
