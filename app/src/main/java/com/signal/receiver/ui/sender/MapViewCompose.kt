@@ -31,7 +31,18 @@ fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
     
     // Initialize OSMDroid config if not done
     remember {
-        Configuration.getInstance().load(context, context.getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
+        val config = Configuration.getInstance()
+        config.load(context, context.getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
+        config.userAgentValue = context.packageName
+        
+        // Ensure it uses private app storage for cache to avoid requiring WRITE_EXTERNAL_STORAGE
+        val basePath = java.io.File(context.cacheDir, "osmdroid")
+        basePath.mkdirs()
+        config.osmdroidBasePath = basePath
+        
+        val tileCache = java.io.File(config.osmdroidBasePath, "tiles")
+        tileCache.mkdirs()
+        config.osmdroidTileCache = tileCache
     }
 
     val mapView = remember {
