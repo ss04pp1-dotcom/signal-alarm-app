@@ -31,22 +31,6 @@ data class SenderUiState(
     val targetLng: Double? = null,
     val targetLocationUpdatedAt: Long = 0L,
     val trackingActive: Boolean = false,
-),
-    val loadingDevices: Boolean = true,
-    val sending: Boolean = false,
-    val isTakingSnapshot: Boolean = false,
-    val frontImageBase64: String? = null,
-    val backImageBase64: String? = null,
-    val resultText: String = "",
-    val isTakingSnapshot: Boolean = false,
-    val frontImageBase64: String? = null,
-    val backImageBase64: String? = null,
-    val isError: Boolean = false,
-    val targetLat: Double? = null,
-    val targetLng: Double? = null,
-    val targetLocationUpdatedAt: Long = 0L,
-    val trackingActive: Boolean = false,
-
 )
 
 class SenderViewModel(
