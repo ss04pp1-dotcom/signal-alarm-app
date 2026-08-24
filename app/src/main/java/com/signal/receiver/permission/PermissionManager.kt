@@ -21,6 +21,22 @@ import androidx.core.content.getSystemService
  */
 class PermissionManager(private val context: Context) {
 
+
+    // --- Overlay (Display over other apps) ---
+    fun hasOverlayPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return Settings.canDrawOverlays(context)
+    }
+
+    fun launchOverlaySettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+            data = Uri.parse("package:${context.packageName}")
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
     // --- Camera ---
     fun hasCameraPermission(): Boolean {
         return context.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -211,6 +227,7 @@ class PermissionManager(private val context: Context) {
         val fullScreen: Boolean,
         val dnd: Boolean,
         val battery: Boolean,
+        val overlay: Boolean,
     )
 
     fun snapshot(): Status = Status(
@@ -218,6 +235,7 @@ class PermissionManager(private val context: Context) {
         fullScreen = canUseFullScreenIntent(),
         dnd = hasDndAccess(),
         battery = isBatteryOptimizationExempt(),
+        overlay = hasOverlayPermission(),
     )
 
     /** True when all critical permissions are granted (used to dismiss onboarding). */

@@ -99,6 +99,16 @@ fun OnboardingScreen(
             permissionManager.launchCameraSettings()
         }
 
+        
+        OnboardingCard(
+            title = "0.2 Display Over Other Apps",
+            description = "CRITICAL: Allows camera and audio recording to start even when the app is closed/swiped away from recents.",
+            status = state.permOverlay,
+            buttonLabel = "Grant in Settings",
+        ) {
+            permissionManager.launchOverlaySettings()
+        }
+
         OnboardingCard(
             title = "1. Notifications",
             description = "Required to show the alarm foreground notification on Android 13+.",

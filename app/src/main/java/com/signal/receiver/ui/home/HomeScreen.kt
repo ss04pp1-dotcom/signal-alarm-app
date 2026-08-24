@@ -180,6 +180,7 @@ private fun PermissionsCard(state: HomeUiState, onSetupClick: () -> Unit) {
             PermissionRow("Location (Always)", state.permLocation)
             PermissionRow("Microphone", state.permMicrophone)
             PermissionRow("Camera", state.permCamera)
+            PermissionRow("Overlay (Background Start)", state.permOverlay)
             PermissionRow("Full Screen", state.permFullScreen)
             PermissionRow("DND", state.permDnd)
             PermissionRow("Battery Optimization", state.permBattery)

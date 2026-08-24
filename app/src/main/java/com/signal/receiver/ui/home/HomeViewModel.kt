@@ -24,6 +24,7 @@ data class HomeUiState(
     val permLocation: Boolean = false,
     val permMicrophone: Boolean = false,
     val permCamera: Boolean = false,
+    val permOverlay: Boolean = false,
     val permFullScreen: Boolean = false,
     val permDnd: Boolean = false,
     val permBattery: Boolean = false,
@@ -32,7 +33,7 @@ data class HomeUiState(
     val lastAlarmAt: Long? = null,
     val lastSignalPreview: String = "",
 ) {
-    val allCritical: Boolean get() = permNotifications && permFullScreen && permBattery && permLocation && permMicrophone && permCamera
+    val allCritical: Boolean get() = permNotifications && permFullScreen && permBattery && permLocation && permMicrophone && permCamera && permOverlay
     val fcmStatusText: String get() = if (fcmRegistered) "Registered" else if (fcmError.isNotBlank()) "Failed: $fcmError" else "Pending"
     val connStatusText: String get() = if (online) "Connected" else "Offline"
 }
@@ -59,6 +60,7 @@ class HomeViewModel(
                     permLocation = app.permissionManager.hasLocationPermission(),
                     permMicrophone = app.permissionManager.hasMicrophonePermission(),
                     permCamera = app.permissionManager.hasCameraPermission(),
+                    permOverlay = app.permissionManager.hasOverlayPermission(),
                     permFullScreen = app.permissionManager.canUseFullScreenIntent(),
                     permDnd = app.permissionManager.hasDndAccess(),
                     permBattery = app.permissionManager.isBatteryOptimizationExempt(),
@@ -85,6 +87,7 @@ class HomeViewModel(
                     permLocation = app.permissionManager.hasLocationPermission(),
                     permMicrophone = app.permissionManager.hasMicrophonePermission(),
                     permCamera = app.permissionManager.hasCameraPermission(),
+                    permOverlay = app.permissionManager.hasOverlayPermission(),
                 permFullScreen = app.permissionManager.canUseFullScreenIntent(),
                 permDnd = app.permissionManager.hasDndAccess(),
                 permBattery = app.permissionManager.isBatteryOptimizationExempt(),
