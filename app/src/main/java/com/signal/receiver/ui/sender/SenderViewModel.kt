@@ -56,6 +56,22 @@ init {
         }
     }
 
+    fun refreshDevices() {
+        _ui.value = _ui.value.copy(loadingDevices = true)
+        viewModelScope.launch {
+            val devsResult = kotlinx.coroutines.withTimeoutOrNull(10000L) { app.firestoreRepository.getDevices() }
+            if (devsResult != null) {
+                devsResult.onSuccess { devs ->
+                    _ui.value = _ui.value.copy(devices = devs, loadingDevices = false)
+                }.onFailure {
+                    _ui.value = _ui.value.copy(loadingDevices = false)
+                }
+            } else {
+                _ui.value = _ui.value.copy(loadingDevices = false)
+            }
+        }
+    }
+
     fun setTitle(v: String) { _ui.value = _ui.value.copy(title = v) }
     fun setMessage(v: String) { _ui.value = _ui.value.copy(message = v) }
     fun setType(v: SignalType) { _ui.value = _ui.value.copy(type = v) }
