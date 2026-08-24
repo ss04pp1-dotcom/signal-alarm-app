@@ -44,7 +44,38 @@ class FirestoreRepository(
     private val fs: FirebaseFirestore by lazy { FirebaseFirestore.getInstance() }
     private val auth: FirebaseAuth by lazy { FirebaseAuth.getInstance() }
 
-        suspend fun getDevices(): Result<List<DeviceInfo>> = runCatching {
+        
+    suspend fun updateLocation(deviceId: String, lat: Double, lng: Double) = runCatching {
+        if (!Extensions.isOnline(context)) return@runCatching
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .update(
+                "locationLat", lat,
+                "locationLng", lng,
+                "locationUpdatedAt", Timestamp.now()
+            )
+            .await()
+    }
+
+    suspend fun getDeviceLocation(deviceId: String): kotlinx.coroutines.flow.Flow<Map<String, Any>> = kotlinx.coroutines.flow.callbackFlow {
+        val listener = fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null && snapshot.exists()) {
+                    val lat = snapshot.getDouble("locationLat")
+                    val lng = snapshot.getDouble("locationLng")
+                    val updated = snapshot.getTimestamp("locationUpdatedAt")
+                    if (lat != null && lng != null) {
+                        trySend(mapOf("lat" to lat, "lng" to lng, "updatedAt" to (updated?.toDate()?.time ?: 0L)))
+                    }
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
+    suspend fun getDevices(): Result<List<DeviceInfo>> = runCatching {
         val snapshot = fs.collection(Constants.FS_COLLECTION_DEVICES)
             .get()
             .await()

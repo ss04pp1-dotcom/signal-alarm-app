@@ -21,7 +21,12 @@ data class SenderUiState(
     val loadingDevices: Boolean = true,
     val sending: Boolean = false,
     val resultText: String = "",
+    val resultText: String = "",
     val isError: Boolean = false,
+    val targetLat: Double? = null,
+    val targetLng: Double? = null,
+    val targetLocationUpdatedAt: Long = 0L,
+    val trackingActive: Boolean = false,
 )
 
 class SenderViewModel(
@@ -89,6 +94,31 @@ class SenderViewModel(
                 )
             }
         }
+    }
+
+
+    fun startTracking() {
+        if (ui.value.targetDeviceId.isBlank()) return
+        setType(SignalType.location_start)
+        send()
+        
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(trackingActive = true)
+            app.firestoreRepository.getDeviceLocation(ui.value.targetDeviceId).collect { loc ->
+                _ui.value = _ui.value.copy(
+                    targetLat = loc["lat"] as? Double,
+                    targetLng = loc["lng"] as? Double,
+                    targetLocationUpdatedAt = (loc["updatedAt"] as? Long) ?: 0L
+                )
+            }
+        }
+    }
+
+    fun stopTracking() {
+        if (ui.value.targetDeviceId.isBlank()) return
+        setType(SignalType.location_stop)
+        send()
+        _ui.value = _ui.value.copy(trackingActive = false)
     }
 
     private fun observeStatus(signalId: String) {

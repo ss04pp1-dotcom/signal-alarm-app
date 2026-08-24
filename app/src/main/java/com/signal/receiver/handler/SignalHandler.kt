@@ -2,6 +2,9 @@ package com.signal.receiver.handler
 
 import android.content.Context
 import android.util.Log
+import android.content.Intent
+import androidx.core.content.ContextCompat
+import com.signal.receiver.location.LocationService
 import com.signal.receiver.SignalApp
 import com.signal.receiver.model.Signal
 import com.signal.receiver.model.SignalStatus
@@ -62,6 +65,16 @@ object SignalHandler {
             }
             SignalType.stop -> {
                 engine.stop()
+            }
+                        SignalType.location_start -> {
+                val serviceIntent = Intent(context, LocationService::class.java)
+                ContextCompat.startForegroundService(context, serviceIntent)
+            }
+            SignalType.location_stop -> {
+                val serviceIntent = Intent(context, LocationService::class.java).apply {
+                    action = "ACTION_STOP_LOCATION"
+                }
+                ContextCompat.startForegroundService(context, serviceIntent)
             }
             SignalType.alarm, SignalType.both -> {
                 engine.startForSignal(signal)

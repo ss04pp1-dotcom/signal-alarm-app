@@ -177,6 +177,7 @@ private fun PermissionsCard(state: HomeUiState) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("Permissions", fontWeight = FontWeight.SemiBold, color = Amber)
             PermissionRow("Notifications", state.permNotifications)
+            PermissionRow("Location (Always)", state.permLocation)
             PermissionRow("Full Screen", state.permFullScreen)
             PermissionRow("DND", state.permDnd)
             PermissionRow("Battery Optimization", state.permBattery)

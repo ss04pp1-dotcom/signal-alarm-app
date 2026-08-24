@@ -21,6 +21,25 @@ import androidx.core.content.getSystemService
  */
 class PermissionManager(private val context: Context) {
 
+    // --- Location ---
+    fun hasLocationPermission(): Boolean {
+        val fine = context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val bg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            context.checkSelfPermission(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        return fine && bg
+    }
+
+    fun launchLocationSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        context.startActivity(intent)
+    }
+
     // --- Notifications (Android 13+) ---
 
     fun hasNotificationPermission(): Boolean {

@@ -20,6 +20,7 @@ data class HomeUiState(
     val ownerUid: String? = null,
     val online: Boolean = true,
     val permNotifications: Boolean = false,
+    val permLocation: Boolean = false,
     val permFullScreen: Boolean = false,
     val permDnd: Boolean = false,
     val permBattery: Boolean = false,
@@ -28,7 +29,7 @@ data class HomeUiState(
     val lastAlarmAt: Long? = null,
     val lastSignalPreview: String = "",
 ) {
-    val allCritical: Boolean get() = permNotifications && permFullScreen && permBattery
+    val allCritical: Boolean get() = permNotifications && permFullScreen && permBattery && permLocation
     val fcmStatusText: String get() = if (fcmRegistered) "Registered" else if (fcmError.isNotBlank()) "Failed: $fcmError" else "Pending"
     val connStatusText: String get() = if (online) "Connected" else "Offline"
 }
@@ -52,6 +53,7 @@ class HomeViewModel(
                     ownerUid = settings.ownerUid,
                     online = true, // refreshed by refresh()
                     permNotifications = app.permissionManager.hasNotificationPermission(),
+                    permLocation = app.permissionManager.hasLocationPermission(),
                     permFullScreen = app.permissionManager.canUseFullScreenIntent(),
                     permDnd = app.permissionManager.hasDndAccess(),
                     permBattery = app.permissionManager.isBatteryOptimizationExempt(),
@@ -74,6 +76,7 @@ class HomeViewModel(
             // Force a re-emit of the UI state.
             _ui.value = _ui.value.copy(
                 permNotifications = app.permissionManager.hasNotificationPermission(),
+                    permLocation = app.permissionManager.hasLocationPermission(),
                 permFullScreen = app.permissionManager.canUseFullScreenIntent(),
                 permDnd = app.permissionManager.hasDndAccess(),
                 permBattery = app.permissionManager.isBatteryOptimizationExempt(),

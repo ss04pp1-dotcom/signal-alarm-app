@@ -174,8 +174,66 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 fontWeight = FontWeight.Bold,
             )
         }
+
+        Spacer(modifier = Modifier.height(16.dp))
+        
+        Text("Anti-theft: Live Tracking", style = MaterialTheme.typography.titleMedium, color = Amber)
+        
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(
+                onClick = { viewModel.startTracking() },
+                enabled = !state.sending && !state.trackingActive,
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f).height(56.dp),
+            ) {
+                Text("START TRACKING", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+            
+            Button(
+                onClick = { viewModel.stopTracking() },
+                enabled = !state.sending && state.trackingActive,
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f).height(56.dp),
+            ) {
+                Text("STOP TRACKING", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+        }
+        
+        if (state.trackingActive && state.targetLat != null && state.targetLng != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = DarkCard),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("📍 Live Location Updates", color = Amber, fontWeight = FontWeight.SemiBold)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Latitude: ${state.targetLat}")
+                    Text("Longitude: ${state.targetLng}")
+                    Text("Last Updated: ${com.signal.receiver.util.Extensions.fullDateTime(state.targetLocationUpdatedAt)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    
+                    val context = androidx.compose.ui.platform.LocalContext.current
+                    Button(
+                        onClick = {
+                            val uri = android.net.Uri.parse("https://maps.google.com/?q=${state.targetLat},${state.targetLng}")
+                            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri)
+                            context.startActivity(intent)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Success),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("OPEN IN GOOGLE MAPS", color = Color.Black)
+                    }
+                }
+            }
+        }
     }
 }
+
 
 @Composable
 private fun TypeRow(

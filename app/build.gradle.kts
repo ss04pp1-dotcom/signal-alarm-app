@@ -96,6 +96,7 @@ dependencies {
 
     // WorkManager (token refresh + retry)
     implementation(libs.androidx.work.runtime.ktx)
+    implementation(libs.play.services.location)
 
     // Accompanist permissions (Compose permission UI)
     implementation(libs.accompanist.permissions)
