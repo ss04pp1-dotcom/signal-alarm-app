@@ -7,6 +7,7 @@ import android.content.Intent
 import android.location.Location
 import android.os.Build
 import android.os.Looper
+import android.content.pm.ServiceInfo
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
@@ -58,7 +59,11 @@ class LocationService : LifecycleService() {
             return START_NOT_STICKY
         }
         
-        startForeground(2001, buildNotification())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(2001, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+        } else {
+            startForeground(2001, buildNotification())
+        }
         startTracking()
         
         return START_STICKY

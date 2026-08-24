@@ -57,12 +57,12 @@ class HiddenCameraActivity : ComponentActivity() {
                 putExtra("signalId", signalId)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
-            finish()
+            window.decorView.postDelayed({ finish() }, 1000)
             return
         } else if (action == "start_location") {
             val serviceIntent = Intent(this, LocationService::class.java)
             ContextCompat.startForegroundService(this, serviceIntent)
-            finish()
+            window.decorView.postDelayed({ finish() }, 1000)
             return
         }
         

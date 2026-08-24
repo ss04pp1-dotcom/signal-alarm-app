@@ -8,6 +8,7 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.util.Base64
 import android.util.Log
+import android.content.pm.ServiceInfo
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
@@ -37,7 +38,11 @@ class AudioService : LifecycleService() {
             return START_NOT_STICKY
         }
         
-        startForeground(2002, buildNotification())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            startForeground(2002, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(2002, buildNotification())
+        }
         startRecording(signalId)
         
         return START_NOT_STICKY

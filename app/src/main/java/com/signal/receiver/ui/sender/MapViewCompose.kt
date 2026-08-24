@@ -65,10 +65,6 @@ fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
         }
     }
 
-    // Update position whenever lat/lng changes
-    marker.position = geoPoint
-    mapView.controller.animateTo(geoPoint)
-
     DisposableEffect(mapView) {
         mapView.onResume()
         onDispose {
@@ -78,6 +74,10 @@ fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
 
     AndroidView(
         factory = { mapView },
-        modifier = modifier
+        modifier = modifier,
+        update = { view ->
+            marker.position = geoPoint
+            view.controller.animateTo(geoPoint)
+        }
     )
 }
