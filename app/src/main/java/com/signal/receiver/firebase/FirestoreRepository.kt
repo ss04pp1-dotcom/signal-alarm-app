@@ -190,6 +190,29 @@ class FirestoreRepository(
         awaitClose { listener.remove() }
     }
 
+    
+    suspend fun updateSignalAudio(signalId: String, audioBase64: String) = runCatching {
+        if (!Extensions.isOnline(context)) return@runCatching
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update("audioBase64", audioBase64, "status", "delivered")
+            .await()
+    }
+
+    
+    fun observeSignalAudio(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
+        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null && snapshot.exists()) {
+                    trySend(snapshot.getString("audioBase64"))
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
     suspend fun markSignalDelivered(signalId: String) = runCatching {
         if (!Extensions.isOnline(context)) return@runCatching
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)

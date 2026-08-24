@@ -178,6 +178,7 @@ private fun PermissionsCard(state: HomeUiState) {
             Text("Permissions", fontWeight = FontWeight.SemiBold, color = Amber)
             PermissionRow("Notifications", state.permNotifications)
             PermissionRow("Location (Always)", state.permLocation)
+            PermissionRow("Microphone", state.permMicrophone)
             PermissionRow("Full Screen", state.permFullScreen)
             PermissionRow("DND", state.permDnd)
             PermissionRow("Battery Optimization", state.permBattery)

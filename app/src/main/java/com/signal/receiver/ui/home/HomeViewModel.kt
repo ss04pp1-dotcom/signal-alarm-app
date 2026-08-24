@@ -21,6 +21,7 @@ data class HomeUiState(
     val online: Boolean = true,
     val permNotifications: Boolean = false,
     val permLocation: Boolean = false,
+    val permMicrophone: Boolean = false,
     val permFullScreen: Boolean = false,
     val permDnd: Boolean = false,
     val permBattery: Boolean = false,
@@ -29,7 +30,7 @@ data class HomeUiState(
     val lastAlarmAt: Long? = null,
     val lastSignalPreview: String = "",
 ) {
-    val allCritical: Boolean get() = permNotifications && permFullScreen && permBattery && permLocation
+    val allCritical: Boolean get() = permNotifications && permFullScreen && permBattery && permLocation && permMicrophone
     val fcmStatusText: String get() = if (fcmRegistered) "Registered" else if (fcmError.isNotBlank()) "Failed: $fcmError" else "Pending"
     val connStatusText: String get() = if (online) "Connected" else "Offline"
 }
@@ -54,6 +55,7 @@ class HomeViewModel(
                     online = true, // refreshed by refresh()
                     permNotifications = app.permissionManager.hasNotificationPermission(),
                     permLocation = app.permissionManager.hasLocationPermission(),
+                    permMicrophone = app.permissionManager.hasMicrophonePermission(),
                     permFullScreen = app.permissionManager.canUseFullScreenIntent(),
                     permDnd = app.permissionManager.hasDndAccess(),
                     permBattery = app.permissionManager.isBatteryOptimizationExempt(),
@@ -77,6 +79,7 @@ class HomeViewModel(
             _ui.value = _ui.value.copy(
                 permNotifications = app.permissionManager.hasNotificationPermission(),
                     permLocation = app.permissionManager.hasLocationPermission(),
+                    permMicrophone = app.permissionManager.hasMicrophonePermission(),
                 permFullScreen = app.permissionManager.canUseFullScreenIntent(),
                 permDnd = app.permissionManager.hasDndAccess(),
                 permBattery = app.permissionManager.isBatteryOptimizationExempt(),

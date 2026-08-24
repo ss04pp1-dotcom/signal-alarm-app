@@ -21,6 +21,19 @@ import androidx.core.content.getSystemService
  */
 class PermissionManager(private val context: Context) {
 
+    // --- Microphone ---
+    fun hasMicrophonePermission(): Boolean {
+        return context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    fun launchMicrophoneSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        context.startActivity(intent)
+    }
+
     // --- Location ---
     fun hasLocationPermission(): Boolean {
         val fine = context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED

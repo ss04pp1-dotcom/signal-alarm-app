@@ -28,8 +28,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import android.media.MediaPlayer
+import android.util.Base64
+import java.io.File
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -177,6 +181,75 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
 
         Spacer(modifier = Modifier.height(16.dp))
         
+
+        Spacer(modifier = Modifier.height(16.dp))
+        Text("Anti-theft: Audio Surveillance", style = MaterialTheme.typography.titleMedium, color = Amber)
+        
+        Button(
+            onClick = { viewModel.startAudioRecording() },
+            enabled = !state.sending && !state.isRecordingAudio,
+            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(56.dp),
+        ) {
+            Text(if (state.isRecordingAudio) "RECORDING (WAIT 10S)..." else "RECORD AMBIENT AUDIO (10S)", color = Color.White, fontWeight = FontWeight.Bold)
+        }
+        
+        if (state.audioBase64 != null) {
+            val context = androidx.compose.ui.platform.LocalContext.current
+            var isPlaying by remember { mutableStateOf(false) }
+            val mediaPlayer = remember { MediaPlayer() }
+            
+            DisposableEffect(Unit) {
+                onDispose {
+                    if (mediaPlayer.isPlaying) mediaPlayer.stop()
+                    mediaPlayer.release()
+                }
+            }
+            
+            Card(
+                colors = CardDefaults.cardColors(containerColor = DarkCard),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("🎙️ Recording Received", color = Amber, fontWeight = FontWeight.SemiBold)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = {
+                            if (isPlaying) {
+                                mediaPlayer.pause()
+                                isPlaying = false
+                            } else {
+                                try {
+                                    val bytes = Base64.decode(state.audioBase64, Base64.DEFAULT)
+                                    val tempFile = File(context.cacheDir, "temp_playback.3gp")
+                                    tempFile.writeBytes(bytes)
+                                    
+                                    mediaPlayer.reset()
+                                    mediaPlayer.setDataSource(tempFile.absolutePath)
+                                    mediaPlayer.prepare()
+                                    mediaPlayer.start()
+                                    isPlaying = true
+                                    
+                                    mediaPlayer.setOnCompletionListener {
+                                        isPlaying = false
+                                    }
+                                } catch(e: Exception) {
+                                    e.printStackTrace()
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Success),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isPlaying) "PAUSE" else "PLAY RECORDING", color = Color.Black)
+                    }
+                }
+            }
+        }
+
         Text("Anti-theft: Live Tracking", style = MaterialTheme.typography.titleMedium, color = Amber)
         
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {

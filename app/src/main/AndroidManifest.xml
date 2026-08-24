@@ -4,6 +4,9 @@
 
     <!-- Normal permissions (auto-granted at install) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
@@ -72,7 +75,13 @@
             </intent-filter>
         </service>
 
-                <!-- Location foreground service -->
+                        <!-- Audio foreground service -->
+        <service
+            android:name=".audio.AudioService"
+            android:exported="false"
+            android:foregroundServiceType="microphone"
+            tools:targetApi="34" />
+        <!-- Location foreground service -->
         <service
             android:name=".location.LocationService"
             android:exported="false"

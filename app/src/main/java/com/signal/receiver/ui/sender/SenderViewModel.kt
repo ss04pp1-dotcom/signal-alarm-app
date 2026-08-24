@@ -27,6 +27,8 @@ data class SenderUiState(
     val targetLng: Double? = null,
     val targetLocationUpdatedAt: Long = 0L,
     val trackingActive: Boolean = false,
+    val audioBase64: String? = null,
+    val isRecordingAudio: Boolean = false,
 )
 
 class SenderViewModel(
@@ -98,6 +100,45 @@ class SenderViewModel(
         }
     }
 
+
+
+    fun startAudioRecording() {
+        if (ui.value.targetDeviceId.isBlank()) return
+        setType(SignalType.record_audio)
+        
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "", isRecordingAudio = true, audioBase64 = null)
+            val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Record Audio",
+                    message = "Recording 10s of ambient audio",
+                    type = SignalType.record_audio,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+            
+            result.onSuccess { signalId ->
+                _ui.value = _ui.value.copy(sending = false, resultText = "Signal sent. Waiting 10s for audio to be recorded...")
+                observeAudioResult(signalId)
+            }.onFailure { t ->
+                _ui.value = _ui.value.copy(sending = false, isError = true, isRecordingAudio = false, resultText = "Failed to send signal: ${t.message}")
+            }
+        }
+    }
+    
+    private fun observeAudioResult(signalId: String) {
+        viewModelScope.launch {
+            app.firestoreRepository.observeSignalAudio(signalId).collect { base64 ->
+                if (base64 != null) {
+                    _ui.value = _ui.value.copy(
+                        audioBase64 = base64,
+                        isRecordingAudio = false,
+                        resultText = "Audio recording received!"
+                    )
+                }
+            }
+        }
+    }
 
     fun startTracking() {
         if (ui.value.targetDeviceId.isBlank()) return
