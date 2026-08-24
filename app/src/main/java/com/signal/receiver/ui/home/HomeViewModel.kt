@@ -77,6 +77,7 @@ class HomeViewModel(
         viewModelScope.launch {
             // Re-register FCM token if needed.
             runCatching { app.fcmRegistrar.ensureRegistered() }
+            runCatching { app.firestoreRepository.pingDevice(app.settingsStore.data.first().deviceId) }
             // Force a re-emit of the UI state.
             _ui.value = _ui.value.copy(
                 permNotifications = app.permissionManager.hasNotificationPermission(),

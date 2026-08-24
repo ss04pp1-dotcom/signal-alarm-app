@@ -84,9 +84,16 @@ class FirestoreRepository(
                 deviceId = doc.getString("deviceId") ?: return@mapNotNull null,
                 deviceName = doc.getString("deviceName") ?: "Unknown",
                 fcmToken = doc.getString(Constants.FS_FIELD_FCM_TOKEN) ?: "",
-                ownerUid = doc.getString(Constants.FS_FIELD_OWNER_UID)
+                ownerUid = doc.getString(Constants.FS_FIELD_OWNER_UID),
+                lastSeen = (doc.get("lastSeen") as? com.google.firebase.Timestamp)?.toDate()?.time ?: 0L
             )
         }
+    }
+
+    suspend fun pingDevice(deviceId: String): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .update("lastSeen", Timestamp.now())
+            .await()
     }
 
     suspend fun registerDevice(device: DeviceInfo): Result<Unit> = runCatching {
@@ -142,6 +149,8 @@ class FirestoreRepository(
                 runCatching {
                     val url = URL(backendUrl)
                     val conn = url.openConnection() as HttpURLConnection
+                    conn.connectTimeout = 5000
+                    conn.readTimeout = 5000
                     conn.requestMethod = "POST"
                     conn.setRequestProperty("Content-Type", "application/json")
                     conn.doOutput = true

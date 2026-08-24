@@ -98,7 +98,10 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
         var expanded by remember { mutableStateOf(false) }
         ExposedDropdownMenuBox(
             expanded = expanded,
-            onExpandedChange = { expanded = !expanded }
+            onExpandedChange = {
+                expanded = !expanded
+                if (expanded) viewModel.refreshDevices()
+            }
         ) {
             OutlinedTextField(
                 value = state.targetDeviceId,
@@ -117,7 +120,11 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             ) {
                 state.devices.forEach { device ->
                     DropdownMenuItem(
-                        text = { Text("${device.deviceName} (${device.deviceId})") },
+                        text = {
+                            val online = (System.currentTimeMillis() - device.lastSeen) < 5 * 60 * 1000L
+                            val marker = if (online) "🟢 Online" else "🔴 Offline"
+                            Text("$marker - ${device.deviceName} (${device.deviceId})")
+                        },
                         onClick = {
                             viewModel.setTargetDeviceId(device.deviceId)
                             expanded = false
