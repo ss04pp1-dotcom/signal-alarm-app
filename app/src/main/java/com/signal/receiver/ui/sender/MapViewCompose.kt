@@ -15,13 +15,13 @@ import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 
-object EsriSatellite : OnlineTileSourceBase(
-    "EsriSatellite",
-    0, 19, 256, ".png",
-    arrayOf("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/")
+object GoogleHybrid : OnlineTileSourceBase(
+    "GoogleHybrid",
+    0, 20, 256, ".png",
+    arrayOf("https://mt1.google.com/vt/lyrs=y")
 ) {
     override fun getTileURLString(pMapTileIndex: Long): String {
-        return baseUrl + MapTileIndex.getZoom(pMapTileIndex) + "/" + MapTileIndex.getY(pMapTileIndex) + "/" + MapTileIndex.getX(pMapTileIndex)
+        return baseUrl + "&x=" + MapTileIndex.getX(pMapTileIndex) + "&y=" + MapTileIndex.getY(pMapTileIndex) + "&z=" + MapTileIndex.getZoom(pMapTileIndex)
     }
 }
 
@@ -47,7 +47,7 @@ fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
 
     val mapView = remember {
         MapView(context).apply {
-            setTileSource(EsriSatellite)
+            setTileSource(GoogleHybrid)
             setMultiTouchControls(true)
             controller.setZoom(17.0)
         }
