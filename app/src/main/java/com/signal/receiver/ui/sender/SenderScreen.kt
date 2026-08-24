@@ -330,19 +330,6 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
         }
         
         if (state.trackingActive) {
-            if (state.targetLat == null || state.targetLng == null) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = DarkCard),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text("📍 Live Location Updates", color = Amber, fontWeight = FontWeight.SemiBold)
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text("Tracking started. Waiting for receiver's GPS signal...", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            } else {
             Card(
                 colors = CardDefaults.cardColors(containerColor = DarkCard),
                 shape = RoundedCornerShape(12.dp),
@@ -351,35 +338,44 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("📍 Live Location Updates", color = Amber, fontWeight = FontWeight.SemiBold)
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text("Latitude: ${state.targetLat}")
-                    Text("Longitude: ${state.targetLng}")
-                    Text("Last Updated: ${com.signal.receiver.util.Extensions.fullDateTime(state.targetLocationUpdatedAt)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(modifier = Modifier.height(8.dp))
                     
-                    // Live Satellite Map View
+                    if (state.targetLat == null || state.targetLng == null) {
+                        Text("Tracking started. Waiting for receiver's GPS signal...", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(modifier = Modifier.height(8.dp))
+                    } else {
+                        Text("Latitude: ${state.targetLat}")
+                        Text("Longitude: ${state.targetLng}")
+                        Text("Last Updated: ${com.signal.receiver.util.Extensions.fullDateTime(state.targetLocationUpdatedAt)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+                    
+                    // Always show the map, use default coordinates if null (Dhaka, Bangladesh)
+                    val mapLat = state.targetLat ?: 23.8103
+                    val mapLng = state.targetLng ?: 90.4125
+                    
                     LiveSatelliteMap(
-                        lat = state.targetLat!!,
-                        lng = state.targetLng!!,
+                        lat = mapLat,
+                        lng = mapLng,
                         modifier = Modifier.fillMaxWidth().height(250.dp)
                     )
                     
-                    Spacer(modifier = Modifier.height(8.dp))
-                    
-                    val context = androidx.compose.ui.platform.LocalContext.current
-                    Button(
-                        onClick = {
-                            val uri = android.net.Uri.parse("https://maps.google.com/?q=${state.targetLat!!},${state.targetLng!!}")
-                            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri)
-                            context.startActivity(intent)
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = Success),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("OPEN IN GOOGLE MAPS APP", color = Color.Black)
+                    if (state.targetLat != null && state.targetLng != null) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val context = androidx.compose.ui.platform.LocalContext.current
+                        Button(
+                            onClick = {
+                                val uri = android.net.Uri.parse("https://maps.google.com/?q=${state.targetLat},${state.targetLng}")
+                                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri)
+                                context.startActivity(intent)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Success),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("OPEN IN GOOGLE MAPS APP", color = Color.Black)
+                        }
                     }
                 }
-            }
             }
         }
     }
