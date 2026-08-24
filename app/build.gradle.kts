@@ -118,3 +118,7 @@ configurations.all {
         force("com.google.guava:guava:31.1-android")
     }
 }
+
+dependencies {
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.8.0")
+}

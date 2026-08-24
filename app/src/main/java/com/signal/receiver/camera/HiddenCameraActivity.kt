@@ -11,7 +11,7 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import androidx.concurrent.futures.await
+import kotlinx.coroutines.guava.await
 import com.signal.receiver.SignalApp
 import kotlinx.coroutines.launch
 
