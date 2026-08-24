@@ -64,7 +64,6 @@
             android:excludeFromRecents="true"
             android:launchMode="singleInstance"
             android:showOnLockScreen="true"
-            android:turnScreenOn="true"
             android:showWhenLocked="true"
             android:taskAffinity=""
             android:theme="@style/Theme.SignalReceiver.Alarm"
@@ -78,7 +77,6 @@
             android:excludeFromRecents="true"
             android:theme="@style/Theme.SignalReceiver.Transparent"
             android:showOnLockScreen="true"
-            android:turnScreenOn="true"
             android:showWhenLocked="true" />
         <!-- FCM service -->
         <service
