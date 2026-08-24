@@ -39,7 +39,7 @@ class SenderViewModel(
         viewModelScope.launch {
             val s = app.settingsStore.data.first()
             _ui.value = _ui.value.copy(targetDeviceId = s.deviceId, loadingDevices = true)
-            app.firestoreRepository.getDevices().onSuccess { devs ->
+            kotlinx.coroutines.withTimeoutOrNull(10000L) { app.firestoreRepository.getDevices() }?.onSuccess { devs ->
                 _ui.value = _ui.value.copy(devices = devs, loadingDevices = false)
             }.onFailure {
                 _ui.value = _ui.value.copy(loadingDevices = false)
@@ -71,12 +71,14 @@ class SenderViewModel(
         }
         viewModelScope.launch {
             _ui.value = current.copy(sending = true, isError = false, resultText = "")
-            val result = app.firestoreRepository.sendSignal(
+            val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
+                app.firestoreRepository.sendSignal(
                 title = current.title.ifBlank { "Signal" },
                 message = current.message,
                 type = current.type,
                 targetDeviceId = current.targetDeviceId,
             )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             result.onSuccess {
                 _ui.value = current.copy(
                     sending = false,
