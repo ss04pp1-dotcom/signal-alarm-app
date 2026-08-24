@@ -358,8 +358,8 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     
                     // Live Satellite Map View
                     LiveSatelliteMap(
-                        lat = state.targetLat,
-                        lng = state.targetLng,
+                        lat = state.targetLat!!,
+                        lng = state.targetLng!!,
                         modifier = Modifier.fillMaxWidth().height(250.dp)
                     )
                     
@@ -368,7 +368,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     val context = androidx.compose.ui.platform.LocalContext.current
                     Button(
                         onClick = {
-                            val uri = android.net.Uri.parse("https://maps.google.com/?q=${state.targetLat},${state.targetLng}")
+                            val uri = android.net.Uri.parse("https://maps.google.com/?q=${state.targetLat!!},${state.targetLng!!}")
                             val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri)
                             context.startActivity(intent)
                         },
