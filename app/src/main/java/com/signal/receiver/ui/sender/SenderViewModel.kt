@@ -231,7 +231,15 @@ init {
                 val current = _ui.value
                 val newText = when(status) {
                     com.signal.receiver.model.SignalStatus.sent -> "Signal sent. Waiting for delivery..."
-                    com.signal.receiver.model.SignalStatus.delivered -> "Signal delivered. Ringing..."
+                    com.signal.receiver.model.SignalStatus.delivered -> {
+                        when (current.type) {
+                            com.signal.receiver.model.SignalType.stop -> "Alarm stopped remotely!"
+                            com.signal.receiver.model.SignalType.location_start -> "Tracking started!"
+                            com.signal.receiver.model.SignalType.location_stop -> "Tracking stopped!"
+                            com.signal.receiver.model.SignalType.message -> "Message delivered!"
+                            else -> "Signal delivered. Ringing..."
+                        }
+                    }
                     com.signal.receiver.model.SignalStatus.stopped -> "Receiver has STOPPED the alarm!"
                     com.signal.receiver.model.SignalStatus.failed -> "Failed to deliver signal."
                     com.signal.receiver.model.SignalStatus.expired -> "Signal expired (device not found)."
