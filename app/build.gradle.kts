@@ -101,6 +101,7 @@ dependencies {
     implementation(libs.camerax.camera2)
     implementation(libs.camerax.lifecycle)
     implementation(libs.camerax.view)
+    implementation(libs.guava)
 
 
     // Accompanist permissions (Compose permission UI)
