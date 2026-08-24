@@ -21,17 +21,19 @@ data class SenderUiState(
     val loadingDevices: Boolean = true,
     val sending: Boolean = false,
     val resultText: String = "",
+    val isTakingSnapshot: Boolean = false,
+    val frontImageBase64: String? = null,
+    val backImageBase64: String? = null,
     val resultText: String = "",
+    val isTakingSnapshot: Boolean = false,
+    val frontImageBase64: String? = null,
+    val backImageBase64: String? = null,
     val isError: Boolean = false,
     val targetLat: Double? = null,
     val targetLng: Double? = null,
     val targetLocationUpdatedAt: Long = 0L,
     val trackingActive: Boolean = false,
-    val audioBase64: String? = null,
-    val isRecordingAudio: Boolean = false,
-    val frontImageBase64: String? = null,
-    val backImageBase64: String? = null,
-    val isTakingSnapshot: Boolean = false,
+
 )
 
 class SenderViewModel(
@@ -40,13 +42,18 @@ class SenderViewModel(
     private val _ui = MutableStateFlow(SenderUiState())
     val ui: StateFlow<SenderUiState> = _ui
 
-    init {
+init {
         viewModelScope.launch {
             val s = app.settingsStore.data.first()
             _ui.value = _ui.value.copy(targetDeviceId = s.deviceId, loadingDevices = true)
-            kotlinx.coroutines.withTimeoutOrNull(10000L) { app.firestoreRepository.getDevices() }?.onSuccess { devs ->
-                _ui.value = _ui.value.copy(devices = devs, loadingDevices = false)
-            }.onFailure {
+            val devsResult = kotlinx.coroutines.withTimeoutOrNull(10000L) { app.firestoreRepository.getDevices() }
+            if (devsResult != null) {
+                devsResult.onSuccess { devs ->
+                    _ui.value = _ui.value.copy(devices = devs, loadingDevices = false)
+                }.onFailure {
+                    _ui.value = _ui.value.copy(loadingDevices = false)
+                }
+            } else {
                 _ui.value = _ui.value.copy(loadingDevices = false)
             }
         }
