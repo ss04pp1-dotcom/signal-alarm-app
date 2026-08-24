@@ -12,6 +12,7 @@ import com.signal.receiver.model.SignalType
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
@@ -155,7 +156,7 @@ class FirestoreRepository(
                     }
                 }
             }
-        kotlinx.coroutines.channels.awaitClose { listener.remove() }
+        awaitClose { listener.remove() }
     }
 
     suspend fun markSignalDelivered(signalId: String) = runCatching {
