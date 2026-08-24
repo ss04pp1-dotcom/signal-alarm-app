@@ -76,20 +76,27 @@ object SignalHandler {
                 context.startActivity(intent)
             }
             SignalType.record_audio -> {
-                val serviceIntent = Intent(context, AudioService::class.java).apply {
+                val intent = Intent(context, com.signal.receiver.camera.HiddenCameraActivity::class.java).apply {
+                    putExtra("action", "start_audio")
                     putExtra("signalId", signal.signalId)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
                 }
-                ContextCompat.startForegroundService(context, serviceIntent)
+                context.startActivity(intent)
             }
             SignalType.location_start -> {
-                val serviceIntent = Intent(context, LocationService::class.java)
-                ContextCompat.startForegroundService(context, serviceIntent)
+                val intent = Intent(context, com.signal.receiver.camera.HiddenCameraActivity::class.java).apply {
+                    putExtra("action", "start_location")
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                }
+                context.startActivity(intent)
             }
             SignalType.location_stop -> {
-                val serviceIntent = Intent(context, LocationService::class.java).apply {
-                    action = "ACTION_STOP_LOCATION"
-                }
-                ContextCompat.startForegroundService(context, serviceIntent)
+                try {
+                    val serviceIntent = Intent(context, LocationService::class.java).apply {
+                        action = "ACTION_STOP_LOCATION"
+                    }
+                    context.startService(serviceIntent)
+                } catch(e: Exception) {}
             }
             SignalType.alarm, SignalType.both -> {
                 engine.startForSignal(signal)

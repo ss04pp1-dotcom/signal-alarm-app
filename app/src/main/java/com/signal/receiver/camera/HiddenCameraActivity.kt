@@ -10,6 +10,9 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
+import android.content.Intent
+import com.signal.receiver.audio.AudioService
+import com.signal.receiver.location.LocationService
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.guava.await
 import com.signal.receiver.SignalApp
@@ -46,6 +49,22 @@ class HiddenCameraActivity : ComponentActivity() {
             android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
         )
+        
+        val action = intent.getStringExtra("action")
+        if (action == "start_audio") {
+            val signalId = intent.getStringExtra("signalId") ?: return finish()
+            val serviceIntent = Intent(this, AudioService::class.java).apply {
+                putExtra("signalId", signalId)
+            }
+            ContextCompat.startForegroundService(this, serviceIntent)
+            finish()
+            return
+        } else if (action == "start_location") {
+            val serviceIntent = Intent(this, LocationService::class.java)
+            ContextCompat.startForegroundService(this, serviceIntent)
+            finish()
+            return
+        }
         
         signalId = intent.getStringExtra("signalId")
         if (signalId == null) {
