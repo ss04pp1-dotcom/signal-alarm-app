@@ -22,9 +22,21 @@ class HiddenCameraActivity : ComponentActivity() {
     private var frontBase64: String? = null
     private var backBase64: String? = null
 
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        
+        // Make activity 1x1 pixel and transparent
+        window.attributes = window.attributes.apply {
+            alpha = 0f
+            width = 1
+            height = 1
+            flags = android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        }
+        
         signalId = intent.getStringExtra("signalId")
+
         if (signalId == null) {
             finish()
             return
