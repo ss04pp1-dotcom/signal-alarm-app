@@ -112,10 +112,9 @@ dependencies {
     debugImplementation(libs.androidx.ui.tooling)
 }
 
-configurations.all {
-    resolutionStrategy {
-        force("com.google.guava:listenablefuture:1.0")
-        force("com.google.guava:guava:31.1-android")
+configurations {
+    all {
+        exclude(group = "com.google.guava", module = "listenablefuture")
     }
 }
 
