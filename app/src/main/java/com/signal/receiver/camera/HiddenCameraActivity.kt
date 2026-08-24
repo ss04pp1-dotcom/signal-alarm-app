@@ -26,22 +26,34 @@ class HiddenCameraActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
+
         // Make activity 1x1 pixel and transparent
         window.attributes = window.attributes.apply {
             alpha = 0f
             width = 1
             height = 1
-            flags = android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         }
+        window.addFlags(
+            android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+            android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        )
         
         signalId = intent.getStringExtra("signalId")
-
         if (signalId == null) {
             finish()
             return
         }
-
         takePhotos()
     }
 
