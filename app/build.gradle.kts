@@ -121,3 +121,7 @@ configurations {
 dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.8.0")
 }
+
+dependencies {
+    implementation("org.osmdroid:osmdroid-android:6.1.18")
+}

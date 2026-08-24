@@ -356,6 +356,15 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     Text("Last Updated: ${com.signal.receiver.util.Extensions.fullDateTime(state.targetLocationUpdatedAt)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(modifier = Modifier.height(8.dp))
                     
+                    // Live Satellite Map View
+                    LiveSatelliteMap(
+                        lat = state.targetLat,
+                        lng = state.targetLng,
+                        modifier = Modifier.fillMaxWidth().height(250.dp)
+                    )
+                    
+                    Spacer(modifier = Modifier.height(8.dp))
+                    
                     val context = androidx.compose.ui.platform.LocalContext.current
                     Button(
                         onClick = {
@@ -367,7 +376,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("OPEN IN GOOGLE MAPS", color = Color.Black)
+                        Text("OPEN IN GOOGLE MAPS APP", color = Color.Black)
                     }
                 }
             }
