@@ -81,31 +81,31 @@ init {
         val current = _ui.value
         if (current.sending) return
         if (current.targetDeviceId.isBlank()) {
-            _ui.value = current.copy(
+            _ui.value = _ui.value.copy(
                 isError = true,
                 resultText = "No target device ID. Open the app once to register.",
             )
             return
         }
         if (!Extensions.isOnline(app)) {
-            _ui.value = current.copy(
+            _ui.value = _ui.value.copy(
                 isError = true,
                 resultText = "No internet connection.",
             )
             return
         }
         viewModelScope.launch {
-            _ui.value = current.copy(sending = true, isError = false, resultText = "")
+            _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "")
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
                 app.firestoreRepository.sendSignal(
-                title = current.title.ifBlank { "Signal" },
-                message = current.message,
-                type = current.type,
-                targetDeviceId = current.targetDeviceId,
+                title = _ui.value.title.ifBlank { "Signal" },
+                message = _ui.value.message,
+                type = _ui.value.type,
+                targetDeviceId = _ui.value.targetDeviceId,
             )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             result.onSuccess {
-                _ui.value = current.copy(
+                _ui.value = _ui.value.copy(
                     sending = false,
                     isError = false,
                     resultText = "Signal sent successfully. Waiting...",
@@ -114,7 +114,7 @@ init {
                 )
                 observeStatus(it)
             }.onFailure { t ->
-                _ui.value = current.copy(
+                _ui.value = _ui.value.copy(
                     sending = false,
                     isError = true,
                     resultText = "Failed to send signal: ${t.message ?: "unknown error"}",
@@ -222,7 +222,7 @@ init {
         if (ui.value.targetDeviceId.isBlank()) return
         setType(SignalType.location_stop)
         send()
-        _ui.value = _ui.value.copy(trackingActive = false)
+        _ui.value = _ui.value.copy(trackingActive = false, targetLat = null, targetLng = null)
     }
 
     private fun observeStatus(signalId: String) {
@@ -232,7 +232,7 @@ init {
                 val newText = when(status) {
                     com.signal.receiver.model.SignalStatus.sent -> "Signal sent. Waiting for delivery..."
                     com.signal.receiver.model.SignalStatus.delivered -> {
-                        when (current.type) {
+                        when (_ui.value.type) {
                             com.signal.receiver.model.SignalType.stop -> "Alarm stopped remotely!"
                             com.signal.receiver.model.SignalType.location_start -> "Tracking started!"
                             com.signal.receiver.model.SignalType.location_stop -> "Tracking stopped!"
@@ -245,7 +245,7 @@ init {
                     com.signal.receiver.model.SignalStatus.expired -> "Signal expired (device not found)."
                     else -> "Status: ${status.name}"
                 }
-                _ui.value = current.copy(resultText = newText, isError = status == com.signal.receiver.model.SignalStatus.failed)
+                _ui.value = _ui.value.copy(resultText = newText, isError = status == com.signal.receiver.model.SignalStatus.failed)
             }
         }
     }
