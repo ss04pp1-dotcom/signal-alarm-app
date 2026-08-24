@@ -31,12 +31,12 @@ data class Signal(
         now - createdAt > com.signal.receiver.util.Constants.SIGNAL_TTL_MS
 
     /** Short human label for the type. */
-            SignalType.record_audio -> {}
-            SignalType.snapshot -> {}
+    val typeLabel: String get() = when (type) {
         SignalType.message -> "Message"
         SignalType.alarm -> "Alarm"
         SignalType.both -> "Message + Alarm"
         SignalType.stop -> "Stop"
+        else -> type.name
     }
 }
 

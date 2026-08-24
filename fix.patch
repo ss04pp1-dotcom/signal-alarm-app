@@ -1,0 +1,20 @@
+--- app/src/main/java/com/signal/receiver/model/Signal.kt
++++ app/src/main/java/com/signal/receiver/model/Signal.kt
+@@ -29,11 +29,12 @@
+         now - createdAt > com.signal.receiver.util.Constants.SIGNAL_TTL_MS
+ 
+     /** Short human label for the type. */
+-            SignalType.record_audio -> {}
+-            SignalType.snapshot -> {}
+-        SignalType.message -> "Message"
+-        SignalType.alarm -> "Alarm"
+-        SignalType.both -> "Message + Alarm"
+-        SignalType.stop -> "Stop"
++    val typeLabel: String get() = when (type) {
++        SignalType.message -> "Message"
++        SignalType.alarm -> "Alarm"
++        SignalType.both -> "Message + Alarm"
++        SignalType.stop -> "Stop"
++        SignalType.location_start, SignalType.location_stop, SignalType.record_audio, SignalType.snapshot -> type.name
+     }
+ }
