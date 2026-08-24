@@ -21,7 +21,7 @@ object GoogleHybrid : OnlineTileSourceBase(
     arrayOf("https://mt1.google.com/vt/lyrs=y")
 ) {
     override fun getTileURLString(pMapTileIndex: Long): String {
-        return baseUrl + "&x=" + MapTileIndex.getX(pMapTileIndex) + "&y=" + MapTileIndex.getY(pMapTileIndex) + "&z=" + MapTileIndex.getZoom(pMapTileIndex)
+        return getBaseUrl() + "&x=" + MapTileIndex.getX(pMapTileIndex) + "&y=" + MapTileIndex.getY(pMapTileIndex) + "&z=" + MapTileIndex.getZoom(pMapTileIndex)
     }
 }
 
