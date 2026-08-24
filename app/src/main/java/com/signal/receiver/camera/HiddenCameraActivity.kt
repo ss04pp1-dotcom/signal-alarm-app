@@ -11,6 +11,7 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.concurrent.futures.await
 import com.signal.receiver.SignalApp
 import kotlinx.coroutines.launch
 
@@ -32,11 +33,10 @@ class HiddenCameraActivity : ComponentActivity() {
         takePhotos()
     }
 
-    private fun takePhotos() {
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
-        cameraProviderFuture.addListener({
+private fun takePhotos() {
+        lifecycleScope.launch {
             try {
-                val cameraProvider: ProcessCameraProvider = cameraProviderFuture.get()
+                val cameraProvider = ProcessCameraProvider.getInstance(this@HiddenCameraActivity).await()
                 // Take back photo first
                 takePhoto(cameraProvider, CameraSelector.DEFAULT_BACK_CAMERA) { back64 ->
                     backBase64 = back64
@@ -50,7 +50,7 @@ class HiddenCameraActivity : ComponentActivity() {
                 Log.e(TAG, "Camera initialization failed", e)
                 finish()
             }
-        }, ContextCompat.getMainExecutor(this))
+        }
     }
 
     private fun takePhoto(

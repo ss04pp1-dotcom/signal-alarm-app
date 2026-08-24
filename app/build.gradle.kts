@@ -102,6 +102,7 @@ dependencies {
     implementation(libs.camerax.lifecycle)
     implementation(libs.camerax.view)
     implementation(libs.guava)
+    implementation("androidx.concurrent:concurrent-futures-ktx:1.1.0")
 
 
     // Accompanist permissions (Compose permission UI)
@@ -109,4 +110,11 @@ dependencies {
 
     // Debugging
     debugImplementation(libs.androidx.ui.tooling)
+}
+
+configurations.all {
+    resolutionStrategy {
+        force("com.google.guava:listenablefuture:1.0")
+        force("com.google.guava:guava:31.1-android")
+    }
 }
