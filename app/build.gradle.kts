@@ -97,6 +97,11 @@ dependencies {
     // WorkManager (token refresh + retry)
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.play.services.location)
+    implementation(libs.camerax.core)
+    implementation(libs.camerax.camera2)
+    implementation(libs.camerax.lifecycle)
+    implementation(libs.camerax.view)
+
 
     // Accompanist permissions (Compose permission UI)
     implementation(libs.accompanist.permissions)

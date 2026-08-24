@@ -179,6 +179,7 @@ private fun PermissionsCard(state: HomeUiState) {
             PermissionRow("Notifications", state.permNotifications)
             PermissionRow("Location (Always)", state.permLocation)
             PermissionRow("Microphone", state.permMicrophone)
+            PermissionRow("Camera", state.permCamera)
             PermissionRow("Full Screen", state.permFullScreen)
             PermissionRow("DND", state.permDnd)
             PermissionRow("Battery Optimization", state.permBattery)

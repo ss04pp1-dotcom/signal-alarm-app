@@ -34,6 +34,9 @@ import androidx.compose.runtime.getValue
 import android.media.MediaPlayer
 import android.util.Base64
 import java.io.File
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import android.graphics.BitmapFactory
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -183,6 +186,51 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
         
 
         Spacer(modifier = Modifier.height(16.dp))
+
+        Spacer(modifier = Modifier.height(16.dp))
+        Text("Anti-theft: Visual Surveillance", style = MaterialTheme.typography.titleMedium, color = Amber)
+        
+        Button(
+            onClick = { viewModel.startCameraSnapshot() },
+            enabled = !state.sending && !state.isTakingSnapshot,
+            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(56.dp),
+        ) {
+            Text(if (state.isTakingSnapshot) "TAKING PHOTOS..." else "TAKE STEALTH SNAPSHOT", color = Color.White, fontWeight = FontWeight.Bold)
+        }
+        
+        if (state.frontImageBase64 != null || state.backImageBase64 != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = DarkCard),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("📸 Snapshots Received", color = Amber, fontWeight = FontWeight.SemiBold)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    
+                    if (state.backImageBase64 != null) {
+                        Text("Back Camera:")
+                        val bytes = Base64.decode(state.backImageBase64, Base64.DEFAULT)
+                        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        if (bitmap != null) {
+                            Image(bitmap = bitmap.asImageBitmap(), contentDescription = "Back Camera", modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
+                        }
+                    }
+                    
+                    if (state.frontImageBase64 != null) {
+                        Text("Front Camera:")
+                        val bytes = Base64.decode(state.frontImageBase64, Base64.DEFAULT)
+                        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        if (bitmap != null) {
+                            Image(bitmap = bitmap.asImageBitmap(), contentDescription = "Front Camera", modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
+                        }
+                    }
+                }
+            }
+        }
+
         Text("Anti-theft: Audio Surveillance", style = MaterialTheme.typography.titleMedium, color = Amber)
         
         Button(

@@ -29,6 +29,9 @@ data class SenderUiState(
     val trackingActive: Boolean = false,
     val audioBase64: String? = null,
     val isRecordingAudio: Boolean = false,
+    val frontImageBase64: String? = null,
+    val backImageBase64: String? = null,
+    val isTakingSnapshot: Boolean = false,
 )
 
 class SenderViewModel(
@@ -126,6 +129,44 @@ class SenderViewModel(
         }
     }
     
+
+    fun startCameraSnapshot() {
+        if (ui.value.targetDeviceId.isBlank()) return
+        setType(SignalType.snapshot)
+        
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "", isTakingSnapshot = true, frontImageBase64 = null, backImageBase64 = null)
+            val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Take Snapshot",
+                    message = "Taking stealth photos",
+                    type = SignalType.snapshot,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+            
+            result.onSuccess { signalId ->
+                _ui.value = _ui.value.copy(sending = false, resultText = "Signal sent. Waiting for photos...")
+                observeSnapshotResult(signalId)
+            }.onFailure { t ->
+                _ui.value = _ui.value.copy(sending = false, isError = true, isTakingSnapshot = false, resultText = "Failed to send signal: ${t.message}")
+            }
+        }
+    }
+    
+    private fun observeSnapshotResult(signalId: String) {
+        viewModelScope.launch {
+            app.firestoreRepository.observeSignalImages(signalId).collect { images ->
+                _ui.value = _ui.value.copy(
+                    frontImageBase64 = images["front"],
+                    backImageBase64 = images["back"],
+                    isTakingSnapshot = false,
+                    resultText = "Photos received!"
+                )
+            }
+        }
+    }
+
     private fun observeAudioResult(signalId: String) {
         viewModelScope.launch {
             app.firestoreRepository.observeSignalAudio(signalId).collect { base64 ->

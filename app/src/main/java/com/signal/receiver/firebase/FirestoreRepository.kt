@@ -213,6 +213,37 @@ class FirestoreRepository(
         awaitClose { listener.remove() }
     }
 
+    
+    suspend fun updateSignalImages(signalId: String, frontBase64: String?, backBase64: String?) = runCatching {
+        if (!Extensions.isOnline(context)) return@runCatching
+        
+        val updates = mutableMapOf<String, Any>("status" to "delivered")
+        if (frontBase64 != null) updates["frontImageBase64"] = frontBase64
+        if (backBase64 != null) updates["backImageBase64"] = backBase64
+        
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update(updates)
+            .await()
+    }
+
+    fun observeSignalImages(signalId: String): kotlinx.coroutines.flow.Flow<Map<String, String?>> = kotlinx.coroutines.flow.callbackFlow {
+        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null && snapshot.exists()) {
+                    val front = snapshot.getString("frontImageBase64")
+                    val back = snapshot.getString("backImageBase64")
+                    if (front != null || back != null) {
+                        trySend(mapOf("front" to front, "back" to back))
+                    }
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
     suspend fun markSignalDelivered(signalId: String) = runCatching {
         if (!Extensions.isOnline(context)) return@runCatching
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)

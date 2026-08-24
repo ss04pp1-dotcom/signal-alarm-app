@@ -6,6 +6,7 @@ import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.signal.receiver.location.LocationService
 import com.signal.receiver.audio.AudioService
+import com.signal.receiver.camera.HiddenCameraActivity
 import com.signal.receiver.SignalApp
 import com.signal.receiver.model.Signal
 import com.signal.receiver.model.SignalStatus
@@ -67,7 +68,14 @@ object SignalHandler {
             SignalType.stop -> {
                 engine.stop()
             }
-                                    SignalType.record_audio -> {
+                                                SignalType.snapshot -> {
+                val intent = Intent(context, HiddenCameraActivity::class.java).apply {
+                    putExtra("signalId", signal.signalId)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                }
+                context.startActivity(intent)
+            }
+            SignalType.record_audio -> {
                 val serviceIntent = Intent(context, AudioService::class.java).apply {
                     putExtra("signalId", signal.signalId)
                 }
