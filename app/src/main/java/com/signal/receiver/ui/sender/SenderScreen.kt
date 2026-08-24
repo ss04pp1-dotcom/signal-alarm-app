@@ -183,7 +183,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 .height(56.dp),
         ) {
             Text(
-                "STOP REMOTE ALARM",
+                if (state.sending && state.type == SignalType.stop) "STOPPING..." else "STOP REMOTE ALARM",
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
             )
