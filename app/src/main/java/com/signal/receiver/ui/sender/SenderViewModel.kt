@@ -20,7 +20,6 @@ data class SenderUiState(
     val devices: List<DeviceInfo> = emptyList(),
     val loadingDevices: Boolean = true,
     val sending: Boolean = false,
-    val resultText: String = "",
     val isTakingSnapshot: Boolean = false,
     val frontImageBase64: String? = null,
     val backImageBase64: String? = null,
