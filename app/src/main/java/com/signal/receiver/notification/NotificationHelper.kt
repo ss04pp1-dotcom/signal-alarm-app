@@ -153,6 +153,36 @@ class NotificationHelper(
         notifySafe(Constants.NID_TEST_NOTIFICATION, n)
     }
 
+    /**
+     * Heads-up notification shown when a remote command (photo / audio /
+     * location) failed because the corresponding runtime permission was
+     * revoked. Tapping opens the app, where the MainActivity watchdog
+     * immediately re-prompts for the missing permission.
+     */
+    fun showPermissionProblemNotification(feature: String) {
+        if (!hasPostPermission()) return
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context, Constants.NID_PERMISSION_ALERT, openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val text = "The $feature permission is turned off, so a remote command could not run. " +
+            "Tap to re-enable it."
+        val n = NotificationCompat.Builder(context, Constants.CHANNEL_MESSAGE)
+            .setSmallIcon(R.drawable.ic_error_circle)
+            .setContentTitle("Permission required")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ERROR)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        notifySafe(Constants.NID_PERMISSION_ALERT, n)
+    }
+
     private fun hasPostPermission(): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==

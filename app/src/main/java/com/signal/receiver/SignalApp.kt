@@ -34,7 +34,7 @@ import kotlinx.coroutines.launch
  */
 class SignalApp : Application(), Configuration.Provider {
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     // --- Storage ---
     lateinit var settingsStore: SettingsStore

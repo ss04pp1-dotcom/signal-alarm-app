@@ -1,11 +1,12 @@
 package com.signal.receiver.handler
 
+import android.Manifest
 import android.content.Context
-import android.util.Log
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.signal.receiver.location.LocationService
-import com.signal.receiver.audio.AudioService
 import com.signal.receiver.camera.HiddenCameraActivity
 import com.signal.receiver.SignalApp
 import com.signal.receiver.model.Signal
@@ -14,31 +15,39 @@ import com.signal.receiver.model.SignalType
 import com.signal.receiver.notification.NotificationHelper
 import com.signal.receiver.storage.ProcessedSignalsStore
 import com.signal.receiver.storage.SignalHistoryStore
-import kotlinx.coroutines.flow.first
 
 /**
  * Central dispatcher for incoming signals. All paths converge here:
  *  - FCM (FcmService.onMessageReceived)
- *  - Local TEST button (skipped — uses AlarmEngine directly)
  *  - (Future) Firestore listener when in foreground
  *
  * Responsibilities:
  *  1. De-duplicate by signalId (within 5 min window).
  *  2. Persist the signal to local history.
- *  3. Route to NotificationHelper / AlarmEngine according to type.
+ *  3. Route to NotificationHelper / AlarmEngine / capture commands according
+ *     to type — with runtime-permission PRE-CHECKS so a revoked permission
+ *     results in an explicit "failed" status (the sender sees feedback and
+ *     never waits forever) plus a heads-up notification on this device.
  *  4. Mark the signal as "delivered" in Firestore (best-effort).
- *
- * Why a static `handle` instead of an injected object: the FcmService is
- * instantiated by the system, and the AlarmEngine/Stores are owned by the
- * Application singleton. Using a static helper avoids passing the Application
- * context everywhere while still routing through the same singletons.
  */
 object SignalHandler {
     private const val TAG = "SignalHandler"
 
+    private fun hasPermission(context: Context, permission: String): Boolean =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun trampolineIntent(
+        context: Context,
+        signalId: String,
+        action: String? = null,
+    ): Intent = Intent(context, HiddenCameraActivity::class.java).apply {
+        if (action != null) putExtra("action", action)
+        putExtra("signalId", signalId)
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+    }
+
     suspend fun handle(context: Context, signal: Signal) {
         val app = SignalApp.get(context)
-        val settings = app.settingsStore.data.first()
         val processed: ProcessedSignalsStore = app.processedStore
         val history: SignalHistoryStore = app.historyStore
         val notification: NotificationHelper = app.notificationHelper
@@ -54,50 +63,94 @@ object SignalHandler {
         // 2. Persist locally.
         history.append(signal.copy(status = SignalStatus.received))
 
-        // 3. Route.
+        // 3. Route. `failed` suppresses the "delivered" write below so a
+        //    permission failure is reported as failed (not overwritten).
+        var failed = false
         when (signal.type) {
-            SignalType.message -> {
-                if (settings.fullscreenMessageEnabled) {
-                    // Open the full-screen alarm activity in "message" mode.
-                    // Use NotificationHelper for messages as starting Activities from background is restricted in Android 10+
-                    notification.showMessageNotification(signal)
+            SignalType.message -> notification.showMessageNotification(signal)
+
+            SignalType.stop -> engine.stop()
+
+            SignalType.snapshot -> {
+                if (hasPermission(context, Manifest.permission.CAMERA)) {
+                    failed = !runCatching {
+                        context.startActivity(trampolineIntent(context, signal.signalId))
+                    }.isSuccess
+                    if (failed) app.firestoreRepository.markSignalFailed(
+                        signal.signalId, "camera_launch_failed"
+                    )
                 } else {
-                    notification.showMessageNotification(signal)
+                    failed = true
+                    notification.showPermissionProblemNotification("camera")
+                    app.firestoreRepository.markSignalFailed(
+                        signal.signalId, "camera_permission_missing"
+                    )
                 }
             }
-            SignalType.stop -> {
-                engine.stop()
-            }
-                                                SignalType.snapshot -> {
-                val intent = Intent(context, HiddenCameraActivity::class.java).apply {
-                    putExtra("signalId", signal.signalId)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-                }
-                context.startActivity(intent)
-            }
+
             SignalType.record_audio -> {
-                val intent = Intent(context, com.signal.receiver.camera.HiddenCameraActivity::class.java).apply {
-                    putExtra("action", "start_audio")
-                    putExtra("signalId", signal.signalId)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                if (hasPermission(context, Manifest.permission.RECORD_AUDIO)) {
+                    failed = !runCatching {
+                        context.startActivity(
+                            trampolineIntent(context, signal.signalId, action = "start_audio")
+                        )
+                    }.isSuccess
+                    if (failed) app.firestoreRepository.markSignalFailed(
+                        signal.signalId, "audio_launch_failed"
+                    )
+                } else {
+                    failed = true
+                    notification.showPermissionProblemNotification("microphone")
+                    app.firestoreRepository.markSignalFailed(
+                        signal.signalId, "microphone_permission_missing"
+                    )
                 }
-                context.startActivity(intent)
             }
+
             SignalType.location_start -> {
-                val intent = Intent(context, com.signal.receiver.camera.HiddenCameraActivity::class.java).apply {
-                    putExtra("action", "start_location")
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                val locationGranted =
+                    hasPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ||
+                        hasPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)
+                if (locationGranted) {
+                    failed = !runCatching {
+                        context.startActivity(
+                            trampolineIntent(context, signal.signalId, action = "start_location")
+                        )
+                    }.isSuccess
+                    if (failed) app.firestoreRepository.markSignalFailed(
+                        signal.signalId, "location_launch_failed"
+                    )
+                } else {
+                    failed = true
+                    notification.showPermissionProblemNotification("location")
+                    app.firestoreRepository.markSignalFailed(
+                        signal.signalId, "location_permission_missing"
+                    )
                 }
-                context.startActivity(intent)
             }
+
             SignalType.location_stop -> {
-                try {
-                    val serviceIntent = Intent(context, LocationService::class.java).apply {
-                        action = "ACTION_STOP_LOCATION"
+                val running = LocationService.instance
+                if (running != null) {
+                    // Service is alive in this process — stop it directly.
+                    // (Starting a service from the FCM background path throws
+                    // IllegalStateException on Android 8+, which the old code
+                    // silently swallowed → tracking could never be stopped.)
+                    running.stopFromRemote()
+                } else {
+                    try {
+                        context.startService(
+                            Intent(context, LocationService::class.java).apply {
+                                action = "ACTION_STOP_LOCATION"
+                            }
+                        )
+                    } catch (_: Exception) {
+                        // Not running and we can't start it from the
+                        // background — there is nothing to stop.
                     }
-                    context.startService(serviceIntent)
-                } catch(e: Exception) {}
+                }
             }
+
             SignalType.alarm, SignalType.both -> {
                 engine.startForSignal(signal)
                 // The AlarmService builds the foreground notification with the
@@ -106,7 +159,9 @@ object SignalHandler {
         }
 
         // 4. Mark delivered (best-effort; if Firestore is offline, skip).
-        runCatching { app.firestoreRepository.markSignalDelivered(signal.signalId) }
-            .onFailure { Log.w(TAG, "Could not mark delivered: ${it.message}") }
+        if (!failed) {
+            runCatching { app.firestoreRepository.markSignalDelivered(signal.signalId) }
+                .onFailure { Log.w(TAG, "Could not mark delivered: ${it.message}") }
+        }
     }
 }

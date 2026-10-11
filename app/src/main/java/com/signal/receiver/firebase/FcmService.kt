@@ -54,9 +54,14 @@ class FcmService : FirebaseMessagingService() {
             return
         }
         val app = SignalApp.get(this)
-        kotlinx.coroutines.runBlocking {
-            app.alarmEngine // ensure init order is fine
-            SignalHandler.handle(applicationContext as android.content.Context, signal)
+        app.alarmEngine // touch singletons early (init on the main thread)
+        // Do NOT block the main thread here. runBlocking caused ANRs when
+        // DataStore reads or Firestore writes were slow. Launch async — the
+        // high-priority FCM window keeps the process alive long enough to
+        // finish the dedupe + dispatch work.
+        scope.launch {
+            runCatching { SignalHandler.handle(applicationContext, signal) }
+                .onFailure { Log.e(tag, "Failed to handle signal ${signal.signalId}: ${it.message}") }
         }
     }
 

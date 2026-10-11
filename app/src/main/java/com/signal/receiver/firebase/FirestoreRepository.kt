@@ -180,6 +180,22 @@ class FirestoreRepository(
             .await()
     }
 
+    /**
+     * Mark a received signal as FAILED with a machine-readable reason.
+     * Called when the device cannot execute the command (e.g. a runtime
+     * permission was revoked) so the sender sees a failure instead of
+     * waiting forever for a result that will never come.
+     */
+    suspend fun markSignalFailed(signalId: String, reason: String) = runCatching {
+        if (!Extensions.isOnline(context)) return@runCatching
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update(
+                Constants.FS_FIELD_STATUS, SignalStatus.failed.name.lowercase(),
+                "failReason", reason,
+            )
+            .await()
+    }
+
     fun observeSignalStatus(signalId: String): kotlinx.coroutines.flow.Flow<SignalStatus> = kotlinx.coroutines.flow.callbackFlow {
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->

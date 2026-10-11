@@ -20,6 +20,7 @@ object Constants {
     const val NID_MESSAGE_BASE = 0x1000   // base; +signalHash for uniqueness
     const val NID_ALARM_FOREGROUND = 0x7001
     const val NID_TEST_NOTIFICATION = 0x7002
+    const val NID_PERMISSION_ALERT = 0x7003   // permission-revoked warning
 
     // --- Intent actions (internal broadcast + service control) ---
     const val ACTION_START_ALARM = "com.signal.receiver.action.START_ALARM"

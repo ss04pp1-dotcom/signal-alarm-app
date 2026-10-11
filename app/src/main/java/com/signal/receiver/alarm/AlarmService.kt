@@ -110,14 +110,22 @@ class AlarmService : LifecycleService() {
         // The notification carries the full-screen intent that launches
         // AlarmActivity. This is the canonical pattern on Android 14+.
         val n = notificationHelper.buildAlarmForegroundForService(signal, isTest)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                Constants.NID_ALARM_FOREGROUND,
-                n,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-            )
-        } else {
-            startForeground(Constants.NID_ALARM_FOREGROUND, n)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    Constants.NID_ALARM_FOREGROUND,
+                    n,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                )
+            } else {
+                startForeground(Constants.NID_ALARM_FOREGROUND, n)
+            }
+        } catch (e: Exception) {
+            // Defensive: never let a startForeground failure crash the alarm
+            // path (e.g. service-start restrictions racing us).
+            Log.e(tag, "startForeground failed", e)
+            stopSelfSafely()
+            return
         }
 
         // Run audio + vibration.

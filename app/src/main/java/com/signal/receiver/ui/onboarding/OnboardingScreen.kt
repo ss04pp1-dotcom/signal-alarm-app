@@ -21,6 +21,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -65,6 +66,12 @@ fun OnboardingScreen(
         ActivityResultContracts.RequestPermission()
     ) { granted -> if (granted) homeViewModel.refresh() }
 
+    // One-tap runtime grant for camera + microphone (falls back to the manual
+    // Settings button if the user previously chose "Don't ask again").
+    val cameraMicPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { homeViewModel.refresh() }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -92,12 +99,20 @@ fun OnboardingScreen(
         
         OnboardingCard(
             title = "0.1 Camera & Microphone",
-            description = "Required for stealth photos and ambient audio recording.",
+            description = "Required for stealth photos and ambient audio recording. Tap Grant and Allow both. If the popup doesn't appear (permanently denied), use the manual Settings button below.",
             status = state.permCamera && state.permMicrophone,
-            buttonLabel = "Grant in Settings",
-        ) {
-            permissionManager.launchCameraSettings()
-        }
+            buttonLabel = "Grant",
+            settingsLabel = "Open Settings manually",
+            onOpen = {
+                cameraMicPermission.launch(
+                    arrayOf(
+                        Manifest.permission.CAMERA,
+                        Manifest.permission.RECORD_AUDIO,
+                    )
+                )
+            },
+            onOpenSettings = { permissionManager.launchCameraSettings() },
+        )
 
         
         OnboardingCard(
@@ -191,6 +206,8 @@ private fun OnboardingCard(
     description: String,
     status: Boolean,
     buttonLabel: String,
+    settingsLabel: String? = null,
+    onOpenSettings: (() -> Unit)? = null,
     onOpen: () -> Unit,
 ) {
     Card(
@@ -214,6 +231,13 @@ private fun OnboardingCard(
                 )
             }
             Text(description, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (settingsLabel != null && onOpenSettings != null) {
+                OutlinedButton(
+                    onClick = onOpenSettings,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(settingsLabel) }
+            }
             Button(
                 onClick = onOpen,
                 shape = RoundedCornerShape(8.dp),

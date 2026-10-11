@@ -1,15 +1,20 @@
 package com.signal.receiver.location
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.location.Location
 import android.os.Build
 import android.os.Looper
-import android.content.pm.ServiceInfo
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.getSystemService
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.google.android.gms.location.FusedLocationProviderClient
@@ -23,12 +28,27 @@ import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class LocationService : LifecycleService() {
 
     private lateinit var fusedLocationClient: FusedLocationProviderClient
     private var isTracking = false
     private val TAG = "LocationService"
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    companion object {
+        /**
+         * Live reference to the running service instance (same process).
+         * Lets SignalHandler stop tracking WITHOUT having to start the service
+         * again — starting a service from the FCM background path throws
+         * IllegalStateException on Android 8+, which the old code silently
+         * swallowed (meaning remote tracking could never be stopped).
+         */
+        @Volatile
+        var instance: LocationService? = null
+            private set
+    }
 
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(locationResult: LocationResult) {
@@ -39,7 +59,9 @@ class LocationService : LifecycleService() {
                 lifecycleScope.launch {
                     val app = (application as SignalApp)
                     val settings = app.settingsStore.data.first()
-                    app.firestoreRepository.updateLocation(settings.deviceId, location.latitude, location.longitude)
+                    app.firestoreRepository.updateLocation(
+                        settings.deviceId, location.latitude, location.longitude
+                    )
                 }
             }
         }
@@ -47,6 +69,7 @@ class LocationService : LifecycleService() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         createNotificationChannel()
     }
@@ -54,27 +77,77 @@ class LocationService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         if (intent?.action == "ACTION_STOP_LOCATION") {
-            stopTracking()
+            stopFromRemote()
+            return START_NOT_STICKY
+        }
+
+        val signalId = intent?.getStringExtra("signalId")
+
+        // CRITICAL (Android 14+): starting a LOCATION-type foreground service
+        // while location permission is revoked throws SecurityException and
+        // crashes the app. Check first and fail gracefully instead.
+        if (!hasLocationWhileInUse()) {
+            onPermissionMissing(signalId)
+            return START_NOT_STICKY
+        }
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    2001, buildNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                )
+            } else {
+                startForeground(2001, buildNotification())
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "startForeground failed", e)
             stopSelf()
             return START_NOT_STICKY
         }
-        
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(2001, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
-        } else {
-            startForeground(2001, buildNotification())
-        }
+
+        acquireWakeLock()
         startTracking()
-        
+
         return START_STICKY
     }
+
+    /** Called via the STOP action, from the UI, or remotely via SignalHandler. */
+    fun stopFromRemote() {
+        stopTracking()
+        releaseWakeLock()
+        stopSelf()
+    }
+
+    private fun onPermissionMissing(signalId: String?) {
+        val app = SignalApp.get(this)
+        app.notificationHelper.showPermissionProblemNotification("location")
+        if (signalId != null) {
+            app.appScope.launch {
+                withTimeoutOrNull(8_000L) {
+                    app.firestoreRepository.markSignalFailed(
+                        signalId, "location_permission_missing"
+                    )
+                }
+            }
+        }
+        // Stop immediately — we were started with startForegroundService, so we
+        // must either call startForeground or stop within the system window.
+        stopSelf()
+    }
+
+    private fun hasLocationWhileInUse(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
 
     private fun startTracking() {
         if (isTracking) return
         val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 3000)
             .setMinUpdateIntervalMillis(2000)
             .build()
-        
+
         try {
             fusedLocationClient.requestLocationUpdates(
                 locationRequest,
@@ -93,9 +166,25 @@ class LocationService : LifecycleService() {
         isTracking = false
     }
 
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService<PowerManager>() ?: return
+        wakeLock = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "SignalReceiver::LocationService",
+        ).apply { acquire(10 * 60_000L) /* 10 min cap, refreshed on restart */ }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+        wakeLock = null
+    }
+
     override fun onDestroy() {
-        super.onDestroy()
         stopTracking()
+        releaseWakeLock()
+        instance = null
+        super.onDestroy()
     }
 
     private fun createNotificationChannel() {
