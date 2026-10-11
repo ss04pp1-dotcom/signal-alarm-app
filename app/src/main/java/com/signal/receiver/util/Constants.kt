@@ -82,5 +82,16 @@ object Constants {
 
     // --- Build config exposure (so non-Gradle callers can read) ---
     val DEBUG = BuildConfig.DEBUG
-    const val APP_VERSION = "1.0.0"
+    const val APP_VERSION = "1.1.1"
+
+    // --- Remote backend (Vercel) ---
+    /**
+     * Pre-baked production backend. The app works out of the box with zero
+     * configuration — signals are pushed to the target device through this
+     * endpoint right after install (no manual URL entry needed).
+     *
+     * The Settings field still allows an override (e.g. for a private fork),
+     * but the default is always this deployed instance.
+     */
+    const val DEFAULT_BACKEND_URL = "https://signal-alarm-app-peach.vercel.app/api/send"
 }

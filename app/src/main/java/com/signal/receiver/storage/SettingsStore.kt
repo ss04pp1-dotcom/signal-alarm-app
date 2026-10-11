@@ -62,7 +62,7 @@ class SettingsStore(private val context: Context) {
             fullscreenMessageEnabled = p[Keys.FULLSCREEN_MESSAGE_ENABLED] ?: true,
             defaultBehavior = SignalType.fromWire(p[Keys.DEFAULT_BEHAVIOR]) ?: SignalType.both,
             onboardingDone = p[Keys.ONBOARDING_DONE] ?: false,
-            backendUrl = p[Keys.BACKEND_URL] ?: "",
+            backendUrl = p[Keys.BACKEND_URL] ?: Constants.DEFAULT_BACKEND_URL,
             lastSignalAt = p[Keys.LAST_SIGNAL_AT]?.toLong() ?: 0L,
         )
     }
@@ -92,7 +92,11 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[Keys.ONBOARDING_DONE] = done }
 
     suspend fun setBackendUrl(url: String) =
-        context.dataStore.edit { it[Keys.BACKEND_URL] = url }
+        // Never persist a blank URL — the push backend is a hard dependency,
+        // so an accidental clear falls back to the pre-baked production URL.
+        context.dataStore.edit {
+            it[Keys.BACKEND_URL] = url.ifBlank { Constants.DEFAULT_BACKEND_URL }
+        }
 }
 
 data class AppSettings(

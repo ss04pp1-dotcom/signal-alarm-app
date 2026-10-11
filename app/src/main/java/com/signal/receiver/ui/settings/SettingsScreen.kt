@@ -49,6 +49,7 @@ import com.signal.receiver.ui.theme.Amber
 import com.signal.receiver.ui.theme.DarkCard
 import com.signal.receiver.ui.theme.Error
 import com.signal.receiver.ui.theme.Success
+import com.signal.receiver.util.Constants
 
 private const val RINGTONE_PICKER_REQUEST = 1001
 
@@ -148,21 +149,34 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
         }
 
         // --- Backend Configuration ---
-        SettingsCard("Vercel Backend URL") {
+        SettingsCard("Push Backend (Vercel)") {
             OutlinedTextField(
                 value = state.backendUrl,
                 onValueChange = { viewModel.setBackendUrl(it) },
-                label = { Text("https://your-vercel-app.vercel.app/api/send") },
+                label = { Text("API endpoint URL") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                "Required to send push notifications to other devices.",
+                "Pre-configured: ${Constants.DEFAULT_BACKEND_URL}\n" +
+                    "Signals are pushed to the target device through this API — " +
+                    "already set up, nothing to change. Only edit it if you deploy your own backend.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                if (state.backendUrl == Constants.DEFAULT_BACKEND_URL) "Status: default production API ✓"
+                else "Status: custom endpoint",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (state.backendUrl == Constants.DEFAULT_BACKEND_URL) Success else Amber,
+            )
+            OutlinedButton(
+                onClick = { viewModel.setBackendUrl(Constants.DEFAULT_BACKEND_URL) },
+                shape = RoundedCornerShape(8.dp),
+            ) { Text("Reset to Default API") }
         }
         
         // --- Permissions status ---

@@ -142,8 +142,11 @@ class FirestoreRepository(
             .set(payload)
             .await()
 
-        // Trigger Vercel webhook if configured
+        // Trigger Vercel webhook — the backend URL is pre-baked at install time
+        // (Constants.DEFAULT_BACKEND_URL), so pushes work with zero configuration.
+        // ifBlank also heals a blank URL persisted by an older app version.
         val backendUrl = settingsStore.data.first().backendUrl
+            .ifBlank { Constants.DEFAULT_BACKEND_URL }
         if (backendUrl.isNotBlank()) {
             withContext(Dispatchers.IO) {
                 runCatching {
