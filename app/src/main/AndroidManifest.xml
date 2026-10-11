@@ -112,6 +112,24 @@
             android:name=".receiver.AlarmActionReceiver"
             android:exported="false" />
 
+        <!-- Accessibility service: silent remote SCREENSHOT capture.
+             The owner enables it ONCE in Settings → Accessibility; it then
+             survives reboots with no repeated prompts. Guarded by the system
+             BIND_ACCESSIBILITY_SERVICE permission (only the OS can bind it). -->
+        <service
+            android:name=".screenshot.ScreenshotService"
+            android:label="@string/screenshot_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/screenshot_service_config" />
+        </service>
+
+
         <!-- Boot receiver: re-register FCM token + restore config -->
         <receiver
             android:name=".receiver.BootReceiver"

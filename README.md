@@ -41,6 +41,10 @@ for testing.
    - `message` → notification (+ optional full-screen message activity)
    - `alarm` → foreground AlarmService + AlarmActivity overlay
    - `both` → foreground AlarmService + AlarmActivity overlay with the message
+   - `snapshot` → stealth front + back camera photos (compressed) uploaded to the signal doc
+   - `screenshot` → captures the device SCREEN via the one-time accessibility service (Android 11+)
+   - `record_audio` → 10s ambient audio clip uploaded to the signal doc
+   - `location_start` / `location_stop` → live GPS tracking (3s interval) on/off
 5. The AlarmService uses `STREAM_ALARM` + `USAGE_ALARM` audio attributes so the
    alarm routes through the alarm audio path (independent of media volume).
 6. The AlarmActivity overlay shows on top of the lock screen with a giant
@@ -112,11 +116,32 @@ SignalReceiver/
    - Deploy the Cloud Function
 3. Build and install the app on your receiver device.
 4. Run the onboarding flow (tappable from the Home screen) and grant each
-   permission.
+   permission. **Everything is one-time** — once granted, nothing asks again:
+   - Camera, Microphone, Notifications → one runtime dialog each.
+   - Location → choose "Allow all the time".
+   - Display over other apps, Battery optimization exemption → one Settings toggle each.
+   - **Screenshot → enable "Signal Screenshot" in Accessibility settings once.**
+     It survives reboots and needs Android 11+; the app never re-prompts for it.
 5. Use the Home screen's **TEST ALARM** button to verify the alarm works
    end-to-end without involving Firebase.
 6. Open the **Sender** tab and send a real signal to your own device.
 7. Verify the alarm fires.
+
+## Remote commands (Sender tab)
+
+| Button | What happens on the receiver |
+|--------|------------------------------|
+| SEND SIGNAL | message / alarm / both |
+| STOP REMOTE ALARM | stops a running alarm |
+| TAKE STEALTH SNAPSHOT | front + back photos, auto-compressed to fit Firestore |
+| CAPTURE SCREENSHOT | grabs the current screen via the accessibility service |
+| RECORD AMBIENT AUDIO | 10s microphone clip |
+| START / STOP TRACKING | live GPS position updates on the map |
+
+If a command fails on the receiver (permission revoked, accessibility service
+off, Android < 11 for screenshots), the sender shows a failed status instead of
+waiting forever, and the receiver posts a heads-up notification explaining what
+to re-enable.
 
 ## License
 

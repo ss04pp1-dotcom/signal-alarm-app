@@ -125,6 +125,15 @@ fun OnboardingScreen(
         }
 
         OnboardingCard(
+            title = "0.3 Screenshot Capture (Accessibility)",
+            description = "Required for remote SCREENSHOT capture (Android 11+). Open Accessibility settings, find \"Signal Screenshot\" and turn it ON. ONE time only — it stays on forever, even after reboot, and never asks again.",
+            status = state.permScreenshot,
+            buttonLabel = "Open Accessibility Settings",
+        ) {
+            permissionManager.openAccessibilitySettings()
+        }
+
+        OnboardingCard(
             title = "1. Notifications",
             description = "Required to show the alarm foreground notification on Android 13+.",
             status = state.permNotifications,

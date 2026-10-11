@@ -13,7 +13,7 @@ enum class SignalType {
     message,   // Show notification (and optionally full-screen message UI).
     alarm,     // Start alarm engine + show full-screen alarm UI.
     both,
-    stop, location_start, location_stop, record_audio, snapshot;      // Start alarm engine + show full-screen alarm UI that also displays the message.
+    stop, location_start, location_stop, record_audio, snapshot, screenshot;      // Start alarm engine + show full-screen alarm UI that also displays the message.
 
     val wire: String get() = name.lowercase()
 

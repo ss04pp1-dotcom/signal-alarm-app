@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.getSystemService
+import com.signal.receiver.screenshot.ScreenshotService
 
 /**
  * Centralized helper for all the permissions the app needs. Each permission is
@@ -208,6 +209,36 @@ class PermissionManager(private val context: Context) {
         }
         runCatching { context.startActivity(fallback) }
         return false
+    }
+
+    // --- Accessibility service (remote screenshot capture) ---
+
+    /**
+     * True when our ScreenshotService is turned on in Accessibility settings.
+     * On Android < 11 (API < 30) the feature cannot exist, so we report true
+     * to avoid blocking the onboarding checklist on an impossible item.
+     */
+    fun isScreenshotServiceEnabled(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return true
+        return try {
+            val enabled = Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ) ?: return false
+            val expected = ComponentName(context, ScreenshotService::class.java)
+            enabled.split(':').any { entry ->
+                ComponentName.unflattenFromString(entry.trim()) == expected
+            }
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun openAccessibilitySettings() {
+        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
     }
 
     // --- App settings shortcut ---

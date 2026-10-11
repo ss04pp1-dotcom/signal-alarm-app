@@ -269,6 +269,29 @@ class FirestoreRepository(
         awaitClose { listener.remove() }
     }
 
+    /** Write the captured screen frame (base64 JPEG) onto the signal doc. */
+    suspend fun updateSignalScreenshot(signalId: String, screenshotBase64: String) = runCatching {
+        if (!Extensions.isOnline(context)) return@runCatching
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update("screenshotBase64", screenshotBase64, "status", "delivered")
+            .await()
+    }
+
+    /** Sender-side live listener for a screenshot result. */
+    fun observeSignalScreenshot(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
+        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null && snapshot.exists()) {
+                    trySend(snapshot.getString("screenshotBase64"))
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
     suspend fun markSignalDelivered(signalId: String) = runCatching {
         if (!Extensions.isOnline(context)) return@runCatching
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)

@@ -238,8 +238,39 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             }
         }
 
+        Button(
+            onClick = { viewModel.startScreenshot() },
+            enabled = !state.sending && !state.isTakingScreenshot,
+            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(56.dp),
+        ) {
+            Text(if (state.isTakingScreenshot) "CAPTURING SCREEN..." else "CAPTURE SCREENSHOT", color = Color.White, fontWeight = FontWeight.Bold)
+        }
+
+        if (state.screenshotBase64 != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = DarkCard),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("🖼️ Screenshot Received", color = Amber, fontWeight = FontWeight.SemiBold)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    val bytes = Base64.decode(state.screenshotBase64, Base64.DEFAULT)
+                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (bitmap != null) {
+                        Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = "Screen Screenshot",
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        )
+                    }
+                }
+            }
+        }
+
         Text("Anti-theft: Audio Surveillance", style = MaterialTheme.typography.titleMedium, color = Amber)
-        
         Button(
             onClick = { viewModel.startAudioRecording() },
             enabled = !state.sending && !state.isRecordingAudio,

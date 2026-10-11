@@ -95,6 +95,10 @@
     <string name="err_expired_signal">Signal expired before delivery.</string>
     <string name="err_unknown">Unknown error: %1$s</string>
 
+    <!-- Screenshot accessibility service -->
+    <string name="screenshot_service_label">Signal Screenshot</string>
+    <string name="screenshot_service_description">Lets the owner capture a screenshot of this device with a remote command. Turn this on once — it keeps working after restarts and never asks again.</string>
+
     <!-- Misc -->
     <string name="action_stop">STOP</string>
     <string name="action_snooze">SNOOZE</string>

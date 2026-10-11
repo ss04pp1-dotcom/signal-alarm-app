@@ -25,6 +25,8 @@ data class SenderUiState(
     val isTakingSnapshot: Boolean = false,
     val frontImageBase64: String? = null,
     val backImageBase64: String? = null,
+    val isTakingScreenshot: Boolean = false,
+    val screenshotBase64: String? = null,
     val isRecordingAudio: Boolean = false,
     val audioBase64: String? = null,
     val targetLat: Double? = null,
@@ -187,6 +189,64 @@ init {
         }
     }
 
+    /** Send the remote SCREENSHOT command and watch for the result. */
+    fun startScreenshot() {
+        if (ui.value.targetDeviceId.isBlank()) return
+        setType(SignalType.screenshot)
+
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(
+                sending = true, isError = false, resultText = "",
+                isTakingScreenshot = true, screenshotBase64 = null,
+            )
+            val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Take Screenshot",
+                    message = "Capturing the screen",
+                    type = SignalType.screenshot,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+            result.onSuccess { signalId ->
+                _ui.value = _ui.value.copy(sending = false, resultText = "Signal sent. Waiting for screenshot...")
+                observeScreenshotResult(signalId)
+            }.onFailure { t ->
+                _ui.value = _ui.value.copy(sending = false, isError = true, isTakingScreenshot = false, resultText = "Failed to send signal: ${t.message}")
+            }
+        }
+    }
+
+    private fun observeScreenshotResult(signalId: String) {
+        viewModelScope.launch {
+            app.firestoreRepository.observeSignalScreenshot(signalId).collect { base64 ->
+                if (base64 != null) {
+                    _ui.value = _ui.value.copy(
+                        screenshotBase64 = base64,
+                        isTakingScreenshot = false,
+                        resultText = "Screenshot received!"
+                    )
+                }
+            }
+        }
+        // Watch the signal status so a failure on the receiver (e.g. the
+        // accessibility service is turned off there) resets the waiting state
+        // and tells the user exactly what went wrong.
+        viewModelScope.launch {
+            app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
+                if (status == com.signal.receiver.model.SignalStatus.failed) {
+                    _ui.value = _ui.value.copy(
+                        isTakingScreenshot = false,
+                        isError = true,
+                        resultText = "Screenshot failed — on the receiver phone enable " +
+                            "'Signal Screenshot' in Accessibility settings (one-time setup), " +
+                            "or the device is below Android 11.",
+                    )
+                }
+            }
+        }
+    }
+
     private fun observeAudioResult(signalId: String) {
         viewModelScope.launch {
             app.firestoreRepository.observeSignalAudio(signalId).collect { base64 ->
@@ -237,6 +297,9 @@ init {
                             com.signal.receiver.model.SignalType.location_start -> "Tracking started!"
                             com.signal.receiver.model.SignalType.location_stop -> "Tracking stopped!"
                             com.signal.receiver.model.SignalType.message -> "Message delivered!"
+                            com.signal.receiver.model.SignalType.screenshot -> "Screenshot command delivered..."
+                            com.signal.receiver.model.SignalType.snapshot -> "Snapshot command delivered..."
+                            com.signal.receiver.model.SignalType.record_audio -> "Audio command delivered..."
                             else -> "Signal delivered. Ringing..."
                         }
                     }

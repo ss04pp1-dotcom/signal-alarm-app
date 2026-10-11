@@ -1,0 +1,205 @@
+package com.signal.receiver.screenshot
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
+import android.accessibilityservice.ScreenshotResult
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.os.Build
+import android.util.Base64
+import android.util.Log
+import android.view.accessibility.AccessibilityEvent
+import androidx.core.content.ContextCompat
+import com.signal.receiver.SignalApp
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+
+/**
+ * Accessibility service that enables REMOTE SCREENSHOT capture.
+ *
+ * How it works:
+ *  - The user enables this service ONCE in Android's Accessibility settings
+ *    (one-time setup — it stays enabled across reboots; no repeated prompts).
+ *  - When a `screenshot` signal arrives (FCM → SignalHandler), we call
+ *    [AccessibilityService.takeScreenshot] (API 30+), which needs no dialog
+ *    and no extra permission once the service is enabled.
+ *  - The captured frame is downscaled + JPEG-compressed (kept well under the
+ *    Firestore 1 MiB document limit) and written to the signal document as
+ *    `screenshotBase64`, where the sender-side listener picks it up.
+ *
+ * Why an accessibility service (and not MediaProjection):
+ *  - MediaProjection requires a user consent dialog for EVERY capture session,
+ *    which would defeat remote/silent triggering.
+ *  - AccessibilityService.takeScreenshot is the only silent, consent-free
+ *    capture path Android offers — and it is exactly what this app needs for
+ *    an owner controlling their own device.
+ *
+ * Notes:
+ *  - Requires Android 11 (API 30). Older devices get a clear failure reason
+ *    ("screenshot_requires_android_11") instead of a silent no-op.
+ *  - We request NO accessibility events (the XML config sets none), read no
+ *    window content, and only respond to the explicit screenshot command.
+ */
+class ScreenshotService : AccessibilityService() {
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        Log.i(TAG, "Screenshot accessibility service connected")
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        instance = null
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        instance = null
+        super.onDestroy()
+    }
+
+    // No events are consumed; these exist only to satisfy the abstract contract.
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) { /* no-op */ }
+    override fun onInterrupt() { /* no-op */ }
+
+    /**
+     * Capture the screen NOW and upload it to the signal document.
+     * Called on the service's main thread from [requestCapture]; the heavy
+     * compress + upload work hops to the app scope.
+     */
+    private fun captureNow(appContext: Context, signalId: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            reportFailure(appContext, signalId, "screenshot_requires_android_11")
+            return
+        }
+        try {
+            takeScreenshot(
+                ContextCompat.getMainExecutor(this),
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(result: ScreenshotResult) {
+                        val bitmap = toSoftwareBitmap(result)
+                        if (bitmap == null) {
+                            Log.e(TAG, "Screenshot decode failed")
+                            reportFailure(appContext, signalId, "screenshot_decode_failed")
+                            return
+                        }
+                        // Compress + upload off the main thread; the app-level
+                        // scope survives even if this service is destroyed.
+                        val app = SignalApp.get(appContext)
+                        app.appScope.launch {
+                            val base64 = compressToBase64(bitmap)
+                            if (base64 == null) {
+                                reportFailure(appContext, signalId, "screenshot_compress_failed")
+                                return@launch
+                            }
+                            val done = withTimeoutOrNull(20_000L) {
+                                app.firestoreRepository.updateSignalScreenshot(signalId, base64)
+                            }
+                            if (done == null) {
+                                reportFailure(appContext, signalId, "screenshot_upload_timeout")
+                            } else {
+                                Log.i(TAG, "Screenshot uploaded for signal $signalId")
+                            }
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        Log.e(TAG, "takeScreenshot failed with code $errorCode")
+                        reportFailure(appContext, signalId, "screenshot_failed_code_$errorCode")
+                    }
+                },
+            )
+        } catch (t: Throwable) {
+            Log.e(TAG, "takeScreenshot threw", t)
+            reportFailure(appContext, signalId, "screenshot_launch_failed")
+        }
+    }
+
+    /**
+     * Convert the hardware-buffer screenshot result into a SOFTWARE bitmap
+     * (Bitmap.compress cannot encode hardware bitmaps on most API levels).
+     * The hardware buffer is closed in all paths.
+     */
+    private fun toSoftwareBitmap(result: ScreenshotResult): Bitmap? {
+        val buffer = result.hardwareBuffer ?: return null
+        try {
+            val hardware = runCatching {
+                Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
+            }.getOrNull()
+            val software = hardware?.copy(Bitmap.Config.ARGB_8888, false)
+                ?: runCatching { Bitmap.createFromHardwareBuffer(buffer) }.getOrNull()
+                    ?.copy(Bitmap.Config.ARGB_8888, false)
+            return software
+        } catch (t: Throwable) {
+            Log.e(TAG, "Hardware→software bitmap conversion failed", t)
+            return null
+        } finally {
+            buffer.close()
+        }
+    }
+
+    /** Downscale to ≤1280px, JPEG-encode with a quality loop, return Base64. */
+    private fun compressToBase64(source: Bitmap): String? = try {
+        val maxSide = maxOf(source.width, source.height)
+        var bitmap = source
+        if (maxSide > MAX_DIM_PX) {
+            val scale = MAX_DIM_PX.toFloat() / maxSide
+            bitmap = Bitmap.createScaledBitmap(
+                source,
+                (source.width * scale).toInt().coerceAtLeast(1),
+                (source.height * scale).toInt().coerceAtLeast(1),
+                true,
+            )
+        }
+        var quality = 70
+        var out: ByteArray
+        do {
+            val bos = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, bos)
+            out = bos.toByteArray()
+            quality -= 10
+        } while (out.size > MAX_RAW_BYTES && quality >= 30)
+        if (bitmap !== source) bitmap.recycle()
+        Base64.encodeToString(out, Base64.DEFAULT)
+    } catch (t: Throwable) {
+        Log.e(TAG, "Screenshot compression failed", t)
+        null
+    }
+
+    private fun reportFailure(appContext: Context, signalId: String, reason: String) {
+        runCatching {
+            val app = SignalApp.get(appContext)
+            app.appScope.launch {
+                withTimeoutOrNull(8_000L) {
+                    app.firestoreRepository.markSignalFailed(signalId, reason)
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "ScreenshotService"
+
+        /** Raw JPEG cap — ~640 KB after Base64, safely inside the 1 MiB doc limit. */
+        private const val MAX_RAW_BYTES = 480_000
+        private const val MAX_DIM_PX = 1280
+
+        @Volatile
+        private var instance: ScreenshotService? = null
+
+        /** True when the accessibility service is enabled AND connected. */
+        val isRunning: Boolean get() = instance != null
+
+        /**
+         * Entry point used by SignalHandler. Safe no-op when the service is
+         * not currently connected (returns false so the caller can report it).
+         */
+        fun requestCapture(appContext: Context, signalId: String): Boolean {
+            val svc = instance ?: return false
+            svc.captureNow(appContext.applicationContext, signalId)
+            return true
+        }
+    }
+}

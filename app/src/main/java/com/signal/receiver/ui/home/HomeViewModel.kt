@@ -28,12 +28,13 @@ data class HomeUiState(
     val permFullScreen: Boolean = false,
     val permDnd: Boolean = false,
     val permBattery: Boolean = false,
+    val permScreenshot: Boolean = false,
     val onboardingDone: Boolean = false,
     val lastSignalAt: Long? = null,
     val lastAlarmAt: Long? = null,
     val lastSignalPreview: String = "",
 ) {
-    val allCritical: Boolean get() = permNotifications && permFullScreen && permBattery && permLocation && permMicrophone && permCamera && permOverlay
+    val allCritical: Boolean get() = permNotifications && permFullScreen && permBattery && permLocation && permMicrophone && permCamera && permOverlay && permScreenshot
     val fcmStatusText: String get() = if (fcmRegistered) "Registered" else if (fcmError.isNotBlank()) "Failed: $fcmError" else "Pending"
     val connStatusText: String get() = if (online) "Connected" else "Offline"
 }
@@ -64,6 +65,7 @@ class HomeViewModel(
                     permFullScreen = app.permissionManager.canUseFullScreenIntent(),
                     permDnd = app.permissionManager.hasDndAccess(),
                     permBattery = app.permissionManager.isBatteryOptimizationExempt(),
+                    permScreenshot = app.permissionManager.isScreenshotServiceEnabled(),
                     onboardingDone = settings.onboardingDone,
                     lastSignalAt = lastSignal?.receivedAt,
                     lastAlarmAt = lastAlarm?.receivedAt,
@@ -91,6 +93,7 @@ class HomeViewModel(
                 permFullScreen = app.permissionManager.canUseFullScreenIntent(),
                 permDnd = app.permissionManager.hasDndAccess(),
                 permBattery = app.permissionManager.isBatteryOptimizationExempt(),
+                permScreenshot = app.permissionManager.isScreenshotServiceEnabled(),
                 online = Extensions.isOnline(app),
             )
         }
