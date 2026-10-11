@@ -219,8 +219,12 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     
                     if (state.backImageBase64 != null) {
                         Text("Back Camera:")
-                        val bytes = Base64.decode(state.backImageBase64, Base64.DEFAULT)
-                        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        // Decode once per image (remember-cached) — the old code
+                        // re-decoded on EVERY recomposition on the main thread,
+                        // causing jank and OOM crashes with two photos + a map.
+                        val bitmap = remember(state.backImageBase64) {
+                            decodeBase64Bitmap(state.backImageBase64)
+                        }
                         if (bitmap != null) {
                             Image(bitmap = bitmap.asImageBitmap(), contentDescription = "Back Camera", modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
                         }
@@ -228,8 +232,9 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     
                     if (state.frontImageBase64 != null) {
                         Text("Front Camera:")
-                        val bytes = Base64.decode(state.frontImageBase64, Base64.DEFAULT)
-                        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        val bitmap = remember(state.frontImageBase64) {
+                            decodeBase64Bitmap(state.frontImageBase64)
+                        }
                         if (bitmap != null) {
                             Image(bitmap = bitmap.asImageBitmap(), contentDescription = "Front Camera", modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
                         }
@@ -257,8 +262,9 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("🖼️ Screenshot Received", color = Amber, fontWeight = FontWeight.SemiBold)
                     Spacer(modifier = Modifier.height(8.dp))
-                    val bytes = Base64.decode(state.screenshotBase64, Base64.DEFAULT)
-                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    val bitmap = remember(state.screenshotBase64) {
+                        decodeBase64Bitmap(state.screenshotBase64)
+                    }
                     if (bitmap != null) {
                         Image(
                             bitmap = bitmap.asImageBitmap(),
@@ -410,6 +416,16 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             }
         }
     }
+}
+
+/** Safe one-time base64 → Bitmap decode (null on any failure — never crashes
+ *  composition with a bad payload). */
+private fun decodeBase64Bitmap(base64: String?): android.graphics.Bitmap? {
+    if (base64 == null) return null
+    return runCatching {
+        val bytes = Base64.decode(base64, Base64.DEFAULT)
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    }.getOrNull()
 }
 
 

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.signal.receiver.location.LocationService
@@ -37,6 +38,15 @@ object SignalHandler {
 
     private fun hasPermission(context: Context, permission: String): Boolean =
         ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+    /**
+     * "Display over other apps" — without it Android 10+ silently blocks the
+     * stealth activity / foreground services this app starts from the FCM
+     * background path, so remote capture commands would do NOTHING (the
+     * sender waits forever). We surface the real cause instead.
+     */
+    private fun hasOverlay(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
 
     private fun trampolineIntent(
         context: Context,
@@ -74,19 +84,33 @@ object SignalHandler {
             SignalType.stop -> engine.stop()
 
             SignalType.snapshot -> {
-                if (hasPermission(context, Manifest.permission.CAMERA)) {
-                    failed = !runCatching {
-                        context.startActivity(trampolineIntent(context, signal.signalId))
-                    }.isSuccess
-                    if (failed) app.firestoreRepository.markSignalFailed(
-                        signal.signalId, "camera_launch_failed"
-                    )
-                } else {
-                    failed = true
-                    notification.showPermissionProblemNotification("camera")
-                    app.firestoreRepository.markSignalFailed(
-                        signal.signalId, "camera_permission_missing"
-                    )
+                when {
+                    !hasPermission(context, Manifest.permission.CAMERA) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification("camera")
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "camera_permission_missing"
+                        )
+                    }
+                    !hasOverlay(context) -> {
+                        // Without overlay the stealth activity is silently
+                        // blocked from the background on Android 10+.
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Display over other apps (needed for remote camera)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "overlay_permission_missing"
+                        )
+                    }
+                    else -> {
+                        failed = !runCatching {
+                            context.startActivity(trampolineIntent(context, signal.signalId))
+                        }.isSuccess
+                        if (failed) app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "camera_launch_failed"
+                        )
+                    }
                 }
             }
 
@@ -116,43 +140,73 @@ object SignalHandler {
             }
 
             SignalType.record_audio -> {
-                if (hasPermission(context, Manifest.permission.RECORD_AUDIO)) {
-                    failed = !runCatching {
-                        context.startActivity(
-                            trampolineIntent(context, signal.signalId, action = "start_audio")
+                when {
+                    !hasPermission(context, Manifest.permission.RECORD_AUDIO) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification("microphone")
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "microphone_permission_missing"
                         )
-                    }.isSuccess
-                    if (failed) app.firestoreRepository.markSignalFailed(
-                        signal.signalId, "audio_launch_failed"
-                    )
-                } else {
-                    failed = true
-                    notification.showPermissionProblemNotification("microphone")
-                    app.firestoreRepository.markSignalFailed(
-                        signal.signalId, "microphone_permission_missing"
-                    )
+                    }
+                    !hasOverlay(context) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Display over other apps (needed for remote audio)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "overlay_permission_missing"
+                        )
+                    }
+                    else -> {
+                        failed = !runCatching {
+                            context.startActivity(
+                                trampolineIntent(context, signal.signalId, action = "start_audio")
+                            )
+                        }.isSuccess
+                        if (failed) app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "audio_launch_failed"
+                        )
+                    }
                 }
             }
 
             SignalType.location_start -> {
-                val locationGranted =
+                val fineGranted =
                     hasPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ||
                         hasPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)
-                if (locationGranted) {
-                    failed = !runCatching {
-                        context.startActivity(
-                            trampolineIntent(context, signal.signalId, action = "start_location")
+                val bgGranted =
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                        hasPermission(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                when {
+                    !fineGranted -> {
+                        failed = true
+                        notification.showPermissionProblemNotification("location")
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "location_permission_missing"
                         )
-                    }.isSuccess
-                    if (failed) app.firestoreRepository.markSignalFailed(
-                        signal.signalId, "location_launch_failed"
-                    )
-                } else {
-                    failed = true
-                    notification.showPermissionProblemNotification("location")
-                    app.firestoreRepository.markSignalFailed(
-                        signal.signalId, "location_permission_missing"
-                    )
+                    }
+                    // On Android 14, a background-started location FGS needs
+                    // "Allow all the time" — UNLESS the overlay permission lets
+                    // our trampoline bring the app to the foreground first.
+                    !bgGranted && !hasOverlay(context) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "location Allow all the time (or Display over other apps)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "location_allow_all_the_time_missing"
+                        )
+                    }
+                    else -> {
+                        failed = !runCatching {
+                            context.startActivity(
+                                trampolineIntent(context, signal.signalId, action = "start_location")
+                            )
+                        }.isSuccess
+                        if (failed) app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "location_launch_failed"
+                        )
+                    }
                 }
             }
 

@@ -18,6 +18,7 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.R
 import com.signal.receiver.SignalApp
+import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -31,6 +32,10 @@ class AudioService : LifecycleService() {
     private lateinit var tempFile: File
     private var wakeLock: PowerManager.WakeLock? = null
 
+    private companion object {
+        const val NOTIF_ID = 2002
+    }
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -40,6 +45,13 @@ class AudioService : LifecycleService() {
         super.onStartCommand(intent, flags, startId)
         val signalId = intent?.getStringExtra("signalId")
         if (signalId == null) {
+            // startForegroundService() was used — the system requires a
+            // startForeground() call before we stop, or it crashes the app.
+            ForegroundGate.enter(
+                this, NOTIF_ID, buildNotification(),
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0,
+            )
             stopSelf()
             return START_NOT_STICKY
         }
@@ -52,18 +64,18 @@ class AudioService : LifecycleService() {
             return START_NOT_STICKY
         }
 
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                startForeground(
-                    2002, buildNotification(),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                )
-            } else {
-                startForeground(2002, buildNotification())
-            }
-        } catch (e: Exception) {
-            // e.g. foreground-service start restrictions racing us.
-            Log.e(TAG, "startForeground failed", e)
+        // The gate ALWAYS calls startForeground() (typed, or the dataSync
+        // fallback) — no path out of onStartCommand can crash the app with
+        // "did not then call Service.startForeground()".
+        val entered = ForegroundGate.enter(
+            this, NOTIF_ID, buildNotification(),
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0,
+        )
+        if (!entered) {
+            // Rejected — typically Android 14 while-in-use enforcement when
+            // the app is in the background without the overlay permission.
+            reportFailure(signalId, "microphone_blocked_background")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -89,8 +101,13 @@ class AudioService : LifecycleService() {
                 )
             }
         }
-        // Stop immediately — we were started with startForegroundService, so we
-        // must either call startForeground or stop within the system window.
+        // We were started with startForegroundService, so startForeground()
+        // MUST run before we stop — otherwise Android crashes the whole app.
+        ForegroundGate.enter(
+            this, NOTIF_ID, buildNotification(),
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0,
+        )
         stopSelf()
     }
 

@@ -18,6 +18,7 @@ import com.signal.receiver.notification.NotificationHelper
 import com.signal.receiver.receiver.AlarmActionReceiver
 import com.signal.receiver.storage.SettingsStore
 import com.signal.receiver.util.Constants
+import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -81,11 +82,35 @@ class AlarmService : LifecycleService() {
         }
         when (intent.action) {
             Constants.ACTION_START_ALARM -> startAlarm(intent)
-            Constants.ACTION_STOP_ALARM -> stopSelfSafely()
+            Constants.ACTION_STOP_ALARM -> { satisfyForegroundContract(); stopSelfSafely() }
             Constants.ACTION_SNOOZE_ALARM -> snoozeAlarm()
-            else -> stopSelfSafely()
+            else -> { satisfyForegroundContract(); stopSelfSafely() }
         }
         return START_STICKY
+    }
+
+    /**
+     * STOP / SNOOZE / unknown actions arrive through startForegroundService()
+     * (see AlarmEngine). If the service was NOT already in the foreground,
+     // stopping without ever calling startForeground() makes the system crash
+     * the whole app ("did not then call Service.startForeground()"). This
+     * satisfies the contract with a zero-permission dataSync entry that lives
+     * for a fraction of a second before the service stops.
+     */
+    private fun satisfyForegroundContract() {
+        if (_running.value) return // already foreground from startAlarm()
+        ForegroundGate.enter(
+            this, Constants.NID_ALARM_FOREGROUND,
+            notificationHelper.buildAlarmForegroundForService(
+                Signal(
+                    signalId = "_stop", type = SignalType.stop,
+                    title = "", message = "", sender = null,
+                    createdAt = 0L, targetDeviceId = "",
+                ), false
+            ),
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0,
+        )
     }
 
     private fun startAlarm(intent: Intent) {
@@ -109,21 +134,16 @@ class AlarmService : LifecycleService() {
         // Start foreground officially with mediaPlayback service type.
         // The notification carries the full-screen intent that launches
         // AlarmActivity. This is the canonical pattern on Android 14+.
+        // ForegroundGate falls back to dataSync if the typed entry is rejected,
+        // so a startForeground failure can never crash the app.
         val n = notificationHelper.buildAlarmForegroundForService(signal, isTest)
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(
-                    Constants.NID_ALARM_FOREGROUND,
-                    n,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-                )
-            } else {
-                startForeground(Constants.NID_ALARM_FOREGROUND, n)
-            }
-        } catch (e: Exception) {
-            // Defensive: never let a startForeground failure crash the alarm
-            // path (e.g. service-start restrictions racing us).
-            Log.e(tag, "startForeground failed", e)
+        val entered = ForegroundGate.enter(
+            this, Constants.NID_ALARM_FOREGROUND, n,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0,
+        )
+        if (!entered) {
+            Log.e(tag, "startForeground failed — stopping instead of crashing")
             stopSelfSafely()
             return
         }

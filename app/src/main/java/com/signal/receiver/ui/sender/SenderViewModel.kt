@@ -3,12 +3,15 @@ package com.signal.receiver.ui.sender
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.signal.receiver.SignalApp
+import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.util.Extensions
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancel
 
 import com.signal.receiver.model.DeviceInfo
 
@@ -177,14 +180,34 @@ init {
     }
     
     private fun observeSnapshotResult(signalId: String) {
+        // LEAK FIX: the old collector NEVER terminated — every snapshot button
+        // tap added another permanent Firestore listener + repeated UI writes.
+        // They now cancel as soon as any photo (or a failure status) arrives.
         viewModelScope.launch {
             app.firestoreRepository.observeSignalImages(signalId).collect { images ->
+                val front = images["front"]
+                val back = images["back"]
                 _ui.value = _ui.value.copy(
-                    frontImageBase64 = images["front"],
-                    backImageBase64 = images["back"],
+                    frontImageBase64 = front,
+                    backImageBase64 = back,
                     isTakingSnapshot = false,
                     resultText = "Photos received!"
                 )
+                if (front != null || back != null) this.cancel()
+            }
+        }
+        viewModelScope.launch {
+            app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
+                if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                    if (_ui.value.isTakingSnapshot) {
+                        _ui.value = _ui.value.copy(
+                            isTakingSnapshot = false,
+                            isError = true,
+                            resultText = "Snapshot failed on the receiver — check its camera permission / Display over other apps.",
+                        )
+                    }
+                    this.cancel()
+                }
             }
         }
     }
@@ -226,6 +249,7 @@ init {
                         isTakingScreenshot = false,
                         resultText = "Screenshot received!"
                     )
+                    this.cancel()
                 }
             }
         }
@@ -234,7 +258,7 @@ init {
         // and tells the user exactly what went wrong.
         viewModelScope.launch {
             app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
-                if (status == com.signal.receiver.model.SignalStatus.failed) {
+                if (status == SignalStatus.failed) {
                     _ui.value = _ui.value.copy(
                         isTakingScreenshot = false,
                         isError = true,
@@ -242,6 +266,7 @@ init {
                             "'Signal Screenshot' in Accessibility settings (one-time setup), " +
                             "or the device is below Android 11.",
                     )
+                    this.cancel()
                 }
             }
         }
@@ -256,17 +281,36 @@ init {
                         isRecordingAudio = false,
                         resultText = "Audio recording received!"
                     )
+                    this.cancel()
+                }
+            }
+        }
+        viewModelScope.launch {
+            app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
+                if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                    if (_ui.value.isRecordingAudio) {
+                        _ui.value = _ui.value.copy(
+                            isRecordingAudio = false,
+                            isError = true,
+                            resultText = "Audio recording failed on the receiver — check its microphone permission.",
+                        )
+                    }
+                    this.cancel()
                 }
             }
         }
     }
 
+    private var trackingJob: Job? = null
+
     fun startTracking() {
         if (ui.value.targetDeviceId.isBlank()) return
         setType(SignalType.location_start)
         send()
-        
-        viewModelScope.launch {
+
+        // Replace any previous location listener (no stacking).
+        trackingJob?.cancel()
+        trackingJob = viewModelScope.launch {
             _ui.value = _ui.value.copy(trackingActive = true)
             app.firestoreRepository.getDeviceLocation(ui.value.targetDeviceId).collect { loc ->
                 _ui.value = _ui.value.copy(
@@ -282,6 +326,8 @@ init {
         if (ui.value.targetDeviceId.isBlank()) return
         setType(SignalType.location_stop)
         send()
+        trackingJob?.cancel()
+        trackingJob = null
         _ui.value = _ui.value.copy(trackingActive = false, targetLat = null, targetLng = null)
     }
 

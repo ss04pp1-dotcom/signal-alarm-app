@@ -26,6 +26,7 @@ import com.google.android.gms.location.Priority
 import com.signal.receiver.R
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Constants
+import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -38,6 +39,8 @@ class LocationService : LifecycleService() {
     private var wakeLock: PowerManager.WakeLock? = null
 
     companion object {
+        private const val NOTIF_ID = 2001
+
         /**
          * Live reference to the running service instance (same process).
          * Lets SignalHandler stop tracking WITHOUT having to start the service
@@ -91,17 +94,24 @@ class LocationService : LifecycleService() {
             return START_NOT_STICKY
         }
 
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    2001, buildNotification(),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-                )
-            } else {
-                startForeground(2001, buildNotification())
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "startForeground failed", e)
+        // The gate ALWAYS calls startForeground() (typed, or the dataSync
+        // fallback) — this satisfies the startForegroundService() contract on
+        // every Android version, so no path out of onStartCommand can crash
+        // the app with "did not then call Service.startForeground()".
+        val entered = ForegroundGate.enter(
+            this, NOTIF_ID, buildNotification(),
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0,
+        )
+        if (!entered) {
+            // Rejected — typically Android 14's while-in-use enforcement when
+            // the trampoline activity could not come to the foreground and
+            // "Allow all the time" (background location) was not granted.
+            val reason = if (hasBackgroundLocation())
+                "location_fgs_blocked"
+            else
+                "location_allow_all_the_time_missing"
+            reportFailure(signalId, reason)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -131,9 +141,31 @@ class LocationService : LifecycleService() {
                 }
             }
         }
-        // Stop immediately — we were started with startForegroundService, so we
-        // must either call startForeground or stop within the system window.
+        // We were started with startForegroundService, so startForeground()
+        // MUST run before we stop — otherwise Android crashes the whole app.
+        ForegroundGate.enter(
+            this, NOTIF_ID, buildNotification(),
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0,
+        )
         stopSelf()
+    }
+
+    private fun hasBackgroundLocation(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.ACCESS_BACKGROUND_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+
+    /** Tell the sender the command failed so they stop waiting. */
+    private fun reportFailure(signalId: String?, reason: String) {
+        val id = signalId ?: return
+        val app = SignalApp.get(this)
+        app.appScope.launch {
+            withTimeoutOrNull(8_000L) {
+                app.firestoreRepository.markSignalFailed(id, reason)
+            }
+        }
     }
 
     private fun hasLocationWhileInUse(): Boolean =

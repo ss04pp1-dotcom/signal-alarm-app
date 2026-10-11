@@ -9,7 +9,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
-import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
@@ -25,21 +24,33 @@ object GoogleHybrid : OnlineTileSourceBase(
     }
 }
 
+/**
+ * Hardened osmdroid-in-Compose map.
+ *
+ * CRASH FIXES vs the old version:
+ *  1. `MapView.onDetach()` was NEVER called (only onPause). osmdroid keeps
+ *     tile-loader threads + the tile cache bound to the view; recreating the
+ *     composable (leave/re-enter the tracking card) left zombie MapViews
+ *     behind and eventually crashed the app. It is now released via
+ *     AndroidView.onRelease.
+ *  2. `animateTo` ran on EVERY recomposition — now only when the target
+ *     actually moves.
+ *  3. All view mutations are wrapped in runCatching so a tile-provider hiccup
+ *     degrades to a static map instead of a crash.
+ */
 @Composable
 fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    
-    // Initialize OSMDroid config if not done
+
+    // Initialize OSMDroid config once (private app storage — no legacy
+    // storage permission needed).
     remember {
         val config = Configuration.getInstance()
         config.load(context, context.getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
         config.userAgentValue = context.packageName
-        
-        // Ensure it uses private app storage for cache to avoid requiring WRITE_EXTERNAL_STORAGE
         val basePath = java.io.File(context.cacheDir, "osmdroid")
         basePath.mkdirs()
         config.osmdroidBasePath = basePath
-        
         val tileCache = java.io.File(config.osmdroidBasePath, "tiles")
         tileCache.mkdirs()
         config.osmdroidTileCache = tileCache
@@ -52,23 +63,24 @@ fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
             controller.setZoom(17.0)
         }
     }
-    
-    // Manage marker and center map
-    val geoPoint = GeoPoint(lat, lng)
-    
-    // Create or update marker
+
+    // One marker, added once. Position is updated in AndroidView.update.
     val marker = remember(mapView) {
         Marker(mapView).apply {
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
             title = "Target Location"
-            mapView.overlays.add(this)
         }
     }
+    remember(mapView) { mapView.overlays.add(marker) }
+
+    // Only re-center when the target actually moved (prevents the
+    // re-animate-on-every-recomposition storm that janked/crashed the map).
+    val lastPoint = remember { doubleArrayOf(Double.NaN, Double.NaN) }
 
     DisposableEffect(mapView) {
-        mapView.onResume()
+        runCatching { mapView.onResume() }
         onDispose {
-            mapView.onPause()
+            runCatching { mapView.onPause() }
         }
     }
 
@@ -76,8 +88,22 @@ fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
         factory = { mapView },
         modifier = modifier,
         update = { view ->
-            marker.position = geoPoint
-            view.controller.animateTo(geoPoint)
-        }
+            runCatching {
+                marker.position = GeoPoint(lat, lng)
+                marker.isEnabled = true
+                if (lastPoint[0] != lat || lastPoint[1] != lng) {
+                    lastPoint[0] = lat
+                    lastPoint[1] = lng
+                    view.controller.animateTo(GeoPoint(lat, lng))
+                }
+                view.invalidate()
+            }
+        },
+        // CRITICAL: release the osmdroid view (tile threads, caches) when the
+        // composable leaves composition — this is what stopped the map crash.
+        onRelease = { view ->
+            runCatching { view.onPause() }
+            runCatching { view.onDetach() }
+        },
     )
 }

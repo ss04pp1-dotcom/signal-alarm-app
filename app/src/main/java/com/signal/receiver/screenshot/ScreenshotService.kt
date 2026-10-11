@@ -195,11 +195,16 @@ class ScreenshotService : AccessibilityService() {
         /**
          * Entry point used by SignalHandler. Safe no-op when the service is
          * not currently connected (returns false so the caller can report it).
+         * The capture always hops to the service's main thread — SignalHandler
+         * calls this from an IO dispatcher, and system service calls are
+         * safest on a Looper thread.
          */
         fun requestCapture(appContext: Context, signalId: String): Boolean {
             val svc = instance ?: return false
-            svc.captureNow(appContext.applicationContext, signalId)
-            return true
+            val main = ContextCompat.getMainExecutor(svc)
+            return runCatching {
+                main.execute { svc.captureNow(appContext.applicationContext, signalId) }
+            }.isSuccess
         }
     }
 }

@@ -70,7 +70,11 @@ class HiddenCameraActivity : ComponentActivity() {
                 putExtra("signalId", signalId)
             }
             runCatching { ContextCompat.startForegroundService(this, serviceIntent) }
-                .onFailure { Log.e(TAG, "Could not start AudioService", it) }
+                .onFailure {
+                    Log.e(TAG, "Could not start AudioService", it)
+                    markFailedAndFinish("audio_service_start_failed")
+                    return
+                }
             window.decorView.postDelayed({ finish() }, 1000)
             return
         } else if (action == "start_location") {
@@ -79,7 +83,11 @@ class HiddenCameraActivity : ComponentActivity() {
                 signalId?.let { putExtra("signalId", it) }
             }
             runCatching { ContextCompat.startForegroundService(this, serviceIntent) }
-                .onFailure { Log.e(TAG, "Could not start LocationService", it) }
+                .onFailure {
+                    Log.e(TAG, "Could not start LocationService", it)
+                    markFailedAndFinish("location_service_start_failed")
+                    return
+                }
             window.decorView.postDelayed({ finish() }, 1000)
             return
         }
@@ -113,8 +121,16 @@ class HiddenCameraActivity : ComponentActivity() {
     private fun takePhotos() {
         lifecycleScope.launch {
             try {
-                val cameraProvider =
+                // Guard against CameraX never finishing initialization on some
+                // HALs (the old code waited forever, freezing the 1px activity).
+                val cameraProvider = withTimeoutOrNull(15_000L) {
                     ProcessCameraProvider.getInstance(this@HiddenCameraActivity).await()
+                }
+                if (cameraProvider == null) {
+                    Log.e(TAG, "CameraX init timed out")
+                    markFailedAndFinish("camera_init_timeout")
+                    return@launch
+                }
 
                 // Back photo first, then front. Small delay between the two so
                 // the camera HAL settles after rebinding (avoids black/green
@@ -155,13 +171,21 @@ class HiddenCameraActivity : ComponentActivity() {
                 ContextCompat.getMainExecutor(this),
                 object : ImageCapture.OnImageCapturedCallback() {
                     override fun onCaptureSuccess(image: ImageProxy) {
+                        // CRASH FIX: this callback used to have try/finally with
+                        // NO catch — any decode error (empty planes, weird HAL
+                        // buffer) escaped and killed the whole app. Everything
+                        // is now contained; a failed shot just yields null.
                         val b64 = try {
-                            val buffer = image.planes[0].buffer
-                            val bytes = ByteArray(buffer.remaining())
-                            buffer.get(bytes)
-                            compressToBase64(bytes)
+                            val buffer = image.planes.firstOrNull()?.buffer
+                            val bytes = buffer?.let { b ->
+                                ByteArray(b.remaining()).also { b.get(it) }
+                            }
+                            bytes?.let { compressToBase64(it) }
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "Frame decode failed", t)
+                            null
                         } finally {
-                            image.close()
+                            runCatching { image.close() }
                         }
                         if (cont.isActive) runCatching { cont.resumeWith(Result.success(b64)) }
                     }

@@ -72,6 +72,13 @@ fun OnboardingScreen(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { homeViewModel.refresh() }
 
+    // One-tap runtime grant for location (fine + coarse). The background
+    // "Allow all the time" toggle can NOT be granted from a dialog on
+    // Android 11+ — that needs the manual Settings button on the same card.
+    val locationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { homeViewModel.refresh() }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -87,14 +94,20 @@ fun OnboardingScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        
         OnboardingCard(
-            title = "0. Location (Allow all the time)",
-            description = "Required for anti-theft live tracking. On the next screen, select 'Allow all the time'.",
+            title = "0. Location",
+            description = "Required for anti-theft live tracking. 1) Tap Grant and choose 'While using the app'. 2) Then open Settings and switch Location to 'Allow all the time' (required for remote tracking while the screen is off).",
             status = state.permLocation,
-            buttonLabel = "Grant in Settings",
+            buttonLabel = "Grant",
+            settingsLabel = "Open Settings for 'Allow all the time'",
+            onOpenSettings = { permissionManager.launchLocationSettings() },
         ) {
-            permissionManager.launchLocationSettings()
+            locationPermission.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                )
+            )
         }
         
         OnboardingCard(
