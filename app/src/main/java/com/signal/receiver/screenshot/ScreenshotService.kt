@@ -2,13 +2,14 @@ package com.signal.receiver.screenshot
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
-import android.accessibilityservice.ScreenshotResult
+import android.accessibilityservice.AccessibilityService.ScreenshotResult
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
 import android.util.Base64
 import android.util.Log
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import androidx.core.content.ContextCompat
 import com.signal.receiver.SignalApp
@@ -76,6 +77,7 @@ class ScreenshotService : AccessibilityService() {
         }
         try {
             takeScreenshot(
+                Display.DEFAULT_DISPLAY,
                 ContextCompat.getMainExecutor(this),
                 object : TakeScreenshotCallback {
                     override fun onSuccess(result: ScreenshotResult) {
@@ -129,8 +131,6 @@ class ScreenshotService : AccessibilityService() {
                 Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
             }.getOrNull()
             val software = hardware?.copy(Bitmap.Config.ARGB_8888, false)
-                ?: runCatching { Bitmap.createFromHardwareBuffer(buffer) }.getOrNull()
-                    ?.copy(Bitmap.Config.ARGB_8888, false)
             return software
         } catch (t: Throwable) {
             Log.e(TAG, "Hardware→software bitmap conversion failed", t)
