@@ -14,12 +14,16 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
+import android.util.Size
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -31,29 +35,42 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.R
 import com.signal.receiver.SignalApp
+import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 
 /**
  * Near-LIVE broadcast service (owner-requested feature).
  *
- * Two modes, one service:
- *  - AUDIO: AudioRecord reads 5-second PCM chunks (8 kHz mono 16-bit ≈ 80 KB),
+ * Three modes, one service:
+ *  - AUDIO: AudioRecord reads 2-second PCM chunks (8 kHz mono 16-bit ≈ 32 KB),
  *    wraps each in a WAV header and publishes it to Firestore as its own doc
  *    (/signals/{streamId}__c{seq}). The owner's app plays chunks as they
- *    arrive → a live listen with ~6-10 s of latency.
- *  - VIDEO: the FRONT camera takes one compressed JPEG every ~3 s and each
- *    frame becomes a chunk doc → a live photo feed of whoever holds the phone.
+ *    arrive → a live listen with ~3-4 s of latency (v1.6.0: was 5 s chunks
+ *    and ~8-10 s latency; uploads also no longer pause the mic, so the
+ *    stream is continuous instead of having a hole between every chunk).
+ *  - VIDEO: the FRONT camera takes one compressed JPEG every ~1.2 s and each
+ *    frame becomes a chunk doc → a live photo feed of whoever holds the
+ *    phone. v1.6.0: the camera is bound ONCE for the whole stream (v1.5.x
+ *    rebound it for every frame, costing 0.5-2 s per frame) and uploads run
+ *    beside the capture loop instead of blocking it.
+ *  - SCREEN (v1.6.0): one accessibility screenshot every ~1.5 s streams
+ *    whatever is on the target phone's display. Uses the SAME one-time
+ *    accessibility setup as the one-shot screenshot feature — no extra
+ *    permission prompt.
  *
  * Why chunk docs instead of WebRTC: no signaling server, no new infra, works
  * through the SAME authenticated Firestore every other feature uses (security
@@ -63,6 +80,7 @@ import java.io.ByteArrayOutputStream
  * Safety caps (a forgotten stream stops by itself):
  *  - audio: [Constants.LIVE_AUDIO_MAX_CHUNKS] chunks (10 min)
  *  - video: [Constants.LIVE_VIDEO_MAX_FRAMES] frames (~4.5 min)
+ *  - screen: [Constants.LIVE_SCREEN_MAX_FRAMES] frames (~5 min)
  * The owner's STOP LIVE button (a normal `stop` signal) also stops it.
  *
  * Chunk docs carry NO targetDeviceId, so they never appear in any history
@@ -78,6 +96,7 @@ class LiveStreamService : LifecycleService() {
         const val EXTRA_KIND = "kind"
         const val KIND_AUDIO = "audio"
         const val KIND_VIDEO = "video"
+        const val KIND_SCREEN = "screen"
 
         /** Live handle so SignalHandler can stop a running stream on `stop`. */
         @Volatile var instance: LiveStreamService? = null
@@ -125,6 +144,21 @@ class LiveStreamService : LifecycleService() {
             stopSelfClean()
             return START_NOT_STICKY
         }
+        // Screen mode: accessibility takeScreenshot needs Android 11 AND the
+        // ScreenshotService (accessibility) to be enabled on this device —
+        // the same one-time setup the one-shot screenshot feature requires.
+        if (kind == KIND_SCREEN && Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            ForegroundGate.enter(this, NOTIF_ID, buildNotification(), typedFgs(kind))
+            reportFailure(signalId, "screenshot_requires_android_11")
+            stopSelfClean()
+            return START_NOT_STICKY
+        }
+        if (kind == KIND_SCREEN && !ScreenshotService.isRunning) {
+            ForegroundGate.enter(this, NOTIF_ID, buildNotification(), typedFgs(kind))
+            reportFailure(signalId, "screenshot_service_disabled")
+            stopSelfClean()
+            return START_NOT_STICKY
+        }
 
         val entered = ForegroundGate.enter(this, NOTIF_ID, buildNotification(), typedFgs(kind))
         if (!entered) Log.w(TAG, "typed FGS rejected — running via fallback type")
@@ -139,8 +173,11 @@ class LiveStreamService : LifecycleService() {
                 // `this` = this coroutine's scope — passed down so the stream
                 // loops can check isActive (a plain suspend member function
                 // has NO CoroutineScope receiver of its own).
-                if (kind == KIND_AUDIO) streamAudio(signalId, this)
-                else streamVideo(signalId, this)
+                when (kind) {
+                    KIND_AUDIO -> streamAudio(signalId, this)
+                    KIND_SCREEN -> streamScreen(signalId, this)
+                    else -> streamVideo(signalId, this)
+                }
             } finally {
                 releaseMic()
                 stopSelfClean()
@@ -152,9 +189,11 @@ class LiveStreamService : LifecycleService() {
     // ---------------------------------------------------------------- audio
 
     /**
-     * Continuous near-live audio: read PCM in 5 s chunks, wrap as WAV,
-     * publish. WAV keeps the sender-side playback trivial (MediaPlayer plays
-     * it natively) at the cost of some bytes — 8 kHz mono ≈ 16 KB/s.
+     * Continuous near-live audio: read PCM in 2 s chunks, wrap as WAV,
+     * publish. Uploads are launched BESIDE the recording loop (capped by a
+     * semaphore) — v1.5.x awaited each upload inline, which paused the mic
+     * for 0.5-1.5 s after every chunk and punched silent holes into the
+     * stream. Now recording never stops until the stream ends.
      */
     @SuppressLint("MissingPermission") // checked in onStartCommand
     private suspend fun streamAudio(streamId: String, scope: CoroutineScope) {
@@ -187,21 +226,32 @@ class LiveStreamService : LifecycleService() {
         val pcm = ShortArray(chunkSamples)
         var seq = 0
         try {
-            while (scope.isActive && seq < Constants.LIVE_AUDIO_MAX_CHUNKS) {
-                // Fill the chunk (read may need several calls).
-                var filled = 0
-                while (filled < chunkSamples && scope.isActive) {
-                    val n = record.read(pcm, filled, chunkSamples - filled)
-                    if (n <= 0) break
-                    filled += n
-                }
-                if (filled <= 0) break
+            coroutineScope {
+                val inFlight = Semaphore(3) // uploads never block the mic
+                while (scope.isActive && seq < Constants.LIVE_AUDIO_MAX_CHUNKS) {
+                    // Fill the chunk (read may need several calls).
+                    var filled = 0
+                    while (filled < chunkSamples && scope.isActive) {
+                        val n = record.read(pcm, filled, chunkSamples - filled)
+                        if (n <= 0) break
+                        filled += n
+                    }
+                    if (filled <= 0) break
 
-                val wav = wavBytes(pcm.copyOf(filled), sampleRate)
-                val b64 = Base64.encodeToString(wav, Base64.DEFAULT)
-                SignalApp.get(this).firestoreRepository
-                    .writeLiveChunk(streamId, seq, KIND_AUDIO, b64)
-                seq++
+                    val b64 = Base64.encodeToString(
+                        wavBytes(pcm.copyOf(filled), sampleRate), Base64.DEFAULT
+                    )
+                    val mySeq = seq
+                    launch {
+                        inFlight.withPermit {
+                            runCatching {
+                                SignalApp.get(this@LiveStreamService).firestoreRepository
+                                    .writeLiveChunk(streamId, mySeq, KIND_AUDIO, b64)
+                            }
+                        }
+                    }
+                    seq++
+                }
             }
         } finally {
             runCatching { record.stop() }
@@ -250,7 +300,18 @@ class LiveStreamService : LifecycleService() {
 
     // ---------------------------------------------------------------- video
 
-    /** Front-camera live photo feed: one compressed JPEG every ~3 s. */
+    /**
+     * Front-camera live photo feed: one compressed JPEG every ~1.2 s.
+     *
+     * v1.6.0 speed fixes:
+     *  - the camera is bound ONCE at stream start and stays bound (v1.5.x
+     *    unbound + rebound for every single frame — 0.5-2 s wasted per frame
+     *    and the reason frames felt "very slow");
+     *  - captures come out at ~640×480 directly (no full-res JPEG → decode
+     *    → downscale round trip per frame);
+     *  - Firestore uploads run beside the capture loop (semaphore-capped)
+     *    so network latency never delays the next frame.
+     */
     private suspend fun streamVideo(streamId: String, scope: CoroutineScope) {
         val provider = withTimeoutOrNull(15_000L) {
             ProcessCameraProvider.getInstance(this@LiveStreamService).await()
@@ -259,33 +320,68 @@ class LiveStreamService : LifecycleService() {
             return
         }
 
-        var seq = 0
-        while (scope.isActive && seq < Constants.LIVE_VIDEO_MAX_FRAMES) {
-            val b64 = withTimeoutOrNull(10_000L) {
-                captureFrame(provider)
-            }
-            if (b64 != null) {
-                SignalApp.get(this).firestoreRepository
-                    .writeLiveChunk(streamId, seq, KIND_VIDEO, b64)
-                seq++
-            }
-            delay(Constants.LIVE_VIDEO_FRAME_INTERVAL_MS)
+        val imageCapture = try {
+            ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .setResolutionSelector(
+                    ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                Size(640, 480),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER,
+                            )
+                        )
+                        .build()
+                )
+                .build()
+                .also {
+                    provider.bindToLifecycle(
+                        cameraLifecycle, CameraSelector.DEFAULT_FRONT_CAMERA, it
+                    )
+                }
+        } catch (e: Exception) {
+            Log.e(TAG, "camera binding failed", e)
+            reportFailure(streamId, "live_video_camera_init_failed")
+            return
         }
-        runCatching { provider.unbindAll() }
+
+        var seq = 0
+        try {
+            coroutineScope {
+                val inFlight = Semaphore(2) // keep Firestore writes off the capture path
+                while (scope.isActive && seq < Constants.LIVE_VIDEO_MAX_FRAMES) {
+                    val started = SystemClock.elapsedRealtime()
+                    val b64 = withTimeoutOrNull(8_000L) { captureFrame(imageCapture) }
+                    if (b64 != null) {
+                        val mySeq = seq
+                        launch {
+                            inFlight.withPermit {
+                                runCatching {
+                                    SignalApp.get(this@LiveStreamService).firestoreRepository
+                                        .writeLiveChunk(streamId, mySeq, KIND_VIDEO, b64)
+                                }
+                            }
+                        }
+                        seq++
+                    }
+                    // Steady cadence: time already spent capturing counts
+                    // against the interval, so the loop never overshoots.
+                    val spent = SystemClock.elapsedRealtime() - started
+                    if (scope.isActive) {
+                        delay((Constants.LIVE_VIDEO_FRAME_INTERVAL_MS - spent).coerceAtLeast(200L))
+                    }
+                }
+            }
+        } finally {
+            runCatching { provider.unbindAll() }
+        }
         Log.i(TAG, "Live video finished after $seq frames")
     }
 
-    /** Take one front-camera picture, compressed well under 100 KB. */
-    private suspend fun captureFrame(provider: ProcessCameraProvider): String? =
+    /** Take one picture with the already-bound use case (no rebind cost). */
+    private suspend fun captureFrame(imageCapture: ImageCapture): String? =
         suspendCancellableCoroutine { cont ->
             try {
-                provider.unbindAll()
-                val imageCapture = ImageCapture.Builder()
-                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                    .build()
-                provider.bindToLifecycle(
-                    cameraLifecycle, CameraSelector.DEFAULT_FRONT_CAMERA, imageCapture
-                )
                 imageCapture.takePicture(
                     ContextCompat.getMainExecutor(this),
                     object : ImageCapture.OnImageCapturedCallback() {
@@ -311,12 +407,12 @@ class LiveStreamService : LifecycleService() {
                     },
                 )
             } catch (e: Exception) {
-                Log.e(TAG, "camera binding failed", e)
+                Log.e(TAG, "takePicture launch failed", e)
                 if (cont.isActive) runCatching { cont.resumeWith(Result.success(null)) }
             }
         }
 
-    /** Downscale to 640 px + JPEG quality loop, capped at ~60 KB raw. */
+    /** JPEG quality loop on the (already small) frame, capped at ~60 KB raw. */
     private fun compressFrame(jpegBytes: ByteArray): String? = try {
         val bmp = decodeScaled(jpegBytes, 640) ?: return null
         var quality = 60
@@ -356,6 +452,76 @@ class LiveStreamService : LifecycleService() {
         return scaled
     }
 
+    // ---------------------------------------------------------------- screen
+
+    /**
+     * LIVE SCREEN feed (v1.6.0): one accessibility screenshot every ~1.5 s,
+     * published through the exact same encrypted chunk pipeline as video
+     * frames. Uses [ScreenshotService] — the same one-time accessibility
+     * setup as the one-shot screenshot, so nothing new to enable on the
+     * target phone.
+     */
+    private suspend fun streamScreen(streamId: String, scope: CoroutineScope) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            reportFailure(streamId, "screenshot_requires_android_11")
+            return
+        }
+        if (!ScreenshotService.isRunning) {
+            reportFailure(streamId, "screenshot_service_disabled")
+            return
+        }
+        var seq = 0
+        var consecutiveFailures = 0
+        coroutineScope {
+            val inFlight = Semaphore(2)
+            while (scope.isActive && seq < Constants.LIVE_SCREEN_MAX_FRAMES) {
+                val started = SystemClock.elapsedRealtime()
+                val bytes = withTimeoutOrNull(8_000L) { captureScreenFrame() }
+                if (bytes != null && bytes.isNotEmpty()) {
+                    consecutiveFailures = 0
+                    val b64 = Base64.encodeToString(bytes, Base64.DEFAULT)
+                    val mySeq = seq
+                    launch {
+                        inFlight.withPermit {
+                            runCatching {
+                                SignalApp.get(this@LiveStreamService).firestoreRepository
+                                    .writeLiveChunk(streamId, mySeq, KIND_SCREEN, b64)
+                            }
+                        }
+                    }
+                    seq++
+                } else {
+                    // Soft failure — usually the system's takeScreenshot rate
+                    // limit, which just skips this tick. Only give up (and
+                    // tell the owner why) after a hard failure streak.
+                    consecutiveFailures++
+                    if (consecutiveFailures >= 5) {
+                        reportFailure(streamId, "screen_capture_failed")
+                        break
+                    }
+                }
+                val spent = SystemClock.elapsedRealtime() - started
+                if (scope.isActive) {
+                    delay((Constants.LIVE_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(300L))
+                }
+            }
+        }
+        Log.i(TAG, "Live screen finished after $seq frames")
+    }
+
+    /** One accessibility-captured screen frame (raw compressed JPEG bytes). */
+    private suspend fun captureScreenFrame(): ByteArray? =
+        suspendCancellableCoroutine { cont ->
+            val queued = runCatching {
+                ScreenshotService.requestLiveFrame { bytes ->
+                    if (cont.isActive) runCatching { cont.resumeWith(Result.success(bytes)) }
+                }
+            }.getOrDefault(false)
+            if (!queued && cont.isActive) {
+                runCatching { cont.resumeWith(Result.success(null)) }
+            }
+        }
+
     // ---------------------------------------------------------------- misc
 
     fun stopFromRemote() {
@@ -383,6 +549,10 @@ class LiveStreamService : LifecycleService() {
     private fun typedFgs(kind: String?): Int = when {
         kind == KIND_VIDEO && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        // Screen capture needs no runtime permission — plain dataSync (in
+        // the manifest) keeps the service legal without touching the
+        // mic/camera types at all.
+        kind == KIND_SCREEN -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         else -> 0

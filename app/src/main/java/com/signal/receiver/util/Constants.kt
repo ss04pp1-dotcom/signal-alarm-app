@@ -101,14 +101,28 @@ object Constants {
     const val WORK_NAME_PENDING_AUDIO = "pending_audio_upload"
 
     // --- LIVE broadcast (near-live chunk streaming) ---
-    /** Audio chunk length (WAV, 8 kHz mono 16-bit ≈ 80 KB per chunk). */
-    const val LIVE_AUDIO_CHUNK_SEC = 5
+    /** Audio chunk length (WAV, 8 kHz mono 16-bit ≈ 32 KB per chunk).
+     *  v1.6.0: 5 s → 2 s — the owner now hears things ~3-4 s after they
+     *  happen instead of ~8-10 s. Shorter chunks also cancel faster on STOP. */
+    const val LIVE_AUDIO_CHUNK_SEC = 2
     /** Safety caps so a forgotten stream stops by itself (10 min audio). */
-    const val LIVE_AUDIO_MAX_CHUNKS = 120
-    /** One front-camera JPEG frame every ~3 s. */
-    const val LIVE_VIDEO_FRAME_INTERVAL_MS = 3_000L
-    /** ~4.5 min of live video, then auto-stop. */
-    const val LIVE_VIDEO_MAX_FRAMES = 90
+    const val LIVE_AUDIO_MAX_CHUNKS = 300   // 300 × 2 s = 10 min
+    /** Front-camera cadence — one JPEG every ~1.2 s (was ~3 s + per-frame
+     *  camera rebind latency, i.e. one frame every 5-7 s in practice). */
+    const val LIVE_VIDEO_FRAME_INTERVAL_MS = 1_200L
+    /** ~4.5 min of live video at the 1.2 s cadence, then auto-stop. */
+    const val LIVE_VIDEO_MAX_FRAMES = 225
+    /** Screen-view cadence — one accessibility screenshot every ~1.5 s.
+     *  Kept comfortably above the system's takeScreenshot rate limit;
+     *  hitting it just skips that frame (soft retry on the next tick). */
+    const val LIVE_SCREEN_FRAME_INTERVAL_MS = 1_500L
+    /** ~5 min of live screen, then auto-stop. */
+    const val LIVE_SCREEN_MAX_FRAMES = 200
+    /** Live-screen frames: downscaled to ≤1080 px on the long side (keeps
+     *  on-screen text readable), JPEG kept ≤60 KB so each Firestore write
+     *  lands quickly (small docs propagate faster). */
+    const val LIVE_SCREEN_MAX_DIM_PX = 1080
+    const val LIVE_SCREEN_MAX_RAW_BYTES = 60_000
     const val LIVE_FIELD_STREAM_ID = "liveStreamId"
 
     // --- Build config exposure (so non-Gradle callers can read) ---

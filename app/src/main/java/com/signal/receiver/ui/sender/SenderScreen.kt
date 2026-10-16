@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import android.media.MediaPlayer
 import android.util.Base64
 import java.io.File
@@ -54,6 +55,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.ui.theme.Amber
@@ -525,7 +528,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             }
         }
 
-        // --- LIVE broadcast (near-live audio / video from the target phone) ---
+        // --- LIVE broadcast (near-live audio / video / screen from the target phone) ---
         Text("Anti-theft: Live Broadcast", style = MaterialTheme.typography.titleMedium, color = Amber)
 
         if (!state.live.active) {
@@ -549,9 +552,22 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     Text("LIVE VIDEO", color = Color.White, fontWeight = FontWeight.Bold)
                 }
             }
+            // v1.6.0: live view of whatever is on the target phone's screen.
+            // Uses the same one-time Accessibility setup as "SCREENSHOT".
+            Button(
+                onClick = { viewModel.startLiveScreen() },
+                enabled = !state.sending,
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(56.dp),
+            ) {
+                Text("LIVE SCREEN", color = Color.White, fontWeight = FontWeight.Bold)
+            }
             Text(
-                "Near-live listening / front-camera view of the target phone. " +
-                    "Audio runs up to 10 min and video up to ~4.5 min, then stops by itself.",
+                "Near-live listening / front-camera / screen view of the target phone. " +
+                    "Audio runs up to 10 min, video ~4.5 min and screen ~5 min, " +
+                    "then stops by itself. (Screen needs the Accessibility service " +
+                    "enabled on the target phone — the same one-time setup as Screenshot.)",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -562,19 +578,30 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    if (state.live.kind == "video") {
-                        Text("LIVE VIDEO - streaming...", color = Amber, fontWeight = FontWeight.SemiBold)
+                    if (state.live.kind == "video" || state.live.kind == "screen") {
+                        val isScreen = state.live.kind == "screen"
+                        Text(
+                            if (isScreen) "LIVE SCREEN - streaming..." else "LIVE VIDEO - streaming...",
+                            color = Amber, fontWeight = FontWeight.SemiBold
+                        )
                         Spacer(modifier = Modifier.height(8.dp))
                         if (state.live.latestFrameBase64 != null) {
-                            // Decode once per frame (remember-cached) — same
-                            // pattern as the snapshot card above.
-                            val frameBitmap = remember(state.live.latestFrameBase64) {
-                                decodeBase64Bitmap(state.live.latestFrameBase64)
+                            // Decode OFF the main thread — at the faster v1.6.0
+                            // cadence a main-thread decode could jank the UI.
+                            // produceState auto-cancels a stale decode when the
+                            // next frame lands while one is still running.
+                            val frameBitmap by produceState<android.graphics.Bitmap?>(
+                                initialValue = null,
+                                state.live.latestFrameBase64,
+                            ) {
+                                value = withContext(Dispatchers.Default) {
+                                    decodeBase64Bitmap(state.live.latestFrameBase64)
+                                }
                             }
                             if (frameBitmap != null) {
                                 Image(
-                                    bitmap = frameBitmap.asImageBitmap(),
-                                    contentDescription = "Live video frame",
+                                    bitmap = frameBitmap!!.asImageBitmap(),
+                                    contentDescription = "Live screen frame",
                                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                                 )
                             }

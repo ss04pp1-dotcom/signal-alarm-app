@@ -13,6 +13,8 @@ import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import androidx.core.content.ContextCompat
 import com.signal.receiver.SignalApp
+import com.signal.receiver.util.Constants
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
@@ -168,6 +170,98 @@ class ScreenshotService : AccessibilityService() {
         null
     }
 
+    /**
+     * LIVE SCREEN frame capture (v1.6.0): capture ONE frame, compress it to
+     * a small, fast-transfer JPEG and hand the raw bytes to [onReady] — the
+     * caller (LiveStreamService) publishes it as an encrypted live chunk
+     * itself. Nothing is uploaded here.
+     *
+     * Must run on the accessibility service's main thread.
+     *
+     * A null result is a SOFT failure: the system rate-limits rapid
+     * takeScreenshot calls (ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) and
+     * transient errors — the caller simply skips that tick and retries on
+     * the next cadence step.
+     */
+    private fun captureFrameForLive(onReady: (ByteArray?) -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            deliverLiveFrame(null, onReady)
+            return
+        }
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                ContextCompat.getMainExecutor(this),
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(result: ScreenshotResult) {
+                        // Closes the hardware buffer in all paths.
+                        val software = toSoftwareBitmap(result)
+                        if (software == null) {
+                            Log.e(TAG, "live-screen decode failed")
+                            deliverLiveFrame(null, onReady)
+                            return
+                        }
+                        SignalApp.get(this@ScreenshotService).appScope.launch(Dispatchers.Default) {
+                            val bytes = runCatching { compressForLive(software) }.getOrNull()
+                            deliverLiveFrame(bytes, onReady)
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        Log.w(TAG, "live-screen takeScreenshot failed: $errorCode")
+                        deliverLiveFrame(null, onReady)
+                    }
+                },
+            )
+        } catch (t: Throwable) {
+            Log.e(TAG, "live-screen takeScreenshot threw", t)
+            deliverLiveFrame(null, onReady)
+        }
+    }
+
+    /** Always hop the callback off the accessibility main thread. */
+    private fun deliverLiveFrame(bytes: ByteArray?, onReady: (ByteArray?) -> Unit) {
+        SignalApp.get(this).appScope.launch(Dispatchers.Default) { onReady(bytes) }
+    }
+
+    /**
+     * Live-screen compression — smaller and faster than the one-shot
+     * screenshot path: ≤1080 px on the long side (keeps on-screen text
+     * readable), ≤60 KB JPEG, so each Firestore write lands (and propagates
+     * to the owner) quickly. Both the source and any scaled copy are
+     * recycled.
+     */
+    private fun compressForLive(source: Bitmap): ByteArray? {
+        val maxSide = maxOf(source.width, source.height)
+        var bitmap = source
+        if (maxSide > Constants.LIVE_SCREEN_MAX_DIM_PX) {
+            val scale = Constants.LIVE_SCREEN_MAX_DIM_PX.toFloat() / maxSide
+            bitmap = Bitmap.createScaledBitmap(
+                source,
+                (source.width * scale).toInt().coerceAtLeast(1),
+                (source.height * scale).toInt().coerceAtLeast(1),
+                true,
+            )
+        }
+        try {
+            var quality = 58
+            var out: ByteArray
+            do {
+                val bos = ByteArrayOutputStream()
+                bitmap.compress(Bitmap.CompressFormat.JPEG, quality, bos)
+                out = bos.toByteArray()
+                quality -= 12
+            } while (out.size > Constants.LIVE_SCREEN_MAX_RAW_BYTES && quality >= 22)
+            return out
+        } catch (t: Throwable) {
+            Log.e(TAG, "live-screen compression failed", t)
+            return null
+        } finally {
+            if (bitmap !== source) bitmap.recycle()
+            source.recycle()
+        }
+    }
+
     private fun reportFailure(appContext: Context, signalId: String, reason: String) {
         runCatching {
             val app = SignalApp.get(appContext)
@@ -204,6 +298,23 @@ class ScreenshotService : AccessibilityService() {
             val main = ContextCompat.getMainExecutor(svc)
             return runCatching {
                 main.execute { svc.captureNow(appContext.applicationContext, signalId) }
+            }.isSuccess
+        }
+
+        /**
+         * LIVE SCREEN entry point (v1.6.0), used by LiveStreamService for
+         * each frame of a live screen broadcast. Returns false when the
+         * accessibility service is not connected.
+         *
+         * [onReady] is invoked exactly once, on a background dispatcher,
+         * with the compressed JPEG bytes — or null when the frame could not
+         * be captured/compressed (soft failure; caller retries next tick).
+         */
+        fun requestLiveFrame(onReady: (ByteArray?) -> Unit): Boolean {
+            val svc = instance ?: return false
+            val main = ContextCompat.getMainExecutor(svc)
+            return runCatching {
+                main.execute { svc.captureFrameForLive(onReady) }
             }.isSuccess
         }
     }

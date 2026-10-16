@@ -256,6 +256,48 @@ object SignalHandler {
                 }
             }
 
+            SignalType.live_screen -> {
+                when {
+                    // Accessibility takeScreenshot needs Android 11 (API 30).
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> {
+                        failed = true
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "screenshot_requires_android_11"
+                        )
+                    }
+                    // Live screen streams frames through the SAME one-time
+                    // accessibility setup as the one-shot screenshot.
+                    !ScreenshotService.isRunning -> {
+                        failed = true
+                        notification.showPermissionProblemNotification("Screenshot (Accessibility service)")
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "screenshot_service_disabled"
+                        )
+                    }
+                    !hasOverlay(context) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Display over other apps (needed for live screen)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "overlay_permission_missing"
+                        )
+                    }
+                    else -> {
+                        failed = !runCatching {
+                            context.startActivity(
+                                trampolineIntent(
+                                    context, signal.signalId, action = "start_live_screen"
+                                )
+                            )
+                        }.isSuccess
+                        if (failed) app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "live_screen_launch_failed"
+                        )
+                    }
+                }
+            }
+
             SignalType.location_start -> {
                 val fineGranted =
                     hasPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ||

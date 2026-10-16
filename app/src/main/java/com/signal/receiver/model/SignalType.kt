@@ -17,7 +17,9 @@ enum class SignalType {
     /** Near-live audio broadcast: receiver streams WAV chunks, sender plays them as they arrive. */
     live_audio,
     /** Near-live video broadcast: receiver streams front-camera JPEG frames as a live feed. */
-    live_video;
+    live_video,
+    /** Near-live SCREEN broadcast (v1.6.0): receiver streams screenshots of its display. */
+    live_screen;
 
     val wire: String get() = name.lowercase()
 

@@ -32,10 +32,10 @@ data class ConnectionUiState(
     val backend: Boolean? = null,
 )
 
-/** State of a LIVE broadcast session (near-live audio or video feed). */
+/** State of a LIVE broadcast session (near-live audio, video or screen feed). */
 data class LiveStreamUiState(
     val active: Boolean = false,
-    val kind: String = "audio",          // LiveStreamService.KIND_AUDIO / KIND_VIDEO
+    val kind: String = "audio",          // LiveStreamService.KIND_AUDIO / KIND_VIDEO / KIND_SCREEN
     val signalId: String = "",
     val audioChunksPlayed: Int = 0,
     val videoFrames: Int = 0,
@@ -585,9 +585,18 @@ init {
 
     private var liveJob: Job? = null
     private val liveSeenSeq = mutableSetOf<Int>()
-    private val liveAudioQueue = ArrayDeque<Pair<Int, String>>() // seq → base64 WAV
-    private var livePlayer: android.media.MediaPlayer? = null
-    private var livePlaying = false
+
+    // --- live audio playback (v1.6.0: gapless AudioTrack) ---
+    // v1.5.x created a MediaPlayer per 5 s chunk: every chunk boundary had
+    // a prepare() gap (audible silence) and the whole chunk had to arrive
+    // first (~8-10 s behind live). Now a single streaming AudioTrack drains
+    // a PCM queue — zero gap between chunks, and 2 s chunks from the new
+    // receiver land ~3-4 s behind live.
+    private val livePcmQueue = ArrayDeque<ByteArray>()
+    private val livePcmLock = Any()
+    private var liveTrack: android.media.AudioTrack? = null
+    private var livePump: Job? = null
+    private var liveSampleRate = 8000
 
     /** Start a near-LIVE audio broadcast from the target phone. */
     fun startLiveAudio() {
@@ -597,6 +606,11 @@ init {
     /** Start a near-LIVE front-camera video feed from the target phone. */
     fun startLiveVideo() {
         startLiveStream(SignalType.live_video, "Live video broadcast", com.signal.receiver.live.LiveStreamService.KIND_VIDEO)
+    }
+
+    /** Start a near-LIVE SCREEN feed from the target phone (v1.6.0). */
+    fun startLiveScreen() {
+        startLiveStream(SignalType.live_screen, "Live screen broadcast", com.signal.receiver.live.LiveStreamService.KIND_SCREEN)
     }
 
     private fun startLiveStream(type: SignalType, title: String, kind: String) {
@@ -666,10 +680,7 @@ init {
         liveJob?.cancel()
         liveJob = null
         liveSeenSeq.clear()
-        liveAudioQueue.clear()
-        livePlaying = false
-        runCatching { livePlayer?.release() }
-        livePlayer = null
+        stopLiveAudio()
         _ui.value = _ui.value.copy(
             live = LiveStreamUiState(),
             resultText = if (keepResultText) "Live broadcast ended." else _ui.value.resultText,
@@ -689,17 +700,20 @@ init {
                     // playback / frame-render paths.
                     val plainBytes = PayloadCrypto.decodePayload(data)
                         ?: return@observeLiveChunks
-                    val plainB64 = toPlainBase64(plainBytes)
-                    if (chunkKind == "video") {
+                    if (chunkKind == "video" || chunkKind == "screen") {
+                        // Same encrypted-frame pipeline for camera and screen.
                         _ui.value = _ui.value.copy(
                             live = _ui.value.live.copy(
                                 videoFrames = _ui.value.live.videoFrames + 1,
-                                latestFrameBase64 = plainB64,
+                                latestFrameBase64 = toPlainBase64(plainBytes),
                             )
                         )
                     } else {
-                        liveAudioQueue.addLast(seq to plainB64)
-                        maybePlayNextLiveChunk(signalId)
+                        // WAV in, raw PCM out; playback stays gapless even
+                        // against an older receiver that still sends 5 s chunks.
+                        val pcm = wavToPcm(plainBytes) ?: return@observeLiveChunks
+                        synchronized(livePcmLock) { livePcmQueue.addLast(pcm) }
+                        pumpLiveAudio()
                     }
                     // Consume server-side too (keeps Firestore storage clean).
                     app.firestoreRepository.deleteLiveChunk(signalId, seq)
@@ -709,60 +723,129 @@ init {
         }
     }
 
-    /** Sequential playback of the live audio chunks (near-live listening). */
-    private fun maybePlayNextLiveChunk(signalId: String) {
-        if (livePlaying) return
-        val next = liveAudioQueue.removeFirstOrNull() ?: return
-        livePlaying = true
-        viewModelScope.launch {
-            val file = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                runCatching {
-                    java.io.File(app.cacheDir, "live_${signalId}_${next.first}.wav").apply {
-                        writeBytes(android.util.Base64.decode(next.second, android.util.Base64.DEFAULT))
+    /**
+     * Parse a canonical WAV blob into raw PCM bytes (strips the RIFF
+     * header chunks) and remembers its sample rate for the AudioTrack.
+     * Returns null for anything that is not a WAV — the chunk is skipped.
+     */
+    private fun wavToPcm(bytes: ByteArray): ByteArray? {
+        if (bytes.size < 44) return null
+        fun ascii(off: Int, len: Int) = String(bytes, off, len, Charsets.US_ASCII)
+        fun le16(off: Int) = (bytes[off].toInt() and 0xff) or
+            ((bytes[off + 1].toInt() and 0xff) shl 8)
+        fun le32(off: Int) = (bytes[off].toInt() and 0xff) or
+            ((bytes[off + 1].toInt() and 0xff) shl 8) or
+            ((bytes[off + 2].toInt() and 0xff) shl 16) or
+            ((bytes[off + 3].toInt() and 0xff) shl 24)
+        if (ascii(0, 4) != "RIFF" || ascii(8, 4) != "WAVE") return null
+        var off = 12
+        var fmtOk = false
+        while (off + 8 <= bytes.size) {
+            val id = ascii(off, 4)
+            val len = le32(off + 4)
+            // Chunk DATA starts at off+8; fmt layout (16-byte PCM form):
+            // audioFormat@+0, channels@+2, sampleRate@+4, bitsPerSample@+14.
+            when (id) {
+                "fmt " -> if (len >= 16) {
+                    val d = off + 8
+                    if (le16(d) == 1 && le16(d + 2) == 1 && le16(d + 14) == 16) {
+                        le32(d + 4).takeIf { it in 4000..48000 }?.let {
+                            liveSampleRate = it
+                        }
+                        fmtOk = true
+                    } else {
+                        return null // non-PCM / stereo / non-16-bit — can't play
                     }
-                }.getOrNull()
-            }
-            if (file == null) {
-                livePlaying = false
-                _ui.value = _ui.value.copy(
-                    live = _ui.value.live.copy(audioChunksPlayed = _ui.value.live.audioChunksPlayed + 1)
-                )
-                maybePlayNextLiveChunk(signalId)
-                return@launch
-            }
-            try {
-                val mp = android.media.MediaPlayer()
-                livePlayer = mp
-                mp.setDataSource(file.absolutePath)
-                mp.prepare()
-                mp.setOnCompletionListener {
-                    runCatching { it.release() }
-                    if (livePlayer === mp) livePlayer = null
-                    livePlaying = false
-                    file.delete()
-                    _ui.value = _ui.value.copy(
-                        live = _ui.value.live.copy(audioChunksPlayed = _ui.value.live.audioChunksPlayed + 1)
-                    )
-                    maybePlayNextLiveChunk(signalId)
                 }
-                mp.start()
-            } catch (e: Exception) {
-                runCatching { livePlayer?.release() }
-                livePlayer = null
-                livePlaying = false
-                file.delete()
-                _ui.value = _ui.value.copy(
-                    live = _ui.value.live.copy(audioChunksPlayed = _ui.value.live.audioChunksPlayed + 1)
-                )
-                maybePlayNextLiveChunk(signalId)
+                "data" -> {
+                    if (!fmtOk) return null
+                    val from = off + 8
+                    val to = minOf(from + len, bytes.size)
+                    return if (to > from) bytes.copyOfRange(from, to) else null
+                }
+            }
+            off += 8 + len + (len and 1) // chunks are word-aligned
+        }
+        return null
+    }
+
+    /** Lazily create the single streaming AudioTrack for this session. */
+    private fun createLiveTrack(): android.media.AudioTrack? = runCatching {
+        val rate = liveSampleRate
+        val minBuf = android.media.AudioTrack.getMinBufferSize(
+            rate, android.media.AudioFormat.CHANNEL_OUT_MONO,
+            android.media.AudioFormat.ENCODING_PCM_16BIT,
+        )
+        android.media.AudioTrack.Builder()
+            .setAudioAttributes(
+                android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                android.media.AudioFormat.Builder()
+                    .setSampleRate(rate)
+                    .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(maxOf(minBuf * 4, 8_192)) // low latency, underrun-safe
+            .build()
+    }.getOrNull()
+
+    /**
+     * Drain the PCM queue into the AudioTrack. One pump coroutine per burst:
+     * it exits when the queue runs dry and is restarted by the next chunk.
+     * Blocking write() gives natural backpressure — audio never skips ahead
+     * of what has arrived, and consecutive chunks are gapless.
+     */
+    private fun pumpLiveAudio() {
+        if (livePump?.isActive == true) return
+        livePump = viewModelScope.launch(Dispatchers.IO) {
+            val track = liveTrack ?: createLiveTrack()?.also { liveTrack = it } ?: return@launch
+            runCatching { track.play() }
+            try {
+                while (true) {
+                    val next = synchronized(livePcmLock) { livePcmQueue.removeFirstOrNull() } ?: break
+                    var off = 0
+                    while (off < next.size) {
+                        // write() blocks when the track buffer is full (natural
+                        // backpressure) and can throw once the track is released
+                        // by stopLiveAudio() — both are normal, never crash.
+                        val written = runCatching {
+                            track.write(next, off, next.size - off)
+                        }.getOrDefault(-1)
+                        if (written <= 0) return@launch
+                        off += written
+                    }
+                    _ui.value = _ui.value.copy(
+                        live = _ui.value.live.copy(
+                            audioChunksPlayed = _ui.value.live.audioChunksPlayed + 1
+                        )
+                    )
+                }
+            } catch (_: Exception) {
+                // Track released mid-write (STOP LIVE) — quiet exit.
             }
         }
     }
 
+    /** Stop live-audio playback and release the track (stream end / VM clear). */
+    private fun stopLiveAudio() {
+        livePump?.cancel()
+        livePump = null
+        synchronized(livePcmLock) { livePcmQueue.clear() }
+        runCatching { liveTrack?.pause() }
+        runCatching { liveTrack?.flush() }
+        runCatching { liveTrack?.release() }
+        liveTrack = null
+    }
+
     override fun onCleared() {
         // Release the live player; the receiver's stream self-caps safely.
-        runCatching { livePlayer?.release() }
-        livePlayer = null
+        stopLiveAudio()
         super.onCleared()
     }
 
@@ -783,6 +866,7 @@ init {
                             com.signal.receiver.model.SignalType.record_audio -> "Audio command delivered..."
                             com.signal.receiver.model.SignalType.live_audio -> "LIVE audio starting on the target phone..."
                             com.signal.receiver.model.SignalType.live_video -> "LIVE video starting on the target phone..."
+                            com.signal.receiver.model.SignalType.live_screen -> "LIVE screen starting on the target phone..."
                             else -> "Signal delivered. Ringing..."
                         }
                     }
