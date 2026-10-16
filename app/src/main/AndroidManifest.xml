@@ -147,6 +147,15 @@
             android:foregroundServiceType="microphone|camera|dataSync"
             tools:targetApi="34" />
 
+        <!-- v1.7.0 REALTIME (WebRTC P2P): direct phone-to-phone mic stream
+             (microphone type), camera video track (camera type) and screen
+             frames / connectivity checks (dataSync type). -->
+        <service
+            android:name=".realtime.RealtimeService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|camera|dataSync"
+            tools:targetApi="34" />
+
         <!-- STOP / SNOOZE action receiver (from notification buttons) -->
         <receiver
             android:name=".receiver.AlarmActionReceiver"

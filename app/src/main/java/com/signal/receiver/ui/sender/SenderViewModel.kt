@@ -23,6 +23,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 import com.signal.receiver.model.DeviceInfo
+import com.signal.receiver.realtime.RealtimeClient
+import com.signal.receiver.realtime.RealtimeService
+import com.signal.receiver.realtime.RealtimeSignaling
+import org.webrtc.VideoTrack
 
 /** v1.6.1: overall wait limit for a screenshot reply from the receiver
  *  (covers wake + up to 3 capture attempts + 2 upload attempts). */
@@ -45,6 +49,24 @@ data class LiveStreamUiState(
     val videoFrames: Int = 0,
     val latestFrameBase64: String? = null,
     val lastAudioBase64: String? = null,
+)
+
+/** State of a REALTIME (direct P2P) session — v1.7.0. */
+data class RtUiState(
+    /** Connectivity CHECK result (null = never run / re-running). */
+    val checking: Boolean = false,
+    val checkOk: Boolean? = null,
+    val checkText: String = "",
+    /** Live stream state. */
+    val active: Boolean = false,
+    val kind: String = "",             // audio | camera | screen
+    val phase: String = "",            // connecting | live | stopped | failed
+    val statusText: String = "",
+    /** Screen frames (JPEG base64) — displayed exactly like the LIVE feed. */
+    val frameBase64: String? = null,
+    val framesReceived: Int = 0,
+    /** Camera video track (rendered through SurfaceViewRenderer). */
+    val videoTrack: VideoTrack? = null,
 )
 
 data class SenderUiState(
@@ -77,6 +99,8 @@ data class SenderUiState(
     /** Owner-chosen ambient-audio duration (s) — 5..300, default 10. */
     val audioDurationSec: Int = Constants.AUDIO_DURATION_DEFAULT_SEC,
     val live: LiveStreamUiState = LiveStreamUiState(),
+    /** v1.7.0 REALTIME (direct P2P) state. */
+    val rt: RtUiState = RtUiState(),
 )
 
 class SenderViewModel(
@@ -909,9 +933,188 @@ init {
         liveTrack = null
     }
 
+    // =====================================================================
+    // v1.7.0 REALTIME — direct phone-to-phone (WebRTC) sessions
+    // =====================================================================
+
+    private var rtClient: RealtimeClient? = null
+
+    /** GL context shared with the UI's video renderer (null = no session). */
+    val rtEglContext: org.webrtc.EglBase.Context?
+        get() = rtClient?.eglContext
+
+    /**
+     * THE CHECK BUTTON: proves whether a direct (realtime) connection is
+     * possible RIGHT NOW, and reports the measured round-trip time.
+     */
+    fun rtCheck() {
+        if (_ui.value.targetDeviceId.isBlank()) return
+        val cur = _ui.value.rt
+        if (cur.checking || cur.active) return
+        rtClient?.stop(byOwner = false)
+        rtClient = null
+        _ui.value = _ui.value.copy(
+            rt = cur.copy(
+                checking = true, checkOk = null, checkText = "",
+            )
+        )
+        viewModelScope.launch {
+            val sid = newRtSessionId()
+            if (!rtSetupOk(sid, RealtimeService.KIND_CHECK, SignalType.rt_check)) {
+                _ui.value = _ui.value.copy(
+                    rt = _ui.value.rt.copy(
+                        checking = false, checkOk = false,
+                        checkText = "Check failed — network problem. Try again.",
+                    )
+                )
+                return@launch
+            }
+            val client = RealtimeClient(app)
+            rtClient = client
+            client.start(sid, RealtimeService.KIND_CHECK, object : RealtimeClient.Listener {
+                override fun onPhase(phase: String, message: String) {
+                    if (phase == "failed" || phase == "stopped") {
+                        if (_ui.value.rt.checking && _ui.value.rt.checkOk == null) {
+                            _ui.value = _ui.value.copy(
+                                rt = _ui.value.rt.copy(
+                                    checking = false, checkOk = false,
+                                    checkText = message.ifBlank { "Realtime is NOT available right now." },
+                                )
+                            )
+                        }
+                    }
+                }
+
+                override fun onFrame(jpeg: ByteArray) { /* not in check mode */ }
+
+                override fun onVideoTrack(track: VideoTrack) { /* not in check mode */ }
+
+                override fun onRtt(roundTripMs: Long) {
+                    _ui.value = _ui.value.copy(
+                        rt = _ui.value.rt.copy(
+                            checking = false, checkOk = true,
+                            checkText = "Realtime is AVAILABLE — connection speed " +
+                                "$roundTripMs ms. Screen / camera / audio will be " +
+                                "near-instant.",
+                        )
+                    )
+                }
+            })
+        }
+    }
+
+    /** Start a realtime (direct P2P) stream: audio | camera | screen. */
+    fun rtStart(kind: String) {
+        if (_ui.value.targetDeviceId.isBlank()) return
+        if (_ui.value.rt.active || _ui.value.rt.checking) return
+        val type = when (kind) {
+            RealtimeService.KIND_AUDIO -> SignalType.rt_audio
+            RealtimeService.KIND_CAMERA -> SignalType.rt_camera
+            else -> SignalType.rt_screen
+        }
+        val label = when (kind) {
+            RealtimeService.KIND_AUDIO -> "audio"
+            RealtimeService.KIND_CAMERA -> "camera"
+            else -> "screen"
+        }
+        rtClient?.stop(byOwner = false)
+        rtClient = null
+        _ui.value = _ui.value.copy(
+            rt = RtUiState(active = true, kind = kind, phase = "connecting",
+                statusText = "Waking the other phone and connecting directly…")
+        )
+        viewModelScope.launch {
+            val sid = newRtSessionId()
+            if (!rtSetupOk(sid, kind, type)) {
+                _ui.value = _ui.value.copy(
+                    rt = RtUiState(active = false, checkText = _ui.value.rt.checkText,
+                        checkOk = _ui.value.rt.checkOk)
+                )
+                _ui.value = _ui.value.copy(
+                    resultText = "Could not start the realtime $label — network problem. Try again.",
+                    isError = true
+                )
+                return@launch
+            }
+            val client = RealtimeClient(app)
+            rtClient = client
+            client.start(sid, kind, object : RealtimeClient.Listener {
+                override fun onPhase(phase: String, message: String) {
+                    val r = _ui.value.rt
+                    if (!r.active) return
+                    when (phase) {
+                        "live" -> _ui.value = _ui.value.copy(
+                            rt = r.copy(phase = "live", statusText = "Direct connection live — this is REALTIME ($label).")
+                        )
+                        "stopped" -> _ui.value = _ui.value.copy(
+                            rt = RtUiState(checkOk = r.checkOk, checkText = r.checkText)
+                                .let { it.copy(statusText = "") }
+                        )
+                        "failed" -> {
+                            _ui.value = _ui.value.copy(
+                                rt = RtUiState(
+                                    checkOk = r.checkOk, checkText = r.checkText,
+                                ),
+                                resultText = message.ifBlank { "Realtime $label failed." },
+                                isError = true,
+                            )
+                        }
+                    }
+                }
+
+                override fun onFrame(jpeg: ByteArray) {
+                    val r = _ui.value.rt
+                    _ui.value = _ui.value.copy(
+                        rt = r.copy(
+                            frameBase64 = android.util.Base64.encodeToString(jpeg, android.util.Base64.NO_WRAP),
+                            framesReceived = r.framesReceived + 1,
+                            phase = "live",
+                        )
+                    )
+                }
+
+                override fun onVideoTrack(track: VideoTrack) {
+                    _ui.value = _ui.value.copy(
+                        rt = _ui.value.rt.copy(videoTrack = track, phase = "live")
+                    )
+                }
+
+                override fun onRtt(roundTripMs: Long) { /* stream mode — not used */ }
+            })
+        }
+    }
+
+    /** STOP button — tells the kid phone to end the session too. */
+    fun rtStop() {
+        rtClient?.stop(byOwner = true)
+        rtClient = null
+        _ui.value = _ui.value.copy(rt = RtUiState(checkOk = _ui.value.rt.checkOk, checkText = _ui.value.rt.checkText))
+    }
+
+    /** Fresh short session id (no dashes — friendly to Firestore doc ids). */
+    private fun newRtSessionId(): String =
+        java.util.UUID.randomUUID().toString().replace("-", "").take(20)
+
+    /** Create the signaling doc + wake the kid. False = cannot even start. */
+    private suspend fun rtSetupOk(sessionId: String, kind: String, type: SignalType): Boolean {
+        if (RealtimeSignaling.createSession(sessionId, kind).isFailure) return false
+        val sent = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+            app.firestoreRepository.sendSignal(
+                title = "Realtime session",
+                message = sessionId,
+                type = type,
+                targetDeviceId = _ui.value.targetDeviceId,
+            )
+        }
+        return sent != null && sent.isSuccess
+    }
+
     override fun onCleared() {
         // Release the live player; the receiver's stream self-caps safely.
         stopLiveAudio()
+        // End any REALTIME session quietly (kid self-caps anyway).
+        rtClient?.stop(byOwner = false)
+        rtClient = null
         super.onCleared()
     }
 
@@ -933,6 +1136,10 @@ init {
                             com.signal.receiver.model.SignalType.live_audio -> "LIVE audio starting on the target phone..."
                             com.signal.receiver.model.SignalType.live_video -> "LIVE video starting on the target phone..."
                             com.signal.receiver.model.SignalType.live_screen -> "LIVE screen starting on the target phone..."
+                            com.signal.receiver.model.SignalType.rt_check -> "Waking the target phone for a REALTIME check..."
+                            com.signal.receiver.model.SignalType.rt_audio -> "Starting REALTIME audio (direct link)..."
+                            com.signal.receiver.model.SignalType.rt_camera -> "Starting REALTIME camera (direct link)..."
+                            com.signal.receiver.model.SignalType.rt_screen -> "Starting REALTIME screen (direct link)..."
                             else -> "Signal delivered. Ringing..."
                         }
                     }

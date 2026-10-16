@@ -14,11 +14,19 @@ android {
         applicationId = "com.self.signalalarm"
         minSdk = 26          // Android 8.0+ for notification channels + foreground service
         targetSdk = 34       // Android 14 for new foreground service types
-        versionCode = 13
-        versionName = "1.6.1"
+        versionCode = 14
+        versionName = "1.7.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
+
+        // v1.7.0 REALTIME (WebRTC P2P): keep only the arm64-v8a native
+        // libraries from the WebRTC AAR. Every Android 8+ phone that can run
+        // this app is arm64 (32-bit-only SoCs predate Android 8), and this
+        // keeps the APK ~20 MB smaller than shipping every ABI.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     // PINNED SIGNING KEY — every build (CI or local) signs with this committed
@@ -168,4 +176,11 @@ dependencies {
 
 dependencies {
     implementation("org.osmdroid:osmdroid-android:6.1.18")
+}
+
+dependencies {
+    // v1.7.0 REALTIME: WebRTC (direct phone-to-phone audio/video/data —
+    // near-instant live screen/camera/audio with NO server cost; Firestore
+    // is used only for the tiny offer/answer signaling docs).
+    implementation("io.getstream:stream-webrtc-android:1.1.3")
 }

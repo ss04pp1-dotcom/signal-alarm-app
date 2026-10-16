@@ -11,6 +11,7 @@ import androidx.core.content.ContextCompat
 import com.signal.receiver.location.LocationService
 import com.signal.receiver.camera.HiddenCameraActivity
 import com.signal.receiver.live.LiveStreamService
+import com.signal.receiver.realtime.RealtimeService
 import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.SignalApp
 import com.signal.receiver.model.Signal
@@ -96,8 +97,10 @@ object SignalHandler {
 
             SignalType.stop -> {
                 engine.stop()
-                // STOP also ends any running LIVE broadcast.
+                // STOP also ends any running LIVE broadcast and REALTIME
+                // (direct P2P) session.
                 runCatching { LiveStreamService.stopIfRunning() }
+                runCatching { RealtimeService.stopIfRunning() }
             }
 
             SignalType.snapshot -> {
@@ -356,6 +359,69 @@ object SignalHandler {
                     } catch (_: Exception) {
                         // Not running and we can't start it from the
                         // background — there is nothing to stop.
+                    }
+                }
+            }
+
+            // v1.7.0 REALTIME — direct phone-to-phone (WebRTC) sessions. The
+            // sessionId rides in the signal MESSAGE; the wake itself needs
+            // NO overlay permission because nothing is shown on screen — the
+            // foreground service starts inside the FCM exemption window.
+            SignalType.rt_check, SignalType.rt_audio,
+            SignalType.rt_camera, SignalType.rt_screen -> {
+                val sessionId = signal.message.trim()
+                val kind = when (signal.type) {
+                    SignalType.rt_check -> RealtimeService.KIND_CHECK
+                    SignalType.rt_audio -> RealtimeService.KIND_AUDIO
+                    SignalType.rt_camera -> RealtimeService.KIND_CAMERA
+                    else -> RealtimeService.KIND_SCREEN
+                }
+                when {
+                    sessionId.isBlank() -> {
+                        failed = true
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "rt_bad_session"
+                        )
+                    }
+                    kind == RealtimeService.KIND_AUDIO &&
+                        !hasPermission(context, Manifest.permission.RECORD_AUDIO) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification("microphone")
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "microphone_permission_missing"
+                        )
+                    }
+                    kind == RealtimeService.KIND_CAMERA &&
+                        !hasPermission(context, Manifest.permission.CAMERA) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification("camera")
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "camera_permission_missing"
+                        )
+                    }
+                    kind == RealtimeService.KIND_SCREEN &&
+                        Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> {
+                        failed = true
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "screenshot_requires_android_11"
+                        )
+                    }
+                    kind == RealtimeService.KIND_SCREEN && !ScreenshotService.isRunning -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Screenshot (Accessibility service)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "screenshot_service_disabled"
+                        )
+                    }
+                    else -> {
+                        failed = !runCatching {
+                            RealtimeService.start(context, sessionId, kind)
+                        }.isSuccess
+                        if (failed) app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "rt_start_failed"
+                        )
                     }
                 }
             }

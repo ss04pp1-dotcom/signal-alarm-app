@@ -125,6 +125,18 @@ object Constants {
     const val LIVE_SCREEN_MAX_RAW_BYTES = 60_000
     const val LIVE_FIELD_STREAM_ID = "liveStreamId"
 
+    // --- REALTIME (WebRTC P2P, v1.7.0) ---
+    /** Hard safety cap — a direct realtime session never streams forever. */
+    const val RT_SESSION_MAX_MS = 10 * 60 * 1000L        // 10 min
+    /** Kid side: give up if the owner's SDP answer never arrives. */
+    const val RT_ANSWER_TIMEOUT_MS = 40_000L
+    /** Owner side: how long to wait for the kid to wake + offer (check +
+     *  streams). Covers FCM delivery, app cold start and ICE setup. */
+    const val RT_CHECK_TIMEOUT_MS = 25_000L
+    /** Screen frames over the realtime data channel — slightly faster than
+     *  the chunked LIVE_SCREEN cadence because delivery is instant. */
+    const val RT_SCREEN_FRAME_INTERVAL_MS = 1_200L
+
     // --- Build config exposure (so non-Gradle callers can read) ---
     val DEBUG = BuildConfig.DEBUG
     // Auto-synced from build.gradle versionName (was a stale hardcoded

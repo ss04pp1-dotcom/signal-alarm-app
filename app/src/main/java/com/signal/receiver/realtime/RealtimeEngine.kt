@@ -1,0 +1,335 @@
+package com.signal.receiver.realtime
+
+import android.content.Context
+import android.util.Log
+import org.webrtc.AudioSource
+import org.webrtc.Camera2Enumerator
+import org.webrtc.CameraVideoCapturer
+import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.SessionDescription
+import org.webrtc.SdpObserver
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
+import org.webrtc.audio.JavaAudioDeviceModule
+import java.nio.ByteBuffer
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+/**
+ * v1.7.0 REALTIME — kid-side WebRTC engine (the PUBLISHER).
+ *
+ * Builds a direct phone-to-phone connection to the owner and publishes:
+ *  - audio  : the microphone as a REAL streaming track (~0.15-0.3 s latency —
+ *             no chunks, no Firestore round-trips, continuous sound)
+ *  - camera : the front camera as a REAL 640x480@15 video track
+ *  - screen : accessibility-captured JPEG frames over an unreliable
+ *             DataChannel (delivered the instant they are taken — a slow
+ *             network drops stale frames instead of delaying fresh ones)
+ *  - check  : no media — just answers the owner's ping to measure whether a
+ *             direct connection is possible RIGHT NOW
+ *
+ * The engine is PURE WebRTC: all Firestore signaling is done by its owner
+ * (RealtimeService) through the [EngineListener] callbacks.
+ *
+ * ICE: Google's free STUN server plus the free OpenRelay TURN as a fallback
+ * for strict NATs — no paid infrastructure anywhere in this path.
+ */
+class RealtimeEngine(
+    private val context: Context,
+    private val kind: String,
+    private val listener: EngineListener,
+) {
+    interface EngineListener {
+        /** Local SDP offer is ready to be published to the session doc. */
+        fun onLocalOffer(sdp: String)
+
+        /** One local ICE candidate (trickled) to publish. */
+        fun onLocalCandidate(candidate: String)
+
+        /** connecting | connected | failed | closed */
+        fun onStateChanged(state: String)
+
+        /** Check mode: the owner's ping timestamp echoed back (unused here). */
+        fun onPong(timestampMs: Long)
+    }
+
+    companion object {
+        private const val TAG = "RealtimeEngine"
+
+        /** Free STUN + free public TURN fallback (OpenRelay project). */
+        fun iceServers(): List<PeerConnection.IceServer> = listOf(
+            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302")
+                .createIceServer(),
+            PeerConnection.IceServer.builder("turn:openrelay.metered.ca:80")
+                .setUsername("openrelayproject")
+                .setPassword("openrelayproject")
+                .createIceServer(),
+            PeerConnection.IceServer.builder("turn:openrelay.metered.ca:443?transport=tcp")
+                .setUsername("openrelayproject")
+                .setPassword("openrelayproject")
+                .createIceServer(),
+        )
+
+        /** "sdpMid|sdpMLineIndex|sdp" — ICE SDP never contains '|'. */
+        fun candidateToString(c: IceCandidate): String =
+            "${c.sdpMid}|${c.sdpMLineIndex}|${c.sdp}"
+
+        fun stringToCandidate(s: String): IceCandidate? {
+            val parts = s.split("|", limit = 3)
+            if (parts.size != 3) return null
+            val index = parts[1].toIntOrNull() ?: return null
+            return IceCandidate(parts[0], index, parts[2])
+        }
+    }
+
+    private val executor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val eglBase = EglBase.create()
+    private var factory: PeerConnectionFactory? = null
+    private var audioModule: JavaAudioDeviceModule? = null
+    private var audioSource: AudioSource? = null
+    private var videoSource: VideoSource? = null
+    private var videoCapturer: CameraVideoCapturer? = null
+    private var surfaceHelper: SurfaceTextureHelper? = null
+    private var pc: PeerConnection? = null
+    private var dataChannel: DataChannel? = null
+    private val appliedCandidates = HashSet<String>()
+
+    @Volatile
+    private var stopped = false
+
+    // ---------------------------------------------------------------- public
+
+    /** Build everything and create the SDP offer (delivered via callbacks). */
+    fun start() {
+        executor.execute {
+            if (stopped) return@execute
+            runCatching {
+                PeerConnectionFactory.initialize(
+                    PeerConnectionFactory.InitializationOptions.builder(context)
+                        .setEnableInternalTracer(false)
+                        .createInitializationOptions()
+                )
+
+                val adm = JavaAudioDeviceModule.builder(context).createAudioDeviceModule()
+                audioModule = adm
+                factory = PeerConnectionFactory.builder()
+                    .setAudioDeviceModule(adm)
+                    .setVideoEncoderFactory(
+                        DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
+                    )
+                    .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBase.eglBaseContext))
+                    .createPeerConnectionFactory()
+
+                val config = PeerConnection.RTCConfiguration(iceServers()).apply {
+                    sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                }
+                pc = factory!!.createPeerConnection(config, pcObserver)
+                    ?: error("createPeerConnection returned null")
+
+                when (kind) {
+                    RealtimeService.KIND_AUDIO -> {
+                        audioSource = factory!!.createAudioSource(MediaConstraints())
+                        val track = factory!!.createAudioTrack("kid_audio", audioSource)
+                        pc!!.addTrack(track, listOf("kid_stream"))
+                    }
+                    RealtimeService.KIND_CAMERA -> {
+                        val enumerator = Camera2Enumerator(context)
+                        val cameraName = enumerator.deviceNames.firstOrNull {
+                            enumerator.isFrontFacing(it)
+                        } ?: enumerator.deviceNames.firstOrNull()
+                        if (cameraName == null) error("no camera on this device")
+                        videoSource = factory!!.createVideoSource(false)
+                        surfaceHelper = SurfaceTextureHelper.create(
+                            "rt_cam", eglBase.eglBaseContext
+                        )
+                        val capturer = enumerator.createCapturer(cameraName, null)
+                        capturer.initialize(
+                            surfaceHelper, context, videoSource!!.capturerObserver
+                        )
+                        capturer.startCapture(640, 480, 15)
+                        videoCapturer = capturer
+                        val track = factory!!.createVideoTrack("kid_video", videoSource)
+                        pc!!.addTrack(track, listOf("kid_stream"))
+                    }
+                    // screen + check: no media tracks — frames / ping-pong go
+                    // over the data channel created below.
+                }
+
+                // Unreliable + unordered: a late frame is worthless — the
+                // newest one is already on its way. Keeps latency minimal.
+                val dcInit = DataChannel.Init().apply {
+                    ordered = false
+                    maxRetransmits = 0
+                }
+                dataChannel = pc!!.createDataChannel("rt", dcInit)
+                dataChannel!!.registerObserver(dcObserver)
+
+                pc!!.createOffer(object : SdpObserver {
+                    override fun onCreateSuccess(desc: SessionDescription) {
+                        pc!!.setLocalDescription(object : SdpObserver {
+                            override fun onSetSuccess() {
+                                listener.onLocalOffer(desc.description)
+                            }
+                            override fun onCreateSuccess(p0: SessionDescription?) {}
+                            override fun onCreateFailure(p0: String?) {}
+                            override fun onSetFailure(p0: String?) {
+                                listener.onStateChanged("failed")
+                            }
+                        }, desc)
+                    }
+                    override fun onSetSuccess() {}
+                    override fun onCreateFailure(error: String?) {
+                        listener.onStateChanged("failed")
+                    }
+                    override fun onSetFailure(error: String?) {
+                        listener.onStateChanged("failed")
+                    }
+                }, MediaConstraints())
+            }.onFailure {
+                Log.e(TAG, "engine start failed", it)
+                listener.onStateChanged("failed")
+            }
+        }
+    }
+
+    /** Owner's SDP answer arrived from the session doc. */
+    fun onRemoteAnswer(answerSdp: String) {
+        executor.execute {
+            val p = pc ?: return@execute
+            runCatching {
+                p.setRemoteDescription(
+                    object : SdpObserver {
+                        override fun onSetSuccess() {
+                            listener.onStateChanged("connecting")
+                        }
+                        override fun onCreateSuccess(p0: SessionDescription?) {}
+                        override fun onCreateFailure(p0: String?) {}
+                        override fun onSetFailure(p0: String?) {
+                            listener.onStateChanged("failed")
+                        }
+                    },
+                    SessionDescription(SessionDescription.Type.ANSWER, answerSdp),
+                )
+            }.onFailure {
+                Log.e(TAG, "setRemoteDescription failed", it)
+                listener.onStateChanged("failed")
+            }
+        }
+    }
+
+    /** One owner ICE candidate arrived from the session doc. */
+    fun onRemoteCandidate(candidateString: String) {
+        executor.execute {
+            val p = pc ?: return@execute
+            if (!appliedCandidates.add(candidateString)) return@execute
+            val candidate = stringToCandidate(candidateString) ?: return@execute
+            runCatching { p.addIceCandidate(candidate) }
+        }
+    }
+
+    /**
+     * Screen mode: send one JPEG frame. Returns false when the channel is
+     * not open yet (the caller simply skips this tick).
+     */
+    fun sendFrame(jpeg: ByteArray): Boolean {
+        val dc = dataChannel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        return runCatching {
+            dc.send(DataChannel.Buffer(ByteBuffer.wrap(jpeg), true))
+        }.isSuccess
+    }
+
+    /** Tear everything down. Safe to call multiple times. */
+    fun stop() {
+        if (stopped) return
+        stopped = true
+        executor.execute {
+            runCatching {
+                videoCapturer?.let { c -> runCatching { c.stopCapture() } }
+                runCatching { videoCapturer?.dispose() }
+                runCatching { surfaceHelper?.dispose() }
+                runCatching { dataChannel?.close() }
+                runCatching { pc?.close() }
+                runCatching { pc?.dispose() }
+                runCatching { audioSource?.dispose() }
+                runCatching { videoSource?.dispose() }
+                runCatching { factory?.dispose() }
+                runCatching { audioModule?.release() }
+                runCatching { eglBase.release() }
+            }.onFailure { Log.w(TAG, "engine teardown hiccup", it) }
+            executor.shutdown()
+        }
+    }
+
+    // ---------------------------------------------------------------- private
+
+    private val pcObserver = object : PeerConnection.Observer {
+        override fun onIceCandidate(candidate: IceCandidate) {
+            listener.onLocalCandidate(candidateToString(candidate))
+        }
+
+        override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
+            when (newState) {
+                PeerConnection.PeerConnectionState.CONNECTED ->
+                    listener.onStateChanged("connected")
+                PeerConnection.PeerConnectionState.FAILED ->
+                    listener.onStateChanged("failed")
+                PeerConnection.PeerConnectionState.CLOSED ->
+                    listener.onStateChanged("closed")
+                else -> Unit
+            }
+        }
+
+        override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState) {}
+        override fun onSignalingChange(newState: PeerConnection.SignalingState) {}
+        override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+        override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState) {}
+        override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+        override fun onAddStream(stream: MediaStream?) {}
+        override fun onRemoveStream(stream: MediaStream?) {}
+        override fun onDataChannel(channel: DataChannel?) {}
+        override fun onRenegotiationNeeded() {}
+        override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {}
+        override fun onTrack(transceiver: RtpTransceiver?) {}
+    }
+
+    private val dcObserver = object : DataChannel.Observer {
+        override fun onBufferedAmountChange(previousAmount: Long) {}
+        override fun onStateChange() {
+            Log.i(TAG, "kid data channel: ${dataChannel?.state()}")
+        }
+
+        override fun onMessage(buffer: DataChannel.Buffer) {
+            // Check mode: echo the owner's ping straight back so the owner
+            // can measure the round-trip time on a REAL connection.
+            if (buffer.binary) return
+            runCatching {
+                val bytes = ByteArray(buffer.data.remaining())
+                buffer.data.get(bytes)
+                val message = String(bytes, Charsets.UTF_8)
+                if (message.startsWith("ping:")) {
+                    sendText("pong:" + message.removePrefix("ping:"))
+                }
+            }.onFailure { Log.w(TAG, "data-channel message failed", it) }
+        }
+    }
+
+    private fun sendText(message: String) {
+        val dc = dataChannel ?: return
+        if (dc.state() != DataChannel.State.OPEN) return
+        runCatching {
+            dc.send(DataChannel.Buffer(ByteBuffer.wrap(message.toByteArray(Charsets.UTF_8)), false))
+        }
+    }
+}

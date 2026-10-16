@@ -55,6 +55,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.ui.viewinterop.AndroidView
+import com.signal.receiver.realtime.RealtimeService
+import org.webrtc.SurfaceViewRenderer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.signal.receiver.model.DeviceInfo
@@ -637,6 +640,199 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("STOP LIVE", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        // --- v1.7.0 REALTIME: direct phone-to-phone (WebRTC) — near-instant ---
+        Text(
+            "Realtime (Direct Connection)",
+            style = MaterialTheme.typography.titleMedium,
+            color = Amber,
+        )
+        Card(
+            colors = CardDefaults.cardColors(containerColor = DarkCard),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    "A DIRECT phone-to-phone link (no server in the middle): " +
+                        "screen frames, camera video and microphone sound arrive " +
+                        "almost instantly (0.1–0.4 s) instead of 2–4 s. " +
+                        "Both phones need v1.7.0+. The LIVE buttons above stay " +
+                        "as the fallback.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+
+                if (!state.rt.active) {
+                    // THE CHECK BUTTON — the user asked for exactly this:
+                    // prove FIRST whether a direct connection is possible.
+                    Button(
+                        onClick = { viewModel.rtCheck() },
+                        enabled = !state.rt.checking,
+                        colors = ButtonDefaults.buttonColors(containerColor = Success),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                    ) {
+                        Text(
+                            if (state.rt.checking) "CHECKING…" else "CHECK REALTIME",
+                            color = Color.White, fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    if (state.rt.checking) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            "Waking the other phone and testing a direct link " +
+                                "(up to 25 s)…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (state.rt.checkText.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            state.rt.checkText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (state.rt.checkOk == true) Success else Error,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Button(
+                            onClick = { viewModel.rtStart(RealtimeService.KIND_SCREEN) },
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).height(56.dp),
+                        ) {
+                            Text("SCREEN (RT)", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                        }
+                        Button(
+                            onClick = { viewModel.rtStart(RealtimeService.KIND_CAMERA) },
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).height(56.dp),
+                        ) {
+                            Text("CAMERA (RT)", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    Button(
+                        onClick = { viewModel.rtStart(RealtimeService.KIND_AUDIO) },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(56.dp),
+                    ) {
+                        Text("AUDIO (RT)", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    // ---- active realtime session ----
+                    Text(
+                        "REALTIME ${state.rt.kind.uppercase()} — " +
+                            (if (state.rt.phase == "live") "LIVE" else "connecting…"),
+                        color = Amber, fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    when (state.rt.kind) {
+                        RealtimeService.KIND_SCREEN -> {
+                            if (state.rt.frameBase64 != null) {
+                                val rtFrameBitmap by produceState<android.graphics.Bitmap?>(
+                                    initialValue = null,
+                                    state.rt.frameBase64,
+                                ) {
+                                    value = withContext(Dispatchers.Default) {
+                                        decodeBase64Bitmap(state.rt.frameBase64)
+                                    }
+                                }
+                                if (rtFrameBitmap != null) {
+                                    Image(
+                                        bitmap = rtFrameBitmap!!.asImageBitmap(),
+                                        contentDescription = "Realtime screen frame",
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                    )
+                                }
+                                Text(
+                                    "Frames received: ${state.rt.framesReceived}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                Text(
+                                    state.rt.statusText.ifBlank { "Connecting directly…" },
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        RealtimeService.KIND_CAMERA -> {
+                            val track = state.rt.videoTrack
+                            val eglCtx = viewModel.rtEglContext
+                            if (track != null && eglCtx != null) {
+                                val rendererRef = remember { mutableStateOf<SurfaceViewRenderer?>(null) }
+                                // Attach / detach the sink whenever the track changes.
+                                DisposableEffect(track) {
+                                    val renderer = rendererRef.value
+                                    if (renderer != null) {
+                                        runCatching { track.addSink(renderer) }
+                                    }
+                                    onDispose {
+                                        runCatching { renderer?.let { track.removeSink(it) } }
+                                    }
+                                }
+                                AndroidView(
+                                    factory = { ctx ->
+                                        SurfaceViewRenderer(ctx).apply {
+                                            runCatching {
+                                                init(eglCtx, null)
+                                                setMirror(true)
+                                                setEnableHardwareScaler(true)
+                                            }
+                                            rendererRef.value = this
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth().height(320.dp),
+                                )
+                                Text(
+                                    "Live video — direct connection.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                Text(
+                                    state.rt.statusText.ifBlank { "Waiting for the camera track…" },
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        else -> {
+                            // audio
+                            Text(
+                                "LISTENING LIVE — direct mic connection. " +
+                                    "Sound plays on this phone's speaker in real time.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    if (state.rt.phase != "live") {
+                        Text(
+                            state.rt.statusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = { viewModel.rtStop() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Error),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("STOP REALTIME", color = Color.White, fontWeight = FontWeight.Bold)
                     }
                 }
             }

@@ -19,7 +19,15 @@ enum class SignalType {
     /** Near-live video broadcast: receiver streams front-camera JPEG frames as a live feed. */
     live_video,
     /** Near-live SCREEN broadcast (v1.6.0): receiver streams screenshots of its display. */
-    live_screen;
+    live_screen,
+    /** v1.7.0 REALTIME: connectivity test — kid answers a direct (WebRTC) ping. */
+    rt_check,
+    /** v1.7.0 REALTIME: direct mic stream (no chunks, ~0.2 s latency). */
+    rt_audio,
+    /** v1.7.0 REALTIME: direct front-camera video track. */
+    rt_camera,
+    /** v1.7.0 REALTIME: screen frames over a direct data channel. */
+    rt_screen;
 
     val wire: String get() = name.lowercase()
 
