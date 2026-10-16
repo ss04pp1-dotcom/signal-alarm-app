@@ -508,13 +508,13 @@ class FirestoreRepository(
      *  (status, history metadata) stays intact — only the heavy payload
      *  field is removed, so nothing readable about the media ever lingers
      *  in the database. */
-    suspend fun clearSignalAudioField(signalId: String) = runCatching {
+    suspend fun clearSignalAudioField(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update("audioBase64", FieldValue.delete())
             .await()
     }
 
-    suspend fun clearSignalImageFields(signalId: String) = runCatching {
+    suspend fun clearSignalImageFields(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update(
                 "frontImageBase64", FieldValue.delete(),
@@ -523,7 +523,7 @@ class FirestoreRepository(
             .await()
     }
 
-    suspend fun clearSignalScreenshotField(signalId: String) = runCatching {
+    suspend fun clearSignalScreenshotField(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update("screenshotBase64", FieldValue.delete())
             .await()
