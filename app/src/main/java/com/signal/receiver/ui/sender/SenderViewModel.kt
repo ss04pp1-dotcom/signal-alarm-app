@@ -30,6 +30,17 @@ data class ConnectionUiState(
     val backend: Boolean? = null,
 )
 
+/** State of a LIVE broadcast session (near-live audio or video feed). */
+data class LiveStreamUiState(
+    val active: Boolean = false,
+    val kind: String = "audio",          // LiveStreamService.KIND_AUDIO / KIND_VIDEO
+    val signalId: String = "",
+    val audioChunksPlayed: Int = 0,
+    val videoFrames: Int = 0,
+    val latestFrameBase64: String? = null,
+    val lastAudioBase64: String? = null,
+)
+
 data class SenderUiState(
     val title: String = "",
     val message: String = "",
@@ -57,6 +68,9 @@ data class SenderUiState(
     val targetLocationUpdatedAt: Long = 0L,
     val trackingActive: Boolean = false,
     val connection: ConnectionUiState = ConnectionUiState(),
+    /** Owner-chosen ambient-audio duration (s) — 5..300, default 10. */
+    val audioDurationSec: Int = Constants.AUDIO_DURATION_DEFAULT_SEC,
+    val live: LiveStreamUiState = LiveStreamUiState(),
 )
 
 class SenderViewModel(
@@ -191,6 +205,11 @@ init {
     fun setMessage(v: String) { _ui.value = _ui.value.copy(message = v) }
     fun setType(v: SignalType) { _ui.value = _ui.value.copy(type = v) }
     fun setTargetDeviceId(v: String) { _ui.value = _ui.value.copy(targetDeviceId = v) }
+    fun setAudioDurationSec(v: Int) {
+        _ui.value = _ui.value.copy(
+            audioDurationSec = v.coerceIn(Constants.AUDIO_DURATION_MIN_SEC, Constants.AUDIO_DURATION_MAX_SEC)
+        )
+    }
 
     fun send() {
         val current = _ui.value
@@ -243,20 +262,22 @@ init {
     fun startAudioRecording() {
         if (ui.value.targetDeviceId.isBlank()) return
         setType(SignalType.record_audio)
-        
+        val duration = _ui.value.audioDurationSec
+
         viewModelScope.launch {
             _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "", isRecordingAudio = true, audioBase64 = null)
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Record Audio",
-                    message = "Recording 10s of ambient audio",
+                    // The duration is parsed by the receiver (SignalHandler).
+                    message = "Recording ${duration}s of ambient audio",
                     type = SignalType.record_audio,
                     targetDeviceId = _ui.value.targetDeviceId,
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
-            
+
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(sending = false, resultText = "Signal sent. Waiting 10s for audio to be recorded...")
+                _ui.value = _ui.value.copy(sending = false, resultText = "Signal sent. Waiting ${duration}s for audio to be recorded...")
                 observeAudioResult(signalId)
             }.onFailure { t ->
                 _ui.value = _ui.value.copy(sending = false, isError = true, isRecordingAudio = false, resultText = "Failed to send signal: ${t.message}")
@@ -441,6 +462,174 @@ init {
         _ui.value = _ui.value.copy(trackingActive = false, targetLat = null, targetLng = null)
     }
 
+    // ------------------------------------------------------------ LIVE broadcast
+
+    private var liveJob: Job? = null
+    private val liveSeenSeq = mutableSetOf<Int>()
+    private val liveAudioQueue = ArrayDeque<Pair<Int, String>>() // seq → base64 WAV
+    private var livePlayer: android.media.MediaPlayer? = null
+    private var livePlaying = false
+
+    /** Start a near-LIVE audio broadcast from the target phone. */
+    fun startLiveAudio() {
+        startLiveStream(SignalType.live_audio, "Live audio broadcast", com.signal.receiver.live.LiveStreamService.KIND_AUDIO)
+    }
+
+    /** Start a near-LIVE front-camera video feed from the target phone. */
+    fun startLiveVideo() {
+        startLiveStream(SignalType.live_video, "Live video broadcast", com.signal.receiver.live.LiveStreamService.KIND_VIDEO)
+    }
+
+    private fun startLiveStream(type: SignalType, title: String, kind: String) {
+        if (ui.value.targetDeviceId.isBlank()) return
+        if (_ui.value.live.active) return
+        setType(type)
+
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(
+                sending = true, isError = false, resultText = "",
+                live = LiveStreamUiState(active = true, kind = kind),
+            )
+            val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
+                app.firestoreRepository.sendSignal(
+                    title = title,
+                    message = title,
+                    type = type,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+            result.onSuccess { signalId ->
+                _ui.value = _ui.value.copy(
+                    sending = false,
+                    resultText = "LIVE $kind started — streaming...",
+                    live = _ui.value.live.copy(signalId = signalId),
+                )
+                collectLiveChunks(signalId, kind)
+            }.onFailure { t ->
+                _ui.value = _ui.value.copy(
+                    sending = false, isError = true,
+                    resultText = "Failed to start live stream: ${t.message}",
+                    live = LiveStreamUiState(),
+                )
+            }
+        }
+    }
+
+    /** Owner-tapped STOP LIVE: tell the receiver to stop, drop our listener. */
+    fun stopLiveStream(keepResultText: Boolean = true) {
+        if (!_ui.value.live.active) return
+        viewModelScope.launch {
+            kotlinx.coroutines.withTimeoutOrNull(8000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Stop live",
+                    message = "Stopping live broadcast",
+                    type = SignalType.stop,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            }
+        }
+        endLiveStreamLocally(keepResultText)
+    }
+
+    private fun endLiveStreamLocally(keepResultText: Boolean) {
+        liveJob?.cancel()
+        liveJob = null
+        liveSeenSeq.clear()
+        liveAudioQueue.clear()
+        livePlaying = false
+        runCatching { livePlayer?.release() }
+        livePlayer = null
+        _ui.value = _ui.value.copy(
+            live = LiveStreamUiState(),
+            resultText = if (keepResultText) "Live broadcast ended." else _ui.value.resultText,
+        )
+    }
+
+    private fun collectLiveChunks(signalId: String, kind: String) {
+        liveJob?.cancel()
+        liveSeenSeq.clear()
+        liveJob = viewModelScope.launch {
+            app.firestoreRepository.observeLiveChunks(
+                signalId,
+                onChunk = { seq, chunkKind, data ->
+                    if (!liveSeenSeq.add(seq)) return@observeLiveChunks  // dedupe
+                    if (chunkKind == "video") {
+                        _ui.value = _ui.value.copy(
+                            live = _ui.value.live.copy(
+                                videoFrames = _ui.value.live.videoFrames + 1,
+                                latestFrameBase64 = data,
+                            )
+                        )
+                    } else {
+                        liveAudioQueue.addLast(seq to data)
+                        maybePlayNextLiveChunk(signalId)
+                    }
+                    // Consume server-side too (keeps Firestore storage clean).
+                    app.firestoreRepository.deleteLiveChunk(signalId, seq)
+                },
+                onError = { },
+            ).collect { /* events arrive via onChunk */ }
+        }
+    }
+
+    /** Sequential playback of the live audio chunks (near-live listening). */
+    private fun maybePlayNextLiveChunk(signalId: String) {
+        if (livePlaying) return
+        val next = liveAudioQueue.removeFirstOrNull() ?: return
+        livePlaying = true
+        viewModelScope.launch {
+            val file = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                runCatching {
+                    java.io.File(app.cacheDir, "live_${signalId}_${next.first}.wav").apply {
+                        writeBytes(android.util.Base64.decode(next.second, android.util.Base64.DEFAULT))
+                    }
+                }.getOrNull()
+            }
+            if (file == null) {
+                livePlaying = false
+                _ui.value = _ui.value.copy(
+                    live = _ui.value.live.copy(audioChunksPlayed = _ui.value.live.audioChunksPlayed + 1)
+                )
+                maybePlayNextLiveChunk(signalId)
+                return@launch
+            }
+            try {
+                val mp = android.media.MediaPlayer()
+                livePlayer = mp
+                mp.setDataSource(file.absolutePath)
+                mp.prepare()
+                mp.setOnCompletionListener {
+                    runCatching { it.release() }
+                    if (livePlayer === mp) livePlayer = null
+                    livePlaying = false
+                    file.delete()
+                    _ui.value = _ui.value.copy(
+                        live = _ui.value.live.copy(audioChunksPlayed = _ui.value.live.audioChunksPlayed + 1)
+                    )
+                    maybePlayNextLiveChunk(signalId)
+                }
+                mp.start()
+            } catch (e: Exception) {
+                runCatching { livePlayer?.release() }
+                livePlayer = null
+                livePlaying = false
+                file.delete()
+                _ui.value = _ui.value.copy(
+                    live = _ui.value.live.copy(audioChunksPlayed = _ui.value.live.audioChunksPlayed + 1)
+                )
+                maybePlayNextLiveChunk(signalId)
+            }
+        }
+    }
+
+    override fun onCleared() {
+        // Release the live player; the receiver's stream self-caps safely.
+        runCatching { livePlayer?.release() }
+        livePlayer = null
+        super.onCleared()
+    }
+
     private fun observeStatus(signalId: String) {
         viewModelScope.launch {
             app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
@@ -456,6 +645,8 @@ init {
                             com.signal.receiver.model.SignalType.screenshot -> "Screenshot command delivered..."
                             com.signal.receiver.model.SignalType.snapshot -> "Snapshot command delivered..."
                             com.signal.receiver.model.SignalType.record_audio -> "Audio command delivered..."
+                            com.signal.receiver.model.SignalType.live_audio -> "LIVE audio starting on the target phone..."
+                            com.signal.receiver.model.SignalType.live_video -> "LIVE video starting on the target phone..."
                             else -> "Signal delivered. Ringing..."
                         }
                     }

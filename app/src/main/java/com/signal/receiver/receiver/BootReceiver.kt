@@ -52,6 +52,11 @@ class BootReceiver : BroadcastReceiver() {
                 val app = SignalApp.get(context)
                 runCatching { app.authGate.silentSignIn() }
                 runCatching { app.fcmRegistrar.ensureRegistered(force = true) }
+                // Re-arm the exact-alarm heartbeat (alarms are lost on reboot)
+                // and refresh presence right away — a reboot proves the phone
+                // is alive and online.
+                com.signal.receiver.receiver.HeartbeatScheduler.scheduleNext(context)
+                runCatching { app.firestoreRepository.heartbeat() }
             } catch (t: Throwable) {
                 Log.w(TAG, "Boot re-registration failed: ${t.message}")
             } finally {

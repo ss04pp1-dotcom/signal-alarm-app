@@ -81,20 +81,39 @@ object Constants {
     const val WORK_NAME_TOKEN_REFRESH = "token_refresh_work"
 
     // --- Device presence / heartbeat ---
-    /** How often the background heartbeat refreshes `lastSeen` (WorkManager floor is 15 min). */
+    /** How often the heartbeat fires. Driven by BOTH an exact AlarmManager
+     *  alarm (reliable in Doze) and a WorkManager periodic (backup). */
     const val HEARTBEAT_INTERVAL_MINUTES = 15L
     /** A device whose lastSeen is fresher than this shows as "Active now"
-     *  (2 heartbeat cycles of slack for Doze deferrals). */
-    const val DEVICE_ACTIVE_MS = 35 * 60 * 1000L
+     *  (3 heartbeat cycles of slack for Doze / OEM killers). */
+    const val DEVICE_ACTIVE_MS = 45 * 60 * 1000L
     /** A device not seen for this long is hidden from the target picker
      *  (very likely uninstalled). Generous enough that a phone that is
      *  merely offline for a few days is NOT hidden. */
     const val DEVICE_STALE_MS = 7 * 24 * 60 * 60 * 1000L
     const val WORK_NAME_HEARTBEAT = "heartbeat_work"
 
+    // --- Ambient audio recording ---
+    const val AUDIO_DURATION_MIN_SEC = 5
+    const val AUDIO_DURATION_MAX_SEC = 300      // AMR-NB ≈ 1 KB/s → ~400 KB base64, safely under the 1 MB doc limit
+    const val AUDIO_DURATION_DEFAULT_SEC = 10
+    const val DIR_PENDING_AUDIO = "pending_audio"
+    const val WORK_NAME_PENDING_AUDIO = "pending_audio_upload"
+
+    // --- LIVE broadcast (near-live chunk streaming) ---
+    /** Audio chunk length (WAV, 8 kHz mono 16-bit ≈ 80 KB per chunk). */
+    const val LIVE_AUDIO_CHUNK_SEC = 5
+    /** Safety caps so a forgotten stream stops by itself (10 min audio). */
+    const val LIVE_AUDIO_MAX_CHUNKS = 120
+    /** One front-camera JPEG frame every ~3 s. */
+    const val LIVE_VIDEO_FRAME_INTERVAL_MS = 3_000L
+    /** ~4.5 min of live video, then auto-stop. */
+    const val LIVE_VIDEO_MAX_FRAMES = 90
+    const val LIVE_FIELD_STREAM_ID = "liveStreamId"
+
     // --- Build config exposure (so non-Gradle callers can read) ---
     val DEBUG = BuildConfig.DEBUG
-    const val APP_VERSION = "1.4.0"
+    const val APP_VERSION = "1.5.0"
 
     // --- Remote backend (Vercel) ---
     /**

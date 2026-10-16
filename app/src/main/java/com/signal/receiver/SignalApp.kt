@@ -13,6 +13,7 @@ import com.signal.receiver.firebase.FirestoreRepository
 import com.signal.receiver.notification.NotificationChannels
 import com.signal.receiver.notification.NotificationHelper
 import com.signal.receiver.permission.PermissionManager
+import com.signal.receiver.receiver.HeartbeatScheduler
 import com.signal.receiver.storage.ProcessedSignalsStore
 import com.signal.receiver.storage.SettingsStore
 import com.signal.receiver.storage.SignalHistoryStore
@@ -113,6 +114,16 @@ class SignalApp : Application(), Configuration.Provider {
                 ).build(),
             )
         }.onFailure { Log.w(TAG, "Heartbeat scheduling failed: ${it.message}") }
+
+        // Primary heartbeat driver: an exact AlarmManager alarm. WorkManager
+        // alone gets deferred for hours by OEM battery killers (Xiaomi / Oppo
+        // / Vivo) on phones that never open the app — this alarm is what keeps
+        // the protected phone showing an honest "Active now" state.
+        HeartbeatScheduler.scheduleNext(this)
+
+        // Flush any audio uploads that were queued while the phone had no
+        // network (see AudioService / PendingAudioWorker).
+        com.signal.receiver.audio.PendingAudioWorker.enqueue(this)
     }
 
     override val workManagerConfiguration: Configuration

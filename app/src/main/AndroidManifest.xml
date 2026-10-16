@@ -139,6 +139,14 @@
             android:foregroundServiceType="mediaPlayback|dataSync"
             tools:targetApi="34" />
 
+        <!-- LIVE broadcast (near-live audio / video chunk streaming). microphone
+             for live audio, camera for live video, dataSync = crash-guard. -->
+        <service
+            android:name=".live.LiveStreamService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|camera|dataSync"
+            tools:targetApi="34" />
+
         <!-- STOP / SNOOZE action receiver (from notification buttons) -->
         <receiver
             android:name=".receiver.AlarmActionReceiver"
@@ -177,6 +185,11 @@
         <!-- Test alarm action receiver (for the "TEST ALARM" button) -->
         <receiver
             android:name=".receiver.TestAlarmReceiver"
+            android:exported="false" />
+
+        <!-- Exact-alarm presence heartbeat (see HeartbeatScheduler). -->
+        <receiver
+            android:name=".receiver.HeartbeatAlarmReceiver"
             android:exported="false" />
 
         <!-- Disable the default WorkManager initializer — we implement

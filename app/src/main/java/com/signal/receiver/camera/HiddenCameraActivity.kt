@@ -9,6 +9,7 @@ import androidx.core.content.ContextCompat
 import com.signal.receiver.SignalApp
 import com.signal.receiver.audio.AudioService
 import com.signal.receiver.location.LocationService
+import com.signal.receiver.live.LiveStreamService
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -28,6 +29,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  *  - snapshot        → verify CAMERA, hand off to [CameraService], finish.
  *  - start_audio     → hand off to [AudioService], finish.
  *  - start_location  → hand off to [LocationService], finish.
+ *  - start_live_audio / start_live_video → hand off to [LiveStreamService].
  *
  * The actual photo capture no longer happens here: CameraX bound to an
  * activity goes dormant the moment the display turns off (the screen-off
@@ -73,11 +75,35 @@ class HiddenCameraActivity : ComponentActivity() {
             // (defence in depth — SignalHandler already verified it).
             val serviceIntent = Intent(this, AudioService::class.java).apply {
                 putExtra("signalId", signalId)
+                // Owner-chosen duration (5..300 s); AudioService clamps it.
+                intent.getIntExtra("durationSec", -1).takeIf { it > 0 }?.let {
+                    putExtra("durationSec", it)
+                }
             }
             runCatching { ContextCompat.startForegroundService(this, serviceIntent) }
                 .onFailure {
                     Log.e(TAG, "Could not start AudioService", it)
                     markFailedAndFinish("audio_service_start_failed")
+                    return
+                }
+            finish()
+            return
+        } else if (action == "start_live_audio" || action == "start_live_video") {
+            if (signalId == null) {
+                finish()
+                return
+            }
+            // Permissions are re-checked inside LiveStreamService.
+            val kind = if (action == "start_live_audio")
+                LiveStreamService.KIND_AUDIO else LiveStreamService.KIND_VIDEO
+            val serviceIntent = Intent(this, LiveStreamService::class.java).apply {
+                putExtra("signalId", signalId)
+                putExtra(LiveStreamService.EXTRA_KIND, kind)
+            }
+            runCatching { ContextCompat.startForegroundService(this, serviceIntent) }
+                .onFailure {
+                    Log.e(TAG, "Could not start LiveStreamService", it)
+                    markFailedAndFinish("live_service_start_failed")
                     return
                 }
             finish()

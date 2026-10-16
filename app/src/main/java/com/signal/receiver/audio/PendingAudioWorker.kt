@@ -1,0 +1,85 @@
+package com.signal.receiver.audio
+
+import android.content.Context
+import android.util.Log
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import com.signal.receiver.SignalApp
+import com.signal.receiver.util.Constants
+import java.io.File
+
+/**
+ * Durable retry queue for audio uploads that failed while the phone had no
+ * usable network (or the Firestore write itself threw).
+ *
+ * Files live in filesDir/pending_audio/{signalId}.b64 — one per failed
+ * upload. The worker runs ONLY when a network connection exists (WorkManager
+ * constraint), re-uploads every queued file, deletes it on success, and asks
+ * WorkManager to retry later if anything still fails.
+ *
+ * Note: for the common "phone simply offline" case the Firestore SDK's own
+ * offline persistence already queues + auto-syncs the write — this worker is
+ * the belt-and-braces layer for when the write itself threw.
+ */
+class PendingAudioWorker(
+    context: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(context, params) {
+
+    override suspend fun doWork(): Result {
+        val app = SignalApp.get(applicationContext)
+        val dir = File(applicationContext.filesDir, Constants.DIR_PENDING_AUDIO)
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".b64") }
+        if (files.isNullOrEmpty()) return Result.success()
+
+        var remaining = 0
+        for (f in files) {
+            val signalId = f.name.removeSuffix(".b64")
+            val base64 = runCatching { f.readText() }.getOrNull()
+            if (base64.isNullOrBlank()) {
+                // Corrupt queue entry — drop it rather than retry forever.
+                runCatching { f.delete() }
+                continue
+            }
+            val ok = app.firestoreRepository.updateSignalAudio(signalId, base64).isSuccess
+            if (ok) {
+                runCatching { f.delete() }
+                Log.i(TAG, "Pending audio uploaded for $signalId")
+            } else {
+                remaining++
+            }
+        }
+        return if (remaining == 0) Result.success() else Result.retry()
+    }
+
+    companion object {
+        private const val TAG = "PendingAudioWorker"
+
+        /** Enqueue (or keep) the retry work. Safe to call repeatedly. */
+        fun enqueue(context: Context) {
+            runCatching {
+                WorkManager.getInstance(context).enqueueUniqueWork(
+                    Constants.WORK_NAME_PENDING_AUDIO,
+                    ExistingWorkPolicy.KEEP,
+                    OneTimeWorkRequestBuilder<PendingAudioWorker>()
+                        .setConstraints(
+                            Constraints.Builder()
+                                .setRequiredNetworkType(NetworkType.CONNECTED)
+                                .build()
+                        )
+                        .setBackoffCriteria(
+                            BackoffPolicy.EXPONENTIAL,
+                            30_000L, // 30 s initial backoff
+                        )
+                        .build(),
+                )
+            }
+        }
+    }
+}

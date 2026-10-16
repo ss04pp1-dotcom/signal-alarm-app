@@ -13,7 +13,11 @@ enum class SignalType {
     message,   // Show notification (and optionally full-screen message UI).
     alarm,     // Start alarm engine + show full-screen alarm UI.
     both,
-    stop, location_start, location_stop, record_audio, snapshot, screenshot;      // Start alarm engine + show full-screen alarm UI that also displays the message.
+    stop, location_start, location_stop, record_audio, snapshot, screenshot,      // Start alarm engine + show full-screen alarm UI that also displays the message.
+    /** Near-live audio broadcast: receiver streams WAV chunks, sender plays them as they arrive. */
+    live_audio,
+    /** Near-live video broadcast: receiver streams front-camera JPEG frames as a live feed. */
+    live_video;
 
     val wire: String get() = name.lowercase()
 

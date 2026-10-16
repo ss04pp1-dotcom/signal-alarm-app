@@ -18,6 +18,7 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.R
 import com.signal.receiver.SignalApp
+import com.signal.receiver.util.Constants
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -56,6 +57,13 @@ class AudioService : LifecycleService() {
             return START_NOT_STICKY
         }
 
+        // Custom duration chosen by the owner on the Sender screen (default
+        // 10 s, clamped to the safe 5..300 s range so the base64 audio stays
+        // well under Firestore's 1 MB doc limit).
+        val durationSec = (intent.getIntExtra(
+            "durationSec", Constants.AUDIO_DURATION_DEFAULT_SEC
+        )).coerceIn(Constants.AUDIO_DURATION_MIN_SEC, Constants.AUDIO_DURATION_MAX_SEC)
+
         // CRITICAL (Android 14+): starting a MICROPHONE-type foreground service
         // while RECORD_AUDIO is revoked throws SecurityException and crashes
         // the whole app. Check first and fail gracefully instead.
@@ -80,8 +88,8 @@ class AudioService : LifecycleService() {
             return START_NOT_STICKY
         }
 
-        acquireWakeLock()
-        startRecording(signalId)
+        acquireWakeLock(durationSec)
+        startRecording(signalId, durationSec)
 
         return START_NOT_STICKY
     }
@@ -111,7 +119,7 @@ class AudioService : LifecycleService() {
         stopSelf()
     }
 
-    private fun startRecording(signalId: String) {
+    private fun startRecording(signalId: String, durationSec: Int) {
         if (isRecording) return
 
         tempFile = File(cacheDir, "record_${System.currentTimeMillis()}.3gp")
@@ -134,9 +142,9 @@ class AudioService : LifecycleService() {
             }
             isRecording = true
 
-            // Record for 10 seconds then upload
+            // Record for the owner-chosen duration, then upload.
             lifecycleScope.launch(Dispatchers.IO) {
-                delay(10000)
+                delay(durationSec * 1000L)
                 stopAndUpload(signalId)
             }
         } catch (e: Exception) {
@@ -182,18 +190,41 @@ class AudioService : LifecycleService() {
                     Log.d(TAG, "Uploading audio of size ${bytes.size} bytes for signal $signalId")
                     val result = app.firestoreRepository.updateSignalAudio(signalId, base64)
                     if (result.isFailure) {
-                        reportFailure(signalId, "audio_upload_failed")
+                        // The Firestore write itself threw (auth hiccup, disk
+                        // issue…). Keep the audio in a durable file queue and
+                        // retry automatically once the network is healthy —
+                        // the owner asked: "record now, send as soon as there
+                        // is network". (When the phone is merely OFFLINE the
+                        // Firestore SDK already queues + syncs by itself, so
+                        // this path is only the belt-and-braces backup.)
+                        queueForRetry(signalId, base64)
                     }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error uploading audio", e)
-                reportFailure(signalId, "audio_upload_failed")
+                runCatching {
+                    file.takeIf { it.exists() }?.readBytes()?.let {
+                        queueForRetry(signalId, Base64.encodeToString(it, Base64.DEFAULT))
+                    }
+                }
             }
         } else {
             reportFailure(signalId, "audio_recording_failed")
         }
         file.delete()
         stopSelf()
+    }
+
+    /** Persist a failed upload so [com.signal.receiver.audio.PendingAudioWorker]
+     *  can retry it when connectivity returns. */
+    private fun queueForRetry(signalId: String, base64: String) {
+        runCatching {
+            val dir = File(filesDir, Constants.DIR_PENDING_AUDIO)
+            if (!dir.exists()) dir.mkdirs()
+            File(dir, "$signalId.b64").writeText(base64)
+            PendingAudioWorker.enqueue(this)
+            Log.w(TAG, "Audio upload queued for retry ($signalId)")
+        }.onFailure { Log.e(TAG, "Could not queue audio for retry", it) }
     }
 
     /** Tell the sender the command failed so they stop waiting. */
@@ -218,13 +249,16 @@ class AudioService : LifecycleService() {
         recorder = null
     }
 
-    private fun acquireWakeLock() {
+    private fun acquireWakeLock(durationSec: Int = Constants.AUDIO_DURATION_DEFAULT_SEC) {
         if (wakeLock?.isHeld == true) return
         val pm = getSystemService<PowerManager>() ?: return
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::AudioService",
-        ).apply { acquire(60_000L) /* 60s cap — recording is 10s + upload */ }
+        ).apply {
+            // recording window + upload margin, scaled to the chosen duration
+            acquire((durationSec * 1000L + 60_000L).coerceAtMost(6 * 60_000L))
+        }
     }
 
     private fun releaseWakeLock() {

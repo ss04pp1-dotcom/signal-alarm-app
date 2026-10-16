@@ -1,0 +1,90 @@
+package com.signal.receiver.receiver
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.util.Log
+import com.signal.receiver.SignalApp
+import com.signal.receiver.util.Constants
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+/**
+ * AlarmManager-driven presence heartbeat.
+ *
+ * WHY THIS EXISTS: the WorkManager periodic heartbeat alone was NOT enough on
+ * the protected (kid) phones. Those phones never open the app, so the only
+ * things refreshing `lastSeen` were FCM deliveries and the periodic worker —
+ * and aggressive OEM battery managers (Xiaomi / Oppo / Vivo, very common in
+ * Bangladesh) defer WorkManager jobs for hours even with the battery
+ * exemption granted. The owner then saw their OWN phone as "Active now" but
+ * the protected phone as stale, even while it was online.
+ *
+ * setExactAndAllowWhileIdle() fires in Doze (throttled to ~once per 9 min,
+ * which our 15-min interval respects) and is far more reliable than
+ * JobScheduler-based WorkManager on OEM killers. The WorkManager periodic
+ * stays registered as a backup driver — both paths call the same
+ * FirestoreRepository.heartbeat() and are idempotent.
+ *
+ * Chain: every fire → heartbeat + schedule the next alarm. Re-armed on app
+ * start (SignalApp), on boot / package replace (BootReceiver) and on every
+ * FCM delivery (process wake).
+ */
+class HeartbeatAlarmReceiver : BroadcastReceiver() {
+
+    override fun onReceive(context: Context, intent: Intent) {
+        val pending = goAsync()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                val app = SignalApp.get(context)
+                runCatching { app.firestoreRepository.heartbeat() }
+                    .onFailure { Log.w(TAG, "Alarm heartbeat failed: ${it.message}") }
+            } finally {
+                HeartbeatScheduler.scheduleNext(context)
+                pending.finish()
+            }
+        }
+    }
+
+    companion object { private const val TAG = "HeartbeatAlarm" }
+}
+
+/** Schedules / re-arms the periodic heartbeat alarm. Idempotent. */
+object HeartbeatScheduler {
+
+    private const val TAG = "HeartbeatScheduler"
+    private const val REQUEST_CODE = 4242
+
+    /** Public entry: arm the first (or next) heartbeat alarm. */
+    fun scheduleNext(context: Context) {
+        runCatching {
+            val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val pi = pendingIntent(context)
+            val at = System.currentTimeMillis() +
+                Constants.HEARTBEAT_INTERVAL_MINUTES * 60_000L
+            // Exact alarms need SCHEDULE_EXACT_ALARM (declared) on Android 12+;
+            // if the user revoked it, fall back to the inexact Doze-tolerant
+            // variant — still better than no alarm at all.
+            val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+            if (canExact) {
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+            } else {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+            }
+            Log.d(TAG, "Next heartbeat alarm armed for +${Constants.HEARTBEAT_INTERVAL_MINUTES} min")
+        }.onFailure { Log.w(TAG, "Could not arm heartbeat alarm: ${it.message}") }
+    }
+
+    private fun pendingIntent(context: Context): PendingIntent =
+        PendingIntent.getBroadcast(
+            context,
+            REQUEST_CODE,
+            Intent(context, HeartbeatAlarmReceiver::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+}

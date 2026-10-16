@@ -10,6 +10,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.signal.receiver.location.LocationService
 import com.signal.receiver.camera.HiddenCameraActivity
+import com.signal.receiver.live.LiveStreamService
 import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.SignalApp
 import com.signal.receiver.model.Signal
@@ -52,10 +53,22 @@ object SignalHandler {
         context: Context,
         signalId: String,
         action: String? = null,
+        durationSec: Int? = null,
     ): Intent = Intent(context, HiddenCameraActivity::class.java).apply {
         if (action != null) putExtra("action", action)
+        if (durationSec != null) putExtra("durationSec", durationSec)
         putExtra("signalId", signalId)
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+    }
+
+    /**
+     * Owner-chosen ambient-audio duration, encoded by the sender in the
+     * message ("Recording 45s of ambient audio") and parsed here. Falls back
+     * to the 10 s default for anything unparseable — old senders keep working.
+     */
+    private fun parseAudioDurationSec(message: String): Int? {
+        val m = Regex("(\\d{1,3})\\s*s").find(message) ?: return null
+        return m.groupValues[1].toIntOrNull()?.takeIf { it in 1..999 }
     }
 
     suspend fun handle(context: Context, signal: Signal) {
@@ -81,7 +94,11 @@ object SignalHandler {
         when (signal.type) {
             SignalType.message -> notification.showMessageNotification(signal)
 
-            SignalType.stop -> engine.stop()
+            SignalType.stop -> {
+                engine.stop()
+                // STOP also ends any running LIVE broadcast.
+                runCatching { LiveStreamService.stopIfRunning() }
+            }
 
             SignalType.snapshot -> {
                 when {
@@ -160,11 +177,80 @@ object SignalHandler {
                     else -> {
                         failed = !runCatching {
                             context.startActivity(
-                                trampolineIntent(context, signal.signalId, action = "start_audio")
+                                trampolineIntent(
+                                    context, signal.signalId, action = "start_audio",
+                                    durationSec = parseAudioDurationSec(signal.message),
+                                )
                             )
                         }.isSuccess
                         if (failed) app.firestoreRepository.markSignalFailed(
                             signal.signalId, "audio_launch_failed"
+                        )
+                    }
+                }
+            }
+
+            SignalType.live_audio -> {
+                when {
+                    !hasPermission(context, Manifest.permission.RECORD_AUDIO) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification("microphone")
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "microphone_permission_missing"
+                        )
+                    }
+                    !hasOverlay(context) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Display over other apps (needed for live audio)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "overlay_permission_missing"
+                        )
+                    }
+                    else -> {
+                        failed = !runCatching {
+                            context.startActivity(
+                                trampolineIntent(
+                                    context, signal.signalId, action = "start_live_audio"
+                                )
+                            )
+                        }.isSuccess
+                        if (failed) app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "live_audio_launch_failed"
+                        )
+                    }
+                }
+            }
+
+            SignalType.live_video -> {
+                when {
+                    !hasPermission(context, Manifest.permission.CAMERA) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification("camera")
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "camera_permission_missing"
+                        )
+                    }
+                    !hasOverlay(context) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Display over other apps (needed for live video)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "overlay_permission_missing"
+                        )
+                    }
+                    else -> {
+                        failed = !runCatching {
+                            context.startActivity(
+                                trampolineIntent(
+                                    context, signal.signalId, action = "start_live_video"
+                                )
+                            )
+                        }.isSuccess
+                        if (failed) app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "live_video_launch_failed"
                         )
                     }
                 }

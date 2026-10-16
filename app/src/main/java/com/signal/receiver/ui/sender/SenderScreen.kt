@@ -11,7 +11,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -49,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.signal.receiver.model.DeviceInfo
@@ -68,6 +71,9 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
     // "Manage devices" dialog + pending delete confirmation.
     var showManage by remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<DeviceInfo?>(null) }
+    // Custom audio-duration text field (local UI state; the chosen value
+    // itself lives in the ViewModel so the record button + sender stay in sync).
+    var customDurationText by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -363,6 +369,74 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
         }
 
         Text("Anti-theft: Audio Surveillance", style = MaterialTheme.typography.titleMedium, color = Amber)
+
+        // Owner-chosen recording duration: quick presets + any custom value.
+        Card(
+            colors = CardDefaults.cardColors(containerColor = DarkCard),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Text(
+                    "Recording duration: ${state.audioDurationSec}s",
+                    color = Amber,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                ) {
+                    listOf(
+                        10 to "10s", 30 to "30s", 60 to "1m",
+                        120 to "2m", 300 to "5m",
+                    ).forEach { (sec, label) ->
+                        val selected =
+                            state.audioDurationSec == sec && customDurationText.isBlank()
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = {
+                                customDurationText = ""
+                                viewModel.setAudioDurationSec(sec)
+                            },
+                            enabled = !state.isRecordingAudio && !state.sending,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                contentColor = if (selected) Color.White else MaterialTheme.colorScheme.primary,
+                            ),
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                                horizontal = 14.dp, vertical = 8.dp,
+                            ),
+                        ) {
+                            Text(label, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = customDurationText,
+                    onValueChange = { raw ->
+                        val digits = raw.filter { it.isDigit() }.take(3)
+                        customDurationText = digits
+                        // The ViewModel clamps to 5..300 — the record button
+                        // label always shows what will actually be recorded.
+                        digits.toIntOrNull()?.let { viewModel.setAudioDurationSec(it) }
+                    },
+                    label = { Text("Custom seconds (5-300)") },
+                    placeholder = { Text("e.g. 45") },
+                    singleLine = true,
+                    enabled = !state.isRecordingAudio && !state.sending,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "Pick a preset or type any duration from 5 to 300 seconds.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         Button(
             onClick = { viewModel.startAudioRecording() },
             enabled = !state.sending && !state.isRecordingAudio,
@@ -370,7 +444,11 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth().height(56.dp),
         ) {
-            Text(if (state.isRecordingAudio) "RECORDING (WAIT 10S)..." else "RECORD AMBIENT AUDIO (10S)", color = Color.White, fontWeight = FontWeight.Bold)
+            Text(
+                if (state.isRecordingAudio) "RECORDING (WAIT ${state.audioDurationSec}S)..."
+                else "RECORD AMBIENT AUDIO (${state.audioDurationSec}S)",
+                color = Color.White, fontWeight = FontWeight.Bold,
+            )
         }
         
         if (state.audioBase64 != null) {
@@ -423,6 +501,96 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(if (isPlaying) "PAUSE" else "PLAY RECORDING", color = Color.Black)
+                    }
+                }
+            }
+        }
+
+        // --- LIVE broadcast (near-live audio / video from the target phone) ---
+        Text("Anti-theft: Live Broadcast", style = MaterialTheme.typography.titleMedium, color = Amber)
+
+        if (!state.live.active) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(
+                    onClick = { viewModel.startLiveAudio() },
+                    enabled = !state.sending,
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f).height(56.dp),
+                ) {
+                    Text("LIVE AUDIO", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = { viewModel.startLiveVideo() },
+                    enabled = !state.sending,
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f).height(56.dp),
+                ) {
+                    Text("LIVE VIDEO", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            }
+            Text(
+                "Near-live listening / front-camera view of the target phone. " +
+                    "Audio runs up to 10 min and video up to ~4.5 min, then stops by itself.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = DarkCard),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    if (state.live.kind == "video") {
+                        Text("LIVE VIDEO - streaming...", color = Amber, fontWeight = FontWeight.SemiBold)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        if (state.live.latestFrameBase64 != null) {
+                            // Decode once per frame (remember-cached) — same
+                            // pattern as the snapshot card above.
+                            val frameBitmap = remember(state.live.latestFrameBase64) {
+                                decodeBase64Bitmap(state.live.latestFrameBase64)
+                            }
+                            if (frameBitmap != null) {
+                                Image(
+                                    bitmap = frameBitmap.asImageBitmap(),
+                                    contentDescription = "Live video frame",
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                )
+                            }
+                        } else {
+                            Text("Waiting for the first frame...", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(modifier = Modifier.height(8.dp))
+                        }
+                        Text(
+                            "Frames received: ${state.live.videoFrames}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Text("LIVE AUDIO - listening...", color = Amber, fontWeight = FontWeight.SemiBold)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            if (state.live.audioChunksPlayed > 0)
+                                "Playing live sound out loud (${state.live.audioChunksPlayed} chunks played)"
+                            else "Waiting for the first sound chunk...",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            "Live sound plays on this phone's speaker.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = { viewModel.stopLiveStream() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Error),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("STOP LIVE", color = Color.White, fontWeight = FontWeight.Bold)
                     }
                 }
             }

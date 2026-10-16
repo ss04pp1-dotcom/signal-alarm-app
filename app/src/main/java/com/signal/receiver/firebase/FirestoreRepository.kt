@@ -223,7 +223,9 @@ class FirestoreRepository(
 
     /** Mark a received signal as delivered (called by SignalHandler). */
     suspend fun markSignalStopped(signalId: String) = runCatching {
-        if (!Extensions.isOnline(context)) return@runCatching
+        // No isOnline guard on purpose: Firestore offline persistence queues
+        // the write locally and syncs it as soon as the network returns —
+        // dropping the write when offline silently lost status updates.
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update(
                 Constants.FS_FIELD_STATUS, SignalStatus.stopped.name.lowercase(),
@@ -239,7 +241,7 @@ class FirestoreRepository(
      * waiting forever for a result that will never come.
      */
     suspend fun markSignalFailed(signalId: String, reason: String) = runCatching {
-        if (!Extensions.isOnline(context)) return@runCatching
+        // See markSignalStopped: let Firestore queue + sync when offline.
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update(
                 Constants.FS_FIELD_STATUS, SignalStatus.failed.name.lowercase(),
@@ -267,9 +269,10 @@ class FirestoreRepository(
         awaitClose { listener.remove() }
     }
 
-    
-    suspend fun updateSignalAudio(signalId: String, audioBase64: String) = runCatching {
-        if (!Extensions.isOnline(context)) return@runCatching
+    suspend fun updateSignalAudio(signalId: String, audioBase64: String): Result<Unit> = runCatching {
+        // No isOnline guard: with Firestore offline persistence the write is
+        // queued on disk and auto-synced the moment the network returns — this
+        // is exactly the "record now, send when online" behavior we want.
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update("audioBase64", audioBase64, "status", "delivered")
             .await()
@@ -292,12 +295,11 @@ class FirestoreRepository(
 
     
     suspend fun updateSignalImages(signalId: String, frontBase64: String?, backBase64: String?) = runCatching {
-        if (!Extensions.isOnline(context)) return@runCatching
-        
+        // No isOnline guard — Firestore queues offline and syncs later.
         val updates = mutableMapOf<String, Any>("status" to "delivered")
         if (frontBase64 != null) updates["frontImageBase64"] = frontBase64
         if (backBase64 != null) updates["backImageBase64"] = backBase64
-        
+
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update(updates)
             .await()
@@ -323,7 +325,7 @@ class FirestoreRepository(
 
     /** Write the captured screen frame (base64 JPEG) onto the signal doc. */
     suspend fun updateSignalScreenshot(signalId: String, screenshotBase64: String) = runCatching {
-        if (!Extensions.isOnline(context)) return@runCatching
+        // No isOnline guard — Firestore queues offline and syncs later.
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update("screenshotBase64", screenshotBase64, "status", "delivered")
             .await()
@@ -345,13 +347,71 @@ class FirestoreRepository(
     }
 
     suspend fun markSignalDelivered(signalId: String) = runCatching {
-        if (!Extensions.isOnline(context)) return@runCatching
+        // No isOnline guard — Firestore queues offline and syncs later.
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update(
                 Constants.FS_FIELD_STATUS, SignalStatus.delivered.name.lowercase(),
                 "deliveredAt", Timestamp.now(),
             )
             .await()
+    }
+
+    // --- LIVE broadcast chunk plumbing -------------------------------
+    // Chunks are stored as their OWN documents in the existing /signals
+    // collection with ids "{streamSignalId}__c{seq}" — no Firestore rules
+    // change and no new index needed (single-field equality query). They
+    // carry no targetDeviceId, so they never pollute the history views.
+
+    /** Receiver side: publish one live chunk (WAV audio or JPEG frame). */
+    suspend fun writeLiveChunk(
+        streamSignalId: String,
+        seq: Int,
+        kind: String,            // "audio" | "video"
+        dataBase64: String,
+    ): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS)
+            .document("${streamSignalId}__c$seq")
+            .set(
+                mapOf(
+                    Constants.LIVE_FIELD_STREAM_ID to streamSignalId,
+                    "seq" to seq,
+                    "kind" to kind,
+                    "data" to dataBase64,
+                    "createdAt" to Timestamp.now(),
+                )
+            )
+            .await()
+    }
+
+    /** Sender side: live chunk stream (audio or video) for one live signal. */
+    fun observeLiveChunks(
+        streamSignalId: String,
+        onChunk: (seq: Int, kind: String, dataBase64: String) -> Unit,
+        onError: (Throwable) -> Unit = {},
+    ): kotlinx.coroutines.flow.Flow<Nothing?> = kotlinx.coroutines.flow.callbackFlow {
+        val reg = fs.collection(Constants.FS_COLLECTION_SIGNALS)
+            .whereEqualTo(Constants.LIVE_FIELD_STREAM_ID, streamSignalId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    onError(error)
+                    return@addSnapshotListener
+                }
+                snapshot?.documents?.forEach { doc ->
+                    val seq = (doc.get("seq") as? Long)?.toInt() ?: return@forEach
+                    val kind = doc.getString("kind") ?: return@forEach
+                    val data = doc.getString("data") ?: return@forEach
+                    onChunk(seq, kind, data)
+                }
+            }
+        awaitClose { reg.remove() }
+    }
+
+    /** Sender side: delete a chunk doc after it has been played / shown
+     *  (keeps Firestore storage clean; best-effort, never fatal). */
+    fun deleteLiveChunk(streamSignalId: String, seq: Int) {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS)
+            .document("${streamSignalId}__c$seq")
+            .delete()
     }
 
     /** Read the most recent N signals targeted at this device. */
