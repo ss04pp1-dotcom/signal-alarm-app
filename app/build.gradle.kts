@@ -14,11 +14,33 @@ android {
         applicationId = "com.self.signalalarm"
         minSdk = 26          // Android 8.0+ for notification channels + foreground service
         targetSdk = 34       // Android 14 for new foreground service types
-        versionCode = 6
-        versionName = "1.3.0"
+        versionCode = 7
+        versionName = "1.4.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
+    }
+
+    // PINNED SIGNING KEY — every build (CI or local) signs with this committed
+    // keystore instead of a machine-generated ~/.android/debug.keystore:
+    //
+    //   1. A new APK installs OVER the previous one (no signature mismatch,
+    //      so updating never forces an uninstall/reinstall).
+    //   2. Settings.Secure.ANDROID_ID — which Android 8+ scopes per signing
+    //      key — stays identical across reinstalls, so a reinstalled app
+    //      re-registers the SAME Firestore device doc instead of leaving a
+    //      stale duplicate behind (the "2 IDs for one phone" bug).
+    //
+    // The file is a debug-grade self-signed key inside a private repo — an
+    // acceptable tradeoff so device identity survives reinstalls.
+    val pinnedKeystore = file("signing/pinned.keystore")
+    if (pinnedKeystore.exists()) {
+        signingConfigs.getByName("debug") {
+            storeFile = pinnedKeystore
+            storePassword = "REDACTED-ROTATED-2026"
+            keyAlias = "signalalarm"
+            keyPassword = "REDACTED-ROTATED-2026"
+        }
     }
 
     // Two variants of the SAME app (same applicationId, same Firebase project):

@@ -43,6 +43,30 @@ near-black activity (`DimWakeActivity`) briefly wakes the display at minimum
 brightness and the capture retries. This fallback is rare and nearly
 invisible (most panels show no more than a faint glow for a few seconds).
 
+## Device identity, presence & connection check (v1.4.0)
+
+Three reliability fixes that keep the device list honest:
+
+- **No more duplicate IDs after reinstall.** The device id is now derived
+  from `Settings.Secure.ANDROID_ID` (stable across uninstall/reinstall on
+  Android 8+), and every build — CI included — is signed with the committed
+  `app/signing/pinned.keystore`, so a new APK installs *over* the previous
+  one instead of forcing an uninstall first. Reinstalling re-registers the
+  SAME Firestore `devices/{deviceId}` doc.
+- **Honest online status.** A `HeartbeatWorker` (WorkManager, every ~15 min,
+  invisible) refreshes each device's `lastSeen`; every FCM delivery and every
+  app open refresh it too. The sender's device picker shows "Active now" /
+  "Seen X ago" instead of a hardcoded 5-minute "Offline" that lied whenever
+  the target phone simply hadn't opened the app. Devices unseen for 7+ days
+  (almost certainly uninstalled) are hidden from the picker and can be
+  removed via the gear button → *Manage Devices*. Removal is self-healing:
+  if the app is still installed on that phone, its heartbeat re-creates the
+  entry within ~15 minutes.
+- **CHECK CONNECTION button.** The Sender tab shows a Connection card that
+  probes the three links a signal needs — real internet (HTTP 204), Firebase
+  (Firestore read), and the Vercel push server — and says exactly which one
+  is broken before you send.
+
 ## Quick navigation
 
 | Topic | File |

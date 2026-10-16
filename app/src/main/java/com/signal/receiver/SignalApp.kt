@@ -20,6 +20,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
+import com.signal.receiver.firebase.HeartbeatWorker
+import com.signal.receiver.util.Constants
+import java.util.concurrent.TimeUnit
 
 /**
  * Application class — manual dependency injection container.
@@ -92,6 +97,22 @@ class SignalApp : Application(), Configuration.Provider {
                 Log.w(TAG, "FCM token registration deferred: ${t.message}")
             }
         }
+
+        // Presence heartbeat: refresh lastSeen every ~15 min so the sender's
+        // device list shows an honest Active / Seen state (the old build only
+        // updated lastSeen at registration, so protected phones always looked
+        // "Offline" even while online). KEEP policy → no duplicate scheduling
+        // across process restarts. Completely invisible — no UI, no notification.
+        runCatching {
+            WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+                Constants.WORK_NAME_HEARTBEAT,
+                ExistingPeriodicWorkPolicy.KEEP,
+                PeriodicWorkRequestBuilder<HeartbeatWorker>(
+                    Constants.HEARTBEAT_INTERVAL_MINUTES,
+                    TimeUnit.MINUTES,
+                ).build(),
+            )
+        }.onFailure { Log.w(TAG, "Heartbeat scheduling failed: ${it.message}") }
     }
 
     override val workManagerConfiguration: Configuration

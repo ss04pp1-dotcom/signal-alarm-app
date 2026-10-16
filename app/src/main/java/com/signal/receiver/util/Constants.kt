@@ -80,9 +80,21 @@ object Constants {
     const val WORK_TAG_TOKEN_REFRESH = "token_refresh"
     const val WORK_NAME_TOKEN_REFRESH = "token_refresh_work"
 
+    // --- Device presence / heartbeat ---
+    /** How often the background heartbeat refreshes `lastSeen` (WorkManager floor is 15 min). */
+    const val HEARTBEAT_INTERVAL_MINUTES = 15L
+    /** A device whose lastSeen is fresher than this shows as "Active now"
+     *  (2 heartbeat cycles of slack for Doze deferrals). */
+    const val DEVICE_ACTIVE_MS = 35 * 60 * 1000L
+    /** A device not seen for this long is hidden from the target picker
+     *  (very likely uninstalled). Generous enough that a phone that is
+     *  merely offline for a few days is NOT hidden. */
+    const val DEVICE_STALE_MS = 7 * 24 * 60 * 60 * 1000L
+    const val WORK_NAME_HEARTBEAT = "heartbeat_work"
+
     // --- Build config exposure (so non-Gradle callers can read) ---
     val DEBUG = BuildConfig.DEBUG
-    const val APP_VERSION = "1.1.1"
+    const val APP_VERSION = "1.4.0"
 
     // --- Remote backend (Vercel) ---
     /**

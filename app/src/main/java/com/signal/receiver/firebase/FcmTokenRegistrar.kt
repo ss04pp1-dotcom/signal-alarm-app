@@ -26,7 +26,7 @@ import kotlinx.coroutines.tasks.await
  * document, secured by rules that only allow self-write.
  */
 class FcmTokenRegistrar(
-    @Suppress("UNUSED_PARAMETER") context: Context,
+    private val context: Context,
     private val settingsStore: SettingsStore,
     private val firestoreRepository: FirestoreRepository,
 ) {
@@ -86,7 +86,18 @@ class FcmTokenRegistrar(
 
     private suspend fun ensureDeviceId(existing: String): String {
         if (existing.isNotBlank()) return existing
-        val new = Extensions.newDeviceId()
+        // Derive the id from ANDROID_ID instead of a random UUID. On Android 8+
+        // ANDROID_ID is scoped per (device, user, signing key) and SURVIVES app
+        // uninstall/reinstall — and since every build signs with the pinned
+        // keystore, reinstalling re-registers the SAME Firestore doc instead
+        // of creating a duplicate "second phone".
+        val androidId = runCatching {
+            android.provider.Settings.Secure.getString(
+                context.contentResolver,
+                android.provider.Settings.Secure.ANDROID_ID,
+            )
+        }.getOrNull()?.trim().orEmpty()
+        val new = if (androidId.isNotEmpty()) "dev_$androidId" else Extensions.newDeviceId()
         settingsStore.setDeviceId(new)
         return new
     }

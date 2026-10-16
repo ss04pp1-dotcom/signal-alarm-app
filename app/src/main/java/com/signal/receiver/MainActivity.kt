@@ -66,6 +66,11 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         maybePromptForRevokedPermissions()
+        // App visible = device alive. Refresh presence so the owner's Sender
+        // screen status stays honest. Silently skipped when offline.
+        lifecycleScope.launch {
+            runCatching { SignalApp.get(this@MainActivity).firestoreRepository.heartbeat() }
+        }
     }
 
     /**

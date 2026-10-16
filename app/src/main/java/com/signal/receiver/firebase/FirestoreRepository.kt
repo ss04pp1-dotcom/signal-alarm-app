@@ -98,6 +98,50 @@ class FirestoreRepository(
             .await()
     }
 
+    /**
+     * Best-effort presence heartbeat. Re-writes the FULL device doc (merge)
+     * instead of just lastSeen, which gives two properties:
+     *  1. `lastSeen` refreshes → the sender's device list shows an honest
+     *     Active / Seen X ago state instead of a stale "Offline".
+     *  2. SELF-HEALING: a doc deleted from the sender's "Manage devices"
+     *     screen is re-created within one heartbeat cycle IF the app is
+     *     still installed here — so an installed-but-temporarily-offline
+     *     phone can never be permanently removed by mistake. A truly
+     *     uninstalled device stays deleted.
+     */
+    suspend fun heartbeat(): Result<Unit> = runCatching {
+        if (!Extensions.isOnline(context)) return@runCatching
+        val s = settingsStore.data.first()
+        // Not fully registered yet (no id / no token) — skip; registration
+        // will create the doc with the complete shape.
+        if (s.deviceId.isBlank() || !s.fcmRegistered) return@runCatching
+        registerDevice(
+            DeviceInfo(
+                deviceId = s.deviceId,
+                deviceName = s.deviceName,
+                fcmToken = s.fcmToken,
+                ownerUid = s.ownerUid,
+            )
+        ).getOrThrow()
+    }
+
+    /**
+     * Delete a device doc (sender-side "Manage devices"). If that phone still
+     * has the app installed, its heartbeat re-creates the doc automatically
+     * within ~15 min; if it was uninstalled, the doc stays gone for good.
+     */
+    suspend fun deleteDevice(deviceId: String): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .delete()
+            .await()
+    }
+
+    /** Cheap connectivity probe: a 1-doc read. True = Firestore reachable AND signed in. */
+    suspend fun pingFirestore(): Boolean = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).limit(1).get().await()
+        true
+    }.getOrDefault(false)
+
     suspend fun registerDevice(device: DeviceInfo): Result<Unit> = runCatching {
         val doc = fs.collection(Constants.FS_COLLECTION_DEVICES).document(device.deviceId)
         val data = mapOf(

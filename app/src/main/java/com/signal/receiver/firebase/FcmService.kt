@@ -55,6 +55,12 @@ class FcmService : FirebaseMessagingService() {
         }
         val app = SignalApp.get(this)
         app.alarmEngine // touch singletons early (init on the main thread)
+        // Any FCM delivery proves this device is online RIGHT NOW → refresh
+        // presence. Separate coroutine so it never delays signal dispatch.
+        scope.launch {
+            runCatching { app.firestoreRepository.heartbeat() }
+                .onFailure { Log.w(tag, "Post-FCM heartbeat failed: ${it.message}") }
+        }
         // Do NOT block the main thread here. runBlocking caused ANRs when
         // DataStore reads or Firestore writes were slow. Launch async — the
         // high-priority FCM window keeps the process alive long enough to

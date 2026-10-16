@@ -9,17 +9,22 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
@@ -35,6 +40,9 @@ import android.media.MediaPlayer
 import android.util.Base64
 import java.io.File
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.ui.graphics.asImageBitmap
 import android.graphics.BitmapFactory
 import androidx.compose.ui.Alignment
@@ -43,16 +51,23 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.ui.theme.Amber
 import com.signal.receiver.ui.theme.DarkCard
 import com.signal.receiver.ui.theme.Error
 import com.signal.receiver.ui.theme.Success
+import com.signal.receiver.util.Constants
+import com.signal.receiver.util.Extensions
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
     val state by viewModel.ui.collectAsState()
+
+    // "Manage devices" dialog + pending delete confirmation.
+    var showManage by remember { mutableStateOf(false) }
+    var deleteTarget by remember { mutableStateOf<DeviceInfo?>(null) }
 
     Column(
         modifier = Modifier
@@ -63,6 +78,52 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("Send Signal", style = MaterialTheme.typography.headlineMedium, color = Amber)
+
+        // --- Connection status card ("network error" diagnostics) ---
+        Card(
+            colors = CardDefaults.cardColors(containerColor = DarkCard),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "Connection",
+                        color = Amber,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButtonCompact(
+                        text = if (state.connection.checking) "CHECKING…" else "CHECK CONNECTION",
+                        enabled = !state.connection.checking,
+                        onClick = { viewModel.checkConnection() },
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                val c = state.connection
+                if (c.checking) {
+                    Text("Testing internet, Firebase and push server…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else if (c.internet == null) {
+                    Text("Tap CHECK to verify this phone's internet, Firebase and push server before sending.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    StatusLine("Internet", c.internet)
+                    StatusLine("Firebase (signal database)", c.firebase)
+                    StatusLine("Push server (Vercel)", c.backend)
+                    if (c.internet == true && c.firebase == true && c.backend == true) {
+                        Text("All good — signals will go through.", style = MaterialTheme.typography.bodySmall, color = Success)
+                    } else if (c.internet == false) {
+                        Text("No internet on THIS phone. Turn on mobile data / Wi-Fi.", style = MaterialTheme.typography.bodySmall, color = Error)
+                    } else if (c.firebase == false) {
+                        Text("Firebase unreachable — wait a moment and check again.", style = MaterialTheme.typography.bodySmall, color = Error)
+                    } else if (c.backend == false) {
+                        Text("Push server unreachable — signals may be delayed. Check again later.", style = MaterialTheme.typography.bodySmall, color = Error)
+                    }
+                }
+            }
+        }
 
         OutlinedTextField(
             value = state.title,
@@ -96,44 +157,66 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
         }
 
         var expanded by remember { mutableStateOf(false) }
-        ExposedDropdownMenuBox(
-            expanded = expanded,
-            onExpandedChange = {
-                expanded = !expanded
-                if (expanded) viewModel.refreshDevices()
-            }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            OutlinedTextField(
-                value = state.targetDeviceId,
-                onValueChange = { viewModel.setTargetDeviceId(it) },
-                label = { Text(if (state.loadingDevices) "Loading devices..." else "Target Device") },
-                modifier = Modifier.fillMaxWidth().menuAnchor(),
-                shape = RoundedCornerShape(12.dp),
-                trailingIcon = {
-                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded)
-                },
-                colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
-            )
-            ExposedDropdownMenu(
+            ExposedDropdownMenuBox(
                 expanded = expanded,
-                onDismissRequest = { expanded = false }
+                onExpandedChange = {
+                    expanded = !expanded
+                    if (expanded) viewModel.refreshDevices()
+                },
+                modifier = Modifier.weight(1f),
             ) {
-                state.devices.forEach { device ->
-                    DropdownMenuItem(
-                        text = {
-                            val online = (System.currentTimeMillis() - device.lastSeen) < 5 * 60 * 1000L
-                            val marker = if (online) "🟢 Online" else "🔴 Offline"
-                            // kid devices (sold phones) get a [protected] tag so
-                            // the owner can tell them apart from their own phone.
-                            val tag = if (device.appType == "kid") " [protected]" else ""
-                            Text("$marker - ${device.deviceName}$tag (${device.deviceId})")
-                        },
-                        onClick = {
-                            viewModel.setTargetDeviceId(device.deviceId)
-                            expanded = false
-                        }
-                    )
+                OutlinedTextField(
+                    value = state.targetDeviceId,
+                    onValueChange = { viewModel.setTargetDeviceId(it) },
+                    label = { Text(if (state.loadingDevices) "Loading devices..." else "Target Device") },
+                    modifier = Modifier.fillMaxWidth().menuAnchor(),
+                    shape = RoundedCornerShape(12.dp),
+                    trailingIcon = {
+                        ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded)
+                    },
+                    colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+                )
+                ExposedDropdownMenu(
+                    expanded = expanded,
+                    onDismissRequest = { expanded = false }
+                ) {
+                    // Only devices seen in the last 7 days — anything older is
+                    // almost certainly uninstalled and lives in "Manage devices".
+                    state.activeDevices.forEach { device ->
+                        DropdownMenuItem(
+                            text = {
+                                DeviceOptionLabel(device)
+                            },
+                            onClick = {
+                                viewModel.setTargetDeviceId(device.deviceId)
+                                expanded = false
+                            }
+                        )
+                    }
+                    if (state.activeDevices.isEmpty() && !state.loadingDevices) {
+                        DropdownMenuItem(
+                            text = { Text("No installed devices found", color = MaterialTheme.colorScheme.onSurfaceVariant) },
+                            onClick = { },
+                            enabled = false,
+                        )
+                    }
                 }
+            }
+            // Small gear-ish button → manage (remove) devices.
+            IconButton(onClick = {
+                viewModel.refreshDevices()
+                showManage = true
+            }) {
+                Icon(
+                    Icons.Default.Settings,
+                    contentDescription = "Manage devices",
+                    tint = Amber,
+                )
             }
         }
 
@@ -418,6 +501,131 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 }
             }
         }
+
+        // --- Manage devices dialog (remove old / uninstalled phones) ---
+        if (showManage) {
+            AlertDialog(
+                onDismissRequest = { showManage = false },
+                title = { Text("Manage Devices") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Phones with the app installed stay listed automatically. " +
+                                "Remove an entry only if that phone no longer has the app — " +
+                                "removed phones with the app still installed come back by " +
+                                "themselves within ~15 minutes.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (state.devices.isEmpty() && !state.loadingDevices) {
+                            Text("No devices registered yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        state.devices.forEach { device ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    val tag = if (device.appType == "kid") " [protected]" else ""
+                                    Text("${device.deviceName}$tag", fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        presenceLabel(device),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isDeviceActive(device)) Success else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                TextButton(onClick = { deleteTarget = device }) {
+                                    Text("Remove", color = Error)
+                                }
+                            }
+                        }
+                        if (state.staleDevices.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            TextButton(onClick = { viewModel.deleteStaleDevices() }) {
+                                Text("REMOVE ALL NOT SEEN 7+ DAYS", color = Error)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showManage = false }) { Text("Done") }
+                },
+            )
+        }
+
+        // --- Delete confirmation ---
+        deleteTarget?.let { device ->
+            AlertDialog(
+                onDismissRequest = { deleteTarget = null },
+                title = { Text("Remove device?") },
+                text = {
+                    Text(
+                        "Remove '${device.deviceName}' from the list? If the app is still " +
+                            "installed on that phone it will reappear automatically " +
+                            "within ~15 minutes."
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        viewModel.deleteDevice(device.deviceId)
+                        deleteTarget = null
+                    }) { Text("Remove", color = Error) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { deleteTarget = null }) { Text("Cancel") }
+                },
+            )
+        }
+    }
+}
+
+/** Honest presence: "Active now" inside one heartbeat window (with slack),
+ *  "Seen X ago" beyond it. `lastSeen` is refreshed every ~15 min by the
+ *  HeartbeatWorker, so this no longer rots into a permanent "Offline". */
+private fun isDeviceActive(device: DeviceInfo): Boolean =
+    System.currentTimeMillis() - device.lastSeen < Constants.DEVICE_ACTIVE_MS
+
+private fun presenceLabel(device: DeviceInfo): String =
+    if (isDeviceActive(device)) "Active now"
+    else "Seen ${Extensions.relativeTime(device.lastSeen)} ago"
+
+@Composable
+private fun DeviceOptionLabel(device: DeviceInfo) {
+    val active = isDeviceActive(device)
+    val marker = if (active) "🟢" else "🟡"
+    val status = presenceLabel(device)
+    // kid devices (sold phones) get a [protected] tag so the owner can tell
+    // them apart from their own phone.
+    val tag = if (device.appType == "kid") " [protected]" else ""
+    Column {
+        Text("$marker ${device.deviceName}$tag — $status")
+        Text(device.deviceId, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun StatusLine(label: String, ok: Boolean?) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            if (ok == true) "✅" else "❌",
+            modifier = Modifier.width(24.dp),
+        )
+        Text(label, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun OutlinedButtonCompact(
+    text: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    androidx.compose.material3.OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Text(text, style = MaterialTheme.typography.labelMedium)
     }
 }
 

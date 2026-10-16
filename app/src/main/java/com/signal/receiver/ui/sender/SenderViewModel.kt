@@ -5,22 +5,42 @@ import androidx.lifecycle.viewModelScope
 import com.signal.receiver.SignalApp
 import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
+import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.net.HttpURLConnection
+import java.net.URL
 
 import com.signal.receiver.model.DeviceInfo
+
+/** Live result of the "CHECK CONNECTION" button. null = not tested yet. */
+data class ConnectionUiState(
+    val checking: Boolean = false,
+    val internet: Boolean? = null,
+    val firebase: Boolean? = null,
+    val backend: Boolean? = null,
+)
 
 data class SenderUiState(
     val title: String = "",
     val message: String = "",
     val type: SignalType = SignalType.both,
     val targetDeviceId: String = "",
+    /** All devices, newest lastSeen first. */
     val devices: List<DeviceInfo> = emptyList(),
+    /** Devices seen within [Constants.DEVICE_STALE_MS] — shown in the picker. */
+    val activeDevices: List<DeviceInfo> = emptyList(),
+    /** Devices not seen for 7+ days — hidden from the picker, manageable in the dialog. */
+    val staleDevices: List<DeviceInfo> = emptyList(),
     val loadingDevices: Boolean = true,
     val sending: Boolean = false,
     val resultText: String = "",
@@ -36,6 +56,7 @@ data class SenderUiState(
     val targetLng: Double? = null,
     val targetLocationUpdatedAt: Long = 0L,
     val trackingActive: Boolean = false,
+    val connection: ConnectionUiState = ConnectionUiState(),
 )
 
 class SenderViewModel(
@@ -48,32 +69,121 @@ init {
         viewModelScope.launch {
             val s = app.settingsStore.data.first()
             _ui.value = _ui.value.copy(targetDeviceId = s.deviceId, loadingDevices = true)
+            loadDevices()
+        }
+        // Keep the device list + presence fresh while the Sender screen is
+        // open (quiet — no "Loading..." flicker). Auto-cancelled with the VM.
+        viewModelScope.launch {
+            while (true) {
+                delay(60_000L)
+                loadDevices(quiet = true)
+            }
+        }
+        // One automatic connection check on open; the user can re-run it
+        // any time with the CHECK button.
+        viewModelScope.launch {
+            delay(1200L) // give silent sign-in a moment
+            checkConnection()
+        }
+    }
+
+    /** Fetch the device list and split it into active / stale. */
+    private fun loadDevices(quiet: Boolean = false) {
+        if (!quiet) _ui.value = _ui.value.copy(loadingDevices = true)
+        viewModelScope.launch {
             val devsResult = kotlinx.coroutines.withTimeoutOrNull(10000L) { app.firestoreRepository.getDevices() }
-            if (devsResult != null) {
-                devsResult.onSuccess { devs ->
-                    _ui.value = _ui.value.copy(devices = devs, loadingDevices = false)
-                }.onFailure {
-                    _ui.value = _ui.value.copy(loadingDevices = false)
-                }
-            } else {
-                _ui.value = _ui.value.copy(loadingDevices = false)
+            when {
+                devsResult == null -> if (!quiet) _ui.value = _ui.value.copy(loadingDevices = false)
+                devsResult.isSuccess -> applyDevices(devsResult.getOrDefault(emptyList()))
+                else -> if (!quiet) _ui.value = _ui.value.copy(loadingDevices = false)
             }
         }
     }
 
+    private fun applyDevices(devs: List<DeviceInfo>) {
+        val now = System.currentTimeMillis()
+        val sorted = devs.sortedByDescending { it.lastSeen }
+        _ui.value = _ui.value.copy(
+            devices = sorted,
+            activeDevices = sorted.filter { now - it.lastSeen < Constants.DEVICE_STALE_MS },
+            staleDevices = sorted.filter { now - it.lastSeen >= Constants.DEVICE_STALE_MS },
+            loadingDevices = false,
+        )
+    }
+
     fun refreshDevices() {
-        _ui.value = _ui.value.copy(loadingDevices = true)
+        loadDevices()
+    }
+
+    /** Remove one device doc. Self-healing: if the app is still installed on
+     *  that phone, its heartbeat re-creates the doc within ~15 min. */
+    fun deleteDevice(deviceId: String) {
         viewModelScope.launch {
-            val devsResult = kotlinx.coroutines.withTimeoutOrNull(10000L) { app.firestoreRepository.getDevices() }
-            if (devsResult != null) {
-                devsResult.onSuccess { devs ->
-                    _ui.value = _ui.value.copy(devices = devs, loadingDevices = false)
-                }.onFailure {
-                    _ui.value = _ui.value.copy(loadingDevices = false)
-                }
-            } else {
-                _ui.value = _ui.value.copy(loadingDevices = false)
+            app.firestoreRepository.deleteDevice(deviceId)
+            if (_ui.value.targetDeviceId == deviceId) {
+                _ui.value = _ui.value.copy(targetDeviceId = "")
             }
+            loadDevices(quiet = true)
+        }
+    }
+
+    /** Remove every device hidden from the picker (7+ days unseen). */
+    fun deleteStaleDevices() {
+        viewModelScope.launch {
+            _ui.value.staleDevices.forEach {
+                app.firestoreRepository.deleteDevice(it.deviceId)
+            }
+            loadDevices(quiet = true)
+        }
+    }
+
+    /**
+     * "CHECK CONNECTION" — real-world probes for the three links a signal
+     * needs: (1) actual internet (HTTP 204, not just a network interface),
+     * (2) Firestore reachable + signed in, (3) the push backend (any HTTP
+     * response code counts — a 405 still proves the server is alive).
+     */
+    fun checkConnection() {
+        if (_ui.value.connection.checking) return
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(connection = ConnectionUiState(checking = true))
+            val internet = withContext(Dispatchers.IO) {
+                runCatching { httpOk("https://www.google.com/generate_204", expect = 200..299) }
+                    .getOrDefault(false)
+            }
+            val firebase = withTimeoutOrNull(10_000L) {
+                app.firestoreRepository.pingFirestore()
+            } ?: false
+            val backendUrl = runCatching {
+                app.settingsStore.data.first().backendUrl.ifBlank { Constants.DEFAULT_BACKEND_URL }
+            }.getOrDefault(Constants.DEFAULT_BACKEND_URL)
+            val backend = withContext(Dispatchers.IO) {
+                runCatching { httpOk(backendUrl, expect = 200..599) }.getOrDefault(false)
+            }
+            _ui.value = _ui.value.copy(
+                connection = ConnectionUiState(
+                    checking = false,
+                    internet = internet,
+                    firebase = firebase,
+                    backend = backend,
+                )
+            )
+        }
+    }
+
+    private fun httpOk(urlStr: String, expect: IntRange): Boolean {
+        val conn = URL(urlStr).openConnection() as HttpURLConnection
+        return try {
+            conn.connectTimeout = 7000
+            conn.readTimeout = 7000
+            conn.requestMethod = "GET"
+            conn.instanceFollowRedirects = false
+            val code = conn.responseCode
+            conn.disconnect()
+            code in expect
+        } catch (e: Exception) {
+            runCatching { conn.disconnect() }
+            false
         }
     }
 
