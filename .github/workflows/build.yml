@@ -22,11 +22,20 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+      - name: Build Full APK (owner's phone)
+        run: ./gradlew assembleFullDebug --stacktrace
 
-      - name: Upload Debug APK
+      - name: Build Kid APK (sold devices)
+        run: ./gradlew assembleKidDebug --stacktrace
+
+      - name: Upload Full APK
         uses: actions/upload-artifact@v4
         with:
-          name: signal-alarm-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: signal-alarm-full-apk
+          path: app/build/outputs/apk/full/debug/*.apk
+
+      - name: Upload Kid APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: signal-alarm-kid-apk
+          path: app/build/outputs/apk/kid/debug/*.apk

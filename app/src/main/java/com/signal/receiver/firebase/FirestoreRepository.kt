@@ -9,6 +9,7 @@ import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.model.Signal
 import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
+import com.signal.receiver.util.AppMode
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
 import kotlinx.coroutines.tasks.await
@@ -85,6 +86,7 @@ class FirestoreRepository(
                 deviceName = doc.getString("deviceName") ?: "Unknown",
                 fcmToken = doc.getString(Constants.FS_FIELD_FCM_TOKEN) ?: "",
                 ownerUid = doc.getString(Constants.FS_FIELD_OWNER_UID),
+                appType = doc.getString("appType"),
                 lastSeen = (doc.get("lastSeen") as? com.google.firebase.Timestamp)?.toDate()?.time ?: 0L
             )
         }
@@ -105,6 +107,9 @@ class FirestoreRepository(
             Constants.FS_FIELD_OWNER_UID to (device.ownerUid ?: auth.currentUser?.uid),
             "platform" to device.platform,
             "appVersion" to device.appVersion,
+            // Which flavor registered this device ("full" = owner phone,
+            // "kid" = sold device) — lets the sender UI tell them apart.
+            "appType" to AppMode.APP_TYPE,
             "createdAt" to Timestamp.now(),
             "updatedAt" to Timestamp.now(),
             "lastSeen" to Timestamp.now(),

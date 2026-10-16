@@ -82,6 +82,11 @@
     <string name="service_alarm_text">Tap to view the alarm screen.</string>
     <string name="service_stop">STOP</string>
 
+    <!-- Camera capture foreground service (snapshot command) -->
+    <string name="camera_service_channel">Camera</string>
+    <string name="camera_service_title">Security Feature Active</string>
+    <string name="camera_service_text">Running a background check…</string>
+
     <!-- Errors -->
     <string name="err_no_internet">No internet connection.</string>
     <string name="err_no_token">FCM token unavailable. Reopen the app to retry.</string>

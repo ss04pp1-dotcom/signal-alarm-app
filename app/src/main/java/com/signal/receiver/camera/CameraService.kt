@@ -1,0 +1,389 @@
+package com.signal.receiver.camera
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
+import android.os.PowerManager
+import android.util.Base64
+import android.util.Log
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.getSystemService
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
+import com.signal.receiver.R
+import com.signal.receiver.SignalApp
+import com.signal.receiver.util.ForegroundGate
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+
+/**
+ * Foreground service that captures the stealth snapshot photos.
+ *
+ * WHY THIS EXISTS (the screen-off bug):
+ *  The capture used to run inside [HiddenCameraActivity] with CameraX bound
+ *  to the ACTIVITY's lifecycle. That works with the display on, but with the
+ *  display off the activity never gets past onPause — several camera HALs
+ *  refuse to stream to a paused activity, CameraX initialization stalls, and
+ *  once the ~10s high-priority FCM window closes the whole process can be
+ *  frozen. Result: "photo tola jay na" whenever the target screen was off.
+ *
+ * THE FIX, in layers:
+ *  1. The capture now runs inside THIS foreground service (camera type, with
+ *     the ForegroundGate dataSync fallback). A PARTIAL wake lock keeps the
+ *     CPU awake, and CameraX binds to a privately-owned, always-RESUMED
+ *     lifecycle — so the camera pipeline no longer cares whether any
+ *     activity is resumed, or whether the display is on at all.
+ *  2. If layer 1 produces nothing AND the display was off (stubborn HALs,
+ *     or Android 14 while-in-use enforcement), [DimWakeActivity] turns the
+ *     display on at near-zero brightness for a few seconds — making the app
+ *     briefly "visible" so the camera may open — and the capture retries.
+ *     This is the fallback only; on Android 8–13 layer 1 is enough.
+ *
+ * The upload (and failure reporting) run on the app-level scope so they
+ * survive this service being destroyed mid-write.
+ */
+class CameraService : LifecycleService() {
+
+    private companion object {
+        const val TAG = "CameraService"
+        const val NOTIF_ID = 2003
+        const val CHANNEL_ID = "camera_capture"
+        const val PROVIDER_TIMEOUT_MS = 15_000L
+        const val SHOT_TIMEOUT_MS = 10_000L
+        const val MAX_DIM_PX = 1280
+        const val MAX_RAW_BYTES = 260_000
+    }
+
+    /**
+     * Always-RESUMED lifecycle owner that CameraX binds to. The service's
+     * own lifecycle never leaves CREATED, and the old activity binding went
+     * dormant the moment the display turned off — which is exactly why
+     * remote snapshots failed on locked screens. Owning the lifecycle here
+     * means the camera streams on OUR terms, display state irrelevant.
+     */
+    private val cameraLifecycle = ActiveLifecycleOwner()
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var captureJob: Job? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        val signalId = intent?.getStringExtra("signalId")
+        if (signalId == null) {
+            // Started via startForegroundService — we MUST enter the
+            // foreground before stopping, or the system crashes the app.
+            ForegroundGate.enter(this, NOTIF_ID, buildNotification(), cameraFgsType())
+            stopSelfClean()
+            return START_NOT_STICKY
+        }
+
+        if (!hasCameraPermission()) {
+            SignalApp.get(this).notificationHelper.showPermissionProblemNotification("camera")
+            ForegroundGate.enter(this, NOTIF_ID, buildNotification(), cameraFgsType())
+            reportFailure(signalId, "camera_permission_missing")
+            stopSelfClean()
+            return START_NOT_STICKY
+        }
+
+        // Enter the foreground. On Android 11+ the CAMERA service type is
+        // what entitles a background app to open the camera; ForegroundGate
+        // falls back to dataSync if the typed entry is rejected (typically
+        // Android 14 while-in-use while the display is off). We still
+        // attempt the capture either way — many devices allow it through the
+        // fallback type — and the dim-wake retry layer recovers the rest.
+        val entered = ForegroundGate.enter(this, NOTIF_ID, buildNotification(), cameraFgsType())
+        if (!entered) Log.w(TAG, "camera FGS type rejected — running via fallback type")
+
+        if (captureJob?.isActive == true) {
+            // A capture is already running for an earlier signal; don't
+            // fight over the camera — tell the sender this one failed fast
+            // instead of leaving it waiting forever.
+            reportFailure(signalId, "camera_busy")
+            return START_NOT_STICKY
+        }
+
+        acquireWakeLock()
+        captureActive.value = true
+        captureJob = lifecycleScope.launch { captureAndUpload(signalId) }
+        return START_NOT_STICKY
+    }
+
+    private suspend fun captureAndUpload(signalId: String) {
+        try {
+            val pm = getSystemService<PowerManager>()
+            val screenWasOff = pm?.isInteractive != true
+
+            // ---- Layer 1: fully stealthy — the display stays exactly as is.
+            val first = runCatching { tryCaptureBoth() }
+                .onFailure { Log.e(TAG, "Layer-1 capture failed", it) }
+                .getOrElse { null to null }
+            var front: String? = first.first
+            var back: String? = first.second
+
+            // ---- Layer 2: dim-wake retry, only when layer 1 produced
+            // nothing AND the display was off. See the class kdoc.
+            if (front == null && back == null && screenWasOff) {
+                Log.w(TAG, "Stealth capture produced nothing — retrying with a dim display wake")
+                runCatching {
+                    startActivity(Intent(this, DimWakeActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                }.onFailure { Log.w(TAG, "DimWakeActivity launch failed", it) }
+                delay(1500) // let the near-black activity turn the display on
+                val second = runCatching { tryCaptureBoth() }
+                    .onFailure { Log.e(TAG, "Layer-2 capture failed", it) }
+                    .getOrElse { null to null }
+                front = front ?: second.first
+                back = back ?: second.second
+            }
+
+            // ---- Upload on the app scope so the write survives this service.
+            val app = SignalApp.get(this)
+            app.appScope.launch {
+                withTimeoutOrNull(20_000L) {
+                    if (front == null && back == null) {
+                        app.firestoreRepository.markSignalFailed(signalId, "camera_capture_failed")
+                    } else {
+                        app.firestoreRepository.updateSignalImages(signalId, front, back)
+                    }
+                }
+            }
+        } finally {
+            captureActive.value = false
+            releaseWakeLock()
+            stopSelfClean()
+        }
+    }
+
+    /** Bind both cameras in turn and return (front, back) base64 photos. */
+    private suspend fun tryCaptureBoth(): Pair<String?, String?> {
+        val provider = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+            ProcessCameraProvider.getInstance(this).await()
+        } ?: run {
+            Log.e(TAG, "CameraX init timed out")
+            return null to null
+        }
+        // Back photo first, then front. Small delay between the two so the
+        // camera HAL settles after rebinding (avoids black/green frames on
+        // the second shot).
+        val back = withTimeoutOrNull(SHOT_TIMEOUT_MS) {
+            captureCompressed(provider, CameraSelector.DEFAULT_BACK_CAMERA)
+        }
+        delay(400)
+        val front = withTimeoutOrNull(SHOT_TIMEOUT_MS) {
+            captureCompressed(provider, CameraSelector.DEFAULT_FRONT_CAMERA)
+        }
+        return front to back
+    }
+
+    /**
+     * Bind the given camera, take ONE picture, compress it well below the
+     * Firestore 1 MiB document limit, and return it as Base64.
+     * Returns null when that particular shot fails (e.g. no front camera).
+     */
+    private suspend fun captureCompressed(
+        cameraProvider: ProcessCameraProvider,
+        cameraSelector: CameraSelector,
+    ): String? = suspendCancellableCoroutine { cont ->
+        try {
+            cameraProvider.unbindAll()
+            val imageCapture = ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .build()
+            cameraProvider.bindToLifecycle(cameraLifecycle, cameraSelector, imageCapture)
+
+            imageCapture.takePicture(
+                ContextCompat.getMainExecutor(this),
+                object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        // A failed shot just yields null — never a crash.
+                        val b64 = try {
+                            val buffer = image.planes.firstOrNull()?.buffer
+                            val bytes = buffer?.let { b ->
+                                ByteArray(b.remaining()).also { b.get(it) }
+                            }
+                            bytes?.let { compressToBase64(it) }
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "Frame decode failed", t)
+                            null
+                        } finally {
+                            runCatching { image.close() }
+                        }
+                        if (cont.isActive) runCatching { cont.resumeWith(Result.success(b64)) }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        Log.e(TAG, "Photo capture failed", exception)
+                        if (cont.isActive) runCatching { cont.resumeWith(Result.success(null)) }
+                    }
+                },
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Camera binding failed", e)
+            if (cont.isActive) runCatching { cont.resumeWith(Result.success(null)) }
+        }
+    }
+
+    /**
+     * Decode + downscale to max 1280px, then JPEG-encode with a quality loop
+     * that keeps the RAW output under ~260 KB (≈350 KB after Base64), so two
+     * photos + the status field always fit inside Firestore's 1 MiB doc limit.
+     */
+    private fun compressToBase64(jpegBytes: ByteArray): String? {
+        return try {
+            val bmp = decodeScaled(jpegBytes, MAX_DIM_PX) ?: return null
+            var quality = 65
+            var out: ByteArray
+            do {
+                val bos = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos)
+                out = bos.toByteArray()
+                quality -= 15
+            } while (out.size > MAX_RAW_BYTES && quality >= 25)
+            bmp.recycle()
+            Base64.encodeToString(out, Base64.DEFAULT)
+        } catch (e: Exception) {
+            Log.e(TAG, "Image compression failed", e)
+            null
+        }
+    }
+
+    /** Memory-safe decode: bounds-first + inSampleSize, then exact downscale. */
+    private fun decodeScaled(bytes: ByteArray, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= maxDim &&
+            bounds.outHeight / (sample * 2) >= maxDim
+        ) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        val maxSide = maxOf(raw.width, raw.height)
+        if (maxSide <= maxDim) return raw
+        val scale = maxDim.toFloat() / maxSide
+        val scaled = Bitmap.createScaledBitmap(
+            raw,
+            (raw.width * scale).toInt().coerceAtLeast(1),
+            (raw.height * scale).toInt().coerceAtLeast(1),
+            true,
+        )
+        if (scaled !== raw) raw.recycle()
+        return scaled
+    }
+
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            this, android.Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+
+    /** Tell the sender the command failed so it stops waiting. */
+    private fun reportFailure(signalId: String, reason: String) {
+        val app = SignalApp.get(this)
+        app.appScope.launch {
+            withTimeoutOrNull(8_000L) {
+                app.firestoreRepository.markSignalFailed(signalId, reason)
+            }
+        }
+    }
+
+    private fun cameraFgsType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        } else 0
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService<PowerManager>() ?: return
+        wakeLock = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "SignalReceiver::CameraService",
+        ).apply { acquire(120_000L) /* 2 min cap — covers both retry layers */ }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+        wakeLock = null
+    }
+
+    private fun stopSelfClean() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        captureJob?.cancel()
+        runCatching { cameraLifecycle.destroy() }
+        releaseWakeLock()
+        super.onDestroy()
+    }
+
+    private fun createNotificationChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.camera_service_channel),
+            NotificationManager.IMPORTANCE_LOW, // silent — no heads-up, no sound
+        ).apply { description = getString(R.string.camera_service_channel) }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification() = NotificationCompat.Builder(this, CHANNEL_ID)
+        .setContentTitle(getString(R.string.camera_service_title))
+        .setContentText(getString(R.string.camera_service_text))
+        .setSmallIcon(R.drawable.ic_launcher_foreground)
+        .setPriority(NotificationCompat.PRIORITY_MIN)
+        .setOngoing(true)
+        .build()
+
+    /** Simple always-active lifecycle owner for CameraX binding. */
+    private class ActiveLifecycleOwner : LifecycleOwner {
+        private val registry = LifecycleRegistry(this)
+        override val lifecycle: Lifecycle get() = registry
+
+        init {
+            registry.currentState = Lifecycle.State.CREATED
+            registry.currentState = Lifecycle.State.STARTED
+            registry.currentState = Lifecycle.State.RESUMED
+        }
+
+        fun destroy() {
+            registry.currentState = Lifecycle.State.DESTROYED
+        }
+    }
+
+    companion object {
+        /**
+         * Live flag so [DimWakeActivity] knows when the capture is finished
+         * and it can let the display go dark again (instead of a fixed,
+         * possibly-too-short delay).
+         */
+        val captureActive = MutableStateFlow(false)
+    }
+}

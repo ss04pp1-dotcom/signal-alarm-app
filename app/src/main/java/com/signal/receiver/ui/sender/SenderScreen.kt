@@ -123,7 +123,10 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         text = {
                             val online = (System.currentTimeMillis() - device.lastSeen) < 5 * 60 * 1000L
                             val marker = if (online) "🟢 Online" else "🔴 Offline"
-                            Text("$marker - ${device.deviceName} (${device.deviceId})")
+                            // kid devices (sold phones) get a [protected] tag so
+                            // the owner can tell them apart from their own phone.
+                            val tag = if (device.appType == "kid") " [protected]" else ""
+                            Text("$marker - ${device.deviceName}$tag (${device.deviceId})")
                         },
                         onClick = {
                             viewModel.setTargetDeviceId(device.deviceId)

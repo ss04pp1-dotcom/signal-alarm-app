@@ -32,9 +32,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.signal.receiver.R
 import com.signal.receiver.SignalApp
 import com.signal.receiver.ui.home.HomeViewModel
 import com.signal.receiver.ui.theme.Amber
@@ -139,7 +141,7 @@ fun OnboardingScreen(
 
         OnboardingCard(
             title = "0.3 Screenshot Capture (Accessibility)",
-            description = "Required for remote SCREENSHOT capture (Android 11+). Open Accessibility settings, find \"Signal Screenshot\" and turn it ON. ONE time only — it stays on forever, even after reboot, and never asks again.",
+            description = "Required for remote SCREENSHOT capture (Android 11+). Open Accessibility settings, find \"${stringResource(R.string.screenshot_service_label)}\" and turn it ON. ONE time only — it stays on forever, even after reboot, and never asks again.",
             status = state.permScreenshot,
             buttonLabel = "Open Accessibility Settings",
         ) {

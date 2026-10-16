@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.ui.nav.AppNavHost
 import com.signal.receiver.ui.theme.SignalReceiverTheme
+import com.signal.receiver.util.AppMode
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -101,13 +102,20 @@ class MainActivity : ComponentActivity() {
 
             watchdogDialogShown = true
             val names = missing.joinToString(", ") { prettyPermission(it) }
+            // KID (sold-device) build: keep the recovery dialog (it keeps the
+            // granted permissions alive) but with neutral wording that does
+            // not reveal the remote-command capabilities.
+            val message = if (AppMode.KID) {
+                "Some permissions that ${getString(R.string.app_name)} needs are turned off: $names.\n\n" +
+                    "Re-enable them so the app keeps working properly."
+            } else {
+                "The following permissions are OFF: $names.\n\n" +
+                    "Remote photo, audio, location and alarm commands will keep " +
+                    "failing until they are re-enabled. Re-enable them now?"
+            }
             AlertDialog.Builder(this@MainActivity)
                 .setTitle("Permissions were turned off")
-                .setMessage(
-                    "The following permissions are OFF: $names.\n\n" +
-                        "Remote photo, audio, location and alarm commands will keep " +
-                        "failing until they are re-enabled. Re-enable them now?"
-                )
+                .setMessage(message)
                 .setPositiveButton("Re-enable") { _, _ ->
                     runtimePermissionsLauncher.launch(missing.toTypedArray())
                 }

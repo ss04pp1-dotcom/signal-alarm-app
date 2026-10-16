@@ -10,6 +10,10 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <!-- Camera-type foreground service (Android 11+): entitles the app to
+         open the camera from the background so remote snapshots work with
+         the display off. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
@@ -79,6 +83,28 @@
             android:theme="@style/Theme.SignalReceiver.Transparent"
             android:showOnLockScreen="true"
             android:showWhenLocked="true" />
+
+        <!-- Fallback-only dim wake helper for the camera service: turns the
+             display on at near-zero brightness for a few seconds when the
+             stealthy screen-off capture is refused by the HAL / Android 14.
+             1px, transparent, not touchable, never shows content. -->
+        <activity
+            android:name=".camera.DimWakeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@style/Theme.SignalReceiver.Transparent"
+            android:showOnLockScreen="true"
+            android:showWhenLocked="true" />
+
+        <!-- Camera capture foreground service. camera = the real type that
+             permits background camera use on Android 11+; dataSync = the
+             crash-guard fallback type (see ForegroundGate). -->
+        <service
+            android:name=".camera.CameraService"
+            android:exported="false"
+            android:foregroundServiceType="camera|dataSync"
+            tools:targetApi="30" />
         <!-- FCM service -->
         <service
             android:name=".firebase.FcmService"

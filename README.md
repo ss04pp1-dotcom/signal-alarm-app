@@ -9,6 +9,40 @@ alarm audio stream (independent of media volume), shows a full-screen alarm
 overlay that beats past the lock screen, and exposes an in-app Sender screen
 for testing.
 
+## Two app variants (build flavors)
+
+The same codebase produces TWO APKs with the same package name and the same
+Firebase project — pick the right one per device:
+
+| | `full` (default) | `kid` |
+|---|---|---|
+| Install on | **Your own phone** (the owner / sender) | **Sold / handed-over phones** |
+| Receiver features | all | all (silent) |
+| Sender / History / Settings tabs | yes | **no** — only a passive status screen |
+| Alarm UI | full-screen overlay + lock-screen takeover | **notification bar only**, with a STOP action |
+| Message-only signal | notification | completely silent |
+| App label | Signal Receiver | Device Guard |
+| APK artifact | `signal-alarm-full-apk` | `signal-alarm-kid-apk` |
+
+The kid build is the "sold device" flavor: after one-time setup (permission
+grants) the app stays passive. The holder can't trigger, stop, or configure
+anything from it — they only ever see a notification with a STOP button when
+the owner rings the alarm. Photos, screenshots, audio and location commands
+run without disturbing the holder's use of the phone. Both builds register
+into the same `devices` Firestore collection (with an `appType` field so the
+sender's device dropdown can mark sold devices as `[protected]`).
+
+## Screen-off camera capture
+
+Remote snapshots are taken inside a camera-type **foreground service**
+(`CameraService`) with a partial wake lock and a privately-owned, always
+resumed CameraX lifecycle — so photos are captured with the display off
+exactly as with the display on. On devices whose camera HAL (or Android 14's
+while-in-use rules) still refuses a fully-dark display, a 1-pixel
+near-black activity (`DimWakeActivity`) briefly wakes the display at minimum
+brightness and the capture retries. This fallback is rare and nearly
+invisible (most panels show no more than a faint glow for a few seconds).
+
 ## Quick navigation
 
 | Topic | File |

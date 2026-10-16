@@ -15,6 +15,7 @@ import com.signal.receiver.model.Signal
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.storage.SettingsStore
 import com.signal.receiver.ui.alarm.AlarmActivity
+import com.signal.receiver.util.AppMode
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
 import java.util.concurrent.atomic.AtomicInteger
@@ -43,6 +44,10 @@ class NotificationHelper(
 
     /** Show a normal message notification (for type=message, or the "info" half of "both"). */
     fun showMessageNotification(signal: Signal) {
+        // KID (sold-device) build: the holder receives NO alerts of any kind
+        // except the alarm notification. A message-only signal stays silent
+        // (it is still recorded in history and marked delivered).
+        if (AppMode.KID) return
         if (!hasPostPermission()) return
 
         val notificationId = baseNid(signal.signalId.hashCode())
@@ -100,21 +105,6 @@ class NotificationHelper(
      * double-fire.
      */
     fun buildAlarmForegroundForService(signal: Signal, isTest: Boolean = false): Notification {
-        val alarmIntent = Intent(context, com.signal.receiver.ui.alarm.AlarmActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-            putExtra(Constants.EXTRA_SIGNAL_ID, signal.signalId)
-            putExtra(Constants.EXTRA_SIGNAL_TYPE, signal.type.name)
-            putExtra(Constants.EXTRA_TITLE, signal.title)
-            putExtra(Constants.EXTRA_MESSAGE, signal.message)
-            putExtra(Constants.EXTRA_SENDER, signal.sender)
-            putExtra(Constants.EXTRA_TIMESTAMP, signal.createdAt)
-            putExtra(Constants.EXTRA_FROM_NOTIFICATION, true)
-            if (isTest) putExtra(Constants.EXTRA_TEST, true)
-        }
-        val fullScreenPi = PendingIntent.getActivity(
-            context, 0, alarmIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
         val stopPi = com.signal.receiver.receiver.AlarmActionReceiver.pendingIntent(
             context, Constants.ACTION_STOP_ALARM, signal.signalId
         )
@@ -126,9 +116,43 @@ class NotificationHelper(
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setFullScreenIntent(fullScreenPi, true)
             .addAction(0, context.getString(R.string.service_stop), stopPi)
-            .setContentIntent(fullScreenPi)
+
+        if (AppMode.KID) {
+            // KID (sold-device) build: the holder must ONLY ever see this
+            // notification and its STOP action — never the full-screen
+            // AlarmActivity overlay and never the lock-screen takeover.
+            // Sound + vibration still run through the alarm stream via
+            // AlarmService, so the alarm is fully audible; it is just
+            // surfaced in the notification bar, exactly as specified.
+            val openPi = PendingIntent.getActivity(
+                context, 0,
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder.setContentIntent(openPi)
+        } else {
+            val alarmIntent = Intent(context, AlarmActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                putExtra(Constants.EXTRA_SIGNAL_ID, signal.signalId)
+                putExtra(Constants.EXTRA_SIGNAL_TYPE, signal.type.name)
+                putExtra(Constants.EXTRA_TITLE, signal.title)
+                putExtra(Constants.EXTRA_MESSAGE, signal.message)
+                putExtra(Constants.EXTRA_SENDER, signal.sender)
+                putExtra(Constants.EXTRA_TIMESTAMP, signal.createdAt)
+                putExtra(Constants.EXTRA_FROM_NOTIFICATION, true)
+                if (isTest) putExtra(Constants.EXTRA_TEST, true)
+            }
+            val fullScreenPi = PendingIntent.getActivity(
+                context, 0, alarmIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder
+                .setFullScreenIntent(fullScreenPi, true)
+                .setContentIntent(fullScreenPi)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             builder.setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFAULT)
         }
@@ -160,6 +184,11 @@ class NotificationHelper(
      * immediately re-prompts for the missing permission.
      */
     fun showPermissionProblemNotification(feature: String) {
+        // KID (sold-device) build: never alert the holder about internal
+        // permission problems. The owner already sees the explicit failure
+        // reason on the sender side; this notification exists only to guide
+        // the OWNER's own (full build) device back to the settings page.
+        if (AppMode.KID) return
         if (!hasPostPermission()) return
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP

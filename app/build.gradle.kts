@@ -14,11 +14,33 @@ android {
         applicationId = "com.self.signalalarm"
         minSdk = 26          // Android 8.0+ for notification channels + foreground service
         targetSdk = 34       // Android 14 for new foreground service types
-        versionCode = 5
-        versionName = "1.2.0"
+        versionCode = 6
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
+    }
+
+    // Two variants of the SAME app (same applicationId, same Firebase project):
+    //
+    //  full — the owner's app: receiver + in-app Sender + History + Settings.
+    //         This is the app that has existed all along; behavior unchanged.
+    //
+    //  kid  — the "sold device" build installed on phones that are handed over
+    //         / sold. It only runs onboarding (permission grants) and then
+    //         stays passive: no Sender, no History, no Settings, no full-screen
+    //         alarm overlay — the holder only ever sees a notification with a
+    //         STOP button when the owner triggers an alarm, and nothing at all
+    //         for silent commands (photos / screenshots / audio / location).
+    flavorDimensions += "mode"
+    productFlavors {
+        create("full") {
+            dimension = "mode"
+        }
+        create("kid") {
+            dimension = "mode"
+            versionNameSuffix = "-kid"
+        }
     }
 
     buildTypes {

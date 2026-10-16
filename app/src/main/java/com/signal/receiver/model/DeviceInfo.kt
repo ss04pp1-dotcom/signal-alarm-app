@@ -21,4 +21,10 @@ data class DeviceInfo(
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
     val lastSeen: Long = System.currentTimeMillis(),
+    /**
+     * Which build flavor this device runs: "full" (owner's phone) or
+     * "kid" (sold / handed-over device with the restricted app). Written
+     * during device registration so the sender can tell them apart.
+     */
+    val appType: String? = null,
 )
