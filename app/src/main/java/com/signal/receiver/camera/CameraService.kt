@@ -352,6 +352,8 @@ class CameraService : LifecycleService() {
         releaseWakeLock()
         super.onDestroy()
     }
+
+    private fun createNotificationChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         val channel = NotificationChannel(
             CHANNEL_ID,
