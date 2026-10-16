@@ -13,6 +13,7 @@ import androidx.work.WorkerParameters
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Constants
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 /**
  * Durable retry queue for audio uploads that failed while the phone had no
@@ -75,7 +76,7 @@ class PendingAudioWorker(
                         )
                         .setBackoffCriteria(
                             BackoffPolicy.EXPONENTIAL,
-                            30_000L, // 30 s initial backoff
+                            30_000L, TimeUnit.MILLISECONDS, // 30 s initial backoff
                         )
                         .build(),
                 )
