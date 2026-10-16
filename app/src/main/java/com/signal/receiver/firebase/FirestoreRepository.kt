@@ -1,9 +1,11 @@
 package com.signal.receiver.firebase
 
 import android.content.Context
+import android.util.Base64
 import android.util.Log
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.model.Signal
@@ -12,6 +14,7 @@ import com.signal.receiver.model.SignalType
 import com.signal.receiver.util.AppMode
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
+import com.signal.receiver.util.PayloadCrypto
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.Dispatchers
@@ -273,8 +276,13 @@ class FirestoreRepository(
         // No isOnline guard: with Firestore offline persistence the write is
         // queued on disk and auto-synced the moment the network returns — this
         // is exactly the "record now, send when online" behavior we want.
+        //
+        // PRIVACY: the audio is ENCRYPTED before it ever touches the cloud
+        // (see PayloadCrypto) — a hacked database reveals only ciphertext,
+        // and the owner's app deletes the field right after receiving it.
+        val plain = Base64.decode(audioBase64, Base64.DEFAULT)
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update("audioBase64", audioBase64, "status", "delivered")
+            .update("audioBase64", PayloadCrypto.encryptToPayload(plain), "status", "delivered")
             .await()
     }
 
@@ -296,9 +304,17 @@ class FirestoreRepository(
     
     suspend fun updateSignalImages(signalId: String, frontBase64: String?, backBase64: String?) = runCatching {
         // No isOnline guard — Firestore queues offline and syncs later.
+        // Photos are encrypted before upload (owner-only privacy; the field
+        // is wiped from the doc once the owner's app has saved them).
         val updates = mutableMapOf<String, Any>("status" to "delivered")
-        if (frontBase64 != null) updates["frontImageBase64"] = frontBase64
-        if (backBase64 != null) updates["backImageBase64"] = backBase64
+        frontBase64?.let {
+            updates["frontImageBase64"] =
+                PayloadCrypto.encryptToPayload(Base64.decode(it, Base64.DEFAULT))
+        }
+        backBase64?.let {
+            updates["backImageBase64"] =
+                PayloadCrypto.encryptToPayload(Base64.decode(it, Base64.DEFAULT))
+        }
 
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update(updates)
@@ -326,8 +342,13 @@ class FirestoreRepository(
     /** Write the captured screen frame (base64 JPEG) onto the signal doc. */
     suspend fun updateSignalScreenshot(signalId: String, screenshotBase64: String) = runCatching {
         // No isOnline guard — Firestore queues offline and syncs later.
+        // Encrypted before upload (owner-only privacy, wiped after receive).
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update("screenshotBase64", screenshotBase64, "status", "delivered")
+            .update(
+                "screenshotBase64",
+                PayloadCrypto.encryptToPayload(Base64.decode(screenshotBase64, Base64.DEFAULT)),
+                "status", "delivered",
+            )
             .await()
     }
 
@@ -369,6 +390,8 @@ class FirestoreRepository(
         kind: String,            // "audio" | "video"
         dataBase64: String,
     ): Result<Unit> = runCatching {
+        // Encrypted like every other media payload; the owner's app deletes
+        // each chunk doc as it consumes it.
         fs.collection(Constants.FS_COLLECTION_SIGNALS)
             .document("${streamSignalId}__c$seq")
             .set(
@@ -376,7 +399,8 @@ class FirestoreRepository(
                     Constants.LIVE_FIELD_STREAM_ID to streamSignalId,
                     "seq" to seq,
                     "kind" to kind,
-                    "data" to dataBase64,
+                    "data" to PayloadCrypto.encryptToPayload(
+                        Base64.decode(dataBase64, Base64.DEFAULT)),
                     "createdAt" to Timestamp.now(),
                 )
             )
@@ -414,6 +438,20 @@ class FirestoreRepository(
             .delete()
     }
 
+    /** End-of-stream cleanup: remove EVERY leftover chunk doc of this live
+     *  stream (the ones the owner consumed are already deleted one-by-one;
+     *  this sweeps the rest if the owner's app died mid-stream). Best-effort. */
+    suspend fun deleteAllLiveChunks(streamSignalId: String) {
+        runCatching {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                .whereEqualTo(Constants.LIVE_FIELD_STREAM_ID, streamSignalId)
+                .get()
+                .await()
+                .documents
+                .forEach { doc -> runCatching { doc.reference.delete().await() } }
+        }.onFailure { Log.w("FirestoreRepository", "deleteAllLiveChunks failed: ${it.message}") }
+    }
+
     /** Owner-side privacy: delete every stored audio recording for this
      *  target BEFORE a new recording is requested, so only the LATEST audio
      *  ever exists in Firestore ("record → send → keep nothing" flow).
@@ -438,6 +476,57 @@ class FirestoreRepository(
                     }
                 }
         }.onFailure { Log.w("FirestoreRepository", "clearPreviousAudio failed: ${it.message}") }
+    }
+
+    /** Owner-side privacy, photo edition: delete every stored snapshot /
+     *  screenshot payload for this target BEFORE a new capture is requested,
+     *  so only the LATEST photos ever exist in Firestore. This also sweeps
+     *  payloads whose post-receive field-wipe never ran (e.g. the owner's
+     *  app was closed when the photos arrived). Best-effort, never blocks. */
+    suspend fun clearPreviousImages(targetDeviceId: String) {
+        runCatching {
+            listOf(SignalType.snapshot, SignalType.screenshot).forEach { t ->
+                val snapshot = fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                    .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
+                    .whereEqualTo(Constants.FS_FIELD_TYPE, t.wire)
+                    .get()
+                    .await()
+                snapshot.documents
+                    .filter {
+                        it.contains("frontImageBase64") || it.contains("backImageBase64") ||
+                            it.contains("screenshotBase64")
+                    }
+                    .forEach { doc ->
+                        runCatching { doc.reference.delete().await() }
+                    }
+            }
+        }.onFailure { Log.w("FirestoreRepository", "clearPreviousImages failed: ${it.message}") }
+    }
+
+    /** Owner-side privacy: after the owner's app has received + locally
+     *  saved a media payload, wipe it from the cloud doc. The doc itself
+     *  (status, history metadata) stays intact — only the heavy payload
+     *  field is removed, so nothing readable about the media ever lingers
+     *  in the database. */
+    suspend fun clearSignalAudioField(signalId: String) = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update("audioBase64", FieldValue.delete())
+            .await()
+    }
+
+    suspend fun clearSignalImageFields(signalId: String) = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update(
+                "frontImageBase64", FieldValue.delete(),
+                "backImageBase64", FieldValue.delete(),
+            )
+            .await()
+    }
+
+    suspend fun clearSignalScreenshotField(signalId: String) = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update("screenshotBase64", FieldValue.delete())
+            .await()
     }
 
     /** Read the most recent N signals targeted at this device. */

@@ -20,6 +20,7 @@ import com.signal.receiver.storage.SignalHistoryStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
@@ -124,6 +125,31 @@ class SignalApp : Application(), Configuration.Provider {
         // Flush any audio uploads that were queued while the phone had no
         // network (see AudioService / PendingAudioWorker).
         com.signal.receiver.audio.PendingAudioWorker.enqueue(this)
+    }
+
+    /**
+     * One presence tick shared by EVERY heartbeat driver (exact alarm,
+     * WorkManager backup, FCM wake, activity resume).
+     *
+     * SELF-HEALING REGISTRATION: if the FIRST registration attempt at install
+     * time failed (no network during setup, Google Play Services not ready
+     * yet, auth race), the old code skipped the heartbeat forever — the
+     * device doc was never created and the phone never appeared in the
+     * owner's device picker. This tick instead retries the full registration
+     * until it succeeds, so a newly added device shows up on the owner's
+     * phone within one heartbeat cycle (~15 min) at the latest.
+     */
+    suspend fun presenceTick() {
+        runCatching { authGate.silentSignIn() }
+            .onFailure { Log.w(TAG, "silentSignIn deferred: ${it.message}") }
+        val s = settingsStore.data.first()
+        if (s.deviceId.isBlank() || !s.fcmRegistered) {
+            runCatching { fcmRegistrar.ensureRegistered() }
+                .onFailure { Log.w(TAG, "Registration retry deferred: ${it.message}") }
+        } else {
+            firestoreRepository.heartbeat()
+                .onFailure { Log.w(TAG, "Heartbeat failed: ${it.message}") }
+        }
     }
 
     override val workManagerConfiguration: Configuration

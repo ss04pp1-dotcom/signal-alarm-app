@@ -69,7 +69,7 @@ class MainActivity : ComponentActivity() {
         // App visible = device alive. Refresh presence so the owner's Sender
         // screen status stays honest. Silently skipped when offline.
         lifecycleScope.launch {
-            runCatching { SignalApp.get(this@MainActivity).firestoreRepository.heartbeat() }
+            runCatching { SignalApp.get(this@MainActivity).presenceTick() }
         }
     }
 

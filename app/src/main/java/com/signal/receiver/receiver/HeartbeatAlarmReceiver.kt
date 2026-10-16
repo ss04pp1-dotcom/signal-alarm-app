@@ -42,8 +42,11 @@ class HeartbeatAlarmReceiver : BroadcastReceiver() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val app = SignalApp.get(context)
-                runCatching { app.firestoreRepository.heartbeat() }
-                    .onFailure { Log.w(TAG, "Alarm heartbeat failed: ${it.message}") }
+                // presenceTick (not plain heartbeat): self-heals a failed
+                // first registration so new devices eventually show up in
+                // the owner's picker even if nobody opens this app.
+                runCatching { app.presenceTick() }
+                    .onFailure { Log.w(TAG, "Alarm presence tick failed: ${it.message}") }
             } finally {
                 HeartbeatScheduler.scheduleNext(context)
                 pending.finish()

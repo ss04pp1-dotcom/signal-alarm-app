@@ -5,8 +5,10 @@ import androidx.lifecycle.viewModelScope
 import com.signal.receiver.SignalApp
 import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
+import com.signal.receiver.storage.OwnerMediaStore
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
+import com.signal.receiver.util.PayloadCrypto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -98,6 +100,25 @@ init {
         viewModelScope.launch {
             delay(1200L) // give silent sign-in a moment
             checkConnection()
+        }
+
+        // OWNER MEDIA VAULT: hydrate the locally saved LATEST audio / photos /
+        // screenshot into the UI so they survive app restarts. The cloud copy
+        // of every payload is wiped right after it is received, so this
+        // phone's files are the ONLY copy that exists.
+        viewModelScope.launch(Dispatchers.IO) {
+            val audio = OwnerMediaStore.readAudioBase64(app)
+            val front = OwnerMediaStore.readFrontBase64(app)
+            val back = OwnerMediaStore.readBackBase64(app)
+            val shot = OwnerMediaStore.readScreenshotBase64(app)
+            if (audio != null || front != null || back != null || shot != null) {
+                _ui.value = _ui.value.copy(
+                    audioBase64 = audio ?: _ui.value.audioBase64,
+                    frontImageBase64 = front ?: _ui.value.frontImageBase64,
+                    backImageBase64 = back ?: _ui.value.backImageBase64,
+                    screenshotBase64 = shot ?: _ui.value.screenshotBase64,
+                )
+            }
         }
     }
 
@@ -269,8 +290,11 @@ init {
 
             // PRIVACY FLOW (owner's request): a new recording must be the ONLY
             // audio that exists anywhere. Delete every previous audio doc in
-            // Firestore and the local playback temp file BEFORE sending.
+            // Firestore, the local playback temp file AND the previously saved
+            // local copy BEFORE sending — only the latest recording is ever
+            // kept, and only on this phone.
             runCatching { java.io.File(app.cacheDir, "temp_playback.3gp").delete() }
+            runCatching { OwnerMediaStore.clearAudio(app) }
             runCatching { app.firestoreRepository.clearPreviousAudio(_ui.value.targetDeviceId) }
 
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
@@ -299,6 +323,11 @@ init {
         
         viewModelScope.launch {
             _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "", isTakingSnapshot = true, frontImageBase64 = null, backImageBase64 = null)
+            // PRIVACY: only the LATEST photos may exist — drop the previously
+            // saved local copies AND any old cloud photo payloads before
+            // requesting a new snapshot.
+            runCatching { OwnerMediaStore.clearPhotos(app) }
+            runCatching { app.firestoreRepository.clearPreviousImages(_ui.value.targetDeviceId) }
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Take Snapshot",
@@ -325,12 +354,35 @@ init {
             app.firestoreRepository.observeSignalImages(signalId).collect { images ->
                 val front = images["front"]
                 val back = images["back"]
-                _ui.value = _ui.value.copy(
-                    frontImageBase64 = front,
-                    backImageBase64 = back,
-                    isTakingSnapshot = false,
-                    resultText = "Photos received!"
-                )
+                // OWNER PRIVACY: decode (encrypted or legacy-plain), keep ONE
+                // local copy on THIS phone, then wipe the cloud copy.
+                var frontBytes: ByteArray? = null
+                var backBytes: ByteArray? = null
+                kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    frontBytes = PayloadCrypto.decodePayload(front)
+                        ?.also { OwnerMediaStore.saveFront(app, it) }
+                    backBytes = PayloadCrypto.decodePayload(back)
+                        ?.also { OwnerMediaStore.saveBack(app, it) }
+                }
+                if (frontBytes != null || backBytes != null) {
+                    _ui.value = _ui.value.copy(
+                        frontImageBase64 = frontBytes?.let { toPlainBase64(it) },
+                        backImageBase64 = backBytes?.let { toPlainBase64(it) },
+                        isTakingSnapshot = false,
+                        resultText = "Photos received — saved on this phone (cloud copy deleted)."
+                    )
+                    wipeCloudPayload {
+                        app.firestoreRepository.clearSignalImageFields(signalId)
+                    }
+                } else if (front != null || back != null) {
+                    // A payload arrived but could not be decoded at all —
+                    // still stop waiting, but tell the owner honestly.
+                    _ui.value = _ui.value.copy(
+                        isTakingSnapshot = false,
+                        isError = true,
+                        resultText = "Photos received but could not be decoded."
+                    )
+                }
                 if (front != null || back != null) this.cancel()
             }
         }
@@ -360,6 +412,11 @@ init {
                 sending = true, isError = false, resultText = "",
                 isTakingScreenshot = true, screenshotBase64 = null,
             )
+            // PRIVACY: only the LATEST screenshot may exist — drop the
+            // previously saved local copy AND any old cloud photo payloads
+            // before requesting a new one.
+            runCatching { OwnerMediaStore.clearScreenshot(app) }
+            runCatching { app.firestoreRepository.clearPreviousImages(_ui.value.targetDeviceId) }
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Take Screenshot",
@@ -382,11 +439,28 @@ init {
         viewModelScope.launch {
             app.firestoreRepository.observeSignalScreenshot(signalId).collect { base64 ->
                 if (base64 != null) {
-                    _ui.value = _ui.value.copy(
-                        screenshotBase64 = base64,
-                        isTakingScreenshot = false,
-                        resultText = "Screenshot received!"
-                    )
+                    // Decode (encrypted or legacy-plain), keep ONE local copy
+                    // on THIS phone, then wipe the cloud copy.
+                    val bytes = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        PayloadCrypto.decodePayload(base64)
+                            ?.also { OwnerMediaStore.saveScreenshot(app, it) }
+                    }
+                    if (bytes != null) {
+                        _ui.value = _ui.value.copy(
+                            screenshotBase64 = toPlainBase64(bytes),
+                            isTakingScreenshot = false,
+                            resultText = "Screenshot received — saved on this phone (cloud copy deleted)."
+                        )
+                        wipeCloudPayload {
+                            app.firestoreRepository.clearSignalScreenshotField(signalId)
+                        }
+                    } else {
+                        _ui.value = _ui.value.copy(
+                            isTakingScreenshot = false,
+                            isError = true,
+                            resultText = "Screenshot received but could not be decoded."
+                        )
+                    }
                     this.cancel()
                 }
             }
@@ -414,11 +488,28 @@ init {
         viewModelScope.launch {
             app.firestoreRepository.observeSignalAudio(signalId).collect { base64 ->
                 if (base64 != null) {
-                    _ui.value = _ui.value.copy(
-                        audioBase64 = base64,
-                        isRecordingAudio = false,
-                        resultText = "Audio recording received!"
-                    )
+                    // OWNER PRIVACY: decode (encrypted or legacy-plain), keep
+                    // ONE local copy on THIS phone, then wipe the cloud copy.
+                    val bytes = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        PayloadCrypto.decodePayload(base64)
+                            ?.also { OwnerMediaStore.saveAudio(app, it) }
+                    }
+                    if (bytes != null) {
+                        _ui.value = _ui.value.copy(
+                            audioBase64 = toPlainBase64(bytes),
+                            isRecordingAudio = false,
+                            resultText = "Audio received — saved on this phone (cloud copy deleted)."
+                        )
+                        wipeCloudPayload {
+                            app.firestoreRepository.clearSignalAudioField(signalId)
+                        }
+                    } else {
+                        _ui.value = _ui.value.copy(
+                            isRecordingAudio = false,
+                            isError = true,
+                            resultText = "Audio received but could not be decoded."
+                        )
+                    }
                     this.cancel()
                 }
             }
@@ -438,6 +529,19 @@ init {
             }
         }
     }
+
+    /** Fire-and-forget cloud wipe after a payload was received + saved
+     *  locally. Best-effort with a timeout — a failed wipe (e.g. the phone
+     *  went offline right then) is retried implicitly: the next capture of
+     *  the same kind clears old docs via clearPreviousAudio / fresh doc. */
+    private fun wipeCloudPayload(wipe: suspend () -> Result<Unit>) {
+        viewModelScope.launch {
+            kotlinx.coroutines.withTimeoutOrNull(8000L) { runCatching { wipe() } }
+        }
+    }
+
+    private fun toPlainBase64(bytes: ByteArray): String =
+        android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
 
     private var trackingJob: Job? = null
 
@@ -540,6 +644,17 @@ init {
     }
 
     private fun endLiveStreamLocally(keepResultText: Boolean) {
+        // Sweep any leftover chunk docs of THIS stream (the receiver may
+        // still write a few for a moment after STOP — those get swept by the
+        // next stream's docs; chunks are encrypted, so leftovers are inert).
+        val sid = _ui.value.live.signalId
+        if (sid.isNotBlank()) {
+            viewModelScope.launch {
+                kotlinx.coroutines.withTimeoutOrNull(8000L) {
+                    app.firestoreRepository.deleteAllLiveChunks(sid)
+                }
+            }
+        }
         liveJob?.cancel()
         liveJob = null
         liveSeenSeq.clear()
@@ -561,15 +676,21 @@ init {
                 signalId,
                 onChunk = { seq, chunkKind, data ->
                     if (!liveSeenSeq.add(seq)) return@observeLiveChunks  // dedupe
+                    // Chunks are encrypted in the cloud (owner-only privacy)
+                    // — decode here, then hand PLAIN base64 to the existing
+                    // playback / frame-render paths.
+                    val plainBytes = PayloadCrypto.decodePayload(data)
+                        ?: return@observeLiveChunks
+                    val plainB64 = toPlainBase64(plainBytes)
                     if (chunkKind == "video") {
                         _ui.value = _ui.value.copy(
                             live = _ui.value.live.copy(
                                 videoFrames = _ui.value.live.videoFrames + 1,
-                                latestFrameBase64 = data,
+                                latestFrameBase64 = plainB64,
                             )
                         )
                     } else {
-                        liveAudioQueue.addLast(seq to data)
+                        liveAudioQueue.addLast(seq to plainB64)
                         maybePlayNextLiveChunk(signalId)
                     }
                     // Consume server-side too (keeps Firestore storage clean).

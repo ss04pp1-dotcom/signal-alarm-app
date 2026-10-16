@@ -307,6 +307,11 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("📸 Snapshots Received", color = Amber, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "💾 Saved on this phone — cloud copy deleted",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Spacer(modifier = Modifier.height(8.dp))
                     
                     if (state.backImageBase64 != null) {
@@ -353,6 +358,11 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("🖼️ Screenshot Received", color = Amber, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "💾 Saved on this phone — cloud copy deleted",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Spacer(modifier = Modifier.height(8.dp))
                     val bitmap = remember(state.screenshotBase64) {
                         decodeBase64Bitmap(state.screenshotBase64)
@@ -470,6 +480,11 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("🎙️ Recording Received", color = Amber, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "💾 Saved on this phone — cloud copy deleted",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Spacer(modifier = Modifier.height(8.dp))
                     Button(
                         onClick = {

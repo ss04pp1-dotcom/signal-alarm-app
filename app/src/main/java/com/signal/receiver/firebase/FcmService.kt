@@ -58,8 +58,8 @@ class FcmService : FirebaseMessagingService() {
         // Any FCM delivery proves this device is online RIGHT NOW → refresh
         // presence. Separate coroutine so it never delays signal dispatch.
         scope.launch {
-            runCatching { app.firestoreRepository.heartbeat() }
-                .onFailure { Log.w(tag, "Post-FCM heartbeat failed: ${it.message}") }
+            runCatching { app.presenceTick() }
+                .onFailure { Log.w(tag, "Post-FCM presence tick failed: ${it.message}") }
         }
         // Do NOT block the main thread here. runBlocking caused ANRs when
         // DataStore reads or Firestore writes were slow. Launch async — the

@@ -31,10 +31,11 @@ class HeartbeatWorker(
 
     override suspend fun doWork(): Result {
         val app = SignalApp.get(applicationContext)
-        val outcome = app.firestoreRepository.heartbeat()
-        outcome.onFailure {
-            Log.w(TAG, "Heartbeat skipped/failed: ${it.message}")
-        }
+        // presenceTick (not plain heartbeat): if this phone's FIRST
+        // registration failed at install time, this retries it — otherwise
+        // the device would never appear in the owner's picker.
+        runCatching { app.presenceTick() }
+            .onFailure { Log.w(TAG, "Presence tick skipped/failed: ${it.message}") }
         // success() even on failure — the next periodic cycle retries soon
         // enough, and Result.retry() would back off much longer than 15 min.
         return Result.success()
