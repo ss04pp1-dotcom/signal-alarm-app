@@ -54,11 +54,11 @@ object RealtimeSignaling {
     }
 
     suspend fun publishOffer(sessionId: String, sdp: String): Result<Unit> = runCatching {
-        doc(sessionId).update("offerSdp" to sdp).await()
+        doc(sessionId).update(mapOf("offerSdp" to sdp)).await()
     }
 
     suspend fun publishAnswer(sessionId: String, sdp: String): Result<Unit> = runCatching {
-        doc(sessionId).update("answerSdp" to sdp).await()
+        doc(sessionId).update(mapOf("answerSdp" to sdp)).await()
     }
 
     suspend fun addKidCandidate(sessionId: String, candidate: String): Result<Unit> = runCatching {
@@ -71,7 +71,7 @@ object RealtimeSignaling {
 
     /** Best-effort status write used by BOTH sides (live / stop / failed). */
     suspend fun setStatus(sessionId: String, status: String): Result<Unit> = runCatching {
-        doc(sessionId).update("status" to status).await()
+        doc(sessionId).update(mapOf("status" to status)).await()
     }
 
     /** Live session view. Emits the CURRENT doc immediately, then on change. */
