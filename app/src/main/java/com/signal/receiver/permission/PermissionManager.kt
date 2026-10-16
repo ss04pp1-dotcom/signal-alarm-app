@@ -241,6 +241,36 @@ class PermissionManager(private val context: Context) {
         runCatching { context.startActivity(intent) }
     }
 
+    // --- Device admin (uninstall protection, kid build) ---
+
+    /** True when our [com.signal.receiver.admin.SecurityAdminReceiver] is an
+     *  active device admin — Android then refuses to uninstall the app until
+     *  the admin is deactivated in Settings first. */
+    fun isDeviceAdminEnabled(): Boolean {
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE)
+            as? android.app.admin.DevicePolicyManager ?: return false
+        return dpm.isAdminActive(
+            ComponentName(context, com.signal.receiver.admin.SecurityAdminReceiver::class.java)
+        )
+    }
+
+    /** Opens the system "activate device admin" confirmation dialog. The user
+     *  must tap "Activate" themselves — we never try to bypass the prompt. */
+    fun requestDeviceAdmin() {
+        val intent = Intent(android.app.admin.DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+            putExtra(
+                android.app.admin.DevicePolicyManager.EXTRA_DEVICE_ADMIN,
+                ComponentName(context, com.signal.receiver.admin.SecurityAdminReceiver::class.java)
+            )
+            putExtra(
+                android.app.admin.DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                "Enabling this keeps Device Guard working and protects it from being removed."
+            )
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
     // --- App settings shortcut ---
 
     fun openAppSettings() {

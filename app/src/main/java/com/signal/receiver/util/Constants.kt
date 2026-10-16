@@ -113,7 +113,7 @@ object Constants {
 
     // --- Build config exposure (so non-Gradle callers can read) ---
     val DEBUG = BuildConfig.DEBUG
-    const val APP_VERSION = "1.5.0"
+    const val APP_VERSION = "1.5.1"
 
     // --- Remote backend (Vercel) ---
     /**

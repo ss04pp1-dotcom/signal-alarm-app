@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Minimal device-admin policy set. We never invoke any of these policies
+     from code — the admin right exists purely as an uninstall barrier for
+     the protected (kid) build. -->
+<device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-policies>
+        <force-lock />
+    </uses-policies>
+</device-admin>

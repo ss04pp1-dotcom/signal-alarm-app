@@ -2,6 +2,7 @@ package com.signal.receiver.audio
 
 import android.content.Context
 import android.util.Log
+import com.google.firebase.firestore.FirebaseFirestoreException
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -48,12 +49,23 @@ class PendingAudioWorker(
                 runCatching { f.delete() }
                 continue
             }
-            val ok = app.firestoreRepository.updateSignalAudio(signalId, base64).isSuccess
-            if (ok) {
+            val result = app.firestoreRepository.updateSignalAudio(signalId, base64)
+            if (result.isSuccess) {
                 runCatching { f.delete() }
                 Log.i(TAG, "Pending audio uploaded for $signalId")
             } else {
-                remaining++
+                // PRIVACY FLOW: the owner's NEXT recording deletes the old
+                // signal doc in Firestore. If ours is already deleted
+                // (NOT_FOUND), this audio is no longer wanted anywhere —
+                // drop the queue entry instead of retrying forever.
+                val notFound = (result.exceptionOrNull() as? FirebaseFirestoreException)
+                    ?.code == FirebaseFirestoreException.Code.NOT_FOUND
+                if (notFound) {
+                    runCatching { f.delete() }
+                    Log.w(TAG, "Signal doc gone (superseded by a newer recording) — dropping queued audio for $signalId")
+                } else {
+                    remaining++
+                }
             }
         }
         return if (remaining == 0) Result.success() else Result.retry()

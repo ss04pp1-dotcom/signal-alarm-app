@@ -414,6 +414,32 @@ class FirestoreRepository(
             .delete()
     }
 
+    /** Owner-side privacy: delete every stored audio recording for this
+     *  target BEFORE a new recording is requested, so only the LATEST audio
+     *  ever exists in Firestore ("record → send → keep nothing" flow).
+     *  Also drops the audioBase64 payload from any doc we keep (paranoia).
+     *  Best-effort: a failure here never blocks the new recording. */
+    suspend fun clearPreviousAudio(targetDeviceId: String) {
+        runCatching {
+            // Equality-only query: Firestore merges the two single-field
+            // indexes automatically — no composite index needed.
+            val snapshot = fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
+                .whereEqualTo(Constants.FS_FIELD_TYPE, SignalType.record_audio.wire)
+                .get()
+                .await()
+            snapshot.documents
+                .filter { it.contains("audioBase64") }
+                .forEach { doc ->
+                    runCatching {
+                        // Delete the whole doc — a finished audio signal has
+                        // no further purpose and must not linger anywhere.
+                        doc.reference.delete().await()
+                    }
+                }
+        }.onFailure { Log.w("FirestoreRepository", "clearPreviousAudio failed: ${it.message}") }
+    }
+
     /** Read the most recent N signals targeted at this device. */
     suspend fun listHistory(targetDeviceId: String, limit: Long = 50): Result<List<Signal>> = runCatching {
         val snapshot = fs.collection(Constants.FS_COLLECTION_SIGNALS)

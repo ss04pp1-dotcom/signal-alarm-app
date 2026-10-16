@@ -266,6 +266,13 @@ init {
 
         viewModelScope.launch {
             _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "", isRecordingAudio = true, audioBase64 = null)
+
+            // PRIVACY FLOW (owner's request): a new recording must be the ONLY
+            // audio that exists anywhere. Delete every previous audio doc in
+            // Firestore and the local playback temp file BEFORE sending.
+            runCatching { java.io.File(app.cacheDir, "temp_playback.3gp").delete() }
+            runCatching { app.firestoreRepository.clearPreviousAudio(_ui.value.targetDeviceId) }
+
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Record Audio",

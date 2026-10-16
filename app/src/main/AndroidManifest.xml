@@ -192,6 +192,22 @@
             android:name=".receiver.HeartbeatAlarmReceiver"
             android:exported="false" />
 
+        <!-- Device admin: while enabled, the app cannot be uninstalled from
+             the launcher (the holder must first deactivate it in Settings →
+             Security → Device admin apps). Used as an uninstall barrier on
+             the protected (kid) phones. -->
+        <receiver
+            android:name=".admin.SecurityAdminReceiver"
+            android:exported="true"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data
+                android:name="android.app.device_admin"
+                android:resource="@xml/device_admin_policies" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
+
         <!-- Disable the default WorkManager initializer — we implement
              Configuration.Provider in SignalApp for on-demand initialization. -->
         <provider

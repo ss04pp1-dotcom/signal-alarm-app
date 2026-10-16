@@ -197,6 +197,22 @@ fun OnboardingScreen(
             permissionManager.openManufacturerBackgroundSettings()
         }
 
+        // Uninstall protection (protected/kid build only). While this is
+        // enabled, Android refuses to uninstall the app until the device
+        // admin is deactivated in Settings — the practical "can't be
+        // removed by the holder" barrier the owner asked for.
+        if (com.signal.receiver.util.AppMode.KID) {
+            OnboardingCard(
+                title = "6. Protection Against Removal",
+                description = "Activates device admin so this app cannot be uninstalled from the launcher. " +
+                    "To remove it later you would first have to deactivate the admin in Settings → Security → Device admin apps.",
+                status = state.permDeviceAdmin,
+                buttonLabel = if (state.permDeviceAdmin) "Active" else "Enable Protection",
+            ) {
+                if (!state.permDeviceAdmin) permissionManager.requestDeviceAdmin()
+            }
+        }
+
         Spacer(Modifier.height(8.dp))
 
         Button(

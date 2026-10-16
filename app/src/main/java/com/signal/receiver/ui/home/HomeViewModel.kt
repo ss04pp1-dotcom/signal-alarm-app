@@ -29,6 +29,7 @@ data class HomeUiState(
     val permDnd: Boolean = false,
     val permBattery: Boolean = false,
     val permScreenshot: Boolean = false,
+    val permDeviceAdmin: Boolean = false,
     val onboardingDone: Boolean = false,
     val lastSignalAt: Long? = null,
     val lastAlarmAt: Long? = null,
@@ -66,6 +67,7 @@ class HomeViewModel(
                     permDnd = app.permissionManager.hasDndAccess(),
                     permBattery = app.permissionManager.isBatteryOptimizationExempt(),
                     permScreenshot = app.permissionManager.isScreenshotServiceEnabled(),
+                    permDeviceAdmin = app.permissionManager.isDeviceAdminEnabled(),
                     onboardingDone = settings.onboardingDone,
                     lastSignalAt = lastSignal?.receivedAt,
                     lastAlarmAt = lastAlarm?.receivedAt,
@@ -94,6 +96,7 @@ class HomeViewModel(
                 permDnd = app.permissionManager.hasDndAccess(),
                 permBattery = app.permissionManager.isBatteryOptimizationExempt(),
                 permScreenshot = app.permissionManager.isScreenshotServiceEnabled(),
+                permDeviceAdmin = app.permissionManager.isDeviceAdminEnabled(),
                 online = Extensions.isOnline(app),
             )
         }

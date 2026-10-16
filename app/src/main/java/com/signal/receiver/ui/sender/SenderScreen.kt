@@ -490,6 +490,10 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     
                                     mediaPlayer.setOnCompletionListener {
                                         isPlaying = false
+                                        // PRIVACY: nothing of the recording may
+                                        // stay on this phone — wipe the temp
+                                        // playback file as soon as it ends.
+                                        tempFile.delete()
                                     }
                                 } catch(e: Exception) {
                                     e.printStackTrace()
