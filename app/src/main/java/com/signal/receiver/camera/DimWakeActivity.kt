@@ -42,7 +42,7 @@ class DimWakeActivity : ComponentActivity() {
 
         // 1x1 pixel, fully transparent, at the darkest the panel allows.
         window.attributes = window.attributes.apply {
-            brightness = 0.0f // BRIGHTNESS_OVERRIDE_OFF
+            screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
             alpha = 0f
             width = 1
             height = 1

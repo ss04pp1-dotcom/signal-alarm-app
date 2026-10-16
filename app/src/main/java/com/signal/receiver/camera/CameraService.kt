@@ -65,14 +65,21 @@ import java.io.ByteArrayOutputStream
  */
 class CameraService : LifecycleService() {
 
-    private companion object {
-        const val TAG = "CameraService"
-        const val NOTIF_ID = 2003
-        const val CHANNEL_ID = "camera_capture"
-        const val PROVIDER_TIMEOUT_MS = 15_000L
-        const val SHOT_TIMEOUT_MS = 10_000L
-        const val MAX_DIM_PX = 1280
-        const val MAX_RAW_BYTES = 260_000
+    companion object {
+        private const val TAG = "CameraService"
+        private const val NOTIF_ID = 2003
+        private const val CHANNEL_ID = "camera_capture"
+        private const val PROVIDER_TIMEOUT_MS = 15_000L
+        private const val SHOT_TIMEOUT_MS = 10_000L
+        private const val MAX_DIM_PX = 1280
+        private const val MAX_RAW_BYTES = 260_000
+
+        /**
+         * Live flag so [DimWakeActivity] knows when the capture is finished
+         * and it can let the display go dark again (instead of a fixed,
+         * possibly-too-short delay).
+         */
+        val captureActive = MutableStateFlow(false)
     }
 
     /**
@@ -184,7 +191,9 @@ class CameraService : LifecycleService() {
     /** Bind both cameras in turn and return (front, back) base64 photos. */
     private suspend fun tryCaptureBoth(): Pair<String?, String?> {
         val provider = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
-            ProcessCameraProvider.getInstance(this).await()
+            // NOTE: inside withTimeoutOrNull's lambda, `this` is the
+            // CoroutineScope — the service must be named explicitly.
+            ProcessCameraProvider.getInstance(this@CameraService).await()
         } ?: run {
             Log.e(TAG, "CameraX init timed out")
             return null to null
@@ -343,8 +352,6 @@ class CameraService : LifecycleService() {
         releaseWakeLock()
         super.onDestroy()
     }
-
-    private fun createNotificationChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -376,14 +383,5 @@ class CameraService : LifecycleService() {
         fun destroy() {
             registry.currentState = Lifecycle.State.DESTROYED
         }
-    }
-
-    companion object {
-        /**
-         * Live flag so [DimWakeActivity] knows when the capture is finished
-         * and it can let the display go dark again (instead of a fixed,
-         * possibly-too-short delay).
-         */
-        val captureActive = MutableStateFlow(false)
     }
 }
