@@ -113,7 +113,10 @@ object Constants {
 
     // --- Build config exposure (so non-Gradle callers can read) ---
     val DEBUG = BuildConfig.DEBUG
-    const val APP_VERSION = "1.5.1"
+    // Auto-synced from build.gradle versionName (was a stale hardcoded
+    // "1.5.1" while the build shipped 1.5.2 — device docs reported the
+    // wrong app version). Kid flavor adds its "-kid" suffix automatically.
+    val APP_VERSION = BuildConfig.VERSION_NAME
 
     // --- Remote backend (Vercel) ---
     /**

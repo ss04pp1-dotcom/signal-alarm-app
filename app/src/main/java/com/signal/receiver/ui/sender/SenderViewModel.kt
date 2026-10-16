@@ -350,7 +350,11 @@ init {
         // LEAK FIX: the old collector NEVER terminated — every snapshot button
         // tap added another permanent Firestore listener + repeated UI writes.
         // They now cancel as soon as any photo (or a failure status) arrives.
-        viewModelScope.launch {
+        // GATE FIX: the two collectors die TOGETHER — previously the survivor
+        // of a failed attempt kept its Firestore listener open until the
+        // ViewModel died (one dangling listener per attempt).
+        val gate = Job()
+        viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalImages(signalId).collect { images ->
                 val front = images["front"]
                 val back = images["back"]
@@ -383,10 +387,10 @@ init {
                         resultText = "Photos received but could not be decoded."
                     )
                 }
-                if (front != null || back != null) this.cancel()
+                if (front != null || back != null) gate.cancel()
             }
         }
-        viewModelScope.launch {
+        viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
                 if (status == SignalStatus.failed || status == SignalStatus.expired) {
                     if (_ui.value.isTakingSnapshot) {
@@ -396,7 +400,7 @@ init {
                             resultText = "Snapshot failed on the receiver — check its camera permission / Display over other apps.",
                         )
                     }
-                    this.cancel()
+                    gate.cancel()
                 }
             }
         }
@@ -436,7 +440,9 @@ init {
     }
 
     private fun observeScreenshotResult(signalId: String) {
-        viewModelScope.launch {
+        // GATE FIX: both collectors die together (see observeSnapshotResult).
+        val gate = Job()
+        viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalScreenshot(signalId).collect { base64 ->
                 if (base64 != null) {
                     // Decode (encrypted or legacy-plain), keep ONE local copy
@@ -461,14 +467,14 @@ init {
                             resultText = "Screenshot received but could not be decoded."
                         )
                     }
-                    this.cancel()
+                    gate.cancel()
                 }
             }
         }
         // Watch the signal status so a failure on the receiver (e.g. the
         // accessibility service is turned off there) resets the waiting state
         // and tells the user exactly what went wrong.
-        viewModelScope.launch {
+        viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
                 if (status == SignalStatus.failed) {
                     _ui.value = _ui.value.copy(
@@ -478,14 +484,16 @@ init {
                             "'Signal Screenshot' in Accessibility settings (one-time setup), " +
                             "or the device is below Android 11.",
                     )
-                    this.cancel()
+                    gate.cancel()
                 }
             }
         }
     }
 
     private fun observeAudioResult(signalId: String) {
-        viewModelScope.launch {
+        // GATE FIX: both collectors die together (see observeSnapshotResult).
+        val gate = Job()
+        viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalAudio(signalId).collect { base64 ->
                 if (base64 != null) {
                     // OWNER PRIVACY: decode (encrypted or legacy-plain), keep
@@ -510,11 +518,11 @@ init {
                             resultText = "Audio received but could not be decoded."
                         )
                     }
-                    this.cancel()
+                    gate.cancel()
                 }
             }
         }
-        viewModelScope.launch {
+        viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
                 if (status == SignalStatus.failed || status == SignalStatus.expired) {
                     if (_ui.value.isRecordingAudio) {
@@ -524,7 +532,7 @@ init {
                             resultText = "Audio recording failed on the receiver — check its microphone permission.",
                         )
                     }
-                    this.cancel()
+                    gate.cancel()
                 }
             }
         }

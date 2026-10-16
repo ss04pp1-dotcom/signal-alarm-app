@@ -77,7 +77,7 @@ exports.onSignalCreated = onDocumentCreated(
         priority: "high",
         // Default TTL for high priority is 4 weeks; we cap at 24h to match the
         // signal TTL on the Firestore doc.
-        ttl: 24 * 60 * 60 * 1000,
+        ttl: 24 * 60 * 60, // seconds (was 1000 days by mistake — Admin SDK ttl unit is SECONDS)
       },
       data: {
         signalId: signalId,

@@ -53,7 +53,7 @@ export default async function handler(req, res) {
 
     const message = {
       token: fcmToken,
-      android: { priority: 'high', ttl: 24 * 60 * 60 * 1000 },
+      android: { priority: 'high', ttl: 24 * 60 * 60 }, // seconds (was 1000 days by mistake)
       data: {
         signalId: signalId,
         type: data.type || 'message',
