@@ -272,6 +272,37 @@ class FirestoreRepository(
         awaitClose { listener.remove() }
     }
 
+    /**
+     * v1.6.1: like [observeSignalStatus], but also carries the machine-
+     * readable failReason written by markSignalFailed (non-null only once the
+     * status is "failed"). ONE snapshot listener feeds both values, so the
+     * status and its reason can never arrive out of sync — the owner's UI can
+     * now show the REAL cause of a failure (screen off / rate limit / upload
+     * timeout / accessibility off) instead of one generic guess.
+     */
+    fun observeSignalStatusWithReason(signalId: String): kotlinx.coroutines.flow.Flow<Pair<SignalStatus, String?>> = kotlinx.coroutines.flow.callbackFlow {
+        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null && snapshot.exists()) {
+                    val statusStr = snapshot.getString(Constants.FS_FIELD_STATUS) ?: SignalStatus.sent.name
+                    val status = try {
+                        SignalStatus.valueOf(statusStr.lowercase())
+                    } catch (e: Exception) {
+                        SignalStatus.sent
+                    }
+                    val reason = if (status == SignalStatus.failed) {
+                        snapshot.getString("failReason")
+                    } else null
+                    trySend(status to reason)
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
     suspend fun updateSignalAudio(signalId: String, audioBase64: String): Result<Unit> = runCatching {
         // No isOnline guard: with Firestore offline persistence the write is
         // queued on disk and auto-synced the moment the network returns — this

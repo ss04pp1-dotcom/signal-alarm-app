@@ -7,6 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.util.Base64
 import android.util.Log
 import android.view.Display
@@ -71,12 +74,26 @@ class ScreenshotService : AccessibilityService() {
      * Capture the screen NOW and upload it to the signal document.
      * Called on the service's main thread from [requestCapture]; the heavy
      * compress + upload work hops to the app scope.
+     *
+     * v1.6.1 reliability: the display is WOKEN first if it is OFF (the #1
+     * cause of intermittent "screenshot failed" reports — Android refuses
+     * accessibility takeScreenshot while the screen is off/dozing), and
+     * transient system errors are retried automatically.
      */
     private fun captureNow(appContext: Context, signalId: String) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             reportFailure(appContext, signalId, "screenshot_requires_android_11")
             return
         }
+        attemptCapture(appContext, signalId, 0)
+    }
+
+    /** Wake the display if needed, then take one shot. [attempt] is 0-based. */
+    private fun attemptCapture(appContext: Context, signalId: String, attempt: Int) {
+        withScreenAwake { doTakeScreenshot(appContext, signalId, attempt) }
+    }
+
+    private fun doTakeScreenshot(appContext: Context, signalId: String, attempt: Int) {
         try {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
@@ -98,10 +115,20 @@ class ScreenshotService : AccessibilityService() {
                                 reportFailure(appContext, signalId, "screenshot_compress_failed")
                                 return@launch
                             }
-                            val done = withTimeoutOrNull(20_000L) {
-                                app.firestoreRepository.updateSignalScreenshot(signalId, base64)
+                            // v1.6.1: TWO upload attempts — a single slow
+                            // network moment on the receiver used to mark an
+                            // entire successful capture as failed.
+                            var uploaded = false
+                            for (uploadAttempt in 1..2) {
+                                val res = withTimeoutOrNull(20_000L) {
+                                    app.firestoreRepository.updateSignalScreenshot(signalId, base64)
+                                }
+                                if (res != null && res.isSuccess) {
+                                    uploaded = true
+                                    break
+                                }
                             }
-                            if (done == null) {
+                            if (!uploaded) {
                                 reportFailure(appContext, signalId, "screenshot_upload_timeout")
                             } else {
                                 Log.i(TAG, "Screenshot uploaded for signal $signalId")
@@ -110,8 +137,24 @@ class ScreenshotService : AccessibilityService() {
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        Log.e(TAG, "takeScreenshot failed with code $errorCode")
-                        reportFailure(appContext, signalId, "screenshot_failed_code_$errorCode")
+                        // 1 = internal error (display off/transition/OEM quirk),
+                        // 3 = rate limit. Both are transient — an automatic
+                        // retry is what makes screenshots reliable now.
+                        val retryable = errorCode == 1 || errorCode == 3
+                        if (retryable && attempt < MAX_CAPTURE_ATTEMPTS - 1) {
+                            Log.w(
+                                TAG,
+                                "takeScreenshot failed (code $errorCode) — retrying " +
+                                    "(${attempt + 1}/${MAX_CAPTURE_ATTEMPTS - 1})",
+                            )
+                            mainHandler.postDelayed(
+                                { attemptCapture(appContext, signalId, attempt + 1) },
+                                CAPTURE_RETRY_DELAY_MS * (attempt + 1),
+                            )
+                        } else {
+                            Log.e(TAG, "takeScreenshot failed with code $errorCode (final)")
+                            reportFailure(appContext, signalId, "screenshot_failed_code_$errorCode")
+                        }
                     }
                 },
             )
@@ -119,6 +162,37 @@ class ScreenshotService : AccessibilityService() {
             Log.e(TAG, "takeScreenshot threw", t)
             reportFailure(appContext, signalId, "screenshot_launch_failed")
         }
+    }
+
+    /**
+     * Run [then] with the display guaranteed ON. Pass-through when the
+     * screen is already interactive; otherwise a brief SCREEN wake lock
+     * lights the display (accessibility takeScreenshot cannot capture a
+     * screen that is off) and we give it a moment to actually come up
+     * before capturing.
+     */
+    @Suppress("DEPRECATION") // SCREEN wake locks are deprecated but remain the
+    // only way for a service to light the display — and they still work.
+    private fun withScreenAwake(then: () -> Unit) {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm == null || pm.isInteractive) {
+            then()
+            return
+        }
+        val woke = runCatching {
+            val wakeLock = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "SignalReceiver::ScreenWakeForCapture",
+            )
+            wakeLock.acquire(5_000L) // hard safety auto-release
+            true
+        }.getOrDefault(false)
+        Log.i(
+            TAG,
+            if (woke) "Display was off — woke it for capture"
+            else "Display was off and wake failed — capturing anyway",
+        )
+        mainHandler.postDelayed(then, if (woke) SCREEN_WAKE_SETTLE_MS else 0L)
     }
 
     /**
@@ -188,6 +262,12 @@ class ScreenshotService : AccessibilityService() {
             deliverLiveFrame(null, onReady)
             return
         }
+        // v1.6.1: wake-if-off for live frames too, so LIVE SCREEN keeps
+        // streaming even after the receiver's display goes to sleep.
+        withScreenAwake { doCaptureFrameForLive(onReady) }
+    }
+
+    private fun doCaptureFrameForLive(onReady: (ByteArray?) -> Unit) {
         try {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
@@ -279,6 +359,12 @@ class ScreenshotService : AccessibilityService() {
         /** Raw JPEG cap — ~640 KB after Base64, safely inside the 1 MiB doc limit. */
         private const val MAX_RAW_BYTES = 480_000
         private const val MAX_DIM_PX = 1280
+
+        /** v1.6.1: capture-reliability knobs (see [attemptCapture]). */
+        private const val MAX_CAPTURE_ATTEMPTS = 3
+        private const val CAPTURE_RETRY_DELAY_MS = 800L
+        private const val SCREEN_WAKE_SETTLE_MS = 900L
+        private val mainHandler = Handler(Looper.getMainLooper())
 
         @Volatile
         private var instance: ScreenshotService? = null

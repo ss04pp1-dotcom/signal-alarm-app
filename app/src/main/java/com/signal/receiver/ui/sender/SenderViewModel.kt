@@ -24,6 +24,10 @@ import java.net.URL
 
 import com.signal.receiver.model.DeviceInfo
 
+/** v1.6.1: overall wait limit for a screenshot reply from the receiver
+ *  (covers wake + up to 3 capture attempts + 2 upload attempts). */
+private const val SCREENSHOT_WAIT_TIMEOUT_MS = 45_000L
+
 /** Live result of the "CHECK CONNECTION" button. null = not tested yet. */
 data class ConnectionUiState(
     val checking: Boolean = false,
@@ -473,21 +477,80 @@ init {
         }
         // Watch the signal status so a failure on the receiver (e.g. the
         // accessibility service is turned off there) resets the waiting state
-        // and tells the user exactly what went wrong.
+        // and tells the user exactly what went wrong. v1.6.1: the doc's
+        // failReason is read too, so the message shows the REAL cause
+        // (screen was off / rate limit / upload timeout / accessibility off)
+        // instead of one generic guess.
         viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
-                if (status == SignalStatus.failed) {
-                    _ui.value = _ui.value.copy(
-                        isTakingScreenshot = false,
-                        isError = true,
-                        resultText = "Screenshot failed — on the receiver phone enable " +
-                            "'Signal Screenshot' in Accessibility settings (one-time setup), " +
-                            "or the device is below Android 11.",
-                    )
-                    gate.cancel()
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    if (status == SignalStatus.failed) {
+                        _ui.value = _ui.value.copy(
+                            isTakingScreenshot = false,
+                            isError = true,
+                            resultText = screenshotFailureText(reason),
+                        )
+                        gate.cancel()
+                    }
                 }
+        }
+        // v1.6.1: hard ceiling — if the receiver never answers at all (phone
+        // dead / app killed / completely offline), stop waiting with a clear
+        // message instead of an endless "Waiting for screenshot..." spinner.
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(SCREENSHOT_WAIT_TIMEOUT_MS)
+            if (_ui.value.isTakingScreenshot) {
+                _ui.value = _ui.value.copy(
+                    isTakingScreenshot = false,
+                    isError = true,
+                    resultText = "No screenshot arrived — the receiver phone may be " +
+                        "offline or its app was closed. Try again.",
+                )
+                gate.cancel()
             }
         }
+    }
+
+    /** v1.6.1: human-readable text for each machine-readable reason the
+     *  receiver can write for a failed screenshot — this replaces the old
+     *  single "enable Accessibility" message that showed for EVERY failure. */
+    private fun screenshotFailureText(reason: String?): String = when (reason) {
+        "screenshot_service_disabled" ->
+            "Screenshot failed — on the receiver phone enable 'Signal Screenshot' " +
+                "in Accessibility settings (one-time setup)."
+        "screenshot_requires_android_11" ->
+            "Screenshot failed — the receiver phone is below Android 11 and " +
+                "cannot capture its screen."
+        "screenshot_failed_code_1", "screenshot_launch_failed",
+        "screenshot_decode_failed", "screenshot_compress_failed" ->
+            "Screen capture failed on the receiver (its screen was likely OFF or " +
+                "mid-transition). This version auto-wakes and retries the screen — " +
+                "please try again."
+        "screenshot_failed_code_3" ->
+            "The receiver is capturing too fast (Android rate limit). " +
+                "Wait a few seconds and try again."
+        "screenshot_upload_timeout" ->
+            "The receiver captured the frame but could not upload it — check the " +
+                "receiver phone's internet connection."
+        else ->
+            "Screenshot failed on the receiver phone. If it keeps failing, check " +
+                "that 'Signal Screenshot' stays enabled in its Accessibility settings."
+    }
+
+    /** v1.6.1: same reason-mapping for failed audio recordings. */
+    private fun audioFailureText(reason: String?): String = when (reason) {
+        "microphone_permission_missing" ->
+            "Audio failed — the receiver phone's microphone permission is turned off."
+        "microphone_blocked_background" ->
+            "Audio failed — Android blocked the microphone while the receiver " +
+                "phone was in the background. Try again."
+        "overlay_permission_missing" ->
+            "Audio failed — enable 'Display over other apps' for the app on the " +
+                "receiver phone."
+        "audio_launch_failed", "audio_service_start_failed", "audio_recording_failed" ->
+            "Audio failed to record on the receiver phone. Try again."
+        else ->
+            "Audio recording failed on the receiver — check its microphone permission."
     }
 
     private fun observeAudioResult(signalId: String) {
@@ -523,18 +586,21 @@ init {
             }
         }
         viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
-                if (status == SignalStatus.failed || status == SignalStatus.expired) {
-                    if (_ui.value.isRecordingAudio) {
-                        _ui.value = _ui.value.copy(
-                            isRecordingAudio = false,
-                            isError = true,
-                            resultText = "Audio recording failed on the receiver — check its microphone permission.",
-                        )
+            // v1.6.1: reason-aware failure text (mic off / overlay off /
+            // blocked in background) instead of one generic message.
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                        if (_ui.value.isRecordingAudio) {
+                            _ui.value = _ui.value.copy(
+                                isRecordingAudio = false,
+                                isError = true,
+                                resultText = audioFailureText(reason),
+                            )
+                        }
+                        gate.cancel()
                     }
-                    gate.cancel()
                 }
-            }
         }
     }
 
