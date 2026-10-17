@@ -53,10 +53,16 @@ class FcmTokenRegistrar(
             settingsStore.setDeviceId(deviceId)
         }
 
-        // 2. Fetch or reuse FCM token safely
+        // 2. Fetch or reuse FCM token safely.
+        //    A "direct_" placeholder means the REAL FCM token was never
+        //    obtained (emulator, or a slow-network moment at install time).
+        //    Retry the real fetch on EVERY pass — a real phone recovers the
+        //    instant-push channel as soon as the network allows it, while an
+        //    emulator quietly stays on the placeholder forever.
         val cached = settings.fcmToken
         var token = cached
-        if (force || token.isBlank()) {
+        val needsRealToken = force || token.isBlank() || token.startsWith("direct_")
+        if (needsRealToken) {
             val isEmulator = isProbablyEmulator()
             val playServicesAvailable = runCatching {
                 com.google.android.gms.common.GoogleApiAvailability.getInstance()
@@ -93,8 +99,13 @@ class FcmTokenRegistrar(
             }
         }
 
-        // 3. Register device with Firestore
-        if (!settings.fcmRegistered || force) {
+        // 3. Register device with Firestore.
+        //    Also re-publish whenever the token CHANGED in this pass — the
+        //    placeholder→real transition (or a rotation) must reach the
+        //    device doc, or the push backends would keep addressing a dead
+        //    token while the phone believes itself fully registered.
+        val tokenChanged = token != settings.fcmToken
+        if (!settings.fcmRegistered || force || tokenChanged) {
             val device = DeviceInfo(
                 deviceId = deviceId,
                 deviceName = settings.deviceName,
@@ -118,7 +129,10 @@ class FcmTokenRegistrar(
     private suspend fun canReachFcmServers(): Boolean = withContext(Dispatchers.IO) {
         runCatching {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress("mtalk.google.com", 5228), 1200)
+                // 2.5 s: 1.2 s was too tight for 2G/3G handshakes (DNS + TCP
+                // can take 2+ s on slow mobile networks) — a false negative
+                // here needlessly delayed the real-token recovery.
+                socket.connect(InetSocketAddress("mtalk.google.com", 5228), 2_500)
                 true
             }
         }.getOrDefault(false)

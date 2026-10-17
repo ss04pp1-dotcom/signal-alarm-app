@@ -66,7 +66,11 @@ exports.onSignalCreated = onDocumentCreated(
 
     const fcmToken = device.fcmToken;
     if (!fcmToken) {
-      await snap.ref.update({ status: "failed", reason: "no_fcm_token" });
+      // No token yet (fresh install mid-registration). Do NOT write
+      // "failed" — the receiver's v1.10.1 catch-up still delivers this
+      // signal on its next wake; a "failed" status would make the catch-up
+      // skip it forever.
+      console.warn(`signal ${signalId}: device has no FCM token yet — leaving for catch-up`);
       return;
     }
 
@@ -95,8 +99,12 @@ exports.onSignalCreated = onDocumentCreated(
       await messaging.send(message);
       await snap.ref.update({ status: "delivered", deliveredAt: new Date() });
     } catch (err) {
+      // Push-CHANNEL failure (invalid/rotated token, FCM hiccup) is NOT a
+      // kid-side failure. Leave the status "sent" so the receiver's
+      // v1.10.1 catch-up can still deliver on its next wake (~15 min worst
+      // case) — a "failed" status here would make the catch-up skip the
+      // signal forever while the kid phone is alive but process-dead.
       console.error(`FCM send failed for signal ${signalId}:`, err.message);
-      await snap.ref.update({ status: "failed", reason: "fcm_send_failed" });
     }
   }
 );

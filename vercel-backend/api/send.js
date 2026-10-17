@@ -47,8 +47,12 @@ export default async function handler(req, res) {
     const fcmToken = device.fcmToken;
 
     if (!fcmToken) {
-      await snap.ref.update({ status: 'failed', reason: 'no_fcm_token' });
-      return res.status(400).json({ error: 'No FCM token' });
+      // No token yet (fresh install mid-registration). Do NOT write
+      // "failed" — the receiver's v1.10.1 catch-up still delivers this
+      // signal on its next wake; a "failed" status would make the
+      // catch-up skip it forever.
+      console.warn('Device has no FCM token yet — leaving signal for catch-up');
+      return res.status(202).json({ success: false, deferred: true });
     }
 
     const message = {
