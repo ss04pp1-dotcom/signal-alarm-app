@@ -1,6 +1,7 @@
 package com.signal.receiver.firebase
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import com.google.firebase.messaging.FirebaseMessaging
 import com.signal.receiver.model.DeviceInfo
@@ -16,14 +17,12 @@ import kotlinx.coroutines.tasks.await
  * device by deviceId.
  *
  * FCM token lifecycle:
- *  - The token is generated on first call to FirebaseMessaging.getInstance().token
+ *  - The token is generated on call to FirebaseMessaging.getInstance().token
  *    and is stable across app launches and device reboots.
+ *  - On emulators or restricted environments where FCM is not available,
+ *    it gracefully falls back to direct Firestore signaling without throwing hard failures.
  *  - The token can change (rotated) — the Firebase SDK notifies via
  *    onNewToken() in FcmService. We re-publish when this happens.
- *  - If the user clears app data, the token is regenerated.
- *
- * We never expose the token to anything other than our own Firestore /devices
- * document, secured by rules that only allow self-write.
  */
 class FcmTokenRegistrar(
     private val context: Context,
@@ -32,6 +31,9 @@ class FcmTokenRegistrar(
 ) {
     private val tag = "FcmTokenRegistrar"
     private val fcm: FirebaseMessaging by lazy { FirebaseMessaging.getInstance() }
+
+    @Volatile
+    private var fcmRegistrationAttempted = false
 
     /**
      * Make sure we have a locally-cached token, persisted, and published to
@@ -52,12 +54,13 @@ class FcmTokenRegistrar(
         val cached = settings.fcmToken
         var token = cached
         if (force || token.isBlank()) {
+            val isEmulator = isProbablyEmulator()
             val playServicesAvailable = runCatching {
                 com.google.android.gms.common.GoogleApiAvailability.getInstance()
                     .isGooglePlayServicesAvailable(context) == com.google.android.gms.common.ConnectionResult.SUCCESS
             }.getOrDefault(false)
 
-            if (playServicesAvailable) {
+            if (!isEmulator && playServicesAvailable && !fcmRegistrationAttempted) {
                 try {
                     fcm.isAutoInitEnabled = true
                     val t = fcm.token.await()
@@ -66,15 +69,17 @@ class FcmTokenRegistrar(
                         token = t
                     }
                 } catch (e: Exception) {
-                    Log.w(tag, "FCM token retrieval failed/deferred: ${e.message}")
+                    fcmRegistrationAttempted = true
+                    Log.w(tag, "FCM token unavailable (${e.message}). Using Firestore direct channel.")
                     if (token.isBlank()) {
-                        token = "dev_${deviceId}"
+                        token = "direct_${deviceId}"
+                        settingsStore.setFcmToken(token)
                     }
                 }
             } else {
-                Log.i(tag, "Google Play Services not available; running with direct Firestore signaling")
                 if (token.isBlank()) {
-                    token = "dev_${deviceId}"
+                    token = "direct_${deviceId}"
+                    settingsStore.setFcmToken(token)
                 }
             }
         }
@@ -101,6 +106,25 @@ class FcmTokenRegistrar(
         token
     }
 
+    private fun isProbablyEmulator(): Boolean {
+        val fp = Build.FINGERPRINT
+        val model = Build.MODEL
+        val brand = Build.BRAND
+        val device = Build.DEVICE
+        val product = Build.PRODUCT
+        val hardware = Build.HARDWARE
+        return fp.startsWith("generic")
+                || fp.startsWith("unknown")
+                || model.contains("google_sdk", ignoreCase = true)
+                || model.contains("Emulator", ignoreCase = true)
+                || model.contains("Android SDK", ignoreCase = true)
+                || brand.startsWith("generic")
+                || device.startsWith("generic")
+                || product.contains("sdk", ignoreCase = true)
+                || hardware.contains("goldfish", ignoreCase = true)
+                || hardware.contains("ranchu", ignoreCase = true)
+    }
+
     /** Called by FcmService.onNewToken — re-publish. */
     suspend fun onNewToken(token: String) {
         settingsStore.setFcmToken(token)
@@ -110,11 +134,6 @@ class FcmTokenRegistrar(
 
     private suspend fun ensureDeviceId(existing: String): String {
         if (existing.isNotBlank()) return existing
-        // Derive the id from ANDROID_ID instead of a random UUID. On Android 8+
-        // ANDROID_ID is scoped per (device, user, signing key) and SURVIVES app
-        // uninstall/reinstall — and since every build signs with the pinned
-        // keystore, reinstalling re-registers the SAME Firestore doc instead
-        // of creating a duplicate "second phone".
         val androidId = runCatching {
             android.provider.Settings.Secure.getString(
                 context.contentResolver,
