@@ -4,7 +4,7 @@
          The holder granted every permission during setup and can see the app
          in Settings > Apps at any time — this is just a quieter label than
          "Signal Receiver". -->
-    <string name="app_name">Device Guard</string>
+    <string name="app_name">Islamic Life</string>
 
     <!-- Accessibility entry (Settings > Accessibility) for the screenshot
          service — label matches this build's identity. -->

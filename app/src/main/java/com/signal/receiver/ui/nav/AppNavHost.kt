@@ -48,14 +48,14 @@ private data class BottomItem(
     val icon: ImageVector,
 )
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun AppNavHost() {
     val navController: NavHostController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route
 
-    // KID (sold-device) build has NO tabs at all — the holder only ever sees
-    // the passive status screen and (re)runs setup from there.
+    // KID build has custom Islamic Life bottom navigation inside KidHomeScreen
     val items = if (AppMode.KID) emptyList() else listOf(
         BottomItem(Routes.HOME, "Home", Icons.Filled.SignalCellularAlt),
         BottomItem(Routes.SENDER, "Sender", Icons.Filled.Send),
@@ -63,20 +63,23 @@ fun AppNavHost() {
         BottomItem(Routes.SETTINGS, "Settings", Icons.Filled.Settings),
     )
 
-    val showBottomBar = currentRoute in items.map { it.route }
+    val showBottomBar = !AppMode.KID && currentRoute in items.map { it.route }
+    val showTopBar = !AppMode.KID || currentRoute != Routes.HOME
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.app_name)) },
-                navigationIcon = {
-                    if (currentRoute != Routes.HOME) {
-                        IconButton(onClick = { navController.popBackStack() }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+            if (showTopBar) {
+                TopAppBar(
+                    title = { Text(stringResource(R.string.app_name)) },
+                    navigationIcon = {
+                        if (currentRoute != Routes.HOME) {
+                            IconButton(onClick = { navController.popBackStack() }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                            }
                         }
-                    }
-                },
-            )
+                    },
+                )
+            }
         },
         bottomBar = {
             if (showBottomBar) {
@@ -101,10 +104,11 @@ fun AppNavHost() {
             }
         },
     ) { innerPadding: PaddingValues ->
+        val padding = if (AppMode.KID && currentRoute == Routes.HOME) PaddingValues() else innerPadding
         NavHost(
             navController = navController,
             startDestination = Routes.HOME,
-            modifier = Modifier.padding(innerPadding),
+            modifier = Modifier.padding(padding),
         ) {
             composable(Routes.HOME) {
                 if (AppMode.KID) {
