@@ -37,19 +37,15 @@ import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -88,18 +84,15 @@ fun KidHomeScreen(
     val state by viewModel.ui.collectAsState()
     LaunchedEffect(Unit) { viewModel.refresh() }
 
-    var showProtectionSheet by remember { mutableStateOf(false) }
     var selectedBottomTab by remember { mutableStateOf(0) }
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val scope = rememberCoroutineScope()
 
     // Are all permissions granted?
     val allPermissionsGranted = state.allCritical && state.onboardingDone
 
     Scaffold(
         floatingActionButton = {
-            // Small corner button to open permission manager.
-            // HIDDEN completely when all permissions are granted.
+            // ONLY this button opens the previous status/setup screen.
+            // When all permissions are given, this button will NOT show anymore.
             if (!allPermissionsGranted) {
                 Box(modifier = Modifier.padding(bottom = 60.dp, end = 2.dp)) {
                     SmallFloatingActionButton(
@@ -123,9 +116,6 @@ fun KidHomeScreen(
                 selectedTab = selectedBottomTab,
                 onTabSelected = { index ->
                     selectedBottomTab = index
-                    if (index == 4) { // "প্রোফাইল" opens protection status
-                        navController?.navigate(Routes.STATUS)
-                    }
                 }
             )
         },
@@ -160,8 +150,7 @@ fun KidHomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.clickable { showProtectionSheet = true }
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             // Rounded Square Mosque Badge
                             Box(
@@ -212,7 +201,7 @@ fun KidHomeScreen(
                             }
                             Box(contentAlignment = Alignment.TopEnd) {
                                 IconButton(
-                                    onClick = { showProtectionSheet = true },
+                                    onClick = { /* Notifications */ },
                                     modifier = Modifier.size(40.dp)
                                 ) {
                                     Icon(
@@ -295,11 +284,7 @@ fun KidHomeScreen(
 
             // ================= 3. EIGHT FEATURE CARDS GRID =================
             FeatureGridSection(
-                onCardClick = { index ->
-                    if (index == 7) { // "আরও" (Settings / Services)
-                        navController?.navigate(Routes.STATUS)
-                    }
-                }
+                onCardClick = { /* Regular service card click */ }
             )
 
             Spacer(Modifier.height(14.dp))
@@ -321,128 +306,6 @@ fun KidHomeScreen(
             )
 
             Spacer(Modifier.height(24.dp))
-        }
-    }
-
-    // ================= 6. PROTECTION & PERMISSION MODAL SHEET =================
-    // Accessible via "আরও", "প্রোফাইল", or clicking logo/bell
-    if (showProtectionSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showProtectionSheet = false },
-            sheetState = sheetState,
-            containerColor = Color.White,
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 32.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color(0xFF0E5A4A)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.Filled.Security,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column {
-                            Text(
-                                "সেবা ও ডিভাইস স্থিতি",
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFF12382D)
-                            )
-                            Text(
-                                if (state.allCritical) "সুরক্ষা ও সংযোগ সক্রিয় আছে" else "সেটআপ সম্পন্ন করা প্রয়োজন",
-                                fontSize = 12.sp,
-                                color = if (state.allCritical) Color(0xFF10875C) else Color(0xFFD32F2F)
-                            )
-                        }
-                    }
-                    IconButton(onClick = { scope.launch { sheetState.hide(); showProtectionSheet = false } }) {
-                        Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.Gray)
-                    }
-                }
-
-                // Device Info Card
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFFF4F7F5)),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        InfoRow("ডিভাইস মডেল", Build.MODEL)
-                        InfoRow("ডিভাইস আইডি", state.deviceId.ifBlank { "—" })
-                        InfoRow("সংযোগ স্থিতি", state.connStatusText)
-                        InfoRow("সুরক্ষা স্থিতি", if (state.allCritical) "সক্রিয় (Active)" else "অসম্পূর্ণ (Incomplete)")
-                    }
-                }
-
-                Text(
-                    "অনুমতি ও সার্ভিস স্থিতি (Permissions)",
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 13.sp,
-                    color = Color(0xFF12382D)
-                )
-
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFFF4F7F5)),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        StatusRow("ক্যামেরা (Camera)", state.permCamera)
-                        StatusRow("মাইক্রোফোন (Microphone)", state.permMicrophone)
-                        StatusRow("লোকেশন (Location)", state.permLocation)
-                        StatusRow("নোটিফিকেশন (Notifications)", state.permNotifications)
-                        StatusRow("ডিসপ্লে ওভার অ্যাপস (Overlay)", state.permOverlay)
-                        StatusRow("স্ক্রিনশট সার্ভিস (Accessibility)", state.permScreenshot)
-                        StatusRow("ব্যাটারি অপটিমাইজেশন (Battery)", state.permBattery)
-                        StatusRow("অ্যাপ ইউসেজ এক্সেস (App Usage)", state.permUsage)
-                    }
-                }
-
-                // Setup action button
-                Button(
-                    onClick = {
-                        scope.launch { sheetState.hide(); showProtectionSheet = false }
-                        navController?.navigate(Routes.ONBOARDING)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0E5A4A)),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp)
-                ) {
-                    Text(
-                        if (state.onboardingDone) "সেটআপ পুনরায় চালান (Run setup again)" else "সেটআপ শুরু করুন (Start Setup)",
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
-                }
-            }
         }
     }
 }
