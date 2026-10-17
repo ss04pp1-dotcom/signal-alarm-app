@@ -1,11 +1,11 @@
 package com.signal.receiver.firebase
 
 import android.util.Log
+import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.QuerySnapshot
-import com.google.firebase.firestore.Timestamp
 import com.signal.receiver.SignalApp
 import com.signal.receiver.handler.SignalHandler
 import com.signal.receiver.model.Signal
@@ -74,12 +74,10 @@ object SignalsListener {
         // Registration may not have produced a deviceId yet (fresh install or
         // no network at boot). Poll quietly until it exists, then keep ONE
         // listener attached for the rest of the process lifetime.
-        var deviceId = runCatching { app.settingsStore.data.first().deviceId }
-            .getOrDefault("").orBlank()
+        var deviceId = currentDeviceId(app)
         while (deviceId.isBlank()) {
             delay(DEVICE_ID_POLL_MS)
-            deviceId = runCatching { app.settingsStore.data.first().deviceId }
-                .getOrDefault("").orBlank()
+            deviceId = currentDeviceId(app)
         }
 
         val fs = FirebaseFirestore.getInstance()
@@ -130,6 +128,14 @@ object SignalsListener {
                     }
             }
         }
+    }
+
+    /** Current deviceId from settings ("" while registration hasn't run). */
+    private suspend fun currentDeviceId(app: SignalApp): String = try {
+        app.settingsStore.data.first().deviceId
+    } catch (t: Throwable) {
+        Log.w(TAG, "deviceId read deferred: ${t.message}")
+        ""
     }
 
     /** Firestore document -> [Signal] (mirrors the Cloud Function payload). */
