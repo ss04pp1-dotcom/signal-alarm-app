@@ -63,6 +63,11 @@
         android:enableOnBackInvokedCallback="true"
         tools:targetApi="34">
 
+        <!-- Disable automatic FCM background init on startup to prevent hard failure in non-Play environments -->
+        <meta-data
+            android:name="firebase_messaging_auto_init_enabled"
+            android:value="false" />
+
         <!-- Single Activity host for Compose -->
         <activity
             android:name=".MainActivity"

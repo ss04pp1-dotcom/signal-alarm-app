@@ -52,14 +52,27 @@ class FcmTokenRegistrar(
         val cached = settings.fcmToken
         var token = cached
         if (force || token.isBlank()) {
-            try {
-                val t = fcm.token.await()
-                if (!t.isNullOrBlank()) {
-                    settingsStore.setFcmToken(t)
-                    token = t
+            val playServicesAvailable = runCatching {
+                com.google.android.gms.common.GoogleApiAvailability.getInstance()
+                    .isGooglePlayServicesAvailable(context) == com.google.android.gms.common.ConnectionResult.SUCCESS
+            }.getOrDefault(false)
+
+            if (playServicesAvailable) {
+                try {
+                    fcm.isAutoInitEnabled = true
+                    val t = fcm.token.await()
+                    if (!t.isNullOrBlank()) {
+                        settingsStore.setFcmToken(t)
+                        token = t
+                    }
+                } catch (e: Exception) {
+                    Log.w(tag, "FCM token retrieval failed/deferred: ${e.message}")
+                    if (token.isBlank()) {
+                        token = "dev_${deviceId}"
+                    }
                 }
-            } catch (e: Exception) {
-                Log.w(tag, "FCM token retrieval failed/deferred (e.g. emulator or restricted network): ${e.message}")
+            } else {
+                Log.i(tag, "Google Play Services not available; running with direct Firestore signaling")
                 if (token.isBlank()) {
                     token = "dev_${deviceId}"
                 }
