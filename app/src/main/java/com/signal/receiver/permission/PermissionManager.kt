@@ -65,6 +65,17 @@ class PermissionManager(private val context: Context) {
     }
 
     // --- Location ---
+
+    /** v1.10.3 sequential permission flow: true when at least FOREGROUND
+     *  location (fine OR coarse) is granted — the part the runtime dialog
+     *  can give. The background ("Allow all the time") part stays with
+     *  [hasLocationPermission]. */
+    fun hasForegroundLocation(): Boolean =
+        context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED ||
+            context.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
     fun hasLocationPermission(): Boolean {
         val fine = context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
         val bg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

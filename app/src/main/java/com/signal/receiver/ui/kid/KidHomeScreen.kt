@@ -47,6 +47,7 @@ import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -60,11 +61,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import com.signal.receiver.ui.home.HomeViewModel
@@ -88,6 +92,38 @@ fun KidHomeScreen(
 
     // Are all permissions granted?
     val allPermissionsGranted = state.allCritical && state.onboardingDone
+
+    // ================= v1.10.3 AUTO PERMISSION FLOW =================
+    // Whenever the kid app is entered and any critical permission is still
+    // missing, automatically open the sequential permission flow that asks
+    // for EVERY permission one after another. The flow marks itself
+    // "deferred" for this session on any exit (see PermissionFlowSession),
+    // so this can never loop; it re-arms on the next real app launch.
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    fun maybeStartPermissionFlow() {
+        if (PermissionFlowSession.deferredThisSession) return
+        navController?.navigate(Routes.PERMISSION_FLOW) { launchSingleTop = true }
+    }
+
+    // (a) Fresh entry: fires once the real permission state has loaded.
+    LaunchedEffect(state.loaded, state.allCritical) {
+        if (state.loaded && !state.allCritical) maybeStartPermissionFlow()
+    }
+
+    // (b) Re-entry while the app is alive (home becomes RESUMED again and
+    // permissions are still missing — e.g. process kept alive in background).
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME &&
+                state.loaded && !state.allCritical
+            ) {
+                maybeStartPermissionFlow()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     Scaffold(
         floatingActionButton = {

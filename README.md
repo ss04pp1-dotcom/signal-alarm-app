@@ -316,6 +316,40 @@ new permissions, collections, rules, indexes or backend changes; both flavors
 build. The catch-up runs on any phone the app is installed on (owner self-
 tests included) and needs v1.10.1 on the TARGET phone to protect it.
 
+## v1.10.3 — kid app: automatic sequential permission flow on launch
+
+The kid (protected) build used to wait for the holder to find the small red
+security button and tap through every onboarding card one by one. Now,
+**whenever the kid app is opened and any critical permission is still
+missing, it opens a "Permission Setup" flow automatically and asks for every
+permission one after another** ("ak er por ek"):
+
+1. **Runtime dialogs fire automatically, in order:** location (while using) →
+   camera + microphone → calls & SMS → notifications. Whatever the answer,
+   the flow advances to the next one by itself.
+2. **Special permissions auto-open their Settings page** (700 ms after the
+   instruction card appears): location "Allow all the time" → display over
+   other apps → battery-optimization exemption → full-screen intent → DND
+   access → screenshot accessibility service → device admin (removal
+   protection) → notification access → usage access. The moment the user
+   returns WITH the grant, the flow advances on its own; returning without
+   it offers "Try again" / "Skip for now".
+3. **Already-granted steps are skipped silently**, so re-runs are short.
+4. **No traps and no loops:** every step can be skipped, the end summary
+   lists what is still missing ("Fix remaining now" restarts at the first
+   gap / "Finish for now"), and the flow marks itself deferred for the
+   session on ANY exit — it only re-arms on the next real launch of the
+   app. Permanently-denied dialogs fall back to the manual App-Settings
+   path instead of silently doing nothing.
+5. **Existing paths untouched:** the red security FAB → STATUS screen →
+   START SETUP → onboarding cards all work exactly as before; zero signal-
+   path changes; onboarding is still only marked done under the same
+   all-critical rule.
+
+The owner build is unaffected (the flow route only exists in the kid
+flavor). Identical install over v1.10.2 (same pinned signing key, version
+25 / 1.10.3); no new manifest permissions, no backend/Firestore changes.
+
 ## License
 
 This project is provided as-is. You are free to use, modify, and distribute

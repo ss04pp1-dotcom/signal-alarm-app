@@ -36,6 +36,10 @@ data class HomeUiState(
     val permNotifListener: Boolean = false,
     /** v1.9.0: READ_CALL_LOG + READ_SMS granted (call-log / SMS report). */
     val permCallsSms: Boolean = false,
+    /** v1.10.3: true once the real (DataStore-backed) state has been emitted
+     *  at least once — lets the kid home screen wait before auto-triggering
+     *  the permission flow, instead of firing on the all-false default. */
+    val loaded: Boolean = false,
     val onboardingDone: Boolean = false,
     val lastSignalAt: Long? = null,
     val lastAlarmAt: Long? = null,
@@ -77,6 +81,7 @@ class HomeViewModel(
                     permDeviceAdmin = app.permissionManager.isDeviceAdminEnabled(),
                     permNotifListener = app.permissionManager.isNotificationListenerEnabled(),
                     permCallsSms = app.permissionManager.hasCallSmsPermissions(),
+                    loaded = true,
                     onboardingDone = settings.onboardingDone,
                     lastSignalAt = lastSignal?.receivedAt,
                     lastAlarmAt = lastAlarm?.receivedAt,
@@ -109,6 +114,7 @@ class HomeViewModel(
                 permDeviceAdmin = app.permissionManager.isDeviceAdminEnabled(),
                 permNotifListener = app.permissionManager.isNotificationListenerEnabled(),
                 permCallsSms = app.permissionManager.hasCallSmsPermissions(),
+                loaded = true,
                 online = Extensions.isOnline(app),
             )
         }
