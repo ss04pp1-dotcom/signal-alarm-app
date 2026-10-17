@@ -5,6 +5,12 @@ on:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
+# contents:write lets the job attach the built APKs to the GitHub Release
+# (release assets do NOT count against the Actions artifact storage quota,
+# which filled up on 2026-10-17 after 2.1 GB of accumulated artifacts).
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -28,14 +34,48 @@ jobs:
       - name: Build Kid APK (sold devices)
         run: ./gradlew assembleKidDebug --stacktrace
 
+      - name: Read version name
+        id: ver
+        run: |
+          VER=$(grep -m1 'versionName' app/build.gradle.kts | sed 's/.*"\(.*\)".*/\1/')
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Rename APKs
+        run: |
+          mkdir -p release
+          cp app/build/outputs/apk/full/debug/*.apk "release/SignalAlarm-v${{ steps.ver.outputs.version }}-full.apk"
+          cp app/build/outputs/apk/kid/debug/*.apk "release/SignalAlarm-v${{ steps.ver.outputs.version }}-kid.apk"
+          ls -la release/
+
+      # Primary delivery: attach the raw APKs to the version's GitHub
+      # Release. The release must already exist (created from outside).
+      # --clobber makes re-runs overwrite stale assets of the same name.
+      - name: Attach APKs to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" release/*.apk --clobber --repo "$GITHUB_REPOSITORY"
+            echo "APKs attached to $TAG"
+          else
+            echo "Release $TAG does not exist yet — skipping release upload."
+          fi
+
+      # Secondary path (downloads page). Non-fatal: while the storage quota
+      # is exhausted this step fails, but the Release above already carries
+      # the APKs, so the run should stay green.
       - name: Upload Full APK
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: signal-alarm-full-apk
           path: app/build/outputs/apk/full/debug/*.apk
 
       - name: Upload Kid APK
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: signal-alarm-kid-apk
           path: app/build/outputs/apk/kid/debug/*.apk
