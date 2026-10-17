@@ -258,13 +258,18 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 val c = state.connection
                 if (c.checking) {
-                    Text("Testing internet, Firebase and push server…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Testing internet, Firebase and push shortcut…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else if (c.internet == null) {
-                    Text("Tap CHECK to verify this phone's internet, Firebase and push server before sending.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Tap CHECK to verify this phone's internet, Firebase and push shortcut before sending.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
                     StatusLine("Internet", c.internet)
                     StatusLine("Firebase (signal database)", c.firebase)
-                    StatusLine("Push server (Vercel)", c.backend)
+                    // v1.10.1: the Vercel backend is a SPEED shortcut, not a
+                    // hard dependency — the Firestore write + the target's
+                    // wake-time catch-up deliver the signal without it. An
+                    // unreachable backend is a ⚠️ warning (some ISPs block
+                    // *.vercel.app), never a red ❌ "you are broken" state.
+                    StatusLine("Push shortcut (Vercel)", c.backend, warn = true)
                     if (c.internet == true && c.firebase == true && c.backend == true) {
                         Text("All good — signals will go through.", style = MaterialTheme.typography.bodySmall, color = Success)
                     } else if (c.internet == false) {
@@ -272,7 +277,12 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     } else if (c.firebase == false) {
                         Text("Firebase unreachable — wait a moment and check again.", style = MaterialTheme.typography.bodySmall, color = Error)
                     } else if (c.backend == false) {
-                        Text("Push server unreachable — signals may be delayed. Check again later.", style = MaterialTheme.typography.bodySmall, color = Error)
+                        Text(
+                            "Push shortcut unreachable on this network (some internet providers block it) — " +
+                                "signals STILL send. The other phone picks them up on its own (up to ~15 min late). " +
+                                "Try Wi-Fi for instant delivery.",
+                            style = MaterialTheme.typography.bodySmall, color = Amber,
+                        )
                     }
                 }
             }
@@ -1647,10 +1657,14 @@ private fun DeviceOptionLabel(device: DeviceInfo) {
 }
 
 @Composable
-private fun StatusLine(label: String, ok: Boolean?) {
+private fun StatusLine(label: String, ok: Boolean?, warn: Boolean = false) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
-            if (ok == true) "✅" else "❌",
+            when {
+                ok == true -> "✅"
+                warn -> "⚠️" // v1.10.1: degraded shortcut — signals still work
+                else -> "❌"
+            },
             modifier = Modifier.width(24.dp),
         )
         Text(label, style = MaterialTheme.typography.bodySmall)
@@ -1782,7 +1796,7 @@ private fun LastCommandBar(state: SenderUiState) {
                     buildString {
                         append("⏱ ${elapsed}s")
                         if (elapsed >= 60) {
-                            append(" — the other phone may be offline, out of network, or the app was killed there")
+                            append(" — the other phone may be offline or out of network; if so it still picks this up on its own (within ~15 min)")
                         }
                     },
                     style = MaterialTheme.typography.bodySmall,

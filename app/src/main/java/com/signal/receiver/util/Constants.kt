@@ -171,6 +171,29 @@ object Constants {
     /** One-shot fix ceiling — beyond it the tick just gives up quietly. */
     const val CRUMB_LOCATE_TIMEOUT_MS = 20_000L
 
+    // --- v1.10.1 Missed-signal catch-up (target side) ---
+    /**
+     * On every wake (heartbeat alarm / WorkManager / FCM / app resume) the
+     * target phone re-reads the newest signals addressed to it and dispatches
+     * anything it missed — so a signal still lands even when the push
+     * shortcut (Vercel backend) was unreachable from the OWNER's network at
+     * send time (some ISPs block *.vercel.app; the Firestore write itself is
+     * unaffected).
+     *
+     * INVARIANT: must stay BELOW [DEDUP_WINDOW_MS] (30 min). A signal younger
+     * than this window can never re-fire spuriously, because the ID of every
+     * signal this phone already processed is guaranteed to still be sitting
+     * in the dedupe store. Raise one without the other and an old alarm
+     * could ring twice.
+     */
+    const val CATCHUP_SCAN_MS = 25 * 60 * 1000L
+    /** In-memory throttle: several wake paths can fire within seconds of each
+     *  other (alarm + FCM + activity resume) — one query per 4 min is plenty. */
+    const val CATCHUP_MIN_INTERVAL_MS = 4 * 60 * 1000L
+    /** Newest-N fetched by the catch-up query. Same indexed query shape as
+     *  the History screen (targetDeviceId + createdAt DESC) — no new index. */
+    const val CATCHUP_QUERY_LIMIT = 15L
+
     // --- Build config exposure (so non-Gradle callers can read) ---
     val DEBUG = BuildConfig.DEBUG
     // Auto-synced from build.gradle versionName (was a stale hardcoded

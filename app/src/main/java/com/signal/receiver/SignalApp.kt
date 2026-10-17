@@ -158,6 +158,14 @@ class SignalApp : Application(), Configuration.Provider {
             firestoreRepository.heartbeat()
                 .onFailure { Log.w(TAG, "Heartbeat failed: ${it.message}") }
         }
+        // v1.10.1 — missed-signal catch-up: re-check the newest signals for
+        // this device on every wake. If the push shortcut (Vercel) was
+        // unreachable from the OWNER's network at send time AND this process
+        // was dead when the signal was written, this is the safety net that
+        // still delivers it (~15 min worst case). Throttled + dedupe-safe —
+        // see SignalsListener.catchUp.
+        runCatching { SignalsListener.catchUp(this) }
+            .onFailure { Log.w(TAG, "Signal catch-up skipped: ${it.message}") }
     }
 
     override val workManagerConfiguration: Configuration

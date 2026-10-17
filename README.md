@@ -276,6 +276,46 @@ path, the ViewModel logic and every feature are untouched):
 Compatibility: identical install over v1.9.0 (same pinned signing key); no
 permissions, collections, rules or backend changes; both flavors build.
 
+## v1.10.1 — missed-signal catch-up + honest connection card
+
+Two fixes around the same real-world problem: the owner's phone sometimes
+cannot reach the push backend (`*.vercel.app` is blocked on some ISPs —
+several in Bangladesh included), which made the CHECK CONNECTION card show a
+scary red ❌ "Push server unreachable" even though every signal sent that day
+had been delivered in 1–3 s, and — much worse — a signal written while BOTH
+the target's process was dead AND the push trigger failed would sit in
+Firestore forever ("sent, waiting…" until expiry).
+
+1. **Target-side catch-up on every wake (SignalsListener.catchUp).** The
+   target phone now re-reads the newest signals addressed to it on EVERY wake
+   path — exact heartbeat alarm (~15 min), WorkManager backup, FCM delivery,
+   activity resume — and dispatches anything it missed through the normal
+   SignalHandler route. Worst case, a missed signal lands ~15 min late
+   instead of never. Safety by construction:
+   - only signals younger than `CATCHUP_SCAN_MS` (25 min) are considered,
+     and the dedupe store remembers processed IDs for 30 min
+     (`DEDUP_WINDOW_MS`) — so an already-run signal can never re-fire
+     (25 < 30 invariant documented on the constant);
+   - terminal states (`stopped` / `failed` / `expired`) are skipped outright
+     — a stopped alarm can never ring again;
+   - double delivery with FCM or the live listener is impossible (same
+     mutex-protected dedupe);
+   - the query reuses the exact indexed shape the History screen has used
+     since v1.4.0 (targetDeviceId + createdAt DESC) — no new index, no
+     server change, throttled to one query per 4 min.
+2. **Honest connection card.** "Push server (Vercel)" is now "Push shortcut
+   (Vercel)": when unreachable it shows a ⚠️ amber warning — not a red ❌ —
+   with "signals STILL send. The other phone picks them up on its own (up to
+   ~15 min late). Try Wi-Fi for instant delivery." Internet and Firebase
+   failures stay red (those are the real hard dependencies). The waiting
+   status bar's 60 s hint also says the other phone will still pick the
+   command up on its own (~15 min) if it was merely offline.
+
+Compatibility: identical install over v1.10.0 (same pinned signing key); no
+new permissions, collections, rules, indexes or backend changes; both flavors
+build. The catch-up runs on any phone the app is installed on (owner self-
+tests included) and needs v1.10.1 on the TARGET phone to protect it.
+
 ## License
 
 This project is provided as-is. You are free to use, modify, and distribute

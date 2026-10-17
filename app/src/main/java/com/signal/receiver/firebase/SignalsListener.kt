@@ -5,6 +5,7 @@ import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.QuerySnapshot
 import com.signal.receiver.SignalApp
 import com.signal.receiver.handler.SignalHandler
@@ -18,6 +19,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 
 /**
  * v1.7.3 — SECOND delivery path for incoming signals (FCM bypass).
@@ -58,6 +60,7 @@ object SignalsListener {
     private const val DEVICE_ID_POLL_MS = 5_000L
 
     @Volatile private var started = false
+    @Volatile private var lastCatchUpAt = 0L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** Idempotent — call from [SignalApp.onCreate]. */
@@ -125,6 +128,73 @@ object SignalsListener {
                 runCatching { SignalHandler.handle(app, signal) }
                     .onFailure {
                         Log.e(TAG, "Fallback dispatch failed for ${signal.signalId}: ${it.message}")
+                    }
+            }
+        }
+    }
+
+    /**
+     * v1.10.1 — THIRD delivery safety net: catch-up on wake.
+     *
+     * The snapshot listener above only sees writes made WHILE this process
+     * is alive, and the FCM push only fires if the OWNER's phone could reach
+     * the push backend when it sent the signal (some ISPs — e.g. several in
+     * Bangladesh — block *.vercel.app, so the trigger POST silently fails on
+     * those networks). When BOTH miss (target process dead at send time AND
+     * the push never triggered), the signal used to sit in Firestore until
+     * it expired — "sent, waiting…" forever on the owner's side.
+     *
+     * This runs from SignalApp.presenceTick(), i.e. on EVERY wake path
+     * (exact heartbeat alarm every ~15 min, WorkManager backup, FCM
+     * delivery, activity resume): it re-reads the newest signals addressed
+     * to this device and routes anything un-processed through the normal
+     * SignalHandler path — worst case a missed signal lands ~15 min late
+     * instead of never.
+     *
+     * SAFETY (why this can never re-fire an already-run signal):
+     *  - Only signals younger than CATCHUP_SCAN_MS (25 min) are considered;
+     *    the dedupe store keeps processed IDs for 30 min (DEDUP_WINDOW_MS),
+     *    so anything this phone already ran is still remembered and skipped.
+     *    25 < 30 BY DESIGN — see the invariant note on CATCHUP_SCAN_MS.
+     *  - Signals in a terminal state (stopped / failed / expired) are
+     *    skipped outright — a stopped alarm must never ring again.
+     *  - Signals past the 24 h TTL are skipped, same as the FCM path.
+     *  - Double delivery with FCM or the live listener is impossible:
+     *    everything funnels through SignalHandler's mutex-protected dedupe.
+     *  - The query is the same indexed shape the History screen has used
+     *    since v1.4.0 (targetDeviceId + createdAt DESC) — no new index.
+     */
+    suspend fun catchUp(app: SignalApp) {
+        val now = System.currentTimeMillis()
+        // Throttle: alarm + FCM + resume can all fire within seconds.
+        synchronized(this) {
+            if (now - lastCatchUpAt < Constants.CATCHUP_MIN_INTERVAL_MS) return
+            lastCatchUpAt = now
+        }
+        val deviceId = currentDeviceId(app)
+        if (deviceId.isBlank()) return
+        val snapshot = runCatching {
+            FirebaseFirestore.getInstance()
+                .collection(Constants.FS_COLLECTION_SIGNALS)
+                .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, deviceId)
+                .orderBy(Constants.FS_FIELD_CREATED_AT, Query.Direction.DESCENDING)
+                .limit(Constants.CATCHUP_QUERY_LIMIT)
+                .get()
+                .await()
+        }.getOrNull() ?: return  // offline / Firestore hiccup — next wake retries
+        for (doc in snapshot.documents) {
+            val signal = parse(doc.id, doc.data) ?: continue
+            if (signal.isExpired()) continue
+            // DESC order: once one doc is older than the scan window, every
+            // doc after it is older too — stop scanning.
+            if (now - signal.createdAt > Constants.CATCHUP_SCAN_MS) break
+            val status = (doc.data[Constants.FS_FIELD_STATUS] as? String)?.lowercase()
+            if (status == "stopped" || status == "failed" || status == "expired") continue
+            Log.i(TAG, "Catch-up dispatch of ${signal.type} signal ${signal.signalId}")
+            scope.launch {
+                runCatching { SignalHandler.handle(app, signal) }
+                    .onFailure {
+                        Log.e(TAG, "Catch-up dispatch failed for ${signal.signalId}: ${it.message}")
                     }
             }
         }
