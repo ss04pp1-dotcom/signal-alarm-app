@@ -151,6 +151,39 @@ class PermissionManager(private val context: Context) {
      */
     fun openManufacturerBackgroundSettings(): Boolean {
         val intents = listOf(
+            // Honor (MagicOS, post-Huawei split) — app launch / autostart list.
+            // The single most important screen on a Honor kid phone: turn OFF
+            // "Manage automatically" for this app and enable all three toggles.
+            Intent().setComponent(
+                ComponentName(
+                    "com.hihonor.systemmanager",
+                    "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"
+                )
+            ),
+            // Honor — protected apps (keep running in background).
+            Intent().setComponent(
+                ComponentName(
+                    "com.hihonor.systemmanager",
+                    "com.hihonor.systemmanager.optimize.process.ProtectActivity"
+                )
+            ),
+            // vivo / iQOO — background power management ("allow high
+            // background power consumption"). Without this, vivo ROMs cut the
+            // app's network after a few minutes of screen-off even when the
+            // standard battery optimization is exempted.
+            Intent().setComponent(
+                ComponentName(
+                    "com.vivo.abe",
+                    "com.vivo.abe.activity.FakeActivity"
+                )
+            ),
+            // iQOO (OriginOS) — background popup / autostart manager.
+            Intent().setComponent(
+                ComponentName(
+                    "com.iqoo.secure",
+                    "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager"
+                )
+            ),
             // Xiaomi
             Intent().setComponent(
                 ComponentName(

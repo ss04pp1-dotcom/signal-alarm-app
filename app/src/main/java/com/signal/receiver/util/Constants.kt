@@ -60,7 +60,13 @@ object Constants {
     // --- Limits / sizing ---
     const val MAX_MESSAGE_LENGTH = 1000
     const val MAX_TITLE_LENGTH = 120
-    const val DEDUP_WINDOW_MS = 5 * 60 * 1000L           // 5 min
+    // v1.7.3: 5 -> 30 min. With the new Firestore fallback listener (see
+    // SignalsListener), one signal can now arrive over TWO channels: if the
+    // phone was offline >5 min and then reconnects, both FCM and the listener
+    // can deliver the same doc after the old 5-min window had expired —
+    // re-triggering the alarm / capture. signalIds are always fresh Firestore
+    // doc IDs, so a wider window can never suppress a legitimate signal.
+    const val DEDUP_WINDOW_MS = 30 * 60 * 1000L          // 30 min
     const val DEDUP_KEEP_N = 200                          // ring buffer cap
     const val SIGNAL_TTL_MS = 24 * 60 * 60 * 1000L        // 24h
     const val SNOOZE_DURATION_MS = 5 * 60 * 1000L        // 5 min
@@ -131,8 +137,11 @@ object Constants {
     /** Kid side: give up if the owner's SDP answer never arrives. */
     const val RT_ANSWER_TIMEOUT_MS = 40_000L
     /** Owner side: how long to wait for the kid to wake + offer (check +
-     *  streams). Covers FCM delivery, app cold start and ICE setup. */
-    const val RT_CHECK_TIMEOUT_MS = 25_000L
+     *  streams). Covers FCM delivery, app cold start and ICE setup.
+     *  v1.7.3: 25 s -> 45 s — vivo/Honor ROMs often deliver high-priority
+     *  FCM 10-60 s late when the app is backgrounded (not force-stopped);
+     *  25 s gave up on wake-ups that were merely slow, not dead. */
+    const val RT_CHECK_TIMEOUT_MS = 45_000L
     /** Screen frames over the realtime data channel — slightly faster than
      *  the chunked LIVE_SCREEN cadence because delivery is instant. */
     const val RT_SCREEN_FRAME_INTERVAL_MS = 1_200L

@@ -10,6 +10,7 @@ import com.signal.receiver.alarm.AlarmService
 import com.signal.receiver.firebase.FcmTokenRegistrar
 import com.signal.receiver.firebase.FirebaseAuthGate
 import com.signal.receiver.firebase.FirestoreRepository
+import com.signal.receiver.firebase.SignalsListener
 import com.signal.receiver.notification.NotificationChannels
 import com.signal.receiver.notification.NotificationHelper
 import com.signal.receiver.permission.PermissionManager
@@ -99,6 +100,13 @@ class SignalApp : Application(), Configuration.Provider {
                 Log.w(TAG, "FCM token registration deferred: ${t.message}")
             }
         }
+
+        // v1.7.3 — SECOND delivery path: while this process is alive, a direct
+        // Firestore listener receives signals addressed to this device even
+        // when the OEM ROM blocks or heavily throttles FCM (vivo / Honor treat
+        // a swipe-close like force-stop, so FCM never arrives at all). Dedupe
+        // in SignalHandler makes FCM + listener double delivery safe.
+        SignalsListener.ensureStarted(this)
 
         // Presence heartbeat: refresh lastSeen every ~15 min so the sender's
         // device list shows an honest Active / Seen state (the old build only

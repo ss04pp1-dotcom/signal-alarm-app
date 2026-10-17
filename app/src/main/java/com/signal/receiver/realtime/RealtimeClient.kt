@@ -135,16 +135,18 @@ class RealtimeClient(private val context: Context) {
             }
         }
 
-        // Overall watchdog: if the kid never answers the wake signal (offline
-        // / app force-closed / still on an old version) say so clearly.
+        // Overall watchdog: if the kid never answers the wake signal say so
+        // clearly, including the REAL cause on Chinese-ROM kid phones (the
+        // app force-closed by a swipe, or frozen by the power manager).
         scope.launch {
             delay(Constants.RT_CHECK_TIMEOUT_MS)
             if (!stopped && pc == null) {
                 stopped = true
                 listener.onPhase(
                     "failed",
-                    "The other phone did not respond (offline, app closed, " +
-                        "or not yet updated to v1.7.0+)."
+                    "The other phone did not respond — offline, force-closed, " +
+                        "blocked by its battery manager, or still on an old " +
+                        "app version (needs v1.7.0+)."
                 )
                 teardown()
             }
