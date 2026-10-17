@@ -1150,7 +1150,7 @@ private fun permHealthLabel(device: DeviceInfo): String? {
     }
     return when {
         missing.isEmpty() -> "✓ All permissions ON"
-        else -> "⚠ Needs on that phone: ${missing.joinString(", ")}"
+        else -> "⚠ Needs on that phone: ${missing.joinToString(", ")}"
     }
 }
 
