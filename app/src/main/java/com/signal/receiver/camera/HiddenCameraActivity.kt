@@ -130,11 +130,50 @@ class HiddenCameraActivity : ComponentActivity() {
             runCatching { RealtimeService.start(this, sessionId, kind) }
                 .onFailure {
                     Log.e(TAG, "Could not start RealtimeService", it)
-                    // The session doc stays pending — the owner's 25 s
+                    // The session doc stays pending — the owner's 45 s
                     // watchdog reports the timeout; the signal gets the
                     // precise reason.
                     markFailedAndFinish("rt_start_failed")
                     return
+                }
+            finish()
+            return
+        } else if (action == "stop_alarm") {
+            // v1.7.5: remote STOP that could not be delivered as a direct
+            // background service start (Android 12+ fallback-listener path).
+            // From this resumed (invisible) activity the stop is legal.
+            runCatching { SignalApp.get(this).alarmEngine.stop() }
+                .onFailure { Log.e(TAG, "Could not stop the alarm", it) }
+            finish()
+            return
+        } else if (action == "start_alarm") {
+            // v1.7.5: remote ALARM that could not be started as a direct
+            // background foreground-service start (Android 12+ fallback-
+            // listener path). Rebuild the signal from the intent extras and
+            // start the alarm engine from this resumed activity.
+            val app = SignalApp.get(this)
+            val sig = com.signal.receiver.model.Signal(
+                signalId = intent.getStringExtra("signalId")
+                    ?: "alarm_${System.currentTimeMillis()}",
+                type = com.signal.receiver.model.SignalType.fromWire(
+                    intent.getStringExtra("signalType")
+                ) ?: com.signal.receiver.model.SignalType.alarm,
+                title = intent.getStringExtra("title") ?: "Urgent Alert",
+                message = intent.getStringExtra("message") ?: "",
+                sender = intent.getStringExtra("sender"),
+                createdAt = intent.getLongExtra("timestamp", System.currentTimeMillis()),
+                targetDeviceId = "",
+            )
+            runCatching { app.alarmEngine.startForSignal(sig) }
+                .onFailure {
+                    Log.e(TAG, "Could not start the alarm", it)
+                    app.appScope.launch {
+                        kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                            app.firestoreRepository.markSignalFailed(
+                                sig.signalId, "alarm_start_failed"
+                            )
+                        }
+                    }
                 }
             finish()
             return

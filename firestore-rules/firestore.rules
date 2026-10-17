@@ -7,5 +7,13 @@ service cloud.firestore {
     match /signals/{signalId} {
       allow read, write: if request.auth.uid != null;
     }
+    // v1.7.5 FIX: the realtime (WebRTC) signaling sessions live in
+    // /rt_sessions since v1.7.0, but this file never listed them — an
+    // unmatched path is DEFAULT-DENY, so deploying this file as-is would
+    // have broken every realtime check / stream with permission-denied.
+    // (Production rules already allow it; this keeps the repo in sync.)
+    match /rt_sessions/{sessionId} {
+      allow read, write: if request.auth.uid != null;
+    }
   }
 }

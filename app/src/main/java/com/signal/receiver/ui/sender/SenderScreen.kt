@@ -787,6 +787,21 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                             val eglCtx = viewModel.rtEglContext
                             if (track != null && eglCtx != null) {
                                 val rendererRef = remember { mutableStateOf<SurfaceViewRenderer?>(null) }
+                                // v1.7.5 FIX: the old code only removed the sink on
+                                // dispose — SurfaceViewRenderer.release() was NEVER
+                                // called, so every realtime video session leaked one
+                                // EGL surface + GL resources (black video / GL
+                                // exhaustion after several sessions). This effect
+                                // runs its disposal ONLY when the whole video view
+                                // leaves composition (session end / track -> null),
+                                // so a mid-session track change still reuses the
+                                // same renderer safely.
+                                DisposableEffect(Unit) {
+                                    onDispose {
+                                        runCatching { rendererRef.value?.release() }
+                                        rendererRef.value = null
+                                    }
+                                }
                                 // Attach / detach the sink whenever the track changes.
                                 DisposableEffect(track) {
                                     val renderer = rendererRef.value

@@ -1239,7 +1239,13 @@ init {
     }
 
     private fun observeStatus(signalId: String) {
-        viewModelScope.launch {
+        // v1.7.5: the old collector NEVER terminated — every sent signal left
+        // one more Firestore snapshot listener attached until the ViewModel
+        // died. Terminal statuses now cancel the gate so long Sender sessions
+        // do not accumulate listeners ("delivered" is NOT terminal: a capture
+        // command can still transition delivered -> failed).
+        val gate = Job()
+        viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
                 val current = _ui.value
                 val newText = when(status) {
@@ -1271,6 +1277,11 @@ init {
                     else -> "Status: ${status.name}"
                 }
                 _ui.value = _ui.value.copy(resultText = newText, isError = status == com.signal.receiver.model.SignalStatus.failed)
+                if (status == SignalStatus.failed || status == SignalStatus.expired ||
+                    status == SignalStatus.stopped
+                ) {
+                    gate.cancel()
+                }
             }
         }
     }

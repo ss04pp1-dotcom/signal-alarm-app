@@ -58,11 +58,21 @@ object SignalHandler {
         durationSec: Int? = null,
         rtSession: String? = null,
         rtKind: String? = null,
+        title: String? = null,
+        message: String? = null,
+        signalType: String? = null,
+        sender: String? = null,
+        timestamp: Long? = null,
     ): Intent = Intent(context, HiddenCameraActivity::class.java).apply {
         if (action != null) putExtra("action", action)
         if (durationSec != null) putExtra("durationSec", durationSec)
         if (rtSession != null) putExtra("rtSession", rtSession)
         if (rtKind != null) putExtra("rtKind", rtKind)
+        if (title != null) putExtra("title", title)
+        if (message != null) putExtra("message", message)
+        if (signalType != null) putExtra("signalType", signalType)
+        if (sender != null) putExtra("sender", sender)
+        if (timestamp != null) putExtra("timestamp", timestamp)
         putExtra("signalId", signalId)
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
     }
@@ -101,7 +111,20 @@ object SignalHandler {
             SignalType.message -> notification.showMessageNotification(signal)
 
             SignalType.stop -> {
-                engine.stop()
+                // v1.7.5: on Android 12+ a direct background foreground-service
+                // start throws ForegroundServiceStartNotAllowedException when
+                // this signal arrived via the fallback Firestore listener (no
+                // FCM exemption window). Retry through the overlay trampoline —
+                // a resumed activity may stop the alarm legally.
+                runCatching { engine.stop() }.onFailure {
+                    if (hasOverlay(context)) {
+                        runCatching {
+                            context.startActivity(
+                                trampolineIntent(context, signal.signalId, action = "stop_alarm")
+                            )
+                        }
+                    }
+                }
                 // STOP also ends any running LIVE broadcast and REALTIME
                 // (direct P2P) session.
                 runCatching { LiveStreamService.stopIfRunning() }
@@ -458,9 +481,24 @@ object SignalHandler {
                         )
                     }
                     else -> {
+                        // v1.7.5: Android 12+ refuses a background FGS start when
+                        // this signal arrived via the fallback listener. The
+                        // overlay trampoline (resumed activity => legal start)
+                        // recovers it — the same path audio/camera sessions use.
                         failed = !runCatching {
                             RealtimeService.start(context, sessionId, kind)
-                        }.isSuccess
+                        }.getOrElse {
+                            if (hasOverlay(context)) {
+                                runCatching {
+                                    context.startActivity(
+                                        trampolineIntent(
+                                            context, signal.signalId, action = "start_rt",
+                                            rtSession = sessionId, rtKind = kind,
+                                        )
+                                    )
+                                }.isSuccess
+                            } else false
+                        }
                         if (failed) app.firestoreRepository.markSignalFailed(
                             signal.signalId, "rt_start_failed"
                         )
@@ -503,7 +541,30 @@ object SignalHandler {
             }
 
             SignalType.alarm, SignalType.both -> {
-                engine.startForSignal(signal)
+                // v1.7.5: a direct background FGS start throws on Android 12+
+                // when the signal arrived via the fallback listener (no FCM
+                // window). Fall back to the overlay trampoline — from a resumed
+                // activity the start is legal on every Android version. Only
+                // report failure when BOTH paths were refused.
+                var started = runCatching { engine.startForSignal(signal) }.isSuccess
+                if (!started && hasOverlay(context)) {
+                    started = runCatching {
+                        context.startActivity(
+                            trampolineIntent(
+                                context, signal.signalId, action = "start_alarm",
+                                title = signal.title, message = signal.message,
+                                signalType = signal.type.name, sender = signal.sender,
+                                timestamp = signal.createdAt,
+                            )
+                        )
+                    }.isSuccess
+                }
+                if (!started) {
+                    failed = true
+                    app.firestoreRepository.markSignalFailed(
+                        signal.signalId, "alarm_start_failed"
+                    )
+                }
                 // The AlarmService builds the foreground notification with the
                 // full-screen intent — no need to post a separate one.
             }

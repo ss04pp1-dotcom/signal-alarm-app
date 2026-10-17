@@ -77,6 +77,16 @@ class RealtimeClient(private val context: Context) {
     @Volatile private var pc: PeerConnection? = null
     private var dataChannel: DataChannel? = null
 
+    /** v1.7.5 FIX: set SYNCHRONOUSLY in the collector before the PC is built
+     *  on the executor. The old `pc == null` check raced against the slow
+     *  factory init (~200-600 ms): the kid's first ICE candidate snapshot
+     *  typically arrives 50-200 ms after the offer snapshot, so
+     *  createPcAndAnswer ran TWICE — two PeerConnections, two published
+     *  answers (the second overwrote the first), candidates applied to the
+     *  wrong PC -> the intermittent "network is blocking a direct connection"
+     *  failure. One answer per client lifetime, no exceptions. */
+    @Volatile private var answering = false
+
     @Volatile private var stopped = false
     @Volatile private var gotRtt = false
     @Volatile private var tornDown = false
@@ -113,9 +123,11 @@ class RealtimeClient(private val context: Context) {
                     }
                     return@collect
                 }
-                // First offer -> build PC + answer exactly once.
+                // First offer -> build PC + answer exactly once (see the
+                // `answering` guard note above — `pc == null` alone raced).
                 val offer = session.offerSdp
-                if (offer != null && pc == null && !stopped) {
+                if (offer != null && pc == null && !stopped && !answering) {
+                    answering = true
                     createPcAndAnswer(sessionId, offer)
                 }
                 // Trickled kid candidates (applied whenever they arrive).
