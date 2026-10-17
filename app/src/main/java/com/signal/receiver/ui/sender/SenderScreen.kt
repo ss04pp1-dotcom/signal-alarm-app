@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -31,14 +32,18 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.saveable.rememberSaveable
 import android.media.MediaPlayer
 import android.util.Base64
 import java.io.File
@@ -59,6 +64,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.signal.receiver.realtime.RealtimeService
 import org.webrtc.SurfaceViewRenderer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.model.SignalType
@@ -83,6 +89,12 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
     // itself lives in the ViewModel so the record button + sender stay in sync).
     var customDurationText by remember { mutableStateOf("") }
 
+    // v1.10.0: the screen is split into three tabs so the ever-growing
+    // feature set stays findable. 0 = ALERT (send signal + connection),
+    // 1 = LIVE VIEW (cameras / mic / screen), 2 = MONITOR (lock, phone
+    // status, reports, location). rememberSaveable: survives rotation.
+    var selectedTab by rememberSaveable { mutableStateOf(0) }
+
     // v1.9.0: the device row the picker is currently aimed at — its battery /
     // network / breadcrumb data is what the status + history sections show.
     val selectedDevice = state.devices.find { it.deviceId == state.targetDeviceId }
@@ -90,13 +102,136 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .background(MaterialTheme.colorScheme.background),
     ) {
-        Text("Send Signal", style = MaterialTheme.typography.headlineMedium, color = Amber)
+        // ------------- pinned header: title + target picker + tabs -------------
+        // v1.10.0: the target-device picker + tabs stay visible no matter how
+        // far the content below is scrolled — every command on every tab goes
+        // to the phone selected here.
+        Column(modifier = Modifier.padding(start = 16.dp, top = 16.dp, end = 16.dp)) {
+            Text("Send Signal", style = MaterialTheme.typography.headlineMedium, color = Amber)
+            Spacer(modifier = Modifier.height(12.dp))
 
+            var expanded by remember { mutableStateOf(false) }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                ExposedDropdownMenuBox(
+                    expanded = expanded,
+                    onExpandedChange = {
+                        expanded = !expanded
+                        if (expanded) viewModel.refreshDevices()
+                    },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    OutlinedTextField(
+                        value = state.targetDeviceId,
+                        onValueChange = { viewModel.setTargetDeviceId(it) },
+                        label = { Text(if (state.loadingDevices) "Loading devices..." else "Target Device") },
+                        modifier = Modifier.fillMaxWidth().menuAnchor(),
+                        shape = RoundedCornerShape(12.dp),
+                        trailingIcon = {
+                            ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded)
+                        },
+                        colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+                    )
+                    ExposedDropdownMenu(
+                        expanded = expanded,
+                        onDismissRequest = { expanded = false }
+                    ) {
+                        // Only devices seen in the last 7 days — anything older is
+                        // almost certainly uninstalled and lives in "Manage devices".
+                        state.activeDevices.forEach { device ->
+                            DropdownMenuItem(
+                                text = {
+                                    DeviceOptionLabel(device)
+                                },
+                                onClick = {
+                                    viewModel.setTargetDeviceId(device.deviceId)
+                                    expanded = false
+                                }
+                            )
+                        }
+                        if (state.activeDevices.isEmpty() && !state.loadingDevices) {
+                            DropdownMenuItem(
+                                text = { Text("No installed devices found", color = MaterialTheme.colorScheme.onSurfaceVariant) },
+                                onClick = { },
+                                enabled = false,
+                            )
+                        }
+                    }
+                }
+                // Small gear-ish button → manage (remove) devices.
+                IconButton(onClick = {
+                    viewModel.refreshDevices()
+                    showManage = true
+                }) {
+                    Icon(
+                        Icons.Default.Settings,
+                        contentDescription = "Manage devices",
+                        tint = Amber,
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // The three-tab split the owner asked for: the features had grown
+            // into one endless scroll. Tab 0 keeps the original send-signal
+            // flow untouched; tab 1 gathers everything that watches/listens;
+            // tab 2 gathers the monitoring pack (lock, status, reports, location).
+            TabRow(
+                selectedTabIndex = selectedTab,
+                containerColor = Color.Transparent,
+                contentColor = Amber,
+            ) {
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = { Text("ALERT", fontWeight = FontWeight.Bold) },
+                )
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("LIVE VIEW", fontWeight = FontWeight.Bold)
+                            // Red dot: a live / realtime session is running —
+                            // switch here to watch it or stop it.
+                            if (state.live.active || state.rt.active) {
+                                Text("  ●", color = Error, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    },
+                )
+                Tab(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("MONITOR", fontWeight = FontWeight.Bold)
+                            // Green dot: live tracking is running on this tab.
+                            if (state.trackingActive) {
+                                Text("  ●", color = Success, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    },
+                )
+            }
+        }
+
+        // ------------- scrollable tab content -------------
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                // Per-tab scroll state: switching tabs always starts at the top.
+                .verticalScroll(remember(selectedTab) { ScrollState(0) })
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            when (selectedTab) {
+                0 -> {
         // --- Connection status card ("network error" diagnostics) ---
         Card(
             colors = CardDefaults.cardColors(containerColor = DarkCard),
@@ -174,88 +309,6 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             }
         }
 
-        var expanded by remember { mutableStateOf(false) }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            ExposedDropdownMenuBox(
-                expanded = expanded,
-                onExpandedChange = {
-                    expanded = !expanded
-                    if (expanded) viewModel.refreshDevices()
-                },
-                modifier = Modifier.weight(1f),
-            ) {
-                OutlinedTextField(
-                    value = state.targetDeviceId,
-                    onValueChange = { viewModel.setTargetDeviceId(it) },
-                    label = { Text(if (state.loadingDevices) "Loading devices..." else "Target Device") },
-                    modifier = Modifier.fillMaxWidth().menuAnchor(),
-                    shape = RoundedCornerShape(12.dp),
-                    trailingIcon = {
-                        ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded)
-                    },
-                    colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
-                )
-                ExposedDropdownMenu(
-                    expanded = expanded,
-                    onDismissRequest = { expanded = false }
-                ) {
-                    // Only devices seen in the last 7 days — anything older is
-                    // almost certainly uninstalled and lives in "Manage devices".
-                    state.activeDevices.forEach { device ->
-                        DropdownMenuItem(
-                            text = {
-                                DeviceOptionLabel(device)
-                            },
-                            onClick = {
-                                viewModel.setTargetDeviceId(device.deviceId)
-                                expanded = false
-                            }
-                        )
-                    }
-                    if (state.activeDevices.isEmpty() && !state.loadingDevices) {
-                        DropdownMenuItem(
-                            text = { Text("No installed devices found", color = MaterialTheme.colorScheme.onSurfaceVariant) },
-                            onClick = { },
-                            enabled = false,
-                        )
-                    }
-                }
-            }
-            // Small gear-ish button → manage (remove) devices.
-            IconButton(onClick = {
-                viewModel.refreshDevices()
-                showManage = true
-            }) {
-                Icon(
-                    Icons.Default.Settings,
-                    contentDescription = "Manage devices",
-                    tint = Amber,
-                )
-            }
-        }
-
-        if (state.resultText.isNotBlank()) {
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = if (state.isError)
-                        Error.copy(alpha = 0.15f)
-                    else
-                        Success.copy(alpha = 0.15f)
-                ),
-                shape = RoundedCornerShape(12.dp),
-            ) {
-                Text(
-                    state.resultText,
-                    modifier = Modifier.padding(12.dp),
-                    color = if (state.isError) Error else Success,
-                )
-            }
-        }
-
         Button(
             onClick = { viewModel.send() },
             enabled = !state.sending,
@@ -292,112 +345,10 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 fontWeight = FontWeight.Bold,
             )
         }
+                } // ---- end of tab 0: ALERT ----
 
-        Spacer(modifier = Modifier.height(16.dp))
-
-        // --- v1.9.0 REMOTE CONTROL: instant screen lock + live phone status ---
-        Text("Remote Control", style = MaterialTheme.typography.titleMedium, color = Amber)
-        Card(
-            colors = CardDefaults.cardColors(containerColor = DarkCard),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                if (selectedDevice != null) {
-                    Text(
-                        "Status of ${selectedDevice.deviceName}",
-                        color = Amber, fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    val batt = selectedDevice.batteryPct
-                    val chg = selectedDevice.charging
-                    val net = selectedDevice.net
-                    val wifi = selectedDevice.wifiSsid
-                    if (batt != null || net != null) {
-                        Text(
-                            buildString {
-                                if (batt != null && batt >= 0) {
-                                    append("🔋 Battery: $batt%")
-                                    if (chg == true) append(" (charging)")
-                                    append("  •  ")
-                                }
-                                when (net) {
-                                    "wifi" -> {
-                                        append("📶 Wi-Fi")
-                                        if (!wifi.isNullOrBlank()) append(" — \"$wifi\"")
-                                    }
-                                    "mobile" -> append("📶 Mobile data")
-                                    "none" -> append("📡 No internet")
-                                    else -> append("📡 Network unknown")
-                                }
-                            },
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            "${presenceLabel(selectedDevice)} — refreshed every ~15 min " +
-                                "by that phone's heartbeat.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (isDeviceActive(selectedDevice)) Success
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    } else {
-                        Text(
-                            "Battery / network of the other phone appears here once that " +
-                                "phone runs app v1.9.0+ (its heartbeat reports it).",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(12.dp))
-                }
-                Button(
-                    onClick = { showLockConfirm = true },
-                    enabled = !state.sending && !state.isSendingLock,
-                    colors = ButtonDefaults.buttonColors(containerColor = Error),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
-                ) {
-                    Text(
-                        if (state.isSendingLock) "LOCKING…" else "🔒 LOCK SCREEN NOW",
-                        color = Color.White, fontWeight = FontWeight.Bold,
-                    )
-                }
-                Text(
-                    "Instantly locks the other phone's screen using its device admin " +
-                        "(the \"Protection Against Removal\" you activated on that phone " +
-                        "during setup). Nothing is shown there — the screen just goes dark.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-
-        // --- LOCK confirmation dialog ---
-        if (showLockConfirm) {
-            AlertDialog(
-                onDismissRequest = { showLockConfirm = false },
-                title = { Text("Lock the other phone now?") },
-                text = {
-                    Text(
-                        "The selected phone's screen locks immediately. It can be unlocked " +
-                            "normally with its PIN / pattern / fingerprint — this is a lock, " +
-                            "not a block."
-                    )
-                },
-                confirmButton = {
-                    TextButton(onClick = {
-                        showLockConfirm = false
-                        viewModel.lockNow()
-                    }) { Text("LOCK NOW", color = Error) }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showLockConfirm = false }) { Text("Cancel") }
-                },
-            )
-        }
-
-        Spacer(modifier = Modifier.height(16.dp))
-
+                // ---- tab 1: LIVE VIEW — everything that watches / listens ----
+                1 -> {
         Spacer(modifier = Modifier.height(16.dp))
         Text("Anti-theft: Visual Surveillance", style = MaterialTheme.typography.titleMedium, color = Amber)
         
@@ -1020,6 +971,88 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 }
             }
         }
+                } // ---- end of tab 1: LIVE VIEW ----
+
+                // ---- tab 2: MONITOR — lock, phone status, reports, location ----
+                2 -> {
+        // --- v1.9.0 REMOTE CONTROL: instant screen lock + live phone status ---
+        Text("Remote Control", style = MaterialTheme.typography.titleMedium, color = Amber)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = DarkCard),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                if (selectedDevice != null) {
+                    Text(
+                        "Status of ${selectedDevice.deviceName}",
+                        color = Amber, fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    val batt = selectedDevice.batteryPct
+                    val chg = selectedDevice.charging
+                    val net = selectedDevice.net
+                    val wifi = selectedDevice.wifiSsid
+                    if (batt != null || net != null) {
+                        Text(
+                            buildString {
+                                if (batt != null && batt >= 0) {
+                                    append("🔋 Battery: $batt%")
+                                    if (chg == true) append(" (charging)")
+                                    append("  •  ")
+                                }
+                                when (net) {
+                                    "wifi" -> {
+                                        append("📶 Wi-Fi")
+                                        if (!wifi.isNullOrBlank()) append(" — \"$wifi\"")
+                                    }
+                                    "mobile" -> append("📶 Mobile data")
+                                    "none" -> append("📡 No internet")
+                                    else -> append("📡 Network unknown")
+                                }
+                            },
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            "${presenceLabel(selectedDevice)} — refreshed every ~15 min " +
+                                "by that phone's heartbeat.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isDeviceActive(selectedDevice)) Success
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Text(
+                            "Battery / network of the other phone appears here once that " +
+                                "phone runs app v1.9.0+ (its heartbeat reports it).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
+                Button(
+                    onClick = { showLockConfirm = true },
+                    enabled = !state.sending && !state.isSendingLock,
+                    colors = ButtonDefaults.buttonColors(containerColor = Error),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                ) {
+                    Text(
+                        if (state.isSendingLock) "LOCKING…" else "🔒 LOCK SCREEN NOW",
+                        color = Color.White, fontWeight = FontWeight.Bold,
+                    )
+                }
+                Text(
+                    "Instantly locks the other phone's screen using its device admin " +
+                        "(the \"Protection Against Removal\" you activated on that phone " +
+                        "during setup). Nothing is shown there — the screen just goes dark.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
 
         // --- v1.7.4 APP USAGE: which apps were used in the last 24 h ---
         Text(
@@ -1431,7 +1464,44 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 }
             }
         }
+                } // ---- end of tab 2: MONITOR ----
+            } // ---- end of when (selectedTab) ----
+        } // ---- end of scrollable tab content ----
 
+        // --- LOCK confirmation dialog (global: can be triggered only from the
+        //     MONITOR tab, but lives outside the branches so it stays put) ---
+        if (showLockConfirm) {
+            AlertDialog(
+                onDismissRequest = { showLockConfirm = false },
+                title = { Text("Lock the other phone now?") },
+                text = {
+                    Text(
+                        "The selected phone's screen locks immediately. It can be unlocked " +
+                            "normally with its PIN / pattern / fingerprint — this is a lock, " +
+                            "not a block."
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showLockConfirm = false
+                        viewModel.lockNow()
+                    }) { Text("LOCK NOW", color = Error) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showLockConfirm = false }) { Text("Cancel") }
+                },
+            )
+        }
+
+        // --- v1.10.0 PINNED STATUS BAR: what the last command is doing RIGHT NOW ---
+        // The old result text lived in a small card at the very top of one
+        // giant scroll — after tapping a button far below it the owner could
+        // not tell what was happening ("signal sent, waiting..."). This bar
+        // is pinned above the bottom edge, visible on EVERY tab, and shows a
+        // colored state + a live elapsed timer while the other phone works.
+        if (state.resultText.isNotBlank()) {
+            LastCommandBar(state)
+        }
         // --- Manage devices dialog (remove old / uninstalled phones) ---
         if (showManage) {
             AlertDialog(
@@ -1631,5 +1701,94 @@ private fun TypeRow(
     ) {
         RadioButton(selected = selected == type, onClick = { onSelect(type) })
         Text(label, color = MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+/**
+ * v1.10.0 — pinned "last command" status bar (the answer to "signal pathale
+ * bojha jay na ki hosse"). Always visible at the bottom of the Sender screen
+ * on EVERY tab, colored by state:
+ *
+ *   ⏳ amber + live elapsed timer — the command is travelling / the other
+ *      phone is working on it. After 60 s an honest "may be offline" hint
+ *      appears so a dead phone does not look like an endless wait.
+ *   ✅ green — done (delivered / received / stopped / locked ...).
+ *   ❌ red  — failed / expired.
+ *
+ * The waiting/done classification is derived from the existing state flags
+ * plus the result text's own words ("waiting…", "starting…", "asking…") —
+ * zero new ViewModel logic, so nothing on the signal path could break. A
+ * mis-classified edge case at worst shows the wrong color for one message.
+ */
+@Composable
+private fun LastCommandBar(state: SenderUiState) {
+    val t = state.resultText
+    val waitingWords = listOf(
+        "waiting", "requesting", "streaming", "waking", "asking",
+        "starting", "connecting", "on its way", "delivered...",
+    )
+    val isWaiting = !state.isError && (
+        state.sending || state.isRecordingAudio || state.isTakingSnapshot ||
+            state.isTakingScreenshot || state.isRequestingUsage ||
+            state.isRequestingCalls || state.isRequestingNotif || state.isSendingLock ||
+            waitingWords.any { t.contains(it, ignoreCase = true) }
+    )
+
+    // Elapsed-seconds ticker: restarts whenever the text moves to a new
+    // phase (sent -> delivered -> received), ticks only while waiting.
+    var elapsed by remember(t) { mutableStateOf(0) }
+    LaunchedEffect(t, isWaiting) {
+        if (isWaiting) {
+            while (true) {
+                delay(1_000L)
+                elapsed += 1
+            }
+        }
+    }
+
+    val bg = when {
+        state.isError -> Error.copy(alpha = 0.18f)
+        isWaiting -> Amber.copy(alpha = 0.18f)
+        else -> Success.copy(alpha = 0.18f)
+    }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = bg),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+    ) {
+        Column(modifier = Modifier.padding(start = 14.dp, top = 10.dp, end = 14.dp, bottom = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    when {
+                        state.isError -> "❌"
+                        isWaiting -> "⏳"
+                        else -> "✅"
+                    },
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    t,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+            if (isWaiting) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    buildString {
+                        append("⏱ ${elapsed}s")
+                        if (elapsed >= 60) {
+                            append(" — the other phone may be offline, out of network, or the app was killed there")
+                        }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Amber,
+                )
+            }
+        }
     }
 }

@@ -242,6 +242,40 @@ new reports need v1.9.0 on the kid phone, and battery/WiFi/crumbs display
 needs v1.9.0 on the owner phone. Nothing existing was changed in behavior —
 all additions are new signal types / new fields / new branches.
 
+## v1.10.0 — split Sender screen (3 tabs) + live command status bar
+
+The owner-facing Sender screen had grown into one endless scroll (13+ stacked
+sections after the v1.9.0 monitoring pack), and the send-result text lived in
+a small card at the very top — after tapping a button far below it, you could
+never tell what was actually happening. Two changes, both pure UI (the signal
+path, the ViewModel logic and every feature are untouched):
+
+1. **Three tabs** (the target-device picker stays pinned above them, so every
+   command still aims at the selected phone):
+   - **ALERT** — connection check, title/message/type form, SEND SIGNAL,
+     STOP REMOTE ALARM (the original flow, unchanged).
+   - **LIVE VIEW** — stealth snapshot, screenshot, ambient audio recording,
+     LIVE broadcast (audio/video/screen), REALTIME direct sessions
+     (screen / camera / back cam / audio / video call / screen cast).
+     A red ● appears on the tab while a live or realtime session runs.
+   - **MONITOR** — remote LOCK, battery/WiFi status card, app-usage report,
+     calls + SMS report, notification report (48 h), live tracking +
+     location breadcrumbs. A green ● appears while live tracking runs.
+   Tabs remember their choice across rotation; each tab starts scrolled to
+   the top.
+2. **Pinned status bar** — the last command's state is now always visible at
+   the bottom of the screen on every tab: ⏳ amber with a live elapsed-seconds
+   timer while the command travels / the other phone works (after 60 s an
+   honest "the other phone may be offline" hint appears), ✅ green when
+   delivered/received/locked, ❌ red when failed or expired. Status texts
+   were also rewritten in plain language ("Delivered — the alarm is now
+   RINGING on the other phone!", "Failed — the other phone did not
+   respond…"), and an expired signal now correctly shows as a failure
+   (it used to render in the success-green card).
+
+Compatibility: identical install over v1.9.0 (same pinned signing key); no
+permissions, collections, rules or backend changes; both flavors build.
+
 ## License
 
 This project is provided as-is. You are free to use, modify, and distribute

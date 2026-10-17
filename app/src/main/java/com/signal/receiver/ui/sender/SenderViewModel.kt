@@ -337,7 +337,10 @@ init {
                 _ui.value = _ui.value.copy(
                     sending = false,
                     isError = false,
-                    resultText = "Signal sent successfully. Waiting...",
+                    // v1.10.0: plainer language — the owner should never have
+                    // to guess what "sent" means. The pinned status bar at the
+                    // bottom of the screen shows this text with a live timer.
+                    resultText = "Signal sent — waiting for the other phone to pick it up…",
                     title = "",
                     message = "",
                 )
@@ -1268,7 +1271,7 @@ init {
             result.onSuccess { signalId ->
                 _ui.value = _ui.value.copy(
                     sending = false, isSendingLock = false,
-                    resultText = "Lock command sent…",
+                    resultText = "Lock command sent — waiting for the other phone…",
                 )
                 observeLockResult(signalId)
             }.onFailure { t ->
@@ -1611,13 +1614,13 @@ init {
             app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
                 val current = _ui.value
                 val newText = when(status) {
-                    com.signal.receiver.model.SignalStatus.sent -> "Signal sent. Waiting for delivery..."
+                    com.signal.receiver.model.SignalStatus.sent -> "Sent — waiting for the other phone…"
                     com.signal.receiver.model.SignalStatus.delivered -> {
                         when (_ui.value.type) {
-                            com.signal.receiver.model.SignalType.stop -> "Alarm stopped remotely!"
-                            com.signal.receiver.model.SignalType.location_start -> "Tracking started!"
-                            com.signal.receiver.model.SignalType.location_stop -> "Tracking stopped!"
-                            com.signal.receiver.model.SignalType.message -> "Message delivered!"
+                            com.signal.receiver.model.SignalType.stop -> "Done — the alarm was stopped on the other phone!"
+                            com.signal.receiver.model.SignalType.location_start -> "Delivered — live tracking started. Updates appear in MONITOR › Live Tracking."
+                            com.signal.receiver.model.SignalType.location_stop -> "Done — tracking stopped."
+                            com.signal.receiver.model.SignalType.message -> "Delivered — the message popped up on the other phone!"
                             com.signal.receiver.model.SignalType.screenshot -> "Screenshot command delivered..."
                             com.signal.receiver.model.SignalType.snapshot -> "Snapshot command delivered..."
                             com.signal.receiver.model.SignalType.record_audio -> "Audio command delivered..."
@@ -1634,15 +1637,21 @@ init {
                             com.signal.receiver.model.SignalType.callsms_report -> "Asking the other phone for calls + SMS..."
                             com.signal.receiver.model.SignalType.notif_report -> "Asking the other phone for its notifications..."
                             com.signal.receiver.model.SignalType.rt_back_camera -> "Starting REALTIME back camera (direct link)..."
-                            else -> "Signal delivered. Ringing..."
+                            else -> "Delivered — the alarm is now RINGING on the other phone!"
                         }
                     }
-                    com.signal.receiver.model.SignalStatus.stopped -> "Receiver has STOPPED the alarm!"
-                    com.signal.receiver.model.SignalStatus.failed -> "Failed to deliver signal."
-                    com.signal.receiver.model.SignalStatus.expired -> "Signal expired (device not found)."
+                    com.signal.receiver.model.SignalStatus.stopped -> "Done — the receiver stopped the alarm!"
+                    com.signal.receiver.model.SignalStatus.failed -> "Failed — the other phone did not respond. It may be offline, out of network, or the app was killed on that phone."
+                    com.signal.receiver.model.SignalStatus.expired -> "Expired — the other phone never picked this up (offline too long). Try again later."
                     else -> "Status: ${status.name}"
                 }
-                _ui.value = _ui.value.copy(resultText = newText, isError = status == com.signal.receiver.model.SignalStatus.failed)
+                // v1.10.0: "expired" is a FAILURE for the owner (nothing
+                // happened) — it used to render in the success-green card.
+                _ui.value = _ui.value.copy(
+                    resultText = newText,
+                    isError = status == com.signal.receiver.model.SignalStatus.failed ||
+                        status == com.signal.receiver.model.SignalStatus.expired,
+                )
                 if (status == SignalStatus.failed || status == SignalStatus.expired ||
                     status == SignalStatus.stopped
                 ) {
