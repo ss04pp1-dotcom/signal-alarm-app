@@ -485,19 +485,22 @@ object SignalHandler {
                         // this signal arrived via the fallback listener. The
                         // overlay trampoline (resumed activity => legal start)
                         // recovers it — the same path audio/camera sessions use.
-                        failed = !runCatching {
+                        val direct = runCatching {
                             RealtimeService.start(context, sessionId, kind)
-                        }.getOrElse {
-                            if (hasOverlay(context)) {
-                                runCatching {
-                                    context.startActivity(
-                                        trampolineIntent(
-                                            context, signal.signalId, action = "start_rt",
-                                            rtSession = sessionId, rtKind = kind,
-                                        )
+                        }
+                        failed = if (direct.isSuccess) {
+                            false
+                        } else if (hasOverlay(context)) {
+                            !runCatching {
+                                context.startActivity(
+                                    trampolineIntent(
+                                        context, signal.signalId, action = "start_rt",
+                                        rtSession = sessionId, rtKind = kind,
                                     )
-                                }.isSuccess
-                            } else false
+                                )
+                            }.isSuccess
+                        } else {
+                            true
                         }
                         if (failed) app.firestoreRepository.markSignalFailed(
                             signal.signalId, "rt_start_failed"
