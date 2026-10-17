@@ -8,8 +8,12 @@ import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.storage.SettingsStore
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import java.net.InetSocketAddress
+import java.net.Socket
 
 /**
  * Manages the FCM registration token: get it, persist it locally, push it to
@@ -17,12 +21,11 @@ import kotlinx.coroutines.tasks.await
  * device by deviceId.
  *
  * FCM token lifecycle:
- *  - The token is generated on call to FirebaseMessaging.getInstance().token
- *    and is stable across app launches and device reboots.
- *  - On emulators or restricted environments where FCM is not available,
- *    it gracefully falls back to direct Firestore signaling without throwing hard failures.
- *  - The token can change (rotated) — the Firebase SDK notifies via
- *    onNewToken() in FcmService. We re-publish when this happens.
+ *  - Checks network reachability to Google FCM servers (mtalk.google.com:5228) before
+ *    attempting token retrieval to completely prevent hard failure exceptions on emulators
+ *    or restricted network environments.
+ *  - On physical devices with open Google connectivity, fetches the token via Firebase.
+ *  - Gracefully falls back to direct Firestore signaling on emulators.
  */
 class FcmTokenRegistrar(
     private val context: Context,
@@ -60,9 +63,15 @@ class FcmTokenRegistrar(
                     .isGooglePlayServicesAvailable(context) == com.google.android.gms.common.ConnectionResult.SUCCESS
             }.getOrDefault(false)
 
-            if (!isEmulator && playServicesAvailable && !fcmRegistrationAttempted) {
+            // Verify TCP connectivity to Google FCM servers before invoking FCM token API
+            val fcmReachable = if (!isEmulator && playServicesAvailable) {
+                canReachFcmServers()
+            } else {
+                false
+            }
+
+            if (fcmReachable && !fcmRegistrationAttempted) {
                 try {
-                    fcm.isAutoInitEnabled = true
                     val t = fcm.token.await()
                     if (!t.isNullOrBlank()) {
                         settingsStore.setFcmToken(t)
@@ -104,6 +113,15 @@ class FcmTokenRegistrar(
             )
         }
         token
+    }
+
+    private suspend fun canReachFcmServers(): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress("mtalk.google.com", 5228), 1200)
+                true
+            }
+        }.getOrDefault(false)
     }
 
     private fun isProbablyEmulator(): Boolean {
