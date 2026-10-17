@@ -405,18 +405,20 @@ object SignalHandler {
             // one-shot audio and live video paths already use.
             SignalType.rt_check, SignalType.rt_audio,
             SignalType.rt_camera, SignalType.rt_cam_audio,
-            SignalType.rt_screen -> {
+            SignalType.rt_screen, SignalType.rt_screen_audio -> {
                 val sessionId = signal.message.trim()
                 val kind = when (signal.type) {
                     SignalType.rt_check -> RealtimeService.KIND_CHECK
                     SignalType.rt_audio -> RealtimeService.KIND_AUDIO
                     SignalType.rt_camera -> RealtimeService.KIND_CAMERA
                     SignalType.rt_cam_audio -> RealtimeService.KIND_CAM_AUDIO
+                    SignalType.rt_screen_audio -> RealtimeService.KIND_SCREEN_AUDIO
                     else -> RealtimeService.KIND_SCREEN
                 }
                 val needsForeground = kind == RealtimeService.KIND_AUDIO ||
                         kind == RealtimeService.KIND_CAMERA ||
-                        kind == RealtimeService.KIND_CAM_AUDIO
+                        kind == RealtimeService.KIND_CAM_AUDIO ||
+                        kind == RealtimeService.KIND_SCREEN_AUDIO
                 when {
                     sessionId.isBlank() -> {
                         failed = true
@@ -425,7 +427,8 @@ object SignalHandler {
                         )
                     }
                     (kind == RealtimeService.KIND_AUDIO ||
-                        kind == RealtimeService.KIND_CAM_AUDIO) &&
+                        kind == RealtimeService.KIND_CAM_AUDIO ||
+                        kind == RealtimeService.KIND_SCREEN_AUDIO) &&
                         !hasPermission(context, Manifest.permission.RECORD_AUDIO) -> {
                         failed = true
                         notification.showPermissionProblemNotification("microphone")
@@ -442,14 +445,17 @@ object SignalHandler {
                             signal.signalId, "camera_permission_missing"
                         )
                     }
-                    kind == RealtimeService.KIND_SCREEN &&
+                    (kind == RealtimeService.KIND_SCREEN ||
+                        kind == RealtimeService.KIND_SCREEN_AUDIO) &&
                         Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> {
                         failed = true
                         app.firestoreRepository.markSignalFailed(
                             signal.signalId, "screenshot_requires_android_11"
                         )
                     }
-                    kind == RealtimeService.KIND_SCREEN && !ScreenshotService.isRunning -> {
+                    (kind == RealtimeService.KIND_SCREEN ||
+                        kind == RealtimeService.KIND_SCREEN_AUDIO) &&
+                        !ScreenshotService.isRunning -> {
                         failed = true
                         notification.showPermissionProblemNotification(
                             "Screenshot (Accessibility service)"
@@ -461,7 +467,7 @@ object SignalHandler {
                     needsForeground && !hasOverlay(context) -> {
                         failed = true
                         notification.showPermissionProblemNotification(
-                            "Display over other apps (needed for realtime audio/camera)"
+                            "Display over other apps (needed for realtime audio/camera/screen)"
                         )
                         app.firestoreRepository.markSignalFailed(
                             signal.signalId, "overlay_permission_missing"

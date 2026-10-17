@@ -27,4 +27,14 @@ data class DeviceInfo(
      * during device registration so the sender can tell them apart.
      */
     val appType: String? = null,
+    /**
+     * v1.8.0 permission health snapshot — refreshed with every heartbeat
+     * (merge-set into the same device doc). Lets the owner's phone see, from
+     * a distance, exactly which of the phone's grants went missing (OEM ROMs
+     * love silently resetting them after an update), e.g.:
+     *   overlay / battery / notifications / usage / accessibility /
+     *   exactAlarms / deviceAdmin -> Boolean.
+     * Null = the phone runs an older app version that does not report yet.
+     */
+    val perm: Map<String, Boolean>? = null,
 )

@@ -145,6 +145,15 @@ class RealtimeEngine(
                         val track = factory!!.createAudioTrack("kid_audio", audioSource)
                         pc!!.addTrack(track, listOf("kid_stream"))
                     }
+                    // v1.8.0 SCREEN-CAST MODE: the microphone as a real audio
+                    // track — the SCREEN frames ride the data channel exactly
+                    // like KIND_SCREEN (the service pumps them). The owner
+                    // watches the screen AND hears the room simultaneously.
+                    RealtimeService.KIND_SCREEN_AUDIO -> {
+                        audioSource = factory!!.createAudioSource(MediaConstraints())
+                        val track = factory!!.createAudioTrack("kid_audio", audioSource)
+                        pc!!.addTrack(track, listOf("kid_stream"))
+                    }
                     // v1.7.4 VIDEO-CALL MODE: microphone + front camera as TWO
                     // tracks in the same stream — the owner sees the video and
                     // hears the room sound simultaneously, exactly like a call.

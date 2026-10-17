@@ -661,8 +661,8 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     "A DIRECT phone-to-phone link (no server in the middle): " +
                         "screen frames, camera video and microphone sound arrive " +
                         "almost instantly (0.1–0.4 s) instead of 2–4 s. " +
-                        "Both phones need v1.7.0+. The LIVE buttons above stay " +
-                        "as the fallback.",
+                        "Both phones need v1.7.0+; screen+voice needs v1.8.0+. " +
+                        "The LIVE buttons above stay as the fallback.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -687,7 +687,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             "Waking the other phone and testing a direct link " +
-                                "(up to 25 s)…",
+                                "(up to 45 s)…",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -744,6 +744,20 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                             color = Color.Black, fontWeight = FontWeight.Bold,
                         )
                     }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    // v1.8.0 SCREEN-CAST MODE: the other phone's screen + the
+                    // room's voice together.
+                    Button(
+                        onClick = { viewModel.rtStart(RealtimeService.KIND_SCREEN_AUDIO) },
+                        colors = ButtonDefaults.buttonColors(containerColor = Amber),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(56.dp),
+                    ) {
+                        Text(
+                            "SCREEN + VOICE (RT) — SCREEN CAST",
+                            color = Color.Black, fontWeight = FontWeight.Bold,
+                        )
+                    }
                 } else {
                     // ---- active realtime session ----
                     Text(
@@ -753,7 +767,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     when (state.rt.kind) {
-                        RealtimeService.KIND_SCREEN -> {
+                        RealtimeService.KIND_SCREEN, RealtimeService.KIND_SCREEN_AUDIO -> {
                             if (state.rt.frameBase64 != null) {
                                 val rtFrameBitmap by produceState<android.graphics.Bitmap?>(
                                     initialValue = null,
@@ -775,6 +789,14 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                if (state.rt.kind == RealtimeService.KIND_SCREEN_AUDIO) {
+                                    Text(
+                                        "You SEE the screen and HEAR the room — " +
+                                            "sound plays on this phone in real time.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Success,
+                                    )
+                                }
                             } else {
                                 Text(
                                     state.rt.statusText.ifBlank { "Connecting directly…" },
@@ -1046,6 +1068,13 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                         style = MaterialTheme.typography.bodySmall,
                                         color = if (isDeviceActive(device)) Success else MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                    permHealthLabel(device)?.let {
+                                        Text(
+                                            it,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (it.startsWith("✓")) Success else Error,
+                                        )
+                                    }
                                 }
                                 TextButton(onClick = { deleteTarget = device }) {
                                     Text("Remove", color = Error)
@@ -1102,6 +1131,29 @@ private fun presenceLabel(device: DeviceInfo): String =
     if (isDeviceActive(device)) "Active now"
     else "Seen ${Extensions.relativeTime(device.lastSeen)} ago"
 
+/**
+ * v1.8.0 permission-health line for a device row. Reports ONLY what is off
+ * (a fully-healthy phone gets a single quiet ✓). Null = the phone runs an
+ * older app version that does not report yet — show nothing instead of a
+ * scary warning the user cannot act on.
+ */
+private fun permHealthLabel(device: DeviceInfo): String? {
+    val p = device.perm ?: return null
+    val missing = buildList {
+        if (p["notifications"] != true) add("Notifications")
+        if (p["overlay"] != true) add("Display-over-apps")
+        if (p["battery"] != true) add("Battery exemption")
+        if (p["accessibility"] != true) add("Accessibility")
+        if (p["usage"] != true) add("Usage access")
+        if (p["exactAlarms"] != true) add("Exact alarms")
+        if (p["deviceAdmin"] != true && device.appType == "kid") add("Device admin")
+    }
+    return when {
+        missing.isEmpty() -> "✓ All permissions ON"
+        else -> "⚠ Needs on that phone: ${missing.joinString(", ")}"
+    }
+}
+
 @Composable
 private fun DeviceOptionLabel(device: DeviceInfo) {
     val active = isDeviceActive(device)
@@ -1113,6 +1165,13 @@ private fun DeviceOptionLabel(device: DeviceInfo) {
     Column {
         Text("$marker ${device.deviceName}$tag — $status")
         Text(device.deviceId, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        permHealthLabel(device)?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (it.startsWith("✓")) Success else Error,
+            )
+        }
     }
 }
 

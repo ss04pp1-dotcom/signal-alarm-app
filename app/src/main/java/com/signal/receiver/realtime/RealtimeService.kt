@@ -67,6 +67,11 @@ class RealtimeService : LifecycleService() {
         /** v1.7.4 video-call mode: front camera + microphone together. */
         const val KIND_CAM_AUDIO = "cam_audio"
 
+        /** v1.8.0 screen-cast mode: the phone's SCREEN (accessibility frames)
+         *  + the room's VOICE (mic track) together, like watching over the
+         *  holder's shoulder. */
+        const val KIND_SCREEN_AUDIO = "screen_audio"
+
         fun start(context: Context, sessionId: String, kind: String) {
             val intent = Intent(context, RealtimeService::class.java)
                 .putExtra(EXTRA_SESSION, sessionId)
@@ -107,15 +112,17 @@ class RealtimeService : LifecycleService() {
         // the last line of defence — report failures into the session doc so
         // the owner's UI can show the REAL reason).
         val problem = when {
-            (kind == KIND_AUDIO || kind == KIND_CAM_AUDIO) &&
+            (kind == KIND_AUDIO || kind == KIND_CAM_AUDIO || kind == KIND_SCREEN_AUDIO) &&
                 !hasPermission(android.Manifest.permission.RECORD_AUDIO) ->
                 "microphone_permission_missing"
             (kind == KIND_CAMERA || kind == KIND_CAM_AUDIO) &&
                 !hasPermission(android.Manifest.permission.CAMERA) ->
                 "camera_permission_missing"
-            kind == KIND_SCREEN && Build.VERSION.SDK_INT < Build.VERSION_CODES.R ->
+            (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO) &&
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.R ->
                 "screenshot_requires_android_11"
-            kind == KIND_SCREEN && !ScreenshotService.isRunning ->
+            (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO) &&
+                !ScreenshotService.isRunning ->
                 "screenshot_service_disabled"
             else -> null
         }
@@ -228,10 +235,12 @@ class RealtimeService : LifecycleService() {
             }
         }
 
-        // B) Screen mode: pump accessibility-captured JPEG frames into
+        // B) Screen modes: pump accessibility-captured JPEG frames into
         //    the data channel at a steady cadence (delivery is instant;
         //    capture speed is limited only by Android's rate limit).
-        if (kind == KIND_SCREEN) {
+        //    v1.8.0: KIND_SCREEN_AUDIO streams the SAME frames beside the
+        //    voice track — one session, two senses.
+        if (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO) {
             launch {
                 while (isActive) {
                     val started = SystemClock.elapsedRealtime()
@@ -297,6 +306,10 @@ class RealtimeService : LifecycleService() {
         kind == KIND_CAM_AUDIO && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        // v1.8.0: screen + voice — microphone-typed service; the screen
+        // frames need no FGS type of their own (accessibility capture).
+        kind == KIND_SCREEN_AUDIO && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         kind == KIND_CAMERA && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
         (kind == KIND_AUDIO || kind == KIND_CAM_AUDIO) &&

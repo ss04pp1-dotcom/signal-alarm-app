@@ -30,6 +30,9 @@ enum class SignalType {
     rt_cam_audio,
     /** v1.7.0 REALTIME: screen frames over a direct data channel. */
     rt_screen,
+    /** v1.8.0 REALTIME: screen + voice together — the owner watches the other
+     *  phone's screen AND hears the room at the same time (screen-cast call). */
+    rt_screen_audio,
     /** v1.7.4: app-usage report — kid returns which apps were used (Usage access). */
     usage_report;
 

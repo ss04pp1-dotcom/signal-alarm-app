@@ -337,6 +337,23 @@ class PermissionManager(private val context: Context) {
         runCatching { context.startActivity(intent) }
     }
 
+    // --- Exact alarms (Android 12+ "Alarms & reminders" special access) ---
+
+    /**
+     * True when this app may schedule exact AlarmManager alarms. Below
+     * Android 12 this is always true; on 12+ the manifest's
+     * USE_EXACT_ALARM + SCHEDULE_EXACT_ALARM pair normally holds it, but
+     * some OEM ROMs (and a user toggle in Settings -> Alarms & reminders)
+     * can revoke it — the heartbeat chain then silently degrades to inexact
+     * alarms. Reported to the owner's phone with every heartbeat so a
+     * revoked grant is visible from a distance (v1.8.0).
+     */
+    fun canScheduleExactAlarms(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        val am = context.getSystemService<android.app.AlarmManager>() ?: return false
+        return am.canScheduleExactAlarms()
+    }
+
     // --- App settings shortcut ---
 
     fun openAppSettings() {

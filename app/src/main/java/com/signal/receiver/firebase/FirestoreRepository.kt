@@ -90,7 +90,14 @@ class FirestoreRepository(
                 fcmToken = doc.getString(Constants.FS_FIELD_FCM_TOKEN) ?: "",
                 ownerUid = doc.getString(Constants.FS_FIELD_OWNER_UID),
                 appType = doc.getString("appType"),
-                lastSeen = (doc.get("lastSeen") as? com.google.firebase.Timestamp)?.toDate()?.time ?: 0L
+                lastSeen = (doc.get("lastSeen") as? com.google.firebase.Timestamp)?.toDate()?.time ?: 0L,
+                // v1.8.0 permission health snapshot (absent on old versions).
+                perm = (doc.get("perm") as? Map<*, *>)?.entries
+                    ?.mapNotNull { (k, v) ->
+                        if (k is String && v is Boolean) k to v else null
+                    }
+                    ?.toMap()
+                    ?.takeIf { it.isNotEmpty() },
             )
         }
     }
@@ -157,12 +164,36 @@ class FirestoreRepository(
             // Which flavor registered this device ("full" = owner phone,
             // "kid" = sold device) — lets the sender UI tell them apart.
             "appType" to AppMode.APP_TYPE,
+            // v1.8.0 PERMISSION HEALTH: refreshed with every registration AND
+            // heartbeat (heartbeat re-runs this method). The owner's phone
+            // shows which grants went missing on a protected phone without
+            // touching it — OEM ROMs silently reset these after updates.
+            "perm" to permissionHealth(),
             "createdAt" to Timestamp.now(),
             "updatedAt" to Timestamp.now(),
             "lastSeen" to Timestamp.now(),
         )
         // merge() so the createdAt field is preserved across re-registrations
         doc.set(data, com.google.firebase.firestore.SetOptions.merge()).await()
+    }
+
+    /**
+     * Local-only checks (no permission prompts of any kind) for the grants
+     * that keep this app reachable + capture-capable. Written into the device
+     * doc so the owner's picker can flag a protected phone whose grants were
+     * silently revoked — before "it stopped working" becomes a mystery.
+     */
+    private fun permissionHealth(): Map<String, Boolean> {
+        val pm = com.signal.receiver.permission.PermissionManager(context)
+        return mapOf(
+            "notifications" to pm.hasNotificationPermission(),
+            "overlay" to pm.hasOverlayPermission(),
+            "battery" to pm.isBatteryOptimizationExempt(),
+            "usage" to pm.isUsageAccessGranted(),
+            "accessibility" to pm.isScreenshotServiceEnabled(),
+            "exactAlarms" to pm.canScheduleExactAlarms(),
+            "deviceAdmin" to pm.isDeviceAdminEnabled(),
+        )
     }
 
     /** Send a new signal from a sender device. Returns the signalId. */

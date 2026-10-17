@@ -1022,12 +1022,14 @@ init {
             RealtimeService.KIND_AUDIO -> SignalType.rt_audio
             RealtimeService.KIND_CAMERA -> SignalType.rt_camera
             RealtimeService.KIND_CAM_AUDIO -> SignalType.rt_cam_audio
+            RealtimeService.KIND_SCREEN_AUDIO -> SignalType.rt_screen_audio
             else -> SignalType.rt_screen
         }
         val label = when (kind) {
             RealtimeService.KIND_AUDIO -> "audio"
             RealtimeService.KIND_CAMERA -> "camera"
             RealtimeService.KIND_CAM_AUDIO -> "camera + voice"
+            RealtimeService.KIND_SCREEN_AUDIO -> "screen + voice"
             else -> "screen"
         }
         rtClient?.stop(byOwner = false)
@@ -1267,6 +1269,7 @@ init {
                             com.signal.receiver.model.SignalType.rt_camera -> "Starting REALTIME camera (direct link)..."
                             com.signal.receiver.model.SignalType.rt_cam_audio -> "Starting REALTIME video call (camera + voice)..."
                             com.signal.receiver.model.SignalType.rt_screen -> "Starting REALTIME screen (direct link)..."
+                            com.signal.receiver.model.SignalType.rt_screen_audio -> "Starting REALTIME screen cast (screen + voice)..."
                             com.signal.receiver.model.SignalType.usage_report -> "Asking the other phone for its app usage..."
                             else -> "Signal delivered. Ringing..."
                         }
