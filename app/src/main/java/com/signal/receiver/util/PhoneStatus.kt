@@ -41,8 +41,10 @@ object PhoneStatus {
 
     private fun readBattery(context: Context): Pair<Int, Boolean> = runCatching {
         // Sticky ACTION_BATTERY_CHANGED intent — the zero-cost standard way
-        // (no BatteryManager polling, no registration).
-        val intent: Intent? = context.registerReceiver(null, Intent(Intent.ACTION_BATTERY_CHANGED))
+        // (no BatteryManager polling, no registration). registerReceiver
+        // takes an IntentFilter, not the Intent itself.
+        val filter = android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        val intent: Intent? = context.registerReceiver(null, filter)
         val level = intent?.getIntExtra("level", -1) ?: -1
         val scale = intent?.getIntExtra("scale", 100) ?: 100
         val status = intent?.getIntExtra("status", -1) ?: -1

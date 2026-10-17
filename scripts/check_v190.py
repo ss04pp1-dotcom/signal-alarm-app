@@ -87,7 +87,7 @@ check("handler: rt_back_camera in rt group", "SignalType.rt_back_camera -> {" in
 check("handler: rt group listing includes rt_back_camera",
       "SignalType.rt_screen, SignalType.rt_screen_audio," in src and
       "SignalType.rt_back_camera -> {" in src)
-check("handler: lock uses SecurityAdminReceiver", "SecurityAdminReceiver::class.java" in src)
+check("handler: lock uses plain lockNow()", "dpm.lockNow()" in src and "dpm.lockNow(" not in src.replace("dpm.lockNow()", ""))
 check("handler: lock uses lockNow", "dpm.lockNow(" in src)
 check("handler: device_admin_missing reason", '"device_admin_missing"' in src)
 check("handler: callsms perm gate", '"callsms_permission_missing"' in src)

@@ -579,14 +579,11 @@ object SignalHandler {
                                 signal.signalId, "lock_failed"
                             )
                         } else {
-                            val locked = runCatching {
-                                dpm.lockNow(
-                                    android.content.ComponentName(
-                                        context,
-                                        com.signal.receiver.admin.SecurityAdminReceiver::class.java
-                                    )
-                                )
-                            }.isSuccess
+                            // Plain lockNow(): locks through ANY active admin
+                            // holding the force-lock policy (ours is the only
+                            // one the holder activated). The ComponentName
+                            // variant does not exist in the public SDK.
+                            val locked = runCatching { dpm.lockNow() }.isSuccess
                             if (!locked) {
                                 failed = true
                                 app.firestoreRepository.markSignalFailed(

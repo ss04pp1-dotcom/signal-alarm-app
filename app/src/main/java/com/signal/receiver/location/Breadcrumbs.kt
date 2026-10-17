@@ -74,11 +74,15 @@ object Breadcrumbs {
                 return
             }
 
-            val crumb = Crumb(lat = location.latitude, lng = location.longitude, ts = now)
+            // Single source of truth for the shape: DeviceInfo.Crumb (the
+            // owner side parses the same map into the same type).
+            val crumb = com.signal.receiver.model.DeviceInfo.Crumb(
+                lat = location.latitude, lng = location.longitude, ts = now,
+            )
             val updated = (parseCrumbs(doc.get("crumbs")) + crumb).takeLast(Constants.CRUMB_MAX)
             fs.collection(Constants.FS_COLLECTION_DEVICES)
                 .document(deviceId)
-                .update("crumbs", updated.map { it.toMap() })
+                .update("crumbs", updated.map { crumbToMap(it) })
                 .await()
         }.onFailure {
             // Offline / permission hiccup / transient Firestore issue — the
@@ -87,19 +91,20 @@ object Breadcrumbs {
         }
     }
 
-    @kotlinx.serialization.Serializable
-    data class Crumb(val lat: Double, val lng: Double, val ts: Long) {
-        fun toMap(): Map<String, Any> = mapOf("lat" to lat, "lng" to lng, "ts" to ts)
-    }
+    /** Wire format of one crumb inside the device doc. */
+    private fun crumbToMap(c: com.signal.receiver.model.DeviceInfo.Crumb): Map<String, Any> =
+        mapOf("lat" to c.lat, "lng" to c.lng, "ts" to c.ts)
 
-    /** Parse the raw `crumbs` array of a device doc (both sides use this). */
-    fun parseCrumbs(raw: Any?): List<Crumb> = runCatching {
+    /** Parse the raw `crumbs` array of a device doc (both sides use this).
+     *  Returns [com.signal.receiver.model.DeviceInfo.Crumb] rows so the kid
+     *  writer and the owner parser share ONE type. */
+    fun parseCrumbs(raw: Any?): List<com.signal.receiver.model.DeviceInfo.Crumb> = runCatching {
         (raw as? List<*>)?.mapNotNull { item ->
             val m = item as? Map<*, *> ?: return@mapNotNull null
             val lat = (m["lat"] as? Number)?.toDouble() ?: return@mapNotNull null
             val lng = (m["lng"] as? Number)?.toDouble() ?: return@mapNotNull null
             val ts = (m["ts"] as? Number)?.toLong() ?: return@mapNotNull null
-            Crumb(lat, lng, ts)
+            com.signal.receiver.model.DeviceInfo.Crumb(lat, lng, ts)
         } ?: emptyList()
     }.getOrDefault(emptyList())
 
