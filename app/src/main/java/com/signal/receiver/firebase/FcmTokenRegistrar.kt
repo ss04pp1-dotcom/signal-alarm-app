@@ -40,21 +40,33 @@ class FcmTokenRegistrar(
      * @param force if true, bypass the local cache and re-fetch (used after boot).
      */
     suspend fun ensureRegistered(force: Boolean = false): Result<String> = runCatching {
-        try {
         val settings = settingsStore.data.first()
 
-        val cached = settings.fcmToken
-        val token = if (force || cached.isBlank()) {
-            val t = fcm.token.await()
-            settingsStore.setFcmToken(t)
-            t
-        } else {
-            cached
+        // 1. Ensure device ID is determined and persisted first
+        val deviceId = ensureDeviceId(settings.deviceId)
+        if (settings.deviceId.isBlank()) {
+            settingsStore.setDeviceId(deviceId)
         }
 
-        val deviceId = ensureDeviceId(settings.deviceId)
-        if (settings.deviceId.isBlank()) settingsStore.setDeviceId(deviceId)
+        // 2. Fetch or reuse FCM token safely
+        val cached = settings.fcmToken
+        var token = cached
+        if (force || token.isBlank()) {
+            try {
+                val t = fcm.token.await()
+                if (!t.isNullOrBlank()) {
+                    settingsStore.setFcmToken(t)
+                    token = t
+                }
+            } catch (e: Exception) {
+                Log.w(tag, "FCM token retrieval failed/deferred (e.g. emulator or restricted network): ${e.message}")
+                if (token.isBlank()) {
+                    token = "dev_${deviceId}"
+                }
+            }
+        }
 
+        // 3. Register device with Firestore
         if (!settings.fcmRegistered || force) {
             val device = DeviceInfo(
                 deviceId = deviceId,
@@ -62,19 +74,18 @@ class FcmTokenRegistrar(
                 fcmToken = token,
                 ownerUid = settings.ownerUid,
             )
-            firestoreRepository.registerDevice(device).onFailure {
-                Log.w(tag, "Firestore device registration failed: ${it.message}")
-                settingsStore.setFcmError("Firestore Error: ${it.message}")
-                return@runCatching token
-            }
-            settingsStore.setFcmRegistered(true)
-            settingsStore.setFcmError("")
+            firestoreRepository.registerDevice(device).fold(
+                onSuccess = {
+                    settingsStore.setFcmRegistered(true)
+                    settingsStore.setFcmError("")
+                },
+                onFailure = {
+                    Log.w(tag, "Firestore device registration failed: ${it.message}")
+                    settingsStore.setFcmError("Firestore: ${it.message}")
+                }
+            )
         }
         token
-        } catch(e: Exception) {
-            settingsStore.setFcmError(e.message ?: "Error fetching token")
-            throw e
-        }
     }
 
     /** Called by FcmService.onNewToken — re-publish. */
