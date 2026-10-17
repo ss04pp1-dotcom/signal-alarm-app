@@ -107,22 +107,39 @@ class FcmTokenRegistrar(
     }
 
     private fun isProbablyEmulator(): Boolean {
-        val fp = Build.FINGERPRINT
-        val model = Build.MODEL
-        val brand = Build.BRAND
-        val device = Build.DEVICE
-        val product = Build.PRODUCT
-        val hardware = Build.HARDWARE
-        return fp.startsWith("generic")
+        val fp = Build.FINGERPRINT.lowercase()
+        val model = Build.MODEL.lowercase()
+        val brand = Build.BRAND.lowercase()
+        val device = Build.DEVICE.lowercase()
+        val product = Build.PRODUCT.lowercase()
+        val hardware = Build.HARDWARE.lowercase()
+        val board = Build.BOARD.lowercase()
+        val tags = Build.TAGS?.lowercase().orEmpty()
+
+        return tags.contains("test-keys")
+                || fp.startsWith("generic")
                 || fp.startsWith("unknown")
-                || model.contains("google_sdk", ignoreCase = true)
-                || model.contains("Emulator", ignoreCase = true)
-                || model.contains("Android SDK", ignoreCase = true)
+                || fp.contains("test-keys")
+                || model.contains("google_sdk")
+                || model.contains("emulator")
+                || model.contains("android sdk")
+                || model.contains("sdk")
                 || brand.startsWith("generic")
                 || device.startsWith("generic")
-                || product.contains("sdk", ignoreCase = true)
-                || hardware.contains("goldfish", ignoreCase = true)
-                || hardware.contains("ranchu", ignoreCase = true)
+                || device.contains("vsoc")
+                || device.contains("emulator")
+                || product.contains("sdk")
+                || product.contains("emulator")
+                || product.contains("cf_")
+                || product.contains("cutf")
+                || product.contains("vbox")
+                || hardware.contains("goldfish")
+                || hardware.contains("ranchu")
+                || hardware.contains("cutf")
+                || hardware.contains("vsoc")
+                || board.contains("cutf")
+                || board.contains("goldfish")
+                || board.contains("vsoc")
     }
 
     /** Called by FcmService.onNewToken — re-publish. */

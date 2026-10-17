@@ -90,14 +90,19 @@ class SignalApp : Application(), Configuration.Provider {
         firestoreRepository = FirestoreRepository(this, settingsStore)
         fcmRegistrar = FcmTokenRegistrar(this, settingsStore, firestoreRepository)
 
-        // Fire-and-forget: register FCM token on launch + on lifecycle resume.
+        // Disable automatic background topic sync to prevent hard failure exceptions on emulators
+        runCatching {
+            com.google.firebase.messaging.FirebaseMessaging.getInstance().isAutoInitEnabled = false
+        }
+
+        // Fire-and-forget: register token on launch + on lifecycle resume.
         // The registrar internally dedupes against the cached token.
         appScope.launch {
             try {
                 authGate.silentSignIn()
                 fcmRegistrar.ensureRegistered()
             } catch (t: Throwable) {
-                Log.w(TAG, "FCM token registration deferred: ${t.message}")
+                Log.w(TAG, "Token registration deferred: ${t.message}")
             }
         }
 
