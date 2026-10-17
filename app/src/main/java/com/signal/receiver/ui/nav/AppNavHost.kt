@@ -29,6 +29,7 @@ import com.signal.receiver.R
 import com.signal.receiver.ui.history.HistoryScreen
 import com.signal.receiver.ui.home.HomeScreen
 import com.signal.receiver.ui.kid.KidHomeScreen
+import com.signal.receiver.ui.kid.KidStatusScreen
 import com.signal.receiver.ui.onboarding.OnboardingScreen
 import com.signal.receiver.ui.sender.SenderScreen
 import com.signal.receiver.ui.settings.SettingsScreen
@@ -40,6 +41,7 @@ object Routes {
     const val SETTINGS = "settings"
     const val HISTORY = "history"
     const val ONBOARDING = "onboarding"
+    const val STATUS = "status"
 }
 
 private data class BottomItem(
@@ -129,6 +131,9 @@ fun AppNavHost() {
                         popUpTo(Routes.HOME) { inclusive = true }
                     }
                 }) 
+            }
+            composable(Routes.STATUS) {
+                KidStatusScreen(navController = navController)
             }
         }
     }

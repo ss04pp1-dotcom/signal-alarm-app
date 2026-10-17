@@ -103,7 +103,7 @@ fun KidHomeScreen(
             if (!allPermissionsGranted) {
                 Box(modifier = Modifier.padding(bottom = 60.dp, end = 2.dp)) {
                     SmallFloatingActionButton(
-                        onClick = { navController?.navigate(Routes.ONBOARDING) },
+                        onClick = { navController?.navigate(Routes.STATUS) },
                         shape = CircleShape,
                         containerColor = Color(0xFFD32F2F),
                         contentColor = Color.White,
@@ -111,7 +111,7 @@ fun KidHomeScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Security,
-                            contentDescription = "Permission Manager",
+                            contentDescription = "Permission Status",
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -124,7 +124,7 @@ fun KidHomeScreen(
                 onTabSelected = { index ->
                     selectedBottomTab = index
                     if (index == 4) { // "প্রোফাইল" opens protection status
-                        showProtectionSheet = true
+                        navController?.navigate(Routes.STATUS)
                     }
                 }
             )
@@ -297,7 +297,7 @@ fun KidHomeScreen(
             FeatureGridSection(
                 onCardClick = { index ->
                     if (index == 7) { // "আরও" (Settings / Services)
-                        showProtectionSheet = true
+                        navController?.navigate(Routes.STATUS)
                     }
                 }
             )
