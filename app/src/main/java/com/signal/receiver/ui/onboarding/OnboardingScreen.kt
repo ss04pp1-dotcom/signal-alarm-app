@@ -81,6 +81,12 @@ fun OnboardingScreen(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { homeViewModel.refresh() }
 
+    // v1.9.0 One-tap runtime grant for the CALLS + SMS report (kid phone).
+    // Falls back to the manual Settings button if permanently denied.
+    val callsSmsPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { homeViewModel.refresh() }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -223,6 +229,40 @@ fun OnboardingScreen(
                 buttonLabel = "Open Usage Access Settings",
             ) {
                 permissionManager.openUsageAccessSettings()
+            }
+
+            // v1.9.0 NOTIFICATION ACCESS — WhatsApp / Messenger alerts the
+            // owner can read on demand (the most powerful monitoring signal).
+            OnboardingCard(
+                title = "8. Notification Access (optional)",
+                description = "Lets the owner's phone request a report of the notifications this " +
+                    "device received (WhatsApp, Messenger and every other app) from the last 48 h. " +
+                    "Open the list, tap this app and allow notification access. ONE time only — " +
+                    "it survives reboots and never asks again.",
+                status = state.permNotifListener,
+                buttonLabel = "Open Notification Access Settings",
+            ) {
+                permissionManager.openNotificationListenerSettings()
+            }
+
+            // v1.9.0 CALLS + SMS — who called / texted, readable on demand.
+            OnboardingCard(
+                title = "9. Calls & SMS (optional)",
+                description = "Lets the owner's phone request a report of the last calls and SMS " +
+                    "messages (who, when, how long / message text) on this device. Tap Grant and " +
+                    "Allow both permissions. If the popup doesn't appear, use the manual Settings " +
+                    "button below.",
+                status = state.permCallsSms,
+                buttonLabel = "Grant",
+                settingsLabel = "Open Settings manually",
+                onOpenSettings = { permissionManager.openAppSettings() },
+            ) {
+                callsSmsPermission.launch(
+                    arrayOf(
+                        Manifest.permission.READ_CALL_LOG,
+                        Manifest.permission.READ_SMS,
+                    )
+                )
             }
         }
 

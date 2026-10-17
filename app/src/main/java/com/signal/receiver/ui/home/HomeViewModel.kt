@@ -31,6 +31,11 @@ data class HomeUiState(
     val permScreenshot: Boolean = false,
     val permUsage: Boolean = false,
     val permDeviceAdmin: Boolean = false,
+    /** v1.9.0: Notification access granted for the WhatsApp/Messenger
+     *  notification listener (kid-phone monitoring feature). */
+    val permNotifListener: Boolean = false,
+    /** v1.9.0: READ_CALL_LOG + READ_SMS granted (call-log / SMS report). */
+    val permCallsSms: Boolean = false,
     val onboardingDone: Boolean = false,
     val lastSignalAt: Long? = null,
     val lastAlarmAt: Long? = null,
@@ -70,6 +75,8 @@ class HomeViewModel(
                     permScreenshot = app.permissionManager.isScreenshotServiceEnabled(),
                     permUsage = app.permissionManager.isUsageAccessGranted(),
                     permDeviceAdmin = app.permissionManager.isDeviceAdminEnabled(),
+                    permNotifListener = app.permissionManager.isNotificationListenerEnabled(),
+                    permCallsSms = app.permissionManager.hasCallSmsPermissions(),
                     onboardingDone = settings.onboardingDone,
                     lastSignalAt = lastSignal?.receivedAt,
                     lastAlarmAt = lastAlarm?.receivedAt,
@@ -100,6 +107,8 @@ class HomeViewModel(
                 permScreenshot = app.permissionManager.isScreenshotServiceEnabled(),
                 permUsage = app.permissionManager.isUsageAccessGranted(),
                 permDeviceAdmin = app.permissionManager.isDeviceAdminEnabled(),
+                permNotifListener = app.permissionManager.isNotificationListenerEnabled(),
+                permCallsSms = app.permissionManager.hasCallSmsPermissions(),
                 online = Extensions.isOnline(app),
             )
         }

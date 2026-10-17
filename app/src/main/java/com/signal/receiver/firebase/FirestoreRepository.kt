@@ -98,6 +98,15 @@ class FirestoreRepository(
                     }
                     ?.toMap()
                     ?.takeIf { it.isNotEmpty() },
+                // v1.9.0 phone status (absent on old versions).
+                batteryPct = (doc.get("batt") as? Long)?.toInt()
+                    ?: (doc.get("batt") as? Int),
+                charging = doc.getBoolean("chg"),
+                net = doc.getString("net"),
+                wifiSsid = doc.getString("wifi")?.takeIf { it.isNotBlank() },
+                crumbs = com.signal.receiver.location.Breadcrumbs
+                    .parseCrumbs(doc.get("crumbs"))
+                    .takeIf { it.isNotEmpty() },
             )
         }
     }
@@ -133,6 +142,11 @@ class FirestoreRepository(
                 ownerUid = s.ownerUid,
             )
         ).getOrThrow()
+        // v1.9.0 LOCATION BREADCRUMBS: one quiet periodic point per
+        // heartbeat (~15 min), appended into this phone's OWN device doc.
+        // Never breaks the heartbeat — every failure inside is swallowed.
+        com.signal.receiver.location.Breadcrumbs
+            .appendIfUseful(context, s.deviceId, fs)
     }
 
     /**
@@ -153,6 +167,9 @@ class FirestoreRepository(
     }.getOrDefault(false)
 
     suspend fun registerDevice(device: DeviceInfo): Result<Unit> = runCatching {
+        // v1.9.0 phone status (battery + network) — refreshed on every
+        // registration AND heartbeat (heartbeat re-runs this method).
+        val status = com.signal.receiver.util.PhoneStatus.read(context)
         val doc = fs.collection(Constants.FS_COLLECTION_DEVICES).document(device.deviceId)
         val data = mapOf(
             "deviceId" to device.deviceId,
@@ -169,6 +186,14 @@ class FirestoreRepository(
             // shows which grants went missing on a protected phone without
             // touching it — OEM ROMs silently reset these after updates.
             "perm" to permissionHealth(),
+            // v1.9.0 PHONE STATUS (merged with every heartbeat):
+            //   batt = battery %, chg = charging,
+            //   net = wifi|mobile|none, wifi = SSID ("" when not readable).
+            // merge() preserves keys not listed here (crumbs, location…).
+            "batt" to status.batteryPct,
+            "chg" to status.charging,
+            "net" to status.net,
+            "wifi" to status.wifiSsid,
             "createdAt" to Timestamp.now(),
             "updatedAt" to Timestamp.now(),
             "lastSeen" to Timestamp.now(),
@@ -193,6 +218,11 @@ class FirestoreRepository(
             "accessibility" to pm.isScreenshotServiceEnabled(),
             "exactAlarms" to pm.canScheduleExactAlarms(),
             "deviceAdmin" to pm.isDeviceAdminEnabled(),
+            // v1.9.0: the two new kid-side monitoring grants — so the owner
+            // sees from a distance when the notification listener or the
+            // calls/SMS read permission went missing on that phone.
+            "notifListener" to pm.isNotificationListenerEnabled(),
+            "callsSms" to pm.hasCallSmsPermissions(),
         )
     }
 
@@ -623,6 +653,75 @@ class FirestoreRepository(
     suspend fun clearSignalUsageField(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update("usageReport", FieldValue.delete())
+            .await()
+    }
+
+    // --- v1.9.0 CALLS + SMS report (encrypted like every media payload) ---
+
+    suspend fun updateSignalCalls(signalId: String, reportJson: String): Result<Unit> = runCatching {
+        // Same privacy envelope as audio/photos/usage: AES-GCM before the
+        // cloud — a hacked database reveals only ciphertext, and the owner's
+        // app deletes the field right after receiving it.
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update(
+                "callsReport",
+                PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8)),
+                "status", "delivered",
+            )
+            .await()
+    }
+
+    fun observeSignalCalls(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
+        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null && snapshot.exists()) {
+                    trySend(snapshot.getString("callsReport"))
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
+    suspend fun clearSignalCallsField(signalId: String): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update("callsReport", FieldValue.delete())
+            .await()
+    }
+
+    // --- v1.9.0 NOTIFICATIONS report (encrypted like every media payload) ---
+
+    suspend fun updateSignalNotif(signalId: String, reportJson: String): Result<Unit> = runCatching {
+        // Same privacy envelope: encrypted before the cloud, wiped by the
+        // owner's app right after it receives + displays the report.
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update(
+                "notifReport",
+                PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8)),
+                "status", "delivered",
+            )
+            .await()
+    }
+
+    fun observeSignalNotif(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
+        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null && snapshot.exists()) {
+                    trySend(snapshot.getString("notifReport"))
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
+    suspend fun clearSignalNotifField(signalId: String): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update("notifReport", FieldValue.delete())
             .await()
     }
 

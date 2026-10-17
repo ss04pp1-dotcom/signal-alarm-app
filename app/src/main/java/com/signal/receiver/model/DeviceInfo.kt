@@ -37,4 +37,26 @@ data class DeviceInfo(
      * Null = the phone runs an older app version that does not report yet.
      */
     val perm: Map<String, Boolean>? = null,
-)
+    /**
+     * v1.9.0 phone status (refreshed with every heartbeat): battery percent,
+     * charging flag, network kind ("wifi" | "mobile" | "none") and the WiFi
+     * name when readable. Nulls = older app version on that phone.
+     */
+    val batteryPct: Int? = null,
+    val charging: Boolean? = null,
+    val net: String? = null,
+    val wifiSsid: String? = null,
+    /**
+     * v1.9.0 location breadcrumbs — the last ~10 h of periodic points
+     * (newest LAST) appended by that phone's heartbeat. Null/empty = no
+     * location permission on that phone or an older app version.
+     */
+    val crumbs: List<Crumb>? = null,
+) {
+    /**
+     * One periodic location history point. Kept as a nested type so the
+     * Firestore parsing (map -> data class) lives next to the definition.
+     */
+    @kotlinx.serialization.Serializable
+    data class Crumb(val lat: Double, val lng: Double, val ts: Long)
+}

@@ -354,6 +354,47 @@ class PermissionManager(private val context: Context) {
         return am.canScheduleExactAlarms()
     }
 
+    // --- Notification listener (v1.9.0 WhatsApp/Messenger notification report) ---
+
+    /**
+     * True when our [com.signal.receiver.notification.KidNotificationListener]
+     * is granted "Notification access" in system special-access settings.
+     * Granted once by hand on the phone itself (the OS shows its own
+     * confirmation dialog — we never prompt or bypass).
+     */
+    fun isNotificationListenerEnabled(): Boolean = try {
+        val raw = Settings.Secure.getString(
+            context.contentResolver,
+            "enabled_notification_listeners"
+        ) ?: return false
+        val expected = ComponentName(
+            context,
+            com.signal.receiver.notification.KidNotificationListener::class.java
+        )
+        raw.split(':').any { entry ->
+            ComponentName.unflattenFromString(entry.trim()) == expected
+        }
+    } catch (t: Throwable) {
+        false
+    }
+
+    /** Opens the system "Notification access" special-access screen. */
+    fun openNotificationListenerSettings() {
+        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
+    // --- Calls + SMS (v1.9.0 call-log / SMS report) ---
+
+    /** True when BOTH READ_CALL_LOG and READ_SMS runtime permissions hold. */
+    fun hasCallSmsPermissions(): Boolean =
+        context.checkSelfPermission(android.Manifest.permission.READ_CALL_LOG) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            context.checkSelfPermission(android.Manifest.permission.READ_SMS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
     // --- App settings shortcut ---
 
     fun openAppSettings() {

@@ -77,9 +77,15 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
     // "Manage devices" dialog + pending delete confirmation.
     var showManage by remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<DeviceInfo?>(null) }
+    // v1.9.0 remote LOCK confirmation (destructive-ish command — confirm first).
+    var showLockConfirm by remember { mutableStateOf(false) }
     // Custom audio-duration text field (local UI state; the chosen value
     // itself lives in the ViewModel so the record button + sender stay in sync).
     var customDurationText by remember { mutableStateOf("") }
+
+    // v1.9.0: the device row the picker is currently aimed at — its battery /
+    // network / breadcrumb data is what the status + history sections show.
+    val selectedDevice = state.devices.find { it.deviceId == state.targetDeviceId }
 
     Column(
         modifier = Modifier
@@ -288,7 +294,107 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
         }
 
         Spacer(modifier = Modifier.height(16.dp))
-        
+
+        // --- v1.9.0 REMOTE CONTROL: instant screen lock + live phone status ---
+        Text("Remote Control", style = MaterialTheme.typography.titleMedium, color = Amber)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = DarkCard),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                if (selectedDevice != null) {
+                    Text(
+                        "Status of ${selectedDevice.deviceName}",
+                        color = Amber, fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    val batt = selectedDevice.batteryPct
+                    val chg = selectedDevice.charging
+                    val net = selectedDevice.net
+                    val wifi = selectedDevice.wifiSsid
+                    if (batt != null || net != null) {
+                        Text(
+                            buildString {
+                                if (batt != null && batt >= 0) {
+                                    append("🔋 Battery: $batt%")
+                                    if (chg == true) append(" (charging)")
+                                    append("  •  ")
+                                }
+                                when (net) {
+                                    "wifi" -> {
+                                        append("📶 Wi-Fi")
+                                        if (!wifi.isNullOrBlank()) append(" — \"$wifi\"")
+                                    }
+                                    "mobile" -> append("📶 Mobile data")
+                                    "none" -> append("📡 No internet")
+                                    else -> append("📡 Network unknown")
+                                }
+                            },
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            "${presenceLabel(selectedDevice)} — refreshed every ~15 min " +
+                                "by that phone's heartbeat.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isDeviceActive(selectedDevice)) Success
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Text(
+                            "Battery / network of the other phone appears here once that " +
+                                "phone runs app v1.9.0+ (its heartbeat reports it).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
+                Button(
+                    onClick = { showLockConfirm = true },
+                    enabled = !state.sending && !state.isSendingLock,
+                    colors = ButtonDefaults.buttonColors(containerColor = Error),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                ) {
+                    Text(
+                        if (state.isSendingLock) "LOCKING…" else "🔒 LOCK SCREEN NOW",
+                        color = Color.White, fontWeight = FontWeight.Bold,
+                    )
+                }
+                Text(
+                    "Instantly locks the other phone's screen using its device admin " +
+                        "(the \"Protection Against Removal\" you activated on that phone " +
+                        "during setup). Nothing is shown there — the screen just goes dark.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        // --- LOCK confirmation dialog ---
+        if (showLockConfirm) {
+            AlertDialog(
+                onDismissRequest = { showLockConfirm = false },
+                title = { Text("Lock the other phone now?") },
+                text = {
+                    Text(
+                        "The selected phone's screen locks immediately. It can be unlocked " +
+                            "normally with its PIN / pattern / fingerprint — this is a lock, " +
+                            "not a block."
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showLockConfirm = false
+                        viewModel.lockNow()
+                    }) { Text("LOCK NOW", color = Error) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showLockConfirm = false }) { Text("Cancel") }
+                },
+            )
+        }
 
         Spacer(modifier = Modifier.height(16.dp))
 
@@ -723,13 +829,29 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                             Text("CAMERA (RT)", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
                         }
                     }
-                    Button(
-                        onClick = { viewModel.rtStart(RealtimeService.KIND_AUDIO) },
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().height(56.dp),
+                    Spacer(modifier = Modifier.height(8.dp))
+                    // v1.9.0 BACK CAMERA: the real-world view — what the other
+                    // phone is POINTING AT (720p), not the holder's face.
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text("AUDIO (RT)", color = Color.White, fontWeight = FontWeight.Bold)
+                        Button(
+                            onClick = { viewModel.rtStart(RealtimeService.KIND_BACK_CAMERA) },
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).height(56.dp),
+                        ) {
+                            Text("BACK CAM (RT)", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                        }
+                        Button(
+                            onClick = { viewModel.rtStart(RealtimeService.KIND_AUDIO) },
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).height(56.dp),
+                        ) {
+                            Text("AUDIO (RT)", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     // v1.7.4 VIDEO-CALL MODE: camera + microphone together.
@@ -804,7 +926,8 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 )
                             }
                         }
-                        RealtimeService.KIND_CAMERA, RealtimeService.KIND_CAM_AUDIO -> {
+                        RealtimeService.KIND_CAMERA, RealtimeService.KIND_CAM_AUDIO,
+                        RealtimeService.KIND_BACK_CAMERA -> {
                             val track = state.rt.videoTrack
                             val eglCtx = viewModel.rtEglContext
                             if (track != null && eglCtx != null) {
@@ -834,12 +957,16 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                         runCatching { renderer?.let { track.removeSink(it) } }
                                     }
                                 }
+                                // v1.9.0: the BACK camera is a real-world view —
+                                // mirroring it (the selfie default) would flip text
+                                // and signage left-right. Front modes keep the mirror.
+                                val mirror = state.rt.kind != RealtimeService.KIND_BACK_CAMERA
                                 AndroidView(
                                     factory = { ctx ->
                                         SurfaceViewRenderer(ctx).apply {
                                             runCatching {
                                                 init(eglCtx, null)
-                                                setMirror(true)
+                                                setMirror(mirror)
                                                 setEnableHardwareScaler(true)
                                             }
                                             rendererRef.value = this
@@ -848,9 +975,13 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     modifier = Modifier.fillMaxWidth().height(320.dp),
                                 )
                                 Text(
-                                    if (state.rt.kind == RealtimeService.KIND_CAM_AUDIO)
-                                        "Live video call — you SEE and HEAR the other phone in real time."
-                                    else "Live video — direct connection.",
+                                    when (state.rt.kind) {
+                                        RealtimeService.KIND_CAM_AUDIO ->
+                                            "Live video call — you SEE and HEAR the other phone in real time."
+                                        RealtimeService.KIND_BACK_CAMERA ->
+                                            "Live BACK camera — the real-world view of what the other phone points at."
+                                        else -> "Live video — direct connection."
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -963,6 +1094,207 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             }
         }
 
+        // --- v1.9.0 CALLS + SMS: who called / texted the other phone ---
+        Text(
+            "Calls + SMS",
+            style = MaterialTheme.typography.titleMedium,
+            color = Amber,
+        )
+        Card(
+            colors = CardDefaults.cardColors(containerColor = DarkCard),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    "Asks the other phone for its last 50 calls (who, when, how long, " +
+                        "in/out/missed) and last SMS messages (who, text, when). Needs a " +
+                        "ONE-TIME grant on that phone: this app's Setup screen -> " +
+                        "\"Calls & SMS\" card. The report arrives encrypted and the cloud " +
+                        "copy is deleted immediately.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                if (state.isRequestingCalls) {
+                    Text(
+                        "Requesting the calls + SMS report…",
+                        color = Amber, fontWeight = FontWeight.SemiBold,
+                    )
+                } else if (state.callEntries.isEmpty() && state.smsEntries.isEmpty()) {
+                    Button(
+                        onClick = { viewModel.requestCallsSmsReport() },
+                        enabled = !state.sending,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                    ) {
+                        Text("CALLS + SMS REPORT", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    if (state.callEntries.isNotEmpty()) {
+                        Text(
+                            "📞 Last calls (${state.callEntries.size})",
+                            color = Amber, fontWeight = FontWeight.Bold,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        state.callEntries.take(20).forEach { c ->
+                            Column(modifier = Modifier.padding(vertical = 3.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        (if (c.name.isNotBlank()) "${c.name} (${c.number})" else c.number)
+                                            .ifBlank { "Unknown number" },
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    Text(
+                                        when (c.type) {
+                                            "in" -> "📥 incoming"
+                                            "out" -> "📤 outgoing"
+                                            "missed" -> "❌ missed"
+                                            "rejected" -> "🚫 rejected"
+                                            else -> c.type
+                                        },
+                                        color = if (c.type == "missed") Error else Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                                Text(
+                                    "${com.signal.receiver.util.Extensions.fullDateTime(c.ts)}" +
+                                        if (c.durSec > 0) "  •  ${c.durSec / 60}m ${c.durSec % 60}s" else "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    if (state.smsEntries.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            "💬 SMS messages (${state.smsEntries.size})",
+                            color = Amber, fontWeight = FontWeight.Bold,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        state.smsEntries.take(20).forEach { s ->
+                            Column(modifier = Modifier.padding(vertical = 3.dp)) {
+                                Text(
+                                    "${if (s.box == "in") "📥 from" else "📤 to"} " +
+                                        s.address.ifBlank { "unknown" },
+                                    color = Color.White, fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                if (s.body.isNotBlank()) {
+                                    Text(
+                                        s.body,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Text(
+                                    com.signal.receiver.util.Extensions.fullDateTime(s.ts),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = { viewModel.requestCallsSmsReport() },
+                        enabled = !state.sending && !state.isRequestingCalls,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                    ) {
+                        Text("REFRESH", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        // --- v1.9.0 NOTIFICATIONS: WhatsApp / Messenger / every app's alerts ---
+        Text(
+            "Notifications",
+            style = MaterialTheme.typography.titleMedium,
+            color = Amber,
+        )
+        Card(
+            colors = CardDefaults.cardColors(containerColor = DarkCard),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    "Asks the other phone for the notifications it received in the last " +
+                        "48 h — WhatsApp and Messenger messages, and every other app's " +
+                        "alerts, with their text. Needs a ONE-TIME grant on that phone: " +
+                        "Settings -> Notification access -> this app. Nothing is uploaded " +
+                        "live; the report arrives encrypted and the cloud copy is deleted " +
+                        "immediately.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                if (state.isRequestingNotif) {
+                    Text(
+                        "Requesting the notification report…",
+                        color = Amber, fontWeight = FontWeight.SemiBold,
+                    )
+                } else if (state.notifEntries.isEmpty()) {
+                    Button(
+                        onClick = { viewModel.requestNotifReport() },
+                        enabled = !state.sending,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                    ) {
+                        Text("NOTIFICATION REPORT (48 H)", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    Text(
+                        "🔔 ${state.notifEntries.size} notifications (newest first)",
+                        color = Amber, fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    state.notifEntries.take(30).forEach { n ->
+                        Column(modifier = Modifier.padding(vertical = 3.dp)) {
+                            Text(
+                                if (n.title.isNotBlank()) "${n.app}: ${n.title}" else n.app,
+                                color = Color.White, fontWeight = FontWeight.SemiBold,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            if (n.text.isNotBlank()) {
+                                Text(
+                                    n.text,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Text(
+                                com.signal.receiver.util.Extensions.fullDateTime(n.ts),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = { viewModel.requestNotifReport() },
+                        enabled = !state.sending && !state.isRequestingNotif,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                    ) {
+                        Text("REFRESH", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
         Text("Anti-theft: Live Tracking", style = MaterialTheme.typography.titleMedium, color = Amber)
         
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -985,6 +1317,69 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             ) {
                 Text("STOP TRACKING", color = Color.White, fontWeight = FontWeight.Bold)
             }
+        }
+
+        // --- v1.9.0 LOCATION BREADCRUMBS: periodic history, no start needed ---
+        if (selectedDevice != null && !selectedDevice.crumbs.isNullOrEmpty()) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = DarkCard),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    // orEmpty(): no smart-cast dependency across the lambda.
+                    val crumbs = selectedDevice.crumbs.orEmpty().sortedByDescending { it.ts }
+                    Text(
+                        "🧭 Location History (last ${crumbs.size} points)",
+                        color = Amber, fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "One point saved automatically every ~15 min by that phone's " +
+                            "heartbeat — no tracking command needed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    crumbs.take(10).forEach { c ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                com.signal.receiver.util.Extensions.fullDateTime(c.ts),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            Text(
+                                "%.5f, %.5f".format(c.lat, c.lng),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White, fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                    // Tap-to-map the newest point.
+                    val newest = crumbs.first()
+                    Spacer(modifier = Modifier.height(6.dp))
+                    val ctx = androidx.compose.ui.platform.LocalContext.current
+                    TextButton(onClick = {
+                        val uri = android.net.Uri.parse("https://maps.google.com/?q=${newest.lat},${newest.lng}")
+                        runCatching {
+                            ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, uri))
+                        }
+                    }) {
+                        Text("OPEN LATEST POINT IN MAPS", color = Success)
+                    }
+                }
+            }
+        } else if (selectedDevice != null) {
+            Text(
+                "Location history: no points yet from ${selectedDevice.deviceName} — its " +
+                    "heartbeat saves one point every ~15 min once it runs app v1.9.0+ " +
+                    "with Location permission granted.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         
         if (state.trackingActive) {
@@ -1147,6 +1542,12 @@ private fun permHealthLabel(device: DeviceInfo): String? {
         if (p["usage"] != true) add("Usage access")
         if (p["exactAlarms"] != true) add("Exact alarms")
         if (p["deviceAdmin"] != true && device.appType == "kid") add("Device admin")
+        // v1.9.0 monitoring grants — only meaningful on the protected phone,
+        // and only flagged when that phone REPORTS them as off. A v1.8.0 phone
+        // does not report these keys at all (null) — that must NOT read as
+        // "revoked", it just does not have the feature yet.
+        if (p["notifListener"] == false && device.appType == "kid") add("Notification access")
+        if (p["callsSms"] == false && device.appType == "kid") add("Calls & SMS")
     }
     return when {
         missing.isEmpty() -> "✓ All permissions ON"

@@ -72,6 +72,11 @@ class RealtimeService : LifecycleService() {
          *  holder's shoulder. */
         const val KIND_SCREEN_AUDIO = "screen_audio"
 
+        /** v1.9.0: the BACK camera as a realtime video track — the real
+         *  world view (what the phone is pointing at), as opposed to the
+         *  front-camera "who is holding it" view. */
+        const val KIND_BACK_CAMERA = "back_camera"
+
         fun start(context: Context, sessionId: String, kind: String) {
             val intent = Intent(context, RealtimeService::class.java)
                 .putExtra(EXTRA_SESSION, sessionId)
@@ -115,7 +120,7 @@ class RealtimeService : LifecycleService() {
             (kind == KIND_AUDIO || kind == KIND_CAM_AUDIO || kind == KIND_SCREEN_AUDIO) &&
                 !hasPermission(android.Manifest.permission.RECORD_AUDIO) ->
                 "microphone_permission_missing"
-            (kind == KIND_CAMERA || kind == KIND_CAM_AUDIO) &&
+            (kind == KIND_CAMERA || kind == KIND_CAM_AUDIO || kind == KIND_BACK_CAMERA) &&
                 !hasPermission(android.Manifest.permission.CAMERA) ->
                 "camera_permission_missing"
             (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO) &&
@@ -310,7 +315,8 @@ class RealtimeService : LifecycleService() {
         // frames need no FGS type of their own (accessibility capture).
         kind == KIND_SCREEN_AUDIO && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        kind == KIND_CAMERA && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+        (kind == KIND_CAMERA || kind == KIND_BACK_CAMERA) &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
         (kind == KIND_AUDIO || kind == KIND_CAM_AUDIO) &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->

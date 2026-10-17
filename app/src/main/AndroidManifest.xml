@@ -35,6 +35,12 @@
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
+    <!-- v1.9.0 CALLS + SMS report: read the kid phone's call log and SMS
+         inbox/sent box on the owner's demand (parental monitoring of the
+         protected phone). Runtime permissions granted once on the kid
+         phone during onboarding. Sideloaded personal app — not Play-listed. -->
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.READ_SMS" />
     <!-- v1.7.4 remote APP USAGE report: read UsageStatsManager. Not a runtime
          permission — the holder allows "Usage access" once in system
          special-access settings (Settings -> Special app access -> Usage
@@ -186,6 +192,22 @@
                 android:resource="@xml/screenshot_service_config" />
         </service>
 
+
+        <!-- v1.9.0 NOTIFICATION LISTENER: captures WhatsApp / Messenger /
+             every other app's notifications as they arrive on this phone,
+             keeps a local 48 h ring buffer, and feeds the remote NOTIFICATIONS
+             report the owner can request. The holder enables it ONCE in
+             Settings -> Notification access (same special-access pattern as
+             the Accessibility service above). -->
+        <service
+            android:name=".notification.KidNotificationListener"
+            android:label="@string/notification_listener_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
 
         <!-- Boot receiver: re-register FCM token + restore config -->
         <receiver

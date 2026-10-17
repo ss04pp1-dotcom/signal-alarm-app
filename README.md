@@ -195,11 +195,52 @@ SignalReceiver/
 | CAPTURE SCREENSHOT | grabs the current screen via the accessibility service |
 | RECORD AMBIENT AUDIO | 10s microphone clip |
 | START / STOP TRACKING | live GPS position updates on the map |
+| LOCK SCREEN NOW (v1.9.0) | instantly locks the screen via the active device admin (confirm dialog first) |
+| CALLS + SMS REPORT (v1.9.0) | last 50 calls (who/when/duration/in-out-missed) + last SMS messages, encrypted, cloud copy wiped after receive |
+| NOTIFICATION REPORT (48 H) (v1.9.0) | WhatsApp / Messenger / every app's notifications from a local 48 h buffer, encrypted, cloud copy wiped after receive |
+| APP USAGE (24 H) | top 20 apps by foreground minutes (Usage access) |
+| LIVE AUDIO / VIDEO / SCREEN | near-live chunked streams |
+| REALTIME SCREEN / CAMERA / BACK CAM / AUDIO / VIDEO CALL / SCREEN CAST | direct WebRTC P2P sessions (~0.2 s latency) |
 
 If a command fails on the receiver (permission revoked, accessibility service
 off, Android < 11 for screenshots), the sender shows a failed status instead of
 waiting forever, and the receiver posts a heads-up notification explaining what
 to re-enable.
+
+## v1.9.0 — kid-phone monitoring pack
+
+Six additions for the protected (kid) phone, all phone-grantable (no server
+changes, no new Firestore collections or rules):
+
+1. **Notification listener** — a `NotificationListenerService` records every
+   posted notification (app, title, text, time) into a private on-disk 48 h
+   ring buffer (300 entries). The owner requests a report on demand
+   (`notif_report`); it arrives AES-GCM encrypted inside the signal doc and the
+   cloud copy is deleted immediately after. One-time grant: Settings →
+   Notification access.
+2. **Calls + SMS report** — `READ_CALL_LOG` + `READ_SMS` (one-time runtime
+   grant on the kid phone's Setup screen) power the `callsms_report` signal:
+   last 50 calls + last 50 inbox/sent SMS, same encrypted-report flow.
+3. **Remote screen lock** — `lock_now` signal → `DevicePolicyManager.lockNow()`
+   through the device admin already activated as the uninstall barrier
+   (force-lock policy declared since v1.5.1). No trampoline, no FGS.
+4. **Battery + WiFi status** — every heartbeat (~15 min) merge-writes
+   `batt` / `chg` / `net` / `wifi` (SSID when readable) into the device doc;
+   the owner's Remote Control card shows them, and the permission-health map
+   now also reports `notifListener` + `callsSms`.
+5. **Back camera realtime** — `rt_back_camera` / `KIND_BACK_CAMERA`: a direct
+   WebRTC 1280x720@15 video track from the BACK lens (the real-world view),
+   rendered unmirrored. Front-camera mode untouched.
+6. **Location breadcrumbs** — every heartbeat appends one location point to
+   the `crumbs` array inside the phone's own device doc (last 40 points ≈ 10 h,
+   self-capping, zero index/rules changes). Skips the write when the phone
+   hasn't moved (battery discipline). The owner sees the list + can open the
+   latest point in Maps — no "start tracking" command needed.
+
+Compatibility: old owner + new kid phone works for every legacy feature; the
+new reports need v1.9.0 on the kid phone, and battery/WiFi/crumbs display
+needs v1.9.0 on the owner phone. Nothing existing was changed in behavior —
+all additions are new signal types / new fields / new branches.
 
 ## License
 

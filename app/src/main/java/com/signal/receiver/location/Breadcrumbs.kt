@@ -1,0 +1,153 @@
+package com.signal.receiver.location
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.util.Log
+import androidx.core.content.ContextCompat
+import com.google.android.gms.location.CurrentLocationRequest
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FirebaseFirestore
+import com.signal.receiver.util.Constants
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import android.location.Location as AndroidLocation
+
+/**
+ * v1.9.0 — LOCATION BREADCRUMBS (kid side).
+ *
+ * A quiet periodic location HISTORY the owner can read any time, WITHOUT
+ * having to first send "start tracking": with EVERY heartbeat (~15 min) the
+ * phone appends one point to the `crumbs` array inside its OWN device doc:
+ *
+ *   crumbs: [ {lat, lng, ts}, {lat, lng, ts}, ... ]   (newest last, capped)
+ *
+ * Why inside the device doc (not a new collection):
+ *  - zero Firestore rules / index changes;
+ *  - the owner's picker already reads the device doc;
+ *  - self-capping (last [Constants.CRUMB_MAX] points ≈ 10 h of history),
+ *    so the doc stays a couple of KB forever.
+ *
+ * Battery discipline:
+ *  - prefers the FREE fused lastLocation; only asks for a fresh fix when the
+ *    cached one is stale or missing (balanced-power, ≤20 s);
+ *  - SKIPS the write when the phone hasn't moved (>~
+ *    [Constants.CRUMB_MIN_MOVE_M]) since a recent crumb — a phone sitting at
+ *    home or school costs nothing;
+ *  - every failure is swallowed — breadcrumbs must NEVER break the heartbeat
+ *    that also powers presence + permission-health reporting.
+ */
+object Breadcrumbs {
+
+    private const val TAG = "Breadcrumbs"
+
+    /** One heartbeat tick: maybe append a crumb. Never throws. */
+    suspend fun appendIfUseful(context: Context, deviceId: String, fs: FirebaseFirestore) {
+        runCatching {
+            if (deviceId.isBlank()) return
+            if (!hasLocationPermission(context)) return
+
+            val now = System.currentTimeMillis()
+            val doc: DocumentSnapshot = fs
+                .collection(Constants.FS_COLLECTION_DEVICES)
+                .document(deviceId)
+                .get()
+                .await()
+            val last = parseCrumbs(doc.get("crumbs")).lastOrNull()
+
+            val location = locate(context, now) ?: run {
+                Log.d(TAG, "no location this cycle — skipping crumb")
+                return
+            }
+
+            // Parked at the same place with a fresh crumb → no new point.
+            if (last != null &&
+                now - last.ts < Constants.CRUMB_SKIP_MS &&
+                distanceM(last.lat, last.lng, location.latitude, location.longitude) <
+                    Constants.CRUMB_MIN_MOVE_M
+            ) {
+                return
+            }
+
+            val crumb = Crumb(lat = location.latitude, lng = location.longitude, ts = now)
+            val updated = (parseCrumbs(doc.get("crumbs")) + crumb).takeLast(Constants.CRUMB_MAX)
+            fs.collection(Constants.FS_COLLECTION_DEVICES)
+                .document(deviceId)
+                .update("crumbs", updated.map { it.toMap() })
+                .await()
+        }.onFailure {
+            // Offline / permission hiccup / transient Firestore issue — the
+            // next heartbeat simply tries again.
+            Log.d(TAG, "crumb skipped: ${it.message}")
+        }
+    }
+
+    @kotlinx.serialization.Serializable
+    data class Crumb(val lat: Double, val lng: Double, val ts: Long) {
+        fun toMap(): Map<String, Any> = mapOf("lat" to lat, "lng" to lng, "ts" to ts)
+    }
+
+    /** Parse the raw `crumbs` array of a device doc (both sides use this). */
+    fun parseCrumbs(raw: Any?): List<Crumb> = runCatching {
+        (raw as? List<*>)?.mapNotNull { item ->
+            val m = item as? Map<*, *> ?: return@mapNotNull null
+            val lat = (m["lat"] as? Number)?.toDouble() ?: return@mapNotNull null
+            val lng = (m["lng"] as? Number)?.toDouble() ?: return@mapNotNull null
+            val ts = (m["ts"] as? Number)?.toLong() ?: return@mapNotNull null
+            Crumb(lat, lng, ts)
+        } ?: emptyList()
+    }.getOrDefault(emptyList())
+
+    private fun hasLocationPermission(context: Context): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+
+    // -------------------------------------------------------------- locate
+
+    /**
+     * Cheapest honest point: cached fused lastLocation when fresh enough,
+     * otherwise a one-shot balanced-power fix (≤20 s). Null = nothing this
+     * cycle (offline, permission revoked, GPS cold — all fine, next tick
+     * retries).
+     */
+    private suspend fun locate(context: Context, now: Long): AndroidLocation? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val fused = LocationServices.getFusedLocationProviderClient(context)
+                val cached = runCatching { fused.lastLocation.await() }.getOrNull()
+                if (cached != null && now - cached.time < Constants.CRUMB_STALE_FIX_MS) {
+                    return@runCatching cached
+                }
+                val token = CancellationTokenSource()
+                withTimeoutOrNull(Constants.CRUMB_LOCATE_TIMEOUT_MS) {
+                    runCatching {
+                        fused.getCurrentLocation(
+                            CurrentLocationRequest.Builder()
+                                .setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY)
+                                .setDurationMillis(Constants.CRUMB_LOCATE_TIMEOUT_MS)
+                                .build(),
+                            token.token,
+                        ).await()
+                    }.getOrNull()
+                }
+            }.getOrNull()
+        }
+
+    // ----------------------------------------------------------- geometry
+
+    /** Equirectangular approximation — plenty for a "did it move?" check. */
+    private fun distanceM(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+        val r = 6_371_000.0
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLng = Math.toRadians(lng2 - lng1)
+        val x = dLng * Math.cos(Math.toRadians((lat1 + lat2) / 2))
+        return Math.sqrt(dLat * dLat + x * x) * r
+    }
+}

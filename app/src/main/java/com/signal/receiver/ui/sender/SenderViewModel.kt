@@ -77,6 +77,32 @@ data class UsageAppEntry(
     val lastUsedMs: Long,
 )
 
+/** One row of the v1.9.0 CALLS report (last calls of the other phone). */
+data class CallEntry(
+    val number: String,
+    val name: String,
+    val ts: Long,
+    val durSec: Long,
+    val type: String,        // in | out | missed | rejected | blocked
+)
+
+/** One row of the v1.9.0 SMS report. */
+data class SmsEntry(
+    val address: String,
+    val body: String,
+    val ts: Long,
+    val box: String,         // in (received) | out (sent)
+)
+
+/** One row of the v1.9.0 NOTIFICATIONS report. */
+data class NotifEntry(
+    val app: String,
+    val pkg: String,
+    val title: String,
+    val text: String,
+    val ts: Long,
+)
+
 data class SenderUiState(
     val title: String = "",
     val message: String = "",
@@ -102,6 +128,15 @@ data class SenderUiState(
     /** v1.7.4 APP USAGE report request state. */
     val isRequestingUsage: Boolean = false,
     val usageApps: List<UsageAppEntry> = emptyList(),
+    /** v1.9.0 CALLS + SMS report state. */
+    val isRequestingCalls: Boolean = false,
+    val callEntries: List<CallEntry> = emptyList(),
+    val smsEntries: List<SmsEntry> = emptyList(),
+    /** v1.9.0 NOTIFICATIONS report state. */
+    val isRequestingNotif: Boolean = false,
+    val notifEntries: List<NotifEntry> = emptyList(),
+    /** v1.9.0 remote LOCK feedback ("locking…" while the command travels). */
+    val isSendingLock: Boolean = false,
     val targetLat: Double? = null,
     val targetLng: Double? = null,
     val targetLocationUpdatedAt: Long = 0L,
@@ -1023,6 +1058,7 @@ init {
             RealtimeService.KIND_CAMERA -> SignalType.rt_camera
             RealtimeService.KIND_CAM_AUDIO -> SignalType.rt_cam_audio
             RealtimeService.KIND_SCREEN_AUDIO -> SignalType.rt_screen_audio
+            RealtimeService.KIND_BACK_CAMERA -> SignalType.rt_back_camera
             else -> SignalType.rt_screen
         }
         val label = when (kind) {
@@ -1030,6 +1066,7 @@ init {
             RealtimeService.KIND_CAMERA -> "camera"
             RealtimeService.KIND_CAM_AUDIO -> "camera + voice"
             RealtimeService.KIND_SCREEN_AUDIO -> "screen + voice"
+            RealtimeService.KIND_BACK_CAMERA -> "back camera"
             else -> "screen"
         }
         rtClient?.stop(byOwner = false)
@@ -1206,6 +1243,329 @@ init {
             "App usage request failed on the other phone."
     }
 
+    // =====================================================================
+    // v1.9.0 REMOTE SCREEN LOCK — device-admin lockNow() on the kid phone
+    // =====================================================================
+
+    /** Lock the other phone's screen RIGHT NOW (needs the device admin that
+     *  was activated during that phone's setup). Instant, no trampoline. */
+    fun lockNow() {
+        if (ui.value.targetDeviceId.isBlank()) return
+        setType(SignalType.lock_now)
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(
+                sending = true, isError = false, resultText = "", isSendingLock = true,
+            )
+            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Remote Lock",
+                    message = "Lock the screen now",
+                    type = SignalType.lock_now,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+            result.onSuccess { signalId ->
+                _ui.value = _ui.value.copy(
+                    sending = false, isSendingLock = false,
+                    resultText = "Lock command sent…",
+                )
+                observeLockResult(signalId)
+            }.onFailure { t ->
+                _ui.value = _ui.value.copy(
+                    sending = false, isSendingLock = false, isError = true,
+                    resultText = "Failed to send lock command: ${t.message}",
+                )
+            }
+        }
+    }
+
+    /** Dedicated LOCK result watcher — delivered means the screen IS locked
+     *  (lockNow() ran), failed carries the machine reason (device admin
+     *  missing). Terminal statuses end the listener (v1.7.5 rule). */
+    private fun observeLockResult(signalId: String) {
+        viewModelScope.launch {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    when (status) {
+                        SignalStatus.delivered -> {
+                            _ui.value = _ui.value.copy(
+                                resultText = "🔒 Screen LOCKED on the other phone.",
+                                isError = false,
+                            )
+                            this.cancel()
+                        }
+                        SignalStatus.failed -> {
+                            _ui.value = _ui.value.copy(
+                                resultText = lockFailureText(reason),
+                                isError = true,
+                            )
+                            this.cancel()
+                        }
+                        SignalStatus.expired -> {
+                            _ui.value = _ui.value.copy(
+                                resultText = "Lock command expired (phone unreachable).",
+                                isError = true,
+                            )
+                            this.cancel()
+                        }
+                        else -> Unit
+                    }
+                }
+        }
+    }
+
+    /** Reason-aware failure text for the remote LOCK. */
+    private fun lockFailureText(reason: String?): String = when (reason) {
+        "device_admin_missing" ->
+            "Lock failed — on the OTHER phone open this app's Setup screen and " +
+                "activate the \"Protection Against Removal\" card (device admin) first."
+        "lock_failed" ->
+            "The other phone refused the lock command. Try again."
+        else ->
+            "Lock command failed on the other phone."
+    }
+
+    // =====================================================================
+    // v1.9.0 CALLS + SMS report (who called / texted the kid phone)
+    // =====================================================================
+
+    /** Send the callsms_report command and watch for the result. */
+    fun requestCallsSmsReport() {
+        if (ui.value.targetDeviceId.isBlank()) return
+        setType(SignalType.callsms_report)
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(
+                sending = true, isError = false, resultText = "",
+                isRequestingCalls = true, callEntries = emptyList(), smsEntries = emptyList(),
+            )
+            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Calls + SMS",
+                    message = "Report the last calls and SMS messages",
+                    type = SignalType.callsms_report,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+            result.onSuccess { signalId ->
+                _ui.value = _ui.value.copy(
+                    sending = false,
+                    resultText = "Signal sent. Waiting for the calls + SMS report...",
+                )
+                observeCallsSmsResult(signalId)
+            }.onFailure { t ->
+                _ui.value = _ui.value.copy(
+                    sending = false, isError = true, isRequestingCalls = false,
+                    resultText = "Failed to send signal: ${t.message}",
+                )
+            }
+        }
+    }
+
+    private fun observeCallsSmsResult(signalId: String) {
+        // GATE FIX pattern: both collectors die together (see observeSnapshotResult).
+        val gate = Job()
+        viewModelScope.launch(gate) {
+            app.firestoreRepository.observeSignalCalls(signalId).collect { payload ->
+                if (payload != null) {
+                    val decoded = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        decodeCallsSmsReport(payload)
+                    }
+                    if (decoded != null) {
+                        _ui.value = _ui.value.copy(
+                            isRequestingCalls = false,
+                            callEntries = decoded.first,
+                            smsEntries = decoded.second,
+                            resultText = "Calls + SMS report received (cloud copy deleted).",
+                        )
+                        wipeCloudPayload {
+                            app.firestoreRepository.clearSignalCallsField(signalId)
+                        }
+                    } else {
+                        _ui.value = _ui.value.copy(
+                            isRequestingCalls = false, isError = true,
+                            resultText = "Calls + SMS report received but could not be decoded.",
+                        )
+                    }
+                    gate.cancel()
+                }
+            }
+        }
+        viewModelScope.launch(gate) {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                        if (_ui.value.isRequestingCalls) {
+                            _ui.value = _ui.value.copy(
+                                isRequestingCalls = false, isError = true,
+                                resultText = callsSmsFailureText(reason),
+                            )
+                        }
+                        gate.cancel()
+                    }
+                }
+        }
+    }
+
+    /** Encrypted payload -> (calls, sms) rows (null = undecodable). */
+    private fun decodeCallsSmsReport(payload: String): Pair<List<CallEntry>, List<SmsEntry>>? =
+        runCatching {
+            val bytes = PayloadCrypto.decodePayload(payload) ?: return null
+            val o = org.json.JSONObject(String(bytes, Charsets.UTF_8))
+            val calls = ArrayList<CallEntry>()
+            val arr = o.optJSONArray("calls")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val c = arr.getJSONObject(i)
+                    calls.add(
+                        CallEntry(
+                            number = c.optString("n"),
+                            name = c.optString("name"),
+                            ts = c.optLong("ts"),
+                            durSec = c.optLong("dur"),
+                            type = c.optString("type"),
+                        )
+                    )
+                }
+            }
+            val sms = ArrayList<SmsEntry>()
+            val sarr = o.optJSONArray("sms")
+            if (sarr != null) {
+                for (i in 0 until sarr.length()) {
+                    val s = sarr.getJSONObject(i)
+                    sms.add(
+                        SmsEntry(
+                            address = s.optString("a"),
+                            body = s.optString("b"),
+                            ts = s.optLong("ts"),
+                            box = s.optString("box"),
+                        )
+                    )
+                }
+            }
+            calls to sms
+        }.getOrNull()
+
+    /** Reason-aware failure text for the CALLS + SMS request. */
+    private fun callsSmsFailureText(reason: String?): String = when (reason) {
+        "callsms_permission_missing" ->
+            "Calls + SMS failed — on the OTHER phone open this app's Setup screen " +
+                "and grant the \"Calls & SMS\" card (Allow both permissions). One time only."
+        "callsms_report_failed" ->
+            "The other phone could not read its calls/SMS. Try again."
+        else ->
+            "Calls + SMS request failed on the other phone."
+    }
+
+    // =====================================================================
+    // v1.9.0 NOTIFICATIONS report (WhatsApp / Messenger / everything)
+    // =====================================================================
+
+    /** Send the notif_report command and watch for the result. */
+    fun requestNotifReport() {
+        if (ui.value.targetDeviceId.isBlank()) return
+        setType(SignalType.notif_report)
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(
+                sending = true, isError = false, resultText = "",
+                isRequestingNotif = true, notifEntries = emptyList(),
+            )
+            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Notifications",
+                    message = "Report the last 48 h of notifications",
+                    type = SignalType.notif_report,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+            result.onSuccess { signalId ->
+                _ui.value = _ui.value.copy(
+                    sending = false,
+                    resultText = "Signal sent. Waiting for the notification report...",
+                )
+                observeNotifResult(signalId)
+            }.onFailure { t ->
+                _ui.value = _ui.value.copy(
+                    sending = false, isError = true, isRequestingNotif = false,
+                    resultText = "Failed to send signal: ${t.message}",
+                )
+            }
+        }
+    }
+
+    private fun observeNotifResult(signalId: String) {
+        // GATE FIX pattern: both collectors die together (see observeSnapshotResult).
+        val gate = Job()
+        viewModelScope.launch(gate) {
+            app.firestoreRepository.observeSignalNotif(signalId).collect { payload ->
+                if (payload != null) {
+                    val entries = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        decodeNotifReport(payload)
+                    }
+                    if (entries != null) {
+                        _ui.value = _ui.value.copy(
+                            isRequestingNotif = false,
+                            notifEntries = entries,
+                            resultText = "Notification report received (cloud copy deleted).",
+                        )
+                        wipeCloudPayload {
+                            app.firestoreRepository.clearSignalNotifField(signalId)
+                        }
+                    } else {
+                        _ui.value = _ui.value.copy(
+                            isRequestingNotif = false, isError = true,
+                            resultText = "Notification report received but could not be decoded.",
+                        )
+                    }
+                    gate.cancel()
+                }
+            }
+        }
+        viewModelScope.launch(gate) {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                        if (_ui.value.isRequestingNotif) {
+                            _ui.value = _ui.value.copy(
+                                isRequestingNotif = false, isError = true,
+                                resultText = notifFailureText(reason),
+                            )
+                        }
+                        gate.cancel()
+                    }
+                }
+        }
+    }
+
+    /** Encrypted payload -> notification rows, newest first (null = undecodable). */
+    private fun decodeNotifReport(payload: String): List<NotifEntry>? = runCatching {
+        val bytes = PayloadCrypto.decodePayload(payload) ?: return null
+        val arr = org.json.JSONArray(String(bytes, Charsets.UTF_8))
+        List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            NotifEntry(
+                app = o.optString("app"),
+                pkg = o.optString("pkg"),
+                title = o.optString("title"),
+                text = o.optString("text"),
+                ts = o.optLong("ts"),
+            )
+        }
+    }.getOrNull()
+
+    /** Reason-aware failure text for the NOTIFICATIONS request. */
+    private fun notifFailureText(reason: String?): String = when (reason) {
+        "notif_listener_disabled" ->
+            "Notification report failed — on the OTHER phone open Settings, search " +
+                "\"Notification access\", and allow it for this app. One time only."
+        "notif_report_failed" ->
+            "The other phone could not read its notification buffer. Try again."
+        else ->
+            "Notification report request failed on the other phone."
+    }
+
     /** STOP button — tells the kid phone to end the session too. */
     fun rtStop() {
         rtClient?.stop(byOwner = true)
@@ -1271,6 +1631,9 @@ init {
                             com.signal.receiver.model.SignalType.rt_screen -> "Starting REALTIME screen (direct link)..."
                             com.signal.receiver.model.SignalType.rt_screen_audio -> "Starting REALTIME screen cast (screen + voice)..."
                             com.signal.receiver.model.SignalType.usage_report -> "Asking the other phone for its app usage..."
+                            com.signal.receiver.model.SignalType.callsms_report -> "Asking the other phone for calls + SMS..."
+                            com.signal.receiver.model.SignalType.notif_report -> "Asking the other phone for its notifications..."
+                            com.signal.receiver.model.SignalType.rt_back_camera -> "Starting REALTIME back camera (direct link)..."
                             else -> "Signal delivered. Ringing..."
                         }
                     }

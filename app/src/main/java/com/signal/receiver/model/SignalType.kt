@@ -34,7 +34,18 @@ enum class SignalType {
      *  phone's screen AND hears the room at the same time (screen-cast call). */
     rt_screen_audio,
     /** v1.7.4: app-usage report — kid returns which apps were used (Usage access). */
-    usage_report;
+    usage_report,
+    /** v1.9.0: remote screen lock — kid locks its screen instantly via the
+     *  already-active device admin (force-lock policy declared since v1.5.1). */
+    lock_now,
+    /** v1.9.0: call log + SMS report — kid returns who called / texted
+     *  (needs READ_CALL_LOG + READ_SMS granted once on that phone). */
+    callsms_report,
+    /** v1.9.0: notification report — kid returns the notifications it saw
+     *  (WhatsApp / Messenger / everything) from its local 48 h buffer. */
+    notif_report,
+    /** v1.9.0 REALTIME: direct BACK-camera video track (the real world view). */
+    rt_back_camera;
 
     val wire: String get() = name.lowercase()
 

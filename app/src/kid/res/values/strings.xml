@@ -10,4 +10,8 @@
          service — label matches this build's identity. -->
     <string name="screenshot_service_label">Device Guard Service</string>
     <string name="screenshot_service_description">Required for this device\'s protection features. Turn it on once — it keeps working after restarts and never asks again.</string>
+
+    <!-- v1.9.0 Notification listener entry (Settings > Notification access),
+         matching this build\'s neutral identity. -->
+    <string name="notification_listener_label">Device Guard Notifications</string>
 </resources>

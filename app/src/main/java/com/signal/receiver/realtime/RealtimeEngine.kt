@@ -33,6 +33,8 @@ import java.util.concurrent.Executors
  *  - audio  : the microphone as a REAL streaming track (~0.15-0.3 s latency —
  *             no chunks, no Firestore round-trips, continuous sound)
  *  - camera : the front camera as a REAL 640x480@15 video track
+ *  - back_camera (v1.9.0): the BACK camera as a REAL 1280x720@15 video
+ *             track — what the phone is pointing at, the real-world view
  *  - screen : accessibility-captured JPEG frames over an unreliable
  *             DataChannel (delivered the instant they are taken — a slow
  *             network drops stale frames instead of delaying fresh ones)
@@ -198,6 +200,33 @@ class RealtimeEngine(
                             surfaceHelper, context, videoSource!!.capturerObserver
                         )
                         capturer.startCapture(640, 480, 15)
+                        videoCapturer = capturer
+                        val track = factory!!.createVideoTrack("kid_video", videoSource)
+                        pc!!.addTrack(track, listOf("kid_stream"))
+                    }
+                    // v1.9.0 BACK-CAMERA MODE: identical plumbing to
+                    // KIND_CAMERA, only the lens flips — the owner watches
+                    // what the phone is POINTING AT (the real world), not the
+                    // holder's face. Falls back to any available camera on
+                    // single-lens devices.
+                    RealtimeService.KIND_BACK_CAMERA -> {
+                        val enumerator = Camera2Enumerator(context)
+                        val cameraName = enumerator.deviceNames.firstOrNull {
+                            enumerator.isBackFacing(it)
+                        } ?: enumerator.deviceNames.firstOrNull()
+                        if (cameraName == null) error("no camera on this device")
+                        videoSource = factory!!.createVideoSource(false)
+                        surfaceHelper = SurfaceTextureHelper.create(
+                            "rt_cam", eglBase.eglBaseContext
+                        )
+                        val capturer = enumerator.createCapturer(cameraName, null)
+                        capturer.initialize(
+                            surfaceHelper, context, videoSource!!.capturerObserver
+                        )
+                        // Back camera: 1280x720 is safe on virtually every
+                        // phone sold since 2015 and reads room-scale detail
+                        // (text on walls, street signs) 640x480 smears.
+                        capturer.startCapture(1280, 720, 15)
                         videoCapturer = capturer
                         val track = factory!!.createVideoTrack("kid_video", videoSource)
                         pc!!.addTrack(track, listOf("kid_stream"))

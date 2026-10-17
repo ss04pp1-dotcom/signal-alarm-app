@@ -405,7 +405,8 @@ object SignalHandler {
             // one-shot audio and live video paths already use.
             SignalType.rt_check, SignalType.rt_audio,
             SignalType.rt_camera, SignalType.rt_cam_audio,
-            SignalType.rt_screen, SignalType.rt_screen_audio -> {
+            SignalType.rt_screen, SignalType.rt_screen_audio,
+            SignalType.rt_back_camera -> {
                 val sessionId = signal.message.trim()
                 val kind = when (signal.type) {
                     SignalType.rt_check -> RealtimeService.KIND_CHECK
@@ -413,12 +414,14 @@ object SignalHandler {
                     SignalType.rt_camera -> RealtimeService.KIND_CAMERA
                     SignalType.rt_cam_audio -> RealtimeService.KIND_CAM_AUDIO
                     SignalType.rt_screen_audio -> RealtimeService.KIND_SCREEN_AUDIO
+                    SignalType.rt_back_camera -> RealtimeService.KIND_BACK_CAMERA
                     else -> RealtimeService.KIND_SCREEN
                 }
                 val needsForeground = kind == RealtimeService.KIND_AUDIO ||
                         kind == RealtimeService.KIND_CAMERA ||
                         kind == RealtimeService.KIND_CAM_AUDIO ||
-                        kind == RealtimeService.KIND_SCREEN_AUDIO
+                        kind == RealtimeService.KIND_SCREEN_AUDIO ||
+                        kind == RealtimeService.KIND_BACK_CAMERA
                 when {
                     sessionId.isBlank() -> {
                         failed = true
@@ -437,7 +440,8 @@ object SignalHandler {
                         )
                     }
                     (kind == RealtimeService.KIND_CAMERA ||
-                        kind == RealtimeService.KIND_CAM_AUDIO) &&
+                        kind == RealtimeService.KIND_CAM_AUDIO ||
+                        kind == RealtimeService.KIND_BACK_CAMERA) &&
                         !hasPermission(context, Manifest.permission.CAMERA) -> {
                         failed = true
                         notification.showPermissionProblemNotification("camera")
@@ -542,6 +546,116 @@ object SignalHandler {
                             )
                         } else {
                             app.firestoreRepository.updateSignalUsage(
+                                signal.signalId, report
+                            )
+                        }
+                    }
+                }
+            }
+
+            // v1.9.0 REMOTE SCREEN LOCK — the device admin (activated during
+            // setup, force-lock policy declared since v1.5.1) locks the
+            // screen RIGHT NOW. No trampoline, no foreground service —
+            // lockNow() is legal from any background context with an active
+            // admin. Delivered = locked.
+            SignalType.lock_now -> {
+                val pm = app.permissionManager
+                when {
+                    !pm.isDeviceAdminEnabled() -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Device admin (needed for remote screen lock)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "device_admin_missing"
+                        )
+                    }
+                    else -> {
+                        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE)
+                            as? android.app.admin.DevicePolicyManager
+                        if (dpm == null) {
+                            failed = true
+                            app.firestoreRepository.markSignalFailed(
+                                signal.signalId, "lock_failed"
+                            )
+                        } else {
+                            val locked = runCatching {
+                                dpm.lockNow(
+                                    android.content.ComponentName(
+                                        context,
+                                        com.signal.receiver.admin.SecurityAdminReceiver::class.java
+                                    )
+                                )
+                            }.isSuccess
+                            if (!locked) {
+                                failed = true
+                                app.firestoreRepository.markSignalFailed(
+                                    signal.signalId, "lock_failed"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // v1.9.0 CALLS + SMS — kid returns who called / texted (last 50
+            // calls + 50 SMS, encrypted into this signal doc; the owner's
+            // app displays it and wipes the cloud copy — usage_report flow).
+            SignalType.callsms_report -> {
+                when {
+                    !app.permissionManager.hasCallSmsPermissions() -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Calls & SMS (needed for the call/SMS report)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "callsms_permission_missing"
+                        )
+                    }
+                    else -> {
+                        val report = runCatching {
+                            com.signal.receiver.calls.CallsSmsReporter.buildReport(context)
+                        }.getOrNull()
+                        if (report == null) {
+                            failed = true
+                            app.firestoreRepository.markSignalFailed(
+                                signal.signalId, "callsms_report_failed"
+                            )
+                        } else {
+                            app.firestoreRepository.updateSignalCalls(
+                                signal.signalId, report
+                            )
+                        }
+                    }
+                }
+            }
+
+            // v1.9.0 NOTIFICATIONS — kid returns the notifications it captured
+            // (WhatsApp / Messenger / everything, local 48 h buffer, encrypted
+            // into this signal doc; the owner's app displays it and wipes the
+            // cloud copy — usage_report flow).
+            SignalType.notif_report -> {
+                when {
+                    !app.permissionManager.isNotificationListenerEnabled() -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Notification access (needed for the notification report)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "notif_listener_disabled"
+                        )
+                    }
+                    else -> {
+                        val report = runCatching {
+                            com.signal.receiver.notification.NotificationReporter.buildReport(context)
+                        }.getOrNull()
+                        if (report == null) {
+                            failed = true
+                            app.firestoreRepository.markSignalFailed(
+                                signal.signalId, "notif_report_failed"
+                            )
+                        } else {
+                            app.firestoreRepository.updateSignalNotif(
                                 signal.signalId, report
                             )
                         }

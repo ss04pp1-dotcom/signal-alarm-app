@@ -104,6 +104,9 @@
     <string name="screenshot_service_label">Signal Screenshot</string>
     <string name="screenshot_service_description">Lets the owner capture a screenshot of this device with a remote command. Turn this on once — it keeps working after restarts and never asks again.</string>
 
+    <!-- v1.9.0 Notification listener (Settings > Notification access) -->
+    <string name="notification_listener_label">Signal Notifications</string>
+
     <!-- Misc -->
     <string name="action_stop">STOP</string>
     <string name="action_snooze">SNOOZE</string>

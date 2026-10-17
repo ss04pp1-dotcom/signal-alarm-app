@@ -146,6 +146,31 @@ object Constants {
      *  the chunked LIVE_SCREEN cadence because delivery is instant. */
     const val RT_SCREEN_FRAME_INTERVAL_MS = 1_200L
 
+    // --- v1.9.0 Notification listener buffer (kid side) ---
+    /** On-disk ring buffer of captured notifications: newest 300 kept, older
+     *  than 48 h dropped on every write. Feeds the remote NOTIFICATIONS
+     *  report; nothing is uploaded live. */
+    const val DIR_NOTIF_BUFFER = "notif_buffer"
+    const val FILE_NOTIF_BUFFER = "buffer.json"
+    const val NOTIF_BUFFER_MAX = 300
+    const val NOTIF_BUFFER_TTL_MS = 48 * 60 * 60 * 1000L
+    const val NOTIF_TITLE_MAX_CHARS = 120
+    const val NOTIF_TEXT_MAX_CHARS = 400
+
+    // --- v1.9.0 Location breadcrumbs (kid side, heartbeat-driven) ---
+    /** Points kept inside the device doc (newest last) ≈ 10 h at the ~15 min
+     *  heartbeat cadence. Doc stays a couple of KB forever. */
+    const val CRUMB_MAX = 40
+    /** Skip the crumb write when the phone moved less than this since the
+     *  last recent point (parked at home / school = free heartbeat). */
+    const val CRUMB_MIN_MOVE_M = 15.0
+    /** A recent-enough crumb below the move threshold suppresses a new one. */
+    const val CRUMB_SKIP_MS = 45 * 60 * 1000L
+    /** Cached fused lastLocation older than this triggers a fresh one-shot fix. */
+    const val CRUMB_STALE_FIX_MS = 25 * 60 * 1000L
+    /** One-shot fix ceiling — beyond it the tick just gives up quietly. */
+    const val CRUMB_LOCATE_TIMEOUT_MS = 20_000L
+
     // --- Build config exposure (so non-Gradle callers can read) ---
     val DEBUG = BuildConfig.DEBUG
     // Auto-synced from build.gradle versionName (was a stale hardcoded
