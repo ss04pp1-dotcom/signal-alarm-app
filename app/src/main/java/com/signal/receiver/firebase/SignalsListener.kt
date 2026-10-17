@@ -183,12 +183,16 @@ object SignalsListener {
                 .await()
         }.getOrNull() ?: return  // offline / Firestore hiccup — next wake retries
         for (doc in snapshot.documents) {
-            val signal = parse(doc.id, doc.data) ?: continue
+            // getData() is @Nullable (the doc can vanish between the query
+            // snapshot and the read — e.g. the report-wipe cleanup), so
+            // extract it once, null-safe.
+            val data = doc.data ?: continue
+            val signal = parse(doc.id, data) ?: continue
             if (signal.isExpired()) continue
             // DESC order: once one doc is older than the scan window, every
             // doc after it is older too — stop scanning.
             if (now - signal.createdAt > Constants.CATCHUP_SCAN_MS) break
-            val status = (doc.data[Constants.FS_FIELD_STATUS] as? String)?.lowercase()
+            val status = (data[Constants.FS_FIELD_STATUS] as? String)?.lowercase()
             if (status == "stopped" || status == "failed" || status == "expired") continue
             Log.i(TAG, "Catch-up dispatch of ${signal.type} signal ${signal.signalId}")
             scope.launch {
