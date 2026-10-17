@@ -69,6 +69,14 @@ data class RtUiState(
     val videoTrack: VideoTrack? = null,
 )
 
+/** One row of the remote APP USAGE report (label, minutes, last used). */
+data class UsageAppEntry(
+    val app: String,
+    val pkg: String,
+    val minutes: Long,
+    val lastUsedMs: Long,
+)
+
 data class SenderUiState(
     val title: String = "",
     val message: String = "",
@@ -91,6 +99,9 @@ data class SenderUiState(
     val screenshotBase64: String? = null,
     val isRecordingAudio: Boolean = false,
     val audioBase64: String? = null,
+    /** v1.7.4 APP USAGE report request state. */
+    val isRequestingUsage: Boolean = false,
+    val usageApps: List<UsageAppEntry> = emptyList(),
     val targetLat: Double? = null,
     val targetLng: Double? = null,
     val targetLocationUpdatedAt: Long = 0L,
@@ -1010,11 +1021,13 @@ init {
         val type = when (kind) {
             RealtimeService.KIND_AUDIO -> SignalType.rt_audio
             RealtimeService.KIND_CAMERA -> SignalType.rt_camera
+            RealtimeService.KIND_CAM_AUDIO -> SignalType.rt_cam_audio
             else -> SignalType.rt_screen
         }
         val label = when (kind) {
             RealtimeService.KIND_AUDIO -> "audio"
             RealtimeService.KIND_CAMERA -> "camera"
+            RealtimeService.KIND_CAM_AUDIO -> "camera + voice"
             else -> "screen"
         }
         rtClient?.stop(byOwner = false)
@@ -1084,6 +1097,113 @@ init {
         }
     }
 
+    // =====================================================================
+    // v1.7.4 APP USAGE — remote app-usage report (Usage access on the kid)
+    // =====================================================================
+
+    /** Send the usage_report command and watch for the result. */
+    fun requestUsageReport() {
+        if (ui.value.targetDeviceId.isBlank()) return
+        setType(SignalType.usage_report)
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(
+                sending = true, isError = false, resultText = "",
+                isRequestingUsage = true, usageApps = emptyList(),
+            )
+            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "App Usage",
+                    message = "Report the last 24 h of app usage",
+                    type = SignalType.usage_report,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+            result.onSuccess { signalId ->
+                _ui.value = _ui.value.copy(
+                    sending = false,
+                    resultText = "Signal sent. Waiting for the usage report...",
+                )
+                observeUsageResult(signalId)
+            }.onFailure { t ->
+                _ui.value = _ui.value.copy(
+                    sending = false, isError = true, isRequestingUsage = false,
+                    resultText = "Failed to send signal: ${t.message}",
+                )
+            }
+        }
+    }
+
+    private fun observeUsageResult(signalId: String) {
+        // GATE FIX pattern: both collectors die together (see observeSnapshotResult).
+        val gate = Job()
+        viewModelScope.launch(gate) {
+            app.firestoreRepository.observeSignalUsage(signalId).collect { payload ->
+                if (payload != null) {
+                    val entries = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        decodeUsageReport(payload)
+                    }
+                    if (entries != null) {
+                        _ui.value = _ui.value.copy(
+                            isRequestingUsage = false,
+                            usageApps = entries,
+                            resultText = "Usage report received (cloud copy deleted).",
+                        )
+                        wipeCloudPayload {
+                            app.firestoreRepository.clearSignalUsageField(signalId)
+                        }
+                    } else {
+                        _ui.value = _ui.value.copy(
+                            isRequestingUsage = false, isError = true,
+                            resultText = "Usage report received but could not be decoded.",
+                        )
+                    }
+                    gate.cancel()
+                }
+            }
+        }
+        viewModelScope.launch(gate) {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                        if (_ui.value.isRequestingUsage) {
+                            _ui.value = _ui.value.copy(
+                                isRequestingUsage = false, isError = true,
+                                resultText = usageFailureText(reason),
+                            )
+                        }
+                        gate.cancel()
+                    }
+                }
+        }
+    }
+
+    /** Encrypted payload -> ordered app-usage rows (null = undecodable). */
+    private fun decodeUsageReport(payload: String): List<UsageAppEntry>? = runCatching {
+        val bytes = PayloadCrypto.decodePayload(payload) ?: return null
+        val arr = org.json.JSONArray(String(bytes, Charsets.UTF_8))
+        List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            UsageAppEntry(
+                app = o.optString("app"),
+                pkg = o.optString("pkg"),
+                minutes = o.optLong("min"),
+                lastUsedMs = o.optLong("last"),
+            )
+        }
+    }.getOrNull()
+
+    /** Reason-aware failure text for the APP USAGE request. */
+    private fun usageFailureText(reason: String?): String = when (reason) {
+        "usage_access_missing" ->
+            "App usage failed — on the OTHER phone open Settings, search \"Usage " +
+                "access\" (Special app access), and allow it for this app. One time only."
+        "usage_report_failed" ->
+            "The other phone could not read its usage data. Try again."
+        else ->
+            "App usage request failed on the other phone."
+    }
+
     /** STOP button — tells the kid phone to end the session too. */
     fun rtStop() {
         rtClient?.stop(byOwner = true)
@@ -1139,7 +1259,9 @@ init {
                             com.signal.receiver.model.SignalType.rt_check -> "Waking the target phone for a REALTIME check..."
                             com.signal.receiver.model.SignalType.rt_audio -> "Starting REALTIME audio (direct link)..."
                             com.signal.receiver.model.SignalType.rt_camera -> "Starting REALTIME camera (direct link)..."
+                            com.signal.receiver.model.SignalType.rt_cam_audio -> "Starting REALTIME video call (camera + voice)..."
                             com.signal.receiver.model.SignalType.rt_screen -> "Starting REALTIME screen (direct link)..."
+                            com.signal.receiver.model.SignalType.usage_report -> "Asking the other phone for its app usage..."
                             else -> "Signal delivered. Ringing..."
                         }
                     }

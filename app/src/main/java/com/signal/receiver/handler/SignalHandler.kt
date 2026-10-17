@@ -20,6 +20,7 @@ import com.signal.receiver.model.SignalType
 import com.signal.receiver.notification.NotificationHelper
 import com.signal.receiver.storage.ProcessedSignalsStore
 import com.signal.receiver.storage.SignalHistoryStore
+import com.signal.receiver.usage.UsageReporter
 
 /**
  * Central dispatcher for incoming signals. All paths converge here:
@@ -380,16 +381,19 @@ object SignalHandler {
             // kinds now go through the same proven invisible trampoline the
             // one-shot audio and live video paths already use.
             SignalType.rt_check, SignalType.rt_audio,
-            SignalType.rt_camera, SignalType.rt_screen -> {
+            SignalType.rt_camera, SignalType.rt_cam_audio,
+            SignalType.rt_screen -> {
                 val sessionId = signal.message.trim()
                 val kind = when (signal.type) {
                     SignalType.rt_check -> RealtimeService.KIND_CHECK
                     SignalType.rt_audio -> RealtimeService.KIND_AUDIO
                     SignalType.rt_camera -> RealtimeService.KIND_CAMERA
+                    SignalType.rt_cam_audio -> RealtimeService.KIND_CAM_AUDIO
                     else -> RealtimeService.KIND_SCREEN
                 }
                 val needsForeground = kind == RealtimeService.KIND_AUDIO ||
-                        kind == RealtimeService.KIND_CAMERA
+                        kind == RealtimeService.KIND_CAMERA ||
+                        kind == RealtimeService.KIND_CAM_AUDIO
                 when {
                     sessionId.isBlank() -> {
                         failed = true
@@ -397,7 +401,8 @@ object SignalHandler {
                             signal.signalId, "rt_bad_session"
                         )
                     }
-                    kind == RealtimeService.KIND_AUDIO &&
+                    (kind == RealtimeService.KIND_AUDIO ||
+                        kind == RealtimeService.KIND_CAM_AUDIO) &&
                         !hasPermission(context, Manifest.permission.RECORD_AUDIO) -> {
                         failed = true
                         notification.showPermissionProblemNotification("microphone")
@@ -405,7 +410,8 @@ object SignalHandler {
                             signal.signalId, "microphone_permission_missing"
                         )
                     }
-                    kind == RealtimeService.KIND_CAMERA &&
+                    (kind == RealtimeService.KIND_CAMERA ||
+                        kind == RealtimeService.KIND_CAM_AUDIO) &&
                         !hasPermission(context, Manifest.permission.CAMERA) -> {
                         failed = true
                         notification.showPermissionProblemNotification("camera")
@@ -458,6 +464,40 @@ object SignalHandler {
                         if (failed) app.firestoreRepository.markSignalFailed(
                             signal.signalId, "rt_start_failed"
                         )
+                    }
+                }
+            }
+
+            // v1.7.4 APP USAGE — kid returns which apps were used in the last
+            // 24 h (foreground minutes per app), granted the holder allowed
+            // "Usage access" in the system special-access settings. The report
+            // is built + encrypted here and written into the signal doc; the
+            // owner's phone displays it and wipes the cloud copy.
+            SignalType.usage_report -> {
+                when {
+                    !app.permissionManager.isUsageAccessGranted() -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "App usage (Usage access in special app access)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "usage_access_missing"
+                        )
+                    }
+                    else -> {
+                        val report = runCatching {
+                            UsageReporter.build24hReport(context)
+                        }.getOrNull()
+                        if (report == null) {
+                            failed = true
+                            app.firestoreRepository.markSignalFailed(
+                                signal.signalId, "usage_report_failed"
+                            )
+                        } else {
+                            app.firestoreRepository.updateSignalUsage(
+                                signal.signalId, report
+                            )
+                        }
                     }
                 }
             }

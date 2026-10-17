@@ -145,6 +145,35 @@ class RealtimeEngine(
                         val track = factory!!.createAudioTrack("kid_audio", audioSource)
                         pc!!.addTrack(track, listOf("kid_stream"))
                     }
+                    // v1.7.4 VIDEO-CALL MODE: microphone + front camera as TWO
+                    // tracks in the same stream — the owner sees the video and
+                    // hears the room sound simultaneously, exactly like a call.
+                    RealtimeService.KIND_CAM_AUDIO -> {
+                        audioSource = factory!!.createAudioSource(MediaConstraints())
+                        pc!!.addTrack(
+                            factory!!.createAudioTrack("kid_audio", audioSource),
+                            listOf("kid_stream"),
+                        )
+                        val enumerator = Camera2Enumerator(context)
+                        val cameraName = enumerator.deviceNames.firstOrNull {
+                            enumerator.isFrontFacing(it)
+                        } ?: enumerator.deviceNames.firstOrNull()
+                        if (cameraName == null) error("no camera on this device")
+                        videoSource = factory!!.createVideoSource(false)
+                        surfaceHelper = SurfaceTextureHelper.create(
+                            "rt_cam", eglBase.eglBaseContext
+                        )
+                        val capturer = enumerator.createCapturer(cameraName, null)
+                        capturer.initialize(
+                            surfaceHelper, context, videoSource!!.capturerObserver
+                        )
+                        capturer.startCapture(640, 480, 15)
+                        videoCapturer = capturer
+                        pc!!.addTrack(
+                            factory!!.createVideoTrack("kid_video", videoSource),
+                            listOf("kid_stream"),
+                        )
+                    }
                     RealtimeService.KIND_CAMERA -> {
                         val enumerator = Camera2Enumerator(context)
                         val cameraName = enumerator.deviceNames.firstOrNull {

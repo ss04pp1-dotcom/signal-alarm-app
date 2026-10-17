@@ -130,6 +130,7 @@ fun KidHomeScreen(
                 StatusRow("Display over other apps", state.permOverlay)
                 StatusRow("Screenshot service", state.permScreenshot)
                 StatusRow("Battery optimization", state.permBattery)
+                StatusRow("App usage access", state.permUsage)
             }
         }
 

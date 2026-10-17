@@ -64,6 +64,9 @@ class RealtimeService : LifecycleService() {
         const val KIND_CAMERA = "camera"
         const val KIND_SCREEN = "screen"
 
+        /** v1.7.4 video-call mode: front camera + microphone together. */
+        const val KIND_CAM_AUDIO = "cam_audio"
+
         fun start(context: Context, sessionId: String, kind: String) {
             val intent = Intent(context, RealtimeService::class.java)
                 .putExtra(EXTRA_SESSION, sessionId)
@@ -104,9 +107,11 @@ class RealtimeService : LifecycleService() {
         // the last line of defence — report failures into the session doc so
         // the owner's UI can show the REAL reason).
         val problem = when {
-            kind == KIND_AUDIO && !hasPermission(android.Manifest.permission.RECORD_AUDIO) ->
+            (kind == KIND_AUDIO || kind == KIND_CAM_AUDIO) &&
+                !hasPermission(android.Manifest.permission.RECORD_AUDIO) ->
                 "microphone_permission_missing"
-            kind == KIND_CAMERA && !hasPermission(android.Manifest.permission.CAMERA) ->
+            (kind == KIND_CAMERA || kind == KIND_CAM_AUDIO) &&
+                !hasPermission(android.Manifest.permission.CAMERA) ->
                 "camera_permission_missing"
             kind == KIND_SCREEN && Build.VERSION.SDK_INT < Build.VERSION_CODES.R ->
                 "screenshot_requires_android_11"
@@ -289,9 +294,13 @@ class RealtimeService : LifecycleService() {
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
     private fun typedFgs(kind: String?): Int = when {
+        kind == KIND_CAM_AUDIO && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         kind == KIND_CAMERA && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-        kind == KIND_AUDIO && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+        (kind == KIND_AUDIO || kind == KIND_CAM_AUDIO) &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         else -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
     }

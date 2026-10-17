@@ -211,6 +211,19 @@ fun OnboardingScreen(
             ) {
                 if (!state.permDeviceAdmin) permissionManager.requestDeviceAdmin()
             }
+
+            // v1.7.4 APP USAGE — lets the owner's phone ask this phone which
+            // apps were used in the last 24 h. Granted once by hand here.
+            OnboardingCard(
+                title = "7. App Usage Access (optional)",
+                description = "Lets the owner's phone request a report of which apps were used " +
+                    "in the last 24 h and for how long — the same data as the system's Screen time. " +
+                    "Open the list, tap this app and allow usage access. ONE time only.",
+                status = state.permUsage,
+                buttonLabel = "Open Usage Access Settings",
+            ) {
+                permissionManager.openUsageAccessSettings()
+            }
         }
 
         Spacer(Modifier.height(8.dp))

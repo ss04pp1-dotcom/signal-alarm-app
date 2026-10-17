@@ -35,6 +35,14 @@
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
+    <!-- v1.7.4 remote APP USAGE report: read UsageStatsManager. Not a runtime
+         permission — the holder allows "Usage access" once in system
+         special-access settings (Settings -> Special app access -> Usage
+         access). tools:ignore because it is a signature-level permission that
+         normal apps may only hold via that special-access grant. -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
 
     <application
         android:name=".SignalApp"

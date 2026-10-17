@@ -26,8 +26,12 @@ enum class SignalType {
     rt_audio,
     /** v1.7.0 REALTIME: direct front-camera video track. */
     rt_camera,
+    /** v1.7.4 REALTIME: video-call mode — front camera + microphone together. */
+    rt_cam_audio,
     /** v1.7.0 REALTIME: screen frames over a direct data channel. */
-    rt_screen;
+    rt_screen,
+    /** v1.7.4: app-usage report — kid returns which apps were used (Usage access). */
+    usage_report;
 
     val wire: String get() = name.lowercase()
 

@@ -560,6 +560,41 @@ class FirestoreRepository(
             .await()
     }
 
+    // --- v1.7.4 APP USAGE report (encrypted like every media payload) ---
+
+    suspend fun updateSignalUsage(signalId: String, reportJson: String): Result<Unit> = runCatching {
+        // Same privacy envelope as audio/photos: AES-GCM before the cloud —
+        // a hacked database reveals only ciphertext, and the owner's app
+        // deletes the field right after receiving it.
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update(
+                "usageReport",
+                PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8)),
+                "status", "delivered",
+            )
+            .await()
+    }
+
+    fun observeSignalUsage(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
+        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null && snapshot.exists()) {
+                    trySend(snapshot.getString("usageReport"))
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
+    suspend fun clearSignalUsageField(signalId: String): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update("usageReport", FieldValue.delete())
+            .await()
+    }
+
     /** Read the most recent N signals targeted at this device. */
     suspend fun listHistory(targetDeviceId: String, limit: Long = 50): Result<List<Signal>> = runCatching {
         val snapshot = fs.collection(Constants.FS_COLLECTION_SIGNALS)

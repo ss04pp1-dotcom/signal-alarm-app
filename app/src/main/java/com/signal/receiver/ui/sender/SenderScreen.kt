@@ -731,6 +731,19 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     ) {
                         Text("AUDIO (RT)", color = Color.White, fontWeight = FontWeight.Bold)
                     }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    // v1.7.4 VIDEO-CALL MODE: camera + microphone together.
+                    Button(
+                        onClick = { viewModel.rtStart(RealtimeService.KIND_CAM_AUDIO) },
+                        colors = ButtonDefaults.buttonColors(containerColor = Amber),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(56.dp),
+                    ) {
+                        Text(
+                            "CAMERA + VOICE (RT) — VIDEO CALL",
+                            color = Color.Black, fontWeight = FontWeight.Bold,
+                        )
+                    }
                 } else {
                     // ---- active realtime session ----
                     Text(
@@ -769,7 +782,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 )
                             }
                         }
-                        RealtimeService.KIND_CAMERA -> {
+                        RealtimeService.KIND_CAMERA, RealtimeService.KIND_CAM_AUDIO -> {
                             val track = state.rt.videoTrack
                             val eglCtx = viewModel.rtEglContext
                             if (track != null && eglCtx != null) {
@@ -798,7 +811,9 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     modifier = Modifier.fillMaxWidth().height(320.dp),
                                 )
                                 Text(
-                                    "Live video — direct connection.",
+                                    if (state.rt.kind == RealtimeService.KIND_CAM_AUDIO)
+                                        "Live video call — you SEE and HEAR the other phone in real time."
+                                    else "Live video — direct connection.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -833,6 +848,79 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("STOP REALTIME", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        // --- v1.7.4 APP USAGE: which apps were used in the last 24 h ---
+        Text(
+            "Anti-theft: App Usage",
+            style = MaterialTheme.typography.titleMedium,
+            color = Amber,
+        )
+        Card(
+            colors = CardDefaults.cardColors(containerColor = DarkCard),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    "Asks the other phone which apps were used in the last 24 h " +
+                        "and for how many minutes (top 20). Needs a ONE-TIME grant on " +
+                        "that phone: Settings -> Special app access -> Usage access.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                if (state.usageApps.isEmpty()) {
+                    Button(
+                        onClick = { viewModel.requestUsageReport() },
+                        enabled = !state.sending && !state.isRequestingUsage,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                    ) {
+                        Text(
+                            if (state.isRequestingUsage) "REQUESTING…" else "APP USAGE (24 H)",
+                            color = Color.White, fontWeight = FontWeight.Bold,
+                        )
+                    }
+                } else {
+                    val totalMinutes = state.usageApps.sumOf { it.minutes }
+                    Text(
+                        "Screen time (24 h): ${formatMinutes(totalMinutes)}",
+                        color = Amber, fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    state.usageApps.forEach { entry ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                entry.app,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            Text(
+                                "${entry.minutes} min",
+                                color = Color.White, fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = { viewModel.requestUsageReport() },
+                        enabled = !state.sending && !state.isRequestingUsage,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                    ) {
+                        Text(
+                            if (state.isRequestingUsage) "REQUESTING…" else "REFRESH",
+                            color = Color.White, fontWeight = FontWeight.Bold,
+                        )
                     }
                 }
             }
@@ -1048,6 +1136,11 @@ private fun decodeBase64Bitmap(base64: String?): android.graphics.Bitmap? {
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
     }.getOrNull()
 }
+
+/** "134 min" -> "2 h 14 min" for the APP USAGE total. */
+private fun formatMinutes(totalMinutes: Long): String =
+    if (totalMinutes >= 60) "${totalMinutes / 60} h ${totalMinutes % 60} min"
+    else "$totalMinutes min"
 
 
 @Composable
