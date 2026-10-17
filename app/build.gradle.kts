@@ -14,18 +14,22 @@ android {
         applicationId = "com.self.signalalarm"
         minSdk = 26          // Android 8.0+ for notification channels + foreground service
         targetSdk = 34       // Android 14 for new foreground service types
-        versionCode = 14
-        versionName = "1.7.0"
+        versionCode = 15
+        versionName = "1.7.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
 
-        // v1.7.0 REALTIME (WebRTC P2P): keep only the arm64-v8a native
-        // libraries from the WebRTC AAR. Every Android 8+ phone that can run
-        // this app is arm64 (32-bit-only SoCs predate Android 8), and this
-        // keeps the APK ~20 MB smaller than shipping every ABI.
+        // v1.7.1 REALTIME (WebRTC P2P): ship BOTH arm ABIs. v1.7.0 shipped
+        // arm64-v8a only on the assumption that every Android 8+ phone is
+        // arm64 — WRONG: many Android 8/9 (Go) budget phones run 32-bit
+        // armeabi-v7a SoCs (Snapdragon 425, MT6737/MT6739 ...), and on those
+        // devices the arm64-only APK refuses to install with exactly
+        // "App not installed as package appears to be invalid". Adding v7a
+        // costs ~10 MB and makes the APK install on every real phone.
+        // (x86/x86_64 stay excluded — emulators only.)
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
 
