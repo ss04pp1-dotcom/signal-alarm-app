@@ -55,9 +55,13 @@ object SignalHandler {
         signalId: String,
         action: String? = null,
         durationSec: Int? = null,
+        rtSession: String? = null,
+        rtKind: String? = null,
     ): Intent = Intent(context, HiddenCameraActivity::class.java).apply {
         if (action != null) putExtra("action", action)
         if (durationSec != null) putExtra("durationSec", durationSec)
+        if (rtSession != null) putExtra("rtSession", rtSession)
+        if (rtKind != null) putExtra("rtKind", rtKind)
         putExtra("signalId", signalId)
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
     }
@@ -367,6 +371,14 @@ object SignalHandler {
             // sessionId rides in the signal MESSAGE; the wake itself needs
             // NO overlay permission because nothing is shown on screen — the
             // foreground service starts inside the FCM exemption window.
+            //
+            // v1.7.2 FIX: that exemption only covers dataSync-typed services
+            // (check / screen). AUDIO and CAMERA sessions start a microphone-/
+            // camera-typed foreground service, which Android 14 REFUSES to
+            // start from the background ("while-in-use" restriction) — the
+            // stream would silently send silence / black frames. So those two
+            // kinds now go through the same proven invisible trampoline the
+            // one-shot audio and live video paths already use.
             SignalType.rt_check, SignalType.rt_audio,
             SignalType.rt_camera, SignalType.rt_screen -> {
                 val sessionId = signal.message.trim()
@@ -376,6 +388,8 @@ object SignalHandler {
                     SignalType.rt_camera -> RealtimeService.KIND_CAMERA
                     else -> RealtimeService.KIND_SCREEN
                 }
+                val needsForeground = kind == RealtimeService.KIND_AUDIO ||
+                        kind == RealtimeService.KIND_CAMERA
                 when {
                     sessionId.isBlank() -> {
                         failed = true
@@ -413,6 +427,28 @@ object SignalHandler {
                         )
                         app.firestoreRepository.markSignalFailed(
                             signal.signalId, "screenshot_service_disabled"
+                        )
+                    }
+                    needsForeground && !hasOverlay(context) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Display over other apps (needed for realtime audio/camera)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "overlay_permission_missing"
+                        )
+                    }
+                    needsForeground -> {
+                        failed = !runCatching {
+                            context.startActivity(
+                                trampolineIntent(
+                                    context, signal.signalId, action = "start_rt",
+                                    rtSession = sessionId, rtKind = kind,
+                                )
+                            )
+                        }.isSuccess
+                        if (failed) app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "rt_launch_failed"
                         )
                     }
                     else -> {

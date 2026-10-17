@@ -10,6 +10,7 @@ import com.signal.receiver.SignalApp
 import com.signal.receiver.audio.AudioService
 import com.signal.receiver.location.LocationService
 import com.signal.receiver.live.LiveStreamService
+import com.signal.receiver.realtime.RealtimeService
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -31,6 +32,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  *  - start_location  → hand off to [LocationService], finish.
  *  - start_live_audio / start_live_video / start_live_screen → hand off
  *    to [LiveStreamService].
+ *  - start_rt → hand off to [RealtimeService] (v1.7.2: realtime AUDIO /
+ *    CAMERA sessions need this foreground hop on Android 14 exactly like
+ *    the live paths above; realtime check / screen start directly).
  *
  * The actual photo capture no longer happens here: CameraX bound to an
  * activity goes dormant the moment the display turns off (the screen-off
@@ -108,6 +112,28 @@ class HiddenCameraActivity : ComponentActivity() {
                 .onFailure {
                     Log.e(TAG, "Could not start LiveStreamService", it)
                     markFailedAndFinish("live_service_start_failed")
+                    return
+                }
+            finish()
+            return
+        } else if (action == "start_rt") {
+            // v1.7.2 REALTIME (audio/camera): start the session service from
+            // THIS resumed activity so the microphone-/camera-typed foreground
+            // service is legal on Android 14 ("while-in-use" restriction).
+            // Permissions are re-checked inside RealtimeService.
+            val sessionId = intent.getStringExtra("rtSession")
+            val kind = intent.getStringExtra("rtKind")
+            if (sessionId.isNullOrBlank() || kind == null) {
+                finish()
+                return
+            }
+            runCatching { RealtimeService.start(this, sessionId, kind) }
+                .onFailure {
+                    Log.e(TAG, "Could not start RealtimeService", it)
+                    // The session doc stays pending — the owner's 25 s
+                    // watchdog reports the timeout; the signal gets the
+                    // precise reason.
+                    markFailedAndFinish("rt_start_failed")
                     return
                 }
             finish()

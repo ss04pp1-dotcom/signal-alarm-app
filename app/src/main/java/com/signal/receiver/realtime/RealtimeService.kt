@@ -123,7 +123,20 @@ class RealtimeService : LifecycleService() {
             return START_NOT_STICKY
         }
 
-        ForegroundGate.enter(this, NOTIF_ID, buildNotification(), typedFgs(kind))
+        // v1.7.2 FIX: a camera/microphone-typed foreground service can be
+        // rejected by Android 14's "while-in-use" enforcement (the stream
+        // would silently send black frames / silence under the dataSync
+        // fallback). Fail the session instead so the owner sees the truth.
+        val entered = ForegroundGate.enter(
+            this, NOTIF_ID, buildNotification(), typedFgs(kind)
+        )
+        if (!entered) {
+            SignalApp.get(this).appScope.launch {
+                RealtimeSignaling.setStatus(sessionId, "failed")
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
         acquireWakeLock()
         instance = this
 
@@ -228,9 +241,16 @@ class RealtimeService : LifecycleService() {
         }
 
         // C) Watchdog: the owner never answered (app closed / offline).
+        //    v1.7.2 FIX: write `failed` into the session doc BEFORE cancelling
+        //    — otherwise the owner's UI would wait on "connecting" forever.
         launch {
             delay(Constants.RT_ANSWER_TIMEOUT_MS)
-            if (!answerSet.get()) this@coroutineScope.cancel("no answer from owner")
+            if (!answerSet.get()) {
+                runCatching {
+                    RealtimeSignaling.setStatus(sessionId, "failed")
+                }
+                this@coroutineScope.cancel("no answer from owner")
+            }
         }
 
         // D) Hard safety cap — nothing streams forever.

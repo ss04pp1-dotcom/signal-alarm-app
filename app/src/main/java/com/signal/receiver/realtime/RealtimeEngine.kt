@@ -67,9 +67,11 @@ class RealtimeEngine(
     companion object {
         private const val TAG = "RealtimeEngine"
 
-        /** Free STUN + free public TURN fallback (OpenRelay project). */
+        /** Free STUN (two independent servers) + free public TURN fallback. */
         fun iceServers(): List<PeerConnection.IceServer> = listOf(
             PeerConnection.IceServer.builder("stun:stun.l.google.com:19302")
+                .createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302")
                 .createIceServer(),
             PeerConnection.IceServer.builder("turn:openrelay.metered.ca:80")
                 .setUsername("openrelayproject")
