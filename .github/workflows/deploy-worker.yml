@@ -97,15 +97,17 @@ jobs:
       #
       #   1. MANUAL KEY + DEDICATED MINT TOKEN (recommended): GitHub secrets
       #      TURN_KEY_ID (dashboard Realtime -> TURN -> Create key) AND
-      #      CF_TURN_TOKEN (custom token with ONLY Account -> Realtime:Edit).
+      #      CF_TURN_TOKEN (custom token with Account -> Calls:Write +
+      #      Account -> Realtime:Admin — the two permission groups that
+      #      actually exist in Cloudflare's picker; there is NO "Realtime:Edit").
       #      The dedicated token is bound as the Worker's mint secret, so
       #      the main deploy token is never touched and deploys stay safe.
       #   2. MANUAL KEY only: TURN_KEY_ID without CF_TURN_TOKEN — minting
       #      uses the main CLOUDFLARE_API_TOKEN (works only if it carries
-      #      Realtime:Edit; the stock Workers template does NOT — observed
+      #      those permissions; the stock Workers template does NOT — observed
       #      live: 401 "invalid bearer token" from rtc.live.cloudflare.com).
       #   3. AUTO: list/create the key via the turn_keys API (same
-      #      Realtime:Edit requirement — stock tokens get code 10000).
+      #      Calls:Write requirement — stock tokens get code 10000).
       - name: Set up TURN relay key for /api/turn
         working-directory: cloudflare-backend
         env:
@@ -132,15 +134,15 @@ jobs:
                 TURN_KEY_ID="$(echo "$CREATE" | grep -oE '"uid":"[a-f0-9]+"' | head -1 | cut -d'"' -f4 || true)"
                 echo "Created new TURN key: $TURN_KEY_ID"
               else
-                echo "::warning::Could not list/create a Cloudflare TURN key — the token lacks Account -> Realtime:Edit (a.k.a. Calls:Edit). TURN relay stays disabled and the app keeps falling back to STUN-only (realtime will keep failing on carrier NATs). FIX (2 min): 1) dash.cloudflare.com -> Realtime -> TURN -> Create key, copy the key id  2) repo Settings -> Secrets -> Actions -> add secret TURN_KEY_ID=<that id>  3) re-run this workflow.  Details: $(echo "$CREATE" | head -c 300)"
+                echo "::warning::Could not list/create a Cloudflare TURN key — the token lacks Account -> Calls:Write. TURN relay stays disabled and the app keeps falling back to STUN-only (realtime will keep failing on carrier NATs). FIX (2 min): 1) dash.cloudflare.com -> Realtime -> TURN -> Create key, copy the key id  2) repo Settings -> Secrets -> Actions -> add secret TURN_KEY_ID=<that id>  3) re-run this workflow.  Details: $(echo "$CREATE" | head -c 300)"
               fi
             else
               echo "Reusing existing TURN key: $TURN_KEY_ID"
             fi
           fi
           if [ -n "$TURN_KEY_ID" ]; then
-            # Mint token: prefer the dedicated CF_TURN_TOKEN (Realtime:Edit
-            # only — cannot break deploys), else the main token.
+            # Mint token: prefer the dedicated CF_TURN_TOKEN ( TURN mint
+            # permissions only — cannot break deploys), else the main token.
             MINT_TOKEN="${DEDICATED_TURN_TOKEN:-$CLOUDFLARE_API_TOKEN}"
             # Defend against accidental whitespace/newlines from pasted secrets.
             MINT_TOKEN="$(printf '%s' "$MINT_TOKEN" | tr -d '[:space:]')"
@@ -149,7 +151,8 @@ jobs:
               echo "Using the dedicated CF_TURN_TOKEN for minting (deploy token untouched)."
               # tokens/verify is permission-independent: it proves whether the
               # VALUE is a real, active token. 401 mint + active verify = the
-              # token exists but lacks Account -> Realtime -> Edit.
+              # token exists but lacks the TURN mint permission
+              # (Account -> Calls:Write and/or Realtime:Admin).
               VCODE="$(curl -s -o /tmp/tv.json -w '%{http_code}' \
                 -H "Authorization: Bearer $MINT_TOKEN" \
                 "https://api.cloudflare.com/client/v4/user/tokens/verify" || true)"
@@ -159,10 +162,10 @@ jobs:
                 echo "CF_TURN_TOKEN value is valid + active — good."
               else
                 MINT_TOKEN_OK="0"
-                echo "::warning::CF_TURN_TOKEN is NOT a valid active token (verify HTTP $VCODE). The Worker's mint secret was left untouched. Usual causes: (a) you pasted the Token ID instead of the shown-once secret VALUE, (b) the token was never fully created (missed the final Create Token button), (c) trailing characters lost on copy. FIX: dash.cloudflare.com -> My Profile -> API Tokens -> Create Token -> Custom -> Permission Account / Realtime / Edit -> Create -> copy the VALUE -> update the GitHub secret CF_TURN_TOKEN -> re-run this workflow."
+                echo "::warning::CF_TURN_TOKEN is NOT a valid active token (verify HTTP $VCODE). The Worker's mint secret was left untouched. Usual causes: (a) you pasted the Token ID instead of the shown-once secret VALUE, (b) the token was never fully created (missed the final Create Token button), (c) trailing characters lost on copy. FIX: dash.cloudflare.com -> My Profile -> API Tokens -> Create Token -> Custom -> Permissions: Account / Calls / Write AND Account / Realtime / Admin -> Create -> copy the VALUE -> update the GitHub secret CF_TURN_TOKEN -> re-run this workflow."
               fi
             else
-              echo "No CF_TURN_TOKEN secret set — minting with the main CLOUDFLARE_API_TOKEN (needs Realtime:Edit to succeed)."
+              echo "No CF_TURN_TOKEN secret set — minting with the main CLOUDFLARE_API_TOKEN (needs Account -> Calls:Write + Realtime:Admin to succeed)."
             fi
             printf '%s' "$TURN_KEY_ID" | npx wrangler secret put TURN_KEY_ID
             if [ "$MINT_TOKEN_OK" = "1" ]; then
@@ -181,9 +184,9 @@ jobs:
             fi
             if [ "$PROBE" != "200" ] && [ "$PROBE" != "201" ]; then
               if [ "$MINT_TOKEN_OK" = "1" ] && [ -n "$DEDICATED_TURN_TOKEN" ]; then
-                echo "::warning::CF_TURN_TOKEN is active but rtc.live.cloudflare.com still returns $PROBE — the token exists but does NOT carry Account -> Realtime -> Edit. Check the token's permissions: it must be an ACCOUNT permission named Realtime with Edit (NOT User/Zone, NOT Workers Scripts). Also confirm Account Resources includes the account that owns the TURN key, then update the CF_TURN_TOKEN secret and re-run."
+                echo "::warning::CF_TURN_TOKEN is active but rtc.live.cloudflare.com still returns $PROBE — the token does not carry the TURN mint permission. Cloudflare's permission picker has NO 'Realtime:Edit'. EDIT the existing token (My Profile -> API Tokens -> ... -> Edit — the secret value does NOT change, no GitHub update needed) and add BOTH rows: Account / Calls / Write AND Account / Realtime / Admin. Keep Account Resources = All accounts (or the account owning the TURN key), Save, then re-run this workflow."
               else
-                echo "::warning::TURN key bound, but the mint token could not mint TURN credentials (HTTP $PROBE). Create a CUSTOM token with ONLY Account -> Realtime:Edit (My Profile -> API Tokens -> Create Token -> Custom), add it as the GitHub secret CF_TURN_TOKEN, and re-run this workflow — otherwise /api/turn keeps returning 502 and realtime keeps failing on carrier NATs. (The stock 'Edit Cloudflare Workers' template gives 401 invalid bearer token here.)"
+                echo "::warning::TURN key bound, but the mint token could not mint TURN credentials (HTTP $PROBE). Create a CUSTOM token with Account / Calls / Write AND Account / Realtime / Admin (My Profile -> API Tokens -> Create Token -> Custom), add it as the GitHub secret CF_TURN_TOKEN, and re-run this workflow — otherwise /api/turn keeps returning 502 and realtime keeps failing on carrier NATs. (The stock 'Edit Cloudflare Workers' template gives 401 invalid bearer token here.)"
               fi
             else
               echo "TURN mint OK — this token can mint credentials for rtc.live.cloudflare.com."
@@ -232,7 +235,7 @@ jobs:
           elif [ "$TCODE" = "503" ]; then
             echo "::warning::/api/turn not configured (no TURN_KEY_ID/CF_API_TOKEN secrets bound) — realtime falls back to STUN-only and CANNOT cross BD carrier NATs. FIX: 1) dash.cloudflare.com -> Realtime -> TURN -> Create key, copy the key id  2) repo Settings -> Secrets -> Actions -> new secret TURN_KEY_ID=<key id>  3) re-run this workflow."
           elif [ "$TCODE" = "502" ]; then
-            echo "::warning::/api/turn mint failed upstream — key bound but the mint token cannot call rtc.live.cloudflare.com. FIX: create a custom token with ONLY Account -> Realtime:Edit (My Profile -> API Tokens -> Create Token -> Custom), add it as GitHub secret CF_TURN_TOKEN, re-run this workflow."
+            echo "::warning::/api/turn mint failed upstream — key bound but the mint token cannot call rtc.live.cloudflare.com. FIX: edit the CF_TURN_TOKEN's Cloudflare token and add BOTH permissions: Account / Calls / Write AND Account / Realtime / Admin (there is no 'Realtime:Edit' in the picker), then re-run this workflow."
           else
             echo "::warning::Unexpected /api/turn response: $TCODE $TBODY"
           fi
