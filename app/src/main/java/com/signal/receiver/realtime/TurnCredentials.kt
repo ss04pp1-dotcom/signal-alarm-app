@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -44,6 +45,8 @@ object TurnCredentials {
     private const val TAG = "TurnCredentials"
     private const val CACHE_FILE = "turn_ice_servers.json"
     private const val FETCH_TIMEOUT_MS = 4_000L
+    /** v1.14.0: retries for one cold fetch (see [iceServersJson]). */
+    private const val FETCH_ATTEMPTS = 3
     private const val CACHE_TTL_MS = 10 * 60 * 60 * 1000L // 10 h (creds live 12 h)
 
     @Volatile
@@ -53,6 +56,12 @@ object TurnCredentials {
      * The raw `{"iceServers":[...]}` JSON (cached), or null when no
      * credentials are available right now. Always cheap: disk/memory cache
      * first, network only on a miss.
+     *
+     * v1.14.0: the fetch now RETRIES (3 attempts, 800 ms apart). A single
+     * 4 s attempt was too fragile: on the user's same-WiFi network the one
+     * request that decides whether the session can relay at all sometimes
+     * lost the race — and a session without relay candidates is exactly
+     * the "both phones on one WiFi can never connect" failure.
      */
     suspend fun iceServersJson(context: Context): String? = withContext(Dispatchers.IO) {
         memoryCache?.let { return@withContext it }
@@ -61,12 +70,18 @@ object TurnCredentials {
             memoryCache = cached
             return@withContext cached
         }
-        val fetched = withTimeoutOrNull(FETCH_TIMEOUT_MS) { fetchFresh() }
+        var fetched: String? = null
+        var attempt = 0
+        while (fetched == null && attempt < FETCH_ATTEMPTS) {
+            attempt++
+            fetched = withTimeoutOrNull(FETCH_TIMEOUT_MS) { fetchFresh() }
+            if (fetched == null && attempt < FETCH_ATTEMPTS) delay(800)
+        }
         if (fetched != null) {
             memoryCache = fetched
             writeCache(context, fetched)
         } else {
-            Log.w(TAG, "TURN credentials unavailable — falling back to STUN-only")
+            Log.w(TAG, "TURN credentials unavailable after $attempt attempts — falling back to STUN-only")
         }
         fetched
     }

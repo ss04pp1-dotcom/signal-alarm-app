@@ -32,6 +32,7 @@ import java.net.URL
 
 import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.realtime.RealtimeClient
+import com.signal.receiver.realtime.RtAudioRoute
 import com.signal.receiver.realtime.RealtimeService
 import com.signal.receiver.realtime.RealtimeSignaling
 import org.webrtc.VideoTrack
@@ -216,6 +217,10 @@ data class SenderUiState(
     /** v1.12.0 FILE MANAGER — remote browse + download state. */
     val files: FileBrowserUiState = FileBrowserUiState(),
     val fileDownload: FileDownloadUiState = FileDownloadUiState(),
+    /** v1.14.0: audio output preference for LIVE + REALTIME sound sessions.
+     *  true = loud main speaker (default — the user's request), false =
+     *  earpiece. Toggleable live from both session cards. */
+    val speakerOn: Boolean = true,
 )
 
 class SenderViewModel(
@@ -844,6 +849,8 @@ init {
     private var liveTrack: android.media.AudioTrack? = null
     private var livePump: Job? = null
     private var liveSampleRate = 8000
+    /** v1.14.0: route applied once per LIVE audio session (see pumpLiveAudio). */
+    private var liveRouteApplied = false
 
     /** Start a near-LIVE audio broadcast from the target phone. */
     fun startLiveAudio() {
@@ -1236,6 +1243,13 @@ init {
         if (livePump?.isActive == true) return
         livePump = viewModelScope.launch(Dispatchers.IO) {
             val track = liveTrack ?: createLiveTrack()?.also { liveTrack = it } ?: return@launch
+            // v1.14.0: route the output BEFORE the first byte plays — the
+            // WebRTC/LIVE sound was earpiece-only because nothing ever chose
+            // a route; now the loud speaker is the default (toggle in the UI).
+            if (!liveRouteApplied) {
+                liveRouteApplied = true
+                RtAudioRoute.apply(app, _ui.value.speakerOn)
+            }
             runCatching { track.play() }
             try {
                 while (true) {
@@ -1272,6 +1286,26 @@ init {
         runCatching { liveTrack?.flush() }
         runCatching { liveTrack?.release() }
         liveTrack = null
+        // v1.14.0: hand the phone's audio back to normal — unless a REALTIME
+        // session still owns the route (its own teardown restores then).
+        if (liveRouteApplied) {
+            liveRouteApplied = false
+            if (rtClient == null) RtAudioRoute.restore(app)
+        }
+    }
+
+    /**
+     * v1.14.0: SPEAKER / EARPIECE toggle for live sound sessions (REALTIME
+     * audio/video-call/screen-cast + LIVE audio). Default: loud speaker.
+     */
+    fun setSpeakerMode(speakerOn: Boolean) {
+        _ui.value = _ui.value.copy(speakerOn = speakerOn)
+        val client = rtClient
+        if (client != null) {
+            client.setLoudspeaker(speakerOn)
+        } else if (liveTrack != null) {
+            RtAudioRoute.apply(app, speakerOn)
+        }
     }
 
     // =====================================================================
@@ -1410,6 +1444,7 @@ init {
             client.start(
                 sid, kind,
                 wakeTimeoutMs = rtWakeBudgetMs(),
+                speakerOn = _ui.value.speakerOn,
                 listener = object : RealtimeClient.Listener {
                     override fun onPhase(phase: String, message: String) {
                         if (phase != "connecting") phoneAnswered.set(true)
@@ -1418,7 +1453,9 @@ init {
                         when (phase) {
                             "negotiating" -> _ui.value = _ui.value.copy(
                                 rt = r.copy(phase = "negotiating",
-                                    statusText = "The phone is up — setting up the direct link…")
+                                    statusText = message.ifBlank {
+                                        "The phone is up — setting up the direct link…"
+                                    })
                             )
                             "live" -> _ui.value = _ui.value.copy(
                                 rt = r.copy(phase = "live", statusText = "Direct connection live — this is REALTIME ($label).")

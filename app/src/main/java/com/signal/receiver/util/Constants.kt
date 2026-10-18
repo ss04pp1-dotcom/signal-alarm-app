@@ -169,6 +169,16 @@ object Constants {
      *  FCM 10-60 s late when the app is backgrounded (not force-stopped);
      *  25 s gave up on wake-ups that were merely slow, not dead. */
     const val RT_CHECK_TIMEOUT_MS = 45_000L
+    /**
+     * v1.14.0: owner-side not-CONNECTED watchdog. Armed when an offer is
+     * answered, re-armed by the kid's relay-only retry offer and by every
+     * FAILED dispose, cancelled the moment the pc reaches CONNECTED. This
+     * is what finally ends the "connecting" hang: a session that cannot
+     * reach CONNECTED fails with the REAL reason instead of dangling.
+     * Generous on purpose — a first attempt that is going to fail usually
+     * does so in 5-15 s, and the kid needs room to publish its retry offer.
+     */
+    const val RT_CONNECT_TIMEOUT_MS = 25_000L
     /** Screen frames over the realtime data channel — slightly faster than
      *  the chunked LIVE_SCREEN cadence because delivery is instant. */
     const val RT_SCREEN_FRAME_INTERVAL_MS = 1_200L

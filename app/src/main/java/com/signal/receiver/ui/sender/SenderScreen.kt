@@ -24,6 +24,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
@@ -728,12 +729,42 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             if (state.live.audioChunksPlayed > 0)
-                                "Playing live sound out loud (${state.live.audioChunksPlayed} chunks played)"
+                                "Playing live sound (${state.live.audioChunksPlayed} chunks played)"
                             else "Waiting for the first sound chunk...",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        // v1.14.0: SPEAKER / EARPIECE — the sound used to be
+                        // earpiece-only; now the loud speaker is the default
+                        // and switchable live.
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { viewModel.setSpeakerMode(true) },
+                                enabled = !state.speakerOn,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    if (state.speakerOn) "SPEAKER ON" else "SPEAKER",
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.setSpeakerMode(false) },
+                                enabled = state.speakerOn,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("EARPIECE", fontWeight = FontWeight.Bold)
+                            }
+                        }
                         Text(
-                            "Live sound plays on this phone's speaker.",
+                            if (state.speakerOn)
+                                "Playing on the MAIN SPEAKER at full volume."
+                            else "Playing on the EARPIECE — private listening.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1000,10 +1031,52 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                             // audio
                             Text(
                                 "LISTENING LIVE — direct mic connection. " +
-                                    "Sound plays on this phone's speaker in real time.",
+                                    "Sound plays in real time on this phone.",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
+                    }
+                    // v1.14.0: SPEAKER / EARPIECE toggle for REALTIME sessions
+                    // that carry sound (audio / video call / screen cast). The
+                    // sound used to be earpiece-only; now the loud speaker is
+                    // the default and switchable live — both options, as asked.
+                    if (state.rt.phase == "live" && (
+                        state.rt.kind == RealtimeService.KIND_AUDIO ||
+                        state.rt.kind == RealtimeService.KIND_CAM_AUDIO ||
+                        state.rt.kind == RealtimeService.KIND_SCREEN_AUDIO
+                    )) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { viewModel.setSpeakerMode(true) },
+                                enabled = !state.speakerOn,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    if (state.speakerOn) "SPEAKER ON" else "SPEAKER",
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.setSpeakerMode(false) },
+                                enabled = state.speakerOn,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("EARPIECE", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        Text(
+                            if (state.speakerOn)
+                                "MAIN SPEAKER at full volume — switch to earpiece any time."
+                            else "EARPIECE — private listening. Switch back to the loud speaker any time.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     if (state.rt.phase != "live") {
                         Text(

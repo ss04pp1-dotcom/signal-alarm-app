@@ -25,6 +25,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -241,109 +242,178 @@ class RealtimeService : LifecycleService() {
     private suspend fun runSession(sessionId: String, kind: String) = coroutineScope {
         val eScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         engineScope = eScope
-        val answerSet = java.util.concurrent.atomic.AtomicBoolean(false)
         val applied = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-        // v1.10.7: dynamic TURN relay credentials — fetched BEFORE the engine
+        // v1.14.0: dynamic TURN relay credentials — fetched BEFORE the engine
         // builds its PeerConnection so relay candidates are actually
-        // gathered. This is the fix for "the network is blocking a direct
-        // connection": without a TURN relay, two carrier-NAT phones can
-        // never connect. Failure is non-fatal (STUN-only, like v1.10.6).
-        val extraIceServers = runCatching {
+        // gathered. relayCapable = the JSON really carries TURN urls (a
+        // relay-only retry is only possible with a TURN server; STUN-only
+        // must keep the old fail behavior).
+        val turnJson = runCatching {
             TurnCredentials.iceServersJson(applicationContext)
-                ?.let { RealtimeEngine.parseIceServersJson(it) }
-        }.getOrNull().orEmpty()
+        }.getOrNull()
+        val extraIceServers = turnJson
+            ?.let { RealtimeEngine.parseIceServersJson(it) }
+            .orEmpty()
+        val relayCapable = turnJson?.contains("turn:") == true
         if (extraIceServers.isEmpty()) {
             Log.i(TAG, "No dynamic TURN servers — falling back to STUN-only")
         }
 
-        val eng = RealtimeEngine(applicationContext, kind, object : RealtimeEngine.EngineListener {
-            override fun onLocalOffer(sdp: String) {
-                eScope.launch { RealtimeSignaling.publishOffer(sessionId, sdp) }
-            }
+        // v1.14.0: the owner may answer TWICE (the relay retry publishes a
+        // fresh offer with a fresh SDP session id) — every NEW answer string
+        // is applied to the CURRENT engine. Thread-safe: written by the
+        // collector coroutine, never mutated elsewhere.
+        val lastAppliedAnswer = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        // The engine that is live RIGHT NOW (swapped by the relay retry).
+        val currentEngine = java.util.concurrent.atomic.AtomicReference<RealtimeEngine?>(null)
 
-            override fun onLocalCandidate(candidate: String) {
-                eScope.launch { RealtimeSignaling.addKidCandidate(sessionId, candidate) }
-            }
+        // v1.14.0 RELAY-ONLY RETRY: when the first attempt's ICE fails, this
+        // network is blocking every direct pair — the classic case is BOTH
+        // PHONES ON THE SAME WiFi: the router isolates clients (host pairs
+        // die) and cannot loop its own public IP back (srflx pairs die), so
+        // the only path that can EVER work is a TURN relay. Rebuild the
+        // engine with iceTransportsType=RELAY (only Cloudflare TURN
+        // candidates) and publish a fresh offer to the SAME session doc —
+        // the owner sees offerSdp change and rebuilds its side too. One
+        // retry per session; a second failure writes the honest `failed`.
+        var relayRetried = false
 
-            override fun onStateChanged(state: String) {
-                when (state) {
-                    "connected" -> eScope.launch {
-                        RealtimeSignaling.setStatus(sessionId, "live")
+        fun buildEngine(forceRelay: Boolean): RealtimeEngine {
+            val eng = RealtimeEngine(
+                applicationContext, kind,
+                object : RealtimeEngine.EngineListener {
+                    override fun onLocalOffer(sdp: String) {
+                        eScope.launch { RealtimeSignaling.publishOffer(sessionId, sdp) }
                     }
-                    "failed" -> eScope.launch {
+
+                    override fun onLocalCandidate(candidate: String) {
+                        eScope.launch { RealtimeSignaling.addKidCandidate(sessionId, candidate) }
+                    }
+
+                    override fun onStateChanged(state: String) {
+                        when (state) {
+                            "connected" -> eScope.launch {
+                                RealtimeSignaling.setStatus(sessionId, "live")
+                            }
+                            "failed" -> {
+                                val dead = currentEngine.get()
+                                if (!relayRetried && relayCapable && dead != null) {
+                                    relayRetried = true
+                                    Log.i(
+                                        TAG,
+                                        "direct ICE failed — automatic relay-only retry " +
+                                            "(turn.cloudflare.com)"
+                                    )
+                                    runCatching { dead.stop() }
+                                    currentEngine.set(
+                                        buildEngine(true).also { it.start() }
+                                    )
+                                } else {
+                                    eScope.launch {
+                                        RealtimeSignaling.setStatus(sessionId, "failed")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    override fun onPong(timestampMs: Long) { /* owner measures, not us */ }
+                },
+                extraIceServers, forceRelay,
+            )
+            engine = eng
+            currentEngine.set(eng)
+            return eng
+        }
+
+        val first = buildEngine(false)
+        try {
+            first.start()
+
+            // A) Signaling: owner's answer + ICE candidates + remote stop.
+            launch {
+                RealtimeSignaling.observe(sessionId).collect { session ->
+                    if (session == null) return@collect
+                    if (session.status == "stop" || session.status == "failed") {
+                        this@coroutineScope.cancel("session ended by status")
+                        return@collect
+                    }
+                    // v1.14.0: apply every NEW answer (the owner re-answers our
+                    // relay-retry offer) to the engine that is live right now.
+                    val answer = session.answerSdp
+                    val engNow = currentEngine.get()
+                    if (answer != null && engNow != null &&
+                        lastAppliedAnswer.get() != answer
+                    ) {
+                        lastAppliedAnswer.set(answer)
+                        engNow.onRemoteAnswer(answer)
+                    }
+                    session.ownerCandidates.forEach { c ->
+                        val eng2 = currentEngine.get()
+                        if (eng2 != null && applied.add(c)) eng2.onRemoteCandidate(c)
+                    }
+                }
+            }
+
+            // B) Screen modes: pump accessibility-captured JPEG frames into
+            //    the data channel at a steady cadence (delivery is instant;
+            //    capture speed is limited only by Android's rate limit).
+            //    v1.8.0: KIND_SCREEN_AUDIO streams the SAME frames beside the
+            //    voice track — one session, two senses.
+            if (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO) {
+                launch {
+                    while (isActive) {
+                        val started = SystemClock.elapsedRealtime()
+                        val bytes = withTimeoutOrNull(8_000L) { captureScreenFrame() }
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            currentEngine.get()?.sendFrame(bytes)
+                        }
+                        val spent = SystemClock.elapsedRealtime() - started
+                        delay((Constants.RT_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(250L))
+                    }
+                }
+            }
+
+            // C) Watchdog: the owner never answered (app closed / offline).
+            //    v1.7.2 FIX: write `failed` into the session doc BEFORE cancelling
+            //    — otherwise the owner's UI would wait on "connecting" forever.
+            //    v1.14.0: the condition is "NO answer ever arrived" — the relay
+            //    retry makes the owner answer a second time, which is NOT a
+            //    timeout (the old answerSet-once flag would have counted it).
+            launch {
+                delay(Constants.RT_ANSWER_TIMEOUT_MS)
+                if (lastAppliedAnswer.get() == null) {
+                    runCatching {
                         RealtimeSignaling.setStatus(sessionId, "failed")
                     }
+                    this@coroutineScope.cancel("no answer from owner")
                 }
             }
 
-            override fun onPong(timestampMs: Long) { /* owner measures, not us */ }
-        }, extraIceServers)
-        engine = eng
-        try {
-            eng.start()
-        } finally {
-            // v1.11.0: stop OUR engine through the LOCAL reference. The shared
-            // `engine` field may already point to a NEWER session's engine by
-            // the time this finally runs — stopping that one here would kill
-            // the new session's WebRTC stack mid-handshake.
-            runCatching { eng.stop() }
-        }
-
-        // A) Signaling: owner's answer + ICE candidates + remote stop.
-        launch {
-            RealtimeSignaling.observe(sessionId).collect { session ->
-                if (session == null) return@collect
-                if (session.status == "stop" || session.status == "failed") {
-                    this@coroutineScope.cancel("session ended by status")
-                    return@collect
-                }
-                if (!answerSet.get() && session.answerSdp != null) {
-                    answerSet.set(true)
-                    eng.onRemoteAnswer(session.answerSdp)
-                }
-                session.ownerCandidates.forEach { c ->
-                    if (applied.add(c)) eng.onRemoteCandidate(c)
-                }
-            }
-        }
-
-        // B) Screen modes: pump accessibility-captured JPEG frames into
-        //    the data channel at a steady cadence (delivery is instant;
-        //    capture speed is limited only by Android's rate limit).
-        //    v1.8.0: KIND_SCREEN_AUDIO streams the SAME frames beside the
-        //    voice track — one session, two senses.
-        if (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO) {
+            // D) Hard safety cap — nothing streams forever.
             launch {
-                while (isActive) {
-                    val started = SystemClock.elapsedRealtime()
-                    val bytes = withTimeoutOrNull(8_000L) { captureScreenFrame() }
-                    if (bytes != null && bytes.isNotEmpty()) {
-                        eng.sendFrame(bytes)
-                    }
-                    val spent = SystemClock.elapsedRealtime() - started
-                    delay((Constants.RT_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(250L))
-                }
+                delay(Constants.RT_SESSION_MAX_MS)
+                this@coroutineScope.cancel("session cap reached")
             }
-        }
 
-        // C) Watchdog: the owner never answered (app closed / offline).
-        //    v1.7.2 FIX: write `failed` into the session doc BEFORE cancelling
-        //    — otherwise the owner's UI would wait on "connecting" forever.
-        launch {
-            delay(Constants.RT_ANSWER_TIMEOUT_MS)
-            if (!answerSet.get()) {
-                runCatching {
-                    RealtimeSignaling.setStatus(sessionId, "failed")
-                }
-                this@coroutineScope.cancel("no answer from owner")
-            }
-        }
-
-        // D) Hard safety cap — nothing streams forever.
-        launch {
-            delay(Constants.RT_SESSION_MAX_MS)
-            this@coroutineScope.cancel("session cap reached")
+            // v1.14.0 FIX: hold THIS coroutine inside the try until the
+            // session scope is cancelled (STOP / failure / cap), so the
+            // finally below runs at SESSION END — the moment the v1.11.0
+            // comment always described. The v1.11.0 shape wrapped only
+            // start() (non-suspending), so its finally executed immediately
+            // after start() returned and raced the executor: depending on
+            // thread timing the engine could be stopped at birth. Live
+            // streams never had this because their try wraps real
+            // suspending loops. awaitCancellation() makes the intent
+            // explicit and provable.
+            awaitCancellation()
+        } finally {
+            // v1.11.0: stop OUR engine through a live reference — the shared
+            // `engine` field may already point to a NEWER session's engine.
+            // v1.14.0: stop the LATEST engine of THIS session (engine2 if
+            // the relay retry swapped it in).
+            runCatching { currentEngine.get()?.stop() }
         }
     }
 

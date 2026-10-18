@@ -7,6 +7,7 @@ import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -77,19 +78,37 @@ class RealtimeClient(private val context: Context) {
     @Volatile private var pc: PeerConnection? = null
     private var dataChannel: DataChannel? = null
 
-    /** v1.7.5 FIX: set SYNCHRONOUSLY in the collector before the PC is built
-     *  on the executor. The old `pc == null` check raced against the slow
-     *  factory init (~200-600 ms): the kid's first ICE candidate snapshot
-     *  typically arrives 50-200 ms after the offer snapshot, so
-     *  createPcAndAnswer ran TWICE — two PeerConnections, two published
-     *  answers (the second overwrote the first), candidates applied to the
-     *  wrong PC -> the intermittent "network is blocking a direct connection"
-     *  failure. One answer per client lifetime, no exceptions. */
-    @Volatile private var answering = false
-
+    /** v1.7.5 FIX: superseded in v1.14.0 by the [answeredOffer] check — set
+     *  SYNCHRONOUSLY in the collector before any pc exists, so a duplicate
+     *  snapshot of the SAME offer can never build twice, while a genuinely
+     *  NEW offer (the kid's relay-only retry) is answered exactly once too.
+     *  (The old `pc == null` check raced against the slow factory init.) */
     @Volatile private var stopped = false
     @Volatile private var gotRtt = false
     @Volatile private var tornDown = false
+
+    /** v1.14.0: the offer string we last answered. A DIFFERENT string means
+     *  the kid rebuilt its engine (relay-only retry) — we rebuild our side.
+     *  Set synchronously in the collector; only that coroutine writes it. */
+    @Volatile private var answeredOffer: String? = null
+
+    /** v1.14.0: owner-side audio output preference (loud speaker default).
+     *  See [RtAudioRoute] — the earpiece-only complaint this fixes. */
+    @Volatile private var speakerPref = true
+
+    /** True once [RtAudioRoute] was applied for an audio-bearing session. */
+    private var routedAudio = false
+
+    /** v1.14.0: not-CONNECTED-within-[Constants.RT_CONNECT_TIMEOUT_MS]
+     *  watchdog. Covers BOTH the first attempt and the relay retry, and it
+     *  is what finally ends the "connecting forever" hang: a session that
+     *  cannot reach CONNECTED fails honestly instead of dangling. */
+    private var connectDeadline: Job? = null
+
+    /** v1.14.0: only the CURRENT pc's callbacks count. When a rebuild
+     *  disposes the old pc, its late CLOSED/FAILED events must stay silent
+     *  — the old shared observer treated them as real session events. */
+    private val pcEpoch = java.util.concurrent.atomic.AtomicInteger(0)
 
     /** v1.10.7: dynamic TURN relay servers fetched from the Worker's
      *  /api/turn before the PeerConnection is built — the fix for the
@@ -120,10 +139,12 @@ class RealtimeClient(private val context: Context) {
         kind: String,
         listener: Listener,
         wakeTimeoutMs: Long = Constants.RT_CHECK_TIMEOUT_MS,
+        speakerOn: Boolean = true,
     ) {
         this.sessionId = sessionId
         this.kind = kind
         this.listener = listener
+        this.speakerPref = speakerOn
         listener.onPhase("connecting", "Waiting for the other phone to wake and connect…")
 
         scope.launch {
@@ -152,16 +173,21 @@ class RealtimeClient(private val context: Context) {
                     return@collect
                 }
                 // First offer -> build PC + answer exactly once (see the
-                // `answering` guard note above — `pc == null` alone raced).
+                // v1.7.5/v1.14.0 note above — the answeredOffer check makes
+                // double-builds impossible while still allowing a genuinely
+                // NEW offer from the kid's relay-only retry).
                 val offer = session.offerSdp
-                if (offer != null && pc == null && !stopped && !answering) {
-                    answering = true
+                if (offer != null && !stopped && answeredOffer != offer) {
+                    val isRetry = answeredOffer != null
+                    answeredOffer = offer
                     // v1.13.0: the phone is UP and offering — tell the owner
                     // (also stops the cold-wake retry loop; further pushes
                     // are pointless once the session exists).
                     listener.onPhase(
                         "negotiating",
-                        "The phone is up — setting up the direct link…"
+                        if (isRetry)
+                            "Direct link blocked — retrying through the TURN relay…"
+                        else "The phone is up — setting up the direct link…"
                     )
                     createPcAndAnswer(sessionId, offer)
                 }
@@ -182,14 +208,17 @@ class RealtimeClient(private val context: Context) {
             }
         }
 
-        // Overall watchdog: if the kid never answers the wake signal say so
-        // clearly, including the REAL cause on Chinese-ROM kid phones (the
-        // app force-closed by a swipe, or frozen by the power manager).
+        // Overall watchdog: if the kid never OFFERS say so clearly, including
+        // the REAL cause on Chinese-ROM kid phones (the app force-closed by a
+        // swipe, or frozen by the power manager).
         // v1.13.0: timed by [wakeTimeoutMs] so a cold-wake retry budget
         // (multiple pushes over minutes) is not killed at the old 45 s.
+        // v1.14.0: the condition is answeredOffer==null ("no offer ever") —
+        // `pc == null` no longer matches, because a relay-retry rebuild
+        // intentionally spends time with pc disposed between generations.
         scope.launch {
             delay(wakeTimeoutMs)
-            if (!stopped && pc == null) {
+            if (!stopped && answeredOffer == null) {
                 stopped = true
                 listener.onPhase(
                     "failed",
@@ -208,29 +237,57 @@ class RealtimeClient(private val context: Context) {
         executor.execute {
             if (stopped) return@execute
             runCatching {
-                PeerConnectionFactory.initialize(
-                    PeerConnectionFactory.InitializationOptions.builder(context)
-                        .setEnableInternalTracer(false)
-                        .createInitializationOptions()
-                )
+                // v1.14.0 REBUILD: a NEW offer means the kid replaced its
+                // engine (relay-only retry). Invalidate the old observer and
+                // dispose the old pc FIRST — its late CLOSED/FAILED events
+                // must not be mistaken for this session ending.
+                val epoch = pcEpoch.incrementAndGet()
+                pc?.let { old ->
+                    runCatching { old.close() }
+                    runCatching { old.dispose() }
+                }
+                pc = null
+                dataChannel = null
 
-                val adm = JavaAudioDeviceModule.builder(context).createAudioDeviceModule()
-                audioModule = adm
-                factory = PeerConnectionFactory.builder()
-                    .setAudioDeviceModule(adm)
-                    .setVideoEncoderFactory(
-                        DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
+                if (factory == null) {
+                    PeerConnectionFactory.initialize(
+                        PeerConnectionFactory.InitializationOptions.builder(context)
+                            .setEnableInternalTracer(false)
+                            .createInitializationOptions()
                     )
-                    .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBase.eglBaseContext))
-                    .createPeerConnectionFactory()
+                    val adm = JavaAudioDeviceModule.builder(context).createAudioDeviceModule()
+                    audioModule = adm
+                    factory = PeerConnectionFactory.builder()
+                        .setAudioDeviceModule(adm)
+                        .setVideoEncoderFactory(
+                            DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
+                        )
+                        .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBase.eglBaseContext))
+                        .createPeerConnectionFactory()
+                }
 
                 val config = PeerConnection.RTCConfiguration(
                     RealtimeEngine.iceServers() + dynamicIceServers
                 ).apply {
                     sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
                 }
-                pc = factory!!.createPeerConnection(config, pcObserver)
+                pc = factory!!.createPeerConnection(config, newPcObserver(epoch))
                     ?: error("createPeerConnection returned null")
+
+                // v1.14.0 AUDIO ROUTING: kinds that carry sound route the
+                // output BEFORE the answer, so the very first frame is
+                // already on the loud speaker (was: earpiece at call volume).
+                if (kind == RealtimeService.KIND_AUDIO ||
+                    kind == RealtimeService.KIND_CAM_AUDIO ||
+                    kind == RealtimeService.KIND_SCREEN_AUDIO
+                ) {
+                    RtAudioRoute.apply(context, speakerPref)
+                    routedAudio = true
+                }
+
+                // v1.14.0: honest failure instead of "connecting" forever —
+                // armed here, re-armed on every rebuild, cancelled on CONNECTED.
+                scheduleConnectDeadline()
 
                 pc!!.setRemoteDescription(
                     object : SdpObserver {
@@ -276,70 +333,99 @@ class RealtimeClient(private val context: Context) {
         }
     }
 
-    private val pcObserver = object : PeerConnection.Observer {
-        override fun onIceCandidate(candidate: IceCandidate) {
-            val sid = sessionId ?: return
-            scope.launch {
-                RealtimeSignaling.addOwnerCandidate(
-                    sid, RealtimeEngine.candidateToString(candidate)
-                )
-            }
-        }
+    /**
+     * v1.14.0: per-pc observer. `epoch == pcEpoch.get()` only while THIS pc
+     * is the current one — a rebuild (new offer) or a FAILED-dispose bumps
+     * the epoch and every older observer goes silent, so the pc we disposed
+     * ourselves can never report "session ended".
+     */
+    private fun newPcObserver(epoch: Int): PeerConnection.Observer =
+        object : PeerConnection.Observer {
+            private fun current() = pcEpoch.get() == epoch
 
-        override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
-            when (newState) {
-                PeerConnection.PeerConnectionState.CONNECTED -> {
-                    listener?.onPhase("live", "")
+            override fun onIceCandidate(candidate: IceCandidate) {
+                if (!current()) return
+                val sid = sessionId ?: return
+                scope.launch {
+                    RealtimeSignaling.addOwnerCandidate(
+                        sid, RealtimeEngine.candidateToString(candidate)
+                    )
                 }
-                PeerConnection.PeerConnectionState.FAILED -> {
-                    if (!stopped && !gotRtt) {
-                        stopped = true
-                        listener?.onPhase(
-                            "failed",
-                            "The network is blocking a direct connection " +
-                                "(strict NAT / hotspot). The normal LIVE mode still works."
-                        )
-                        teardown()
+            }
+
+            override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
+                if (!current()) return
+                when (newState) {
+                    PeerConnection.PeerConnectionState.CONNECTED -> {
+                        connectDeadline?.cancel()
+                        // Re-assert the output route at media start — some
+                        // ROMs reset routing when the audio unit spins up.
+                        if (routedAudio) RtAudioRoute.apply(context, speakerPref)
+                        listener?.onPhase("live", "")
                     }
-                }
-                PeerConnection.PeerConnectionState.CLOSED -> {
-                    if (!stopped) {
-                        stopped = true
-                        listener?.onPhase("stopped", "The other phone ended the session.")
-                        teardown()
+                    PeerConnection.PeerConnectionState.FAILED -> {
+                        if (!stopped && !gotRtt) {
+                            // v1.14.0: do NOT tear the client down — the kid's
+                            // relay-only retry is arriving as a fresh offer.
+                            // Drop only the dead pc (silently: bump epoch so
+                            // its own CLOSED event is ignored) and keep
+                            // listening for the retry.
+                            pcEpoch.incrementAndGet()
+                            pc?.let { dead ->
+                                runCatching { dead.close() }
+                                runCatching { dead.dispose() }
+                            }
+                            pc = null
+                            dataChannel = null
+                            listener?.onPhase(
+                                "negotiating",
+                                "Direct link blocked — waiting for the other phone " +
+                                    "to retry through the TURN relay…"
+                            )
+                            scheduleConnectDeadline()
+                        }
                     }
+                    PeerConnection.PeerConnectionState.CLOSED -> {
+                        if (!stopped) {
+                            stopped = true
+                            listener?.onPhase("stopped", "The other phone ended the session.")
+                            teardown()
+                        }
+                    }
+                    else -> Unit
                 }
-                else -> Unit
             }
-        }
 
-        override fun onDataChannel(channel: DataChannel?) {
-            // Kid (offerer) created the "rt" channel — receive frames / pings on it.
-            dataChannel = channel
-            channel?.registerObserver(dcObserver)
-        }
-
-        override fun onTrack(transceiver: RtpTransceiver?) {
-            val track = transceiver?.receiver?.track() ?: return
-            if (track is VideoTrack) {
-                listener?.onVideoTrack(track)
+            override fun onDataChannel(channel: DataChannel?) {
+                if (!current()) return
+                // Kid (offerer) created the "rt" channel — receive frames / pings on it.
+                dataChannel = channel
+                channel?.registerObserver(dcObserver)
             }
-        }
 
-        override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
-            val track = receiver?.track()
-            if (track is VideoTrack) listener?.onVideoTrack(track)
-        }
+            override fun onTrack(transceiver: RtpTransceiver?) {
+                if (!current()) return
+                val track = transceiver?.receiver?.track() ?: return
+                if (track is VideoTrack) {
+                    listener?.onVideoTrack(track)
+                }
+            }
 
-        override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState) {}
-        override fun onSignalingChange(newState: PeerConnection.SignalingState) {}
-        override fun onIceConnectionReceivingChange(receiving: Boolean) {}
-        override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState) {}
-        override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
-        override fun onAddStream(stream: MediaStream?) {}
-        override fun onRemoveStream(stream: MediaStream?) {}
-        override fun onRenegotiationNeeded() {}
-    }
+            override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
+                if (!current()) return
+                val track = receiver?.track()
+                if (track is VideoTrack) listener?.onVideoTrack(track)
+            }
+
+            override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState) {}
+            override fun onSignalingChange(newState: PeerConnection.SignalingState) {}
+            override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+            override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState) {}
+            override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+            override fun onAddStream(stream: MediaStream?) {}
+            override fun onRemoveStream(stream: MediaStream?) {}
+            override fun onRenegotiationNeeded() {}
+        }
 
     private val dcObserver = object : DataChannel.Observer {
         override fun onBufferedAmountChange(previousAmount: Long) {}
@@ -417,9 +503,48 @@ class RealtimeClient(private val context: Context) {
         listener?.onPhase("failed", message)
     }
 
+    /** v1.14.0: switch this session's audio output — loud speaker <-> earpiece. */
+    fun setLoudspeaker(on: Boolean) {
+        speakerPref = on
+        if (routedAudio && !stopped) RtAudioRoute.apply(context, on)
+    }
+
+    /**
+     * v1.14.0: not-CONNECTED-within-timeout watchdog. Re-armed by every new
+     * offer (the kid's relay retry) and by every FAILED dispose; cancelled
+     * the moment CONNECTED arrives. This is what finally ends the
+     * "connecting forever" hang — the session either connects or fails
+     * with the REAL reason.
+     */
+    private fun scheduleConnectDeadline() {
+        connectDeadline?.cancel()
+        connectDeadline = scope.launch {
+            delay(Constants.RT_CONNECT_TIMEOUT_MS)
+            if (stopped) return@launch
+            stopped = true
+            listener?.onPhase(
+                "failed",
+                "The network is blocking the connection. This happens when BOTH " +
+                    "phones are on the SAME WiFi (the router blocks phone-to-phone " +
+                    "links) or the relay could not get through either. Try " +
+                    "different networks — e.g. one phone on mobile data."
+            )
+            val sid = sessionId
+            if (sid != null) {
+                runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+            }
+            teardown()
+        }
+    }
+
     private fun teardown() {
         if (tornDown) return
         tornDown = true
+        connectDeadline?.cancel()
+        if (routedAudio) {
+            runCatching { RtAudioRoute.restore(context) }
+            routedAudio = false
+        }
         executor.execute {
             runCatching { dataChannel?.close() }
             runCatching { pc?.close() }

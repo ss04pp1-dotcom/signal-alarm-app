@@ -29,31 +29,22 @@ import java.util.concurrent.Executors
 /**
  * v1.7.0 REALTIME — kid-side WebRTC engine (the PUBLISHER).
  *
- * Builds a direct phone-to-phone connection to the owner and publishes:
- *  - audio  : the microphone as a REAL streaming track (~0.15-0.3 s latency —
- *             no chunks, no Firestore round-trips, continuous sound)
- *  - camera : the front camera as a REAL 640x480@15 video track
- *  - back_camera (v1.9.0): the BACK camera as a REAL 1280x720@15 video
- *             track — what the phone is pointing at, the real-world view
- *  - screen : accessibility-captured JPEG frames over an unreliable
- *             DataChannel (delivered the instant they are taken — a slow
- *             network drops stale frames instead of delaying fresh ones)
- *  - check  : no media — just answers the owner's ping to measure whether a
- *             direct connection is possible RIGHT NOW
- *
- * The engine is PURE WebRTC: all Firestore signaling is done by its owner
- * (RealtimeService) through the [EngineListener] callbacks.
- *
- * ICE (v1.10.7): Google + Cloudflare STUN statically, PLUS dynamic TURN
- * relay credentials ([extraIceServers], fetched from the Worker's /api/turn
- * by the service before the engine starts) — without a working TURN relay,
- * sessions between two BD carrier-NAT phones can never connect.
+ * v1.14.0: [forceRelay] builds the PeerConnection with
+ * iceTransportsType = RELAY — ONLY Cloudflare TURN relay candidates are
+ * gathered. This is the automatic second attempt when the first (all
+ * transports) attempt fails: on a WiFi network with client isolation / a
+ * no-hairpin NAT (both phones on the SAME WiFi — the user's reported
+ * failure), host candidates are blocked by the router and srflx candidates
+ * share the same public IP which the router cannot loop back, so the ONLY
+ * path that can ever work is the relay — and forcing it also stops ICE
+ * from wasting time on pairs that are guaranteed to fail.
  */
 class RealtimeEngine(
     private val context: Context,
     private val kind: String,
     private val listener: EngineListener,
     private val extraIceServers: List<PeerConnection.IceServer> = emptyList(),
+    private val forceRelay: Boolean = false,
 ) {
     interface EngineListener {
         /** Local SDP offer is ready to be published to the session doc. */
@@ -171,6 +162,11 @@ class RealtimeEngine(
 
                 val config = PeerConnection.RTCConfiguration(iceServers() + extraIceServers).apply {
                     sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                    // v1.14.0 relay-only retry: gather ONLY TURN relay
+                    // candidates (see class doc).
+                    iceTransportsType = if (forceRelay)
+                        PeerConnection.IceTransportsType.RELAY
+                    else PeerConnection.IceTransportsType.ALL
                 }
                 pc = factory!!.createPeerConnection(config, pcObserver)
                     ?: error("createPeerConnection returned null")
