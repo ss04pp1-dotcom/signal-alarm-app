@@ -30,7 +30,6 @@ import com.signal.receiver.ui.history.HistoryScreen
 import com.signal.receiver.ui.home.HomeScreen
 import com.signal.receiver.ui.kid.KidHomeScreen
 import com.signal.receiver.ui.kid.KidStatusScreen
-import com.signal.receiver.ui.kid.PermissionFlowScreen
 import com.signal.receiver.ui.onboarding.OnboardingScreen
 import com.signal.receiver.ui.sender.SenderScreen
 import com.signal.receiver.ui.settings.SettingsScreen
@@ -43,9 +42,6 @@ object Routes {
     const val HISTORY = "history"
     const val ONBOARDING = "onboarding"
     const val STATUS = "status"
-
-    /** v1.10.3 sequential auto permission flow (kid build only). */
-    const val PERMISSION_FLOW = "permission_flow"
 }
 
 private data class BottomItem(
@@ -138,13 +134,6 @@ fun AppNavHost() {
             }
             composable(Routes.STATUS) {
                 KidStatusScreen(navController = navController)
-            }
-            // v1.10.3: sequential auto permission flow — auto-opened by the
-            // kid home screen whenever critical permissions are missing.
-            if (AppMode.KID) {
-                composable(Routes.PERMISSION_FLOW) {
-                    PermissionFlowScreen(navController = navController)
-                }
             }
         }
     }

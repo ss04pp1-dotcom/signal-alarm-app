@@ -47,13 +47,11 @@ import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,19 +59,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import com.signal.receiver.ui.home.HomeViewModel
 import com.signal.receiver.ui.nav.Routes
-import kotlinx.coroutines.launch
 
 /**
  * 100% pixel-perfect Islamic Life home screen matching reference image.
@@ -93,37 +87,20 @@ fun KidHomeScreen(
     // Are all permissions granted?
     val allPermissionsGranted = state.allCritical && state.onboardingDone
 
-    // ================= v1.10.3 AUTO PERMISSION FLOW =================
-    // Whenever the kid app is entered and any critical permission is still
-    // missing, automatically open the sequential permission flow that asks
-    // for EVERY permission one after another. The flow marks itself
-    // "deferred" for this session on any exit (see PermissionFlowSession),
-    // so this can never loop; it re-arms on the next real app launch.
-    val lifecycleOwner = LocalLifecycleOwner.current
-
-    fun maybeStartPermissionFlow() {
-        if (PermissionFlowSession.deferredThisSession) return
-        navController?.navigate(Routes.PERMISSION_FLOW) { launchSingleTop = true }
-    }
-
-    // (a) Fresh entry: fires once the real permission state has loaded.
-    LaunchedEffect(state.loaded, state.allCritical) {
-        if (state.loaded && !state.allCritical) maybeStartPermissionFlow()
-    }
-
-    // (b) Re-entry while the app is alive (home becomes RESUMED again and
-    // permissions are still missing — e.g. process kept alive in background).
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME &&
-                state.loaded && !state.allCritical
-            ) {
-                maybeStartPermissionFlow()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
+    // ================= v1.10.6 NATIVE PERMISSION CHAIN =================
+    // The custom "Permission Setup" screen (v1.10.3) was removed on the
+    // parent's request — its buttons only opened the native prompts anyway.
+    // The kid app now asks for every missing permission purely through the
+    // NATIVE system prompts: runtime dialogs one after another, then the
+    // special-access Settings pages, with no intermediate app UI. The chain
+    // halts quietly if the user returns from a Settings page without
+    // granting (never twice in one session) and re-arms on the next real app
+    // launch. The red security FAB + STATUS screen remain the manual path.
+    NativePermissionChain(
+        loaded = state.loaded,
+        allCritical = state.allCritical,
+        viewModel = viewModel,
+    )
 
     Scaffold(
         floatingActionButton = {
