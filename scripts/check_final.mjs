@@ -169,7 +169,7 @@ function b64UrlEncode(bytes) {
 }
 function pemToBinary(pem) {
   const b64 = String(pem)
-    .replace('[REDACTED:ssh_private_key]', '')
+    .replace('-----BEGIN PRIVATE KEY-----', '')
     .replace('-----END PRIVATE KEY-----', '')
     .replace(/\s+/g, '');
   const bin = atob(b64);
