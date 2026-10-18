@@ -49,7 +49,7 @@ jobs:
           ls -la release/
 
       # Primary delivery: attach the raw APKs to the version's GitHub
-      # Release. The release must already exist (created from outside).
+      # Release, creating the release first when it does not exist yet.
       # --clobber makes re-runs overwrite stale assets of the same name.
       - name: Attach APKs to GitHub Release
         env:
@@ -60,7 +60,15 @@ jobs:
             gh release upload "$TAG" release/*.apk --clobber --repo "$GITHUB_REPOSITORY"
             echo "APKs attached to $TAG"
           else
-            echo "Release $TAG does not exist yet — skipping release upload."
+            # v1.11.0: create the release when it does not exist yet. The old
+            # flow just skipped ("Release does not exist yet") and silently
+            # produced a green build with NO release — every version then
+            # depended on someone creating the release by hand first.
+            gh release create "$TAG" release/*.apk \
+              --title "$TAG" \
+              --notes "Automated build of $TAG. See commit history for the change log." \
+              --repo "$GITHUB_REPOSITORY"
+            echo "Release $TAG created with APKs."
           fi
 
       # Secondary path (downloads page). Non-fatal: while the storage quota
