@@ -130,6 +130,16 @@ object Constants {
     const val LIVE_SCREEN_MAX_DIM_PX = 1080
     const val LIVE_SCREEN_MAX_RAW_BYTES = 60_000
     const val LIVE_FIELD_STREAM_ID = "liveStreamId"
+    /** v1.10.9: how long the service stays foreground AFTER a stream ends
+     *  (the "grace warm-hold"). The kid ROM freezes the app process ~30 s
+     *  after the last work stops; a frozen process then receives the next
+     *  LIVE command 2-6 MINUTES late (measured in the wild on CLK-LX2:
+     *  120 s, 277 s, 361 s, 367 s). Staying foreground keeps the process
+     *  warm, so a restart inside this window lands in ~2 s, exactly like
+     *  the first command of the day. v1.10.8 used 75 s; raised to 4 min
+     *  because the wake lock is now released at stream end (the hold is
+     *  only the cheap foreground service — no CPU-awake cost). */
+    const val LIVE_WARM_HOLD_MS = 240_000L
 
     // --- REALTIME (WebRTC P2P, v1.7.0) ---
     /** Hard safety cap — a direct realtime session never streams forever. */

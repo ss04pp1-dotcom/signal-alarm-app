@@ -121,8 +121,17 @@ class LiveStreamService : LifecycleService() {
     // v1.10.8 state:
     /** When the RUNNING stream's own signal was created (stale-stop guard). */
     @Volatile private var streamStartedAtMs = 0L
-    /** Post-stream 75 s warm-hold (see [scheduleEndOfStream]). */
+    /** Post-stream warm-hold (see [scheduleEndOfStream]). */
     private var graceJob: Job? = null
+
+    /**
+     * v1.10.9: bumped on EVERY stream start. An OLD stream's finally block
+     * runs asynchronously (after its coroutine is cancelled), which may be
+     * AFTER a newer stream's onStartCommand already re-acquired the wake
+     * lock. Comparing generations lets the old finally know a newer stream
+     * took over — so it must NOT release the new stream's wake lock.
+     */
+    private val generation = java.util.concurrent.atomic.AtomicInteger(0)
 
     // ---- video-only state ----
     private val cameraLifecycle = ActiveLifecycleOwner()
@@ -188,6 +197,7 @@ class LiveStreamService : LifecycleService() {
             ?: System.currentTimeMillis()
         acquireWakeLock()
 
+        val myGen = generation.incrementAndGet()
         streamJob = lifecycleScope.launch {
             try {
                 // `this` = this coroutine's scope — passed down so the stream
@@ -200,9 +210,9 @@ class LiveStreamService : LifecycleService() {
                 }
             } finally {
                 releaseMic()
-                // v1.10.8: end-of-stream hygiene (late chunk sweep + 75 s
+                // v1.10.8: end-of-stream hygiene (late chunk sweep +
                 // warm-hold) instead of a hard immediate stopSelfClean().
-                scheduleEndOfStream(signalId)
+                scheduleEndOfStream(signalId, myGen)
             }
         }
         return START_NOT_STICKY
@@ -616,28 +626,35 @@ class LiveStreamService : LifecycleService() {
     }
 
     /**
-     * v1.10.8 — what happens when a stream ends (stop signal, safety cap or
+     * v1.10.9 — what happens when a stream ends (stop signal, safety cap or
      * failure), running ONCE from the stream coroutine's finally block:
      *
-     *  1. LATE CHUNK SWEEP (+60 s): every chunk doc of THIS stream the owner
+     *  1. WAKE LOCK RELEASED NOW: the PARTIAL_WAKE_LOCK (CPU awake) is only
+     *     needed while capturing. The warm-hold below needs just the cheap
+     *     foreground service, so the lock is dropped the moment the stream
+     *     ends — a hold no longer costs battery. Guarded by [generation] so
+     *     the async finally of an OLD stream can never release the lock of a
+     *     NEWER stream that already took over.
+     *
+     *  2. LATE CHUNK SWEEP (+60 s): every chunk doc of THIS stream the owner
      *     never consumed is deleted from Firestore. The owner's app deletes
      *     each chunk as it displays it, so anything still there a minute after
      *     the stream ended is an orphan nobody will ever read. Before this
      *     fix, abandoned streams piled up forever (225 orphan chunk docs were
      *     measured in the wild from ONE abandoned 4.5-min stream).
      *
-     *  2. GRACE WARM-HOLD (75 s): the service does NOT stop immediately. The
+     *  3. GRACE WARM-HOLD (4 min): the service does NOT stop immediately. The
      *     #1 "stop and restart doesn't work" complaint was NOT an app bug:
      *     the stream ends -> the ROM freezes the process within ~30 s -> the
-     *     owner's next LIVE command sits in the queue ~2 MINUTES before the
-     *     phone wakes (measured on the kid phone: 2 s while warm, 120 s
-     *     once frozen). Staying foreground for 75 s after the stream ends
-     *     keeps the process warm, so a restart command sent within the next
-     *     minute lands in ~2 s, exactly like the first one did. The mic /
-     *     camera are already released by the stream's own finally blocks —
-     *     only process warmth remains.
+     *     owner's next LIVE command sits in the queue 2-6 MINUTES before the
+     *     phone wakes (measured on the kid phone CLK-LX2: 2 s while warm;
+     *     120 s, 277 s, 361 s and 367 s once frozen). Staying foreground
+     *     after the stream ends keeps the process warm, so a restart command
+     *     sent within the next 4 minutes lands in ~2 s, exactly like the
+     *     first one did. The mic / camera are already released by the
+     *     stream's own finally blocks — only process warmth remains.
      */
-    private fun scheduleEndOfStream(streamId: String) {
+    private fun scheduleEndOfStream(streamId: String, gen: Int) {
         val app = runCatching { SignalApp.get(this) }.getOrNull()
         if (app != null) {
             app.appScope.launch {
@@ -647,9 +664,14 @@ class LiveStreamService : LifecycleService() {
                 Log.i(TAG, "late chunk sweep done for $streamId")
             }
         }
+        // v1.10.9: stream over -> the CPU-awake lock is dead weight now.
+        if (generation.get() == gen) {
+            releaseWakeLock()
+            Log.i(TAG, "stream over — wake lock released (warm-hold is FGS-only)")
+        }
         if (graceJob?.isActive == true) return
         graceJob = lifecycleScope.launch {
-            delay(75_000L)
+            delay(Constants.LIVE_WARM_HOLD_MS)
             if (streamJob?.isActive == true) {
                 // A newer stream took over while we were holding — leave it
                 // running; its own finally will re-schedule the hold.
