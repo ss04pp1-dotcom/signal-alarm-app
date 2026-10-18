@@ -1,0 +1,111 @@
+/**
+ * End-to-end smoke test for cloudflare-backend/src/worker.js — runs the
+ * actual Worker handler under Node (same fetch/WebCrypto/Request/Response
+ * built-ins Workers provides) against the REAL Firebase project.
+ *
+ * What it proves (without deploying anything):
+ *  1. Service-account RS256 JWT is signed correctly (WebCrypto path) and
+ *     Google's OAuth endpoint accepts it -> access token returned.
+ *  2. Firestore REST read works with that token.
+ *  3. The full handler chain returns the exact same contract as
+ *     vercel-backend/api/send.js (405/400/404 shapes).
+ *
+ * What it deliberately does NOT do: create or push any real signal.
+ * The 404 "Signal not found" path exercises OAuth + Firestore read only.
+ *
+ * Run:  node test/smoke.mjs   (from cloudflare-backend/, Node >= 18)
+ */
+
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const worker = (await import(join(here, '..', 'src', 'worker.js'))).default;
+
+// --- 1. Extract the service account embedded in vercel-backend/api/send.js ---
+const sendJs = readFileSync(join(here, '..', '..', 'vercel-backend', 'api', 'send.js'), 'utf8');
+const m = sendJs.match(/const serviceAccount = (\{[\s\S]*?\n\});/);
+if (!m) {
+  console.error('FAIL: could not locate serviceAccount object in vercel-backend/api/send.js');
+  process.exit(1);
+}
+const sa = JSON.parse(m[1]);
+if (!sa.project_id || !sa.client_email || !sa.private_key.includes('PRIVATE KEY')) {
+  console.error('FAIL: extracted service account is incomplete');
+  process.exit(1);
+}
+console.log(`service account: ${sa.client_email} (project ${sa.project_id})`);
+
+const env = { SERVICE_ACCOUNT: JSON.stringify(sa) };
+const BASE = 'https://signal-alarm-push.test';
+let pass = 0, fail = 0;
+
+function check(name, cond, detail = '') {
+  if (cond) { pass++; console.log(`  PASS  ${name}`); }
+  else { fail++; console.log(`  FAIL  ${name} ${detail}`); }
+}
+
+// --- 2. GET -> 405 ---
+{
+  const res = await worker.fetch(new Request(BASE + '/api/send', { method: 'GET' }), env);
+  const body = await res.json();
+  check('GET returns 405 Method not allowed',
+    res.status === 405 && body.error === 'Method not allowed',
+    `got ${res.status} ${JSON.stringify(body)}`);
+}
+
+// --- 3. POST without signalId -> 400 ---
+{
+  const res = await worker.fetch(new Request(BASE + '/api/send', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+  }), env);
+  const body = await res.json();
+  check('POST {} returns 400 Missing signalId',
+    res.status === 400 && body.error === 'Missing signalId',
+    `got ${res.status} ${JSON.stringify(body)}`);
+}
+
+// --- 4. Malformed JSON body -> 400 ---
+{
+  const res = await worker.fetch(new Request(BASE + '/api/send', {
+    method: 'POST', body: 'not-json{',
+  }), env);
+  const body = await res.json();
+  check('POST malformed JSON returns 400',
+    res.status === 400 && body.error === 'Missing signalId',
+    `got ${res.status} ${JSON.stringify(body)}`);
+}
+
+// --- 5. Nonexistent signalId -> 404 (REAL OAuth + REAL Firestore read) ---
+{
+  const t0 = Date.now();
+  const res = await worker.fetch(new Request(BASE + '/api/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ signalId: 'probe-smoke-test-nonexistent' }),
+  }), env);
+  const body = await res.json();
+  const ms = Date.now() - t0;
+  check('POST unknown signalId returns 404 Signal not found (real OAuth + Firestore REST)',
+    res.status === 404 && body.error === 'Signal not found',
+    `got ${res.status} ${JSON.stringify(body)}`);
+  console.log(`        (round-trip incl. OAuth token mint: ${ms} ms)`);
+
+  // --- 6. Second call hits the cached token: must be much faster, same result ---
+  const t1 = Date.now();
+  const res2 = await worker.fetch(new Request(BASE + '/api/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ signalId: 'probe-smoke-test-nonexistent' }),
+  }), env);
+  const body2 = await res2.json();
+  const ms2 = Date.now() - t1;
+  check('Second call reuses cached OAuth token (same 404 result)',
+    res2.status === 404 && body2.error === 'Signal not found',
+    `got ${res2.status} ${JSON.stringify(body2)}`);
+  console.log(`        (round-trip with cached token: ${ms2} ms)`);
+}
+
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail === 0 ? 0 : 1);

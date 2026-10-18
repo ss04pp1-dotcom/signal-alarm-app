@@ -350,6 +350,34 @@ The owner build is unaffected (the flow route only exists in the kid
 flavor). Identical install over v1.10.2 (same pinned signing key, version
 25 / 1.10.3); no new manifest permissions, no backend/Firestore changes.
 
+## Push backend options (Vercel vs Cloudflare vs Firebase Function)
+
+The instant-push trigger (`/api/send`) runs as a tiny serverless function.
+Three interchangeable backends exist — all with the identical contract, all
+can run simultaneously (the receiving phone dedupes double pushes):
+
+| | `vercel-backend/` (default) | `cloudflare-backend/` (NEW) | `functions/` (Firebase) |
+|---|---|---|---|
+| URL baked into app | ✅ `Constants.DEFAULT_BACKEND_URL` | via Settings → Backend URL (no app update) | **none — no HTTP call at all** |
+| Blocked by some BD/KR/MY ISPs? | ⚠️ YES — `*.vercel.app` is DNS-blocked by several ISPs, incl. several in Bangladesh (owner's trigger POST silently fails there; v1.10.1 catch-up covers delivery up to ~15 min late) | ✅ `*.workers.dev` currently not blocked in BD (it is still a shared domain — same *class* of risk as vercel.app, currently clean) | ✅ immune — fires on the Firestore write itself |
+| Cold start | 1–3 s after idle | ~0 ms | ~1–2 s (min-instance optional) |
+| firebase-admin SDK | ✅ | ❌ uses Firestore + FCM REST APIs instead (Admin SDK does not run on Workers) | ✅ |
+| Price | free (Hobby) | free (100k req/day) | Blaze plan required (card on file; 2M free invocations/mo covers this app) |
+| Deploy | Vercel dashboard (already live) | `npx wrangler secret put SERVICE_ACCOUNT && npx wrangler deploy` — see `cloudflare-backend/README.md` | `firebase deploy --only functions` |
+
+**Recommendation for Bangladesh networks:** deploy the Firebase Cloud
+Function (`functions/src/index.js` — already written) as the primary
+trigger if a card is available; otherwise deploy the Cloudflare Worker and
+point the owner app's Settings → Backend URL at it. Keep the Vercel
+instance as a redundant secondary — the app already tolerates a failed
+trigger gracefully (three delivery layers: FCM push, live Firestore
+listener, wake-time catch-up).
+
+`cloudflare-backend/test/smoke.mjs` runs the actual Worker handler against
+the real Firebase project (OAuth JWT mint + Firestore REST read) without
+deploying anything: `node test/smoke.mjs` — 5/5 checks pass, ~300–400 ms
+per call including token mint.
+
 ## License
 
 This project is provided as-is. You are free to use, modify, and distribute

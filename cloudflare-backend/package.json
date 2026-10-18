@@ -1,0 +1,15 @@
+{
+  "name": "signal-alarm-cloudflare",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker push backend for signal-alarm-app (drop-in replacement for vercel-backend/api/send.js)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

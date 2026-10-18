@@ -1,0 +1,23 @@
+# signal-alarm-app — Cloudflare Worker push backend
+# Docs: ../cloudflare-backend/README.md
+#
+# Deploy:
+#   npx wrangler login
+#   npx wrangler secret put SERVICE_ACCOUNT    # paste the whole service-account JSON
+#   npx wrangler deploy
+#
+# Resulting URL: https://signal-alarm-push.<your-subdomain>.workers.dev
+# Owner app Settings -> Backend URL:
+#   https://signal-alarm-push.<your-subdomain>.workers.dev/api/send
+
+name = "signal-alarm-push"
+main = "src/worker.js"
+compatibility_date = "2024-12-01"
+
+# Pure Web APIs (fetch / WebCrypto) — no nodejs_compat flag needed.
+# SERVICE_ACCOUNT is provided via `wrangler secret` (never committed).
+
+# Optional: force a location hint near the Firebase project (us-central1)
+# for the lowest Firestore/FCM round-trip time:
+# [placement]
+# mode = "smart"
