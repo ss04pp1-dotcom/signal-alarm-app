@@ -93,21 +93,20 @@ jobs:
 
       # v1.10.7 — TURN relay setup (Cloudflare Realtime TURN key). The app's
       # realtime (WebRTC) sessions need a TURN relay; the old free
-      #     openrelay.metered.ca TURN is dead. Three paths, best first:
+      #     openrelay.metered.ca TURN is dead.
       #
-      #   1. MANUAL KEY + DEDICATED MINT TOKEN (recommended): GitHub secrets
-      #      TURN_KEY_ID (dashboard Realtime -> TURN -> Create key) AND
-      #      CF_TURN_TOKEN (custom token with Account -> Calls:Write +
-      #      Account -> Realtime:Admin — the two permission groups that
-      #      actually exist in Cloudflare's picker; there is NO "Realtime:Edit").
-      #      The dedicated token is bound as the Worker's mint secret, so
-      #      the main deploy token is never touched and deploys stay safe.
-      #   2. MANUAL KEY only: TURN_KEY_ID without CF_TURN_TOKEN — minting
-      #      uses the main CLOUDFLARE_API_TOKEN (works only if it carries
-      #      those permissions; the stock Workers template does NOT — observed
-      #      live: 401 "invalid bearer token" from rtc.live.cloudflare.com).
-      #   3. AUTO: list/create the key via the turn_keys API (same
-      #      Calls:Write requirement — stock tokens get code 10000).
+      # AUTH FACT (verified live 2026-10-18): rtc.live.cloudflare.com mint
+      # ONLY accepts the dedicated API Token that the Cloudflare dashboard
+      # displays ONCE when a TURN key is CREATED (Realtime -> TURN -> Create).
+      # My Profile API tokens — even valid+active ones with Account/Calls/Write
+      # AND Account/Realtime/Admin (turn_keys LIST works, 200) — get
+      # 401 "invalid bearer token" from the mint endpoint. So:
+      #
+      #   CF_TURN_TOKEN (GitHub secret) = the TURN key's OWN API Token shown
+      #   at key creation (NOT a My Profile token, NOT the Key ID).
+      #   TURN_KEY_ID (GitHub secret) = the Key ID shown alongside it.
+      #   The token cannot be re-displayed later; if lost, delete the key and
+      #   create a new one, then update BOTH secrets.
       - name: Set up TURN relay key for /api/turn
         working-directory: cloudflare-backend
         env:
@@ -141,73 +140,29 @@ jobs:
             fi
           fi
           if [ -n "$TURN_KEY_ID" ]; then
-            # Mint token: prefer the dedicated CF_TURN_TOKEN ( TURN mint
-            # permissions only — cannot break deploys), else the main token.
+            # Mint secret: CF_TURN_TOKEN = the dedicated API Token displayed
+            # ONCE at TURN key creation (the only thing rtc.live.cloudflare.com
+            # accepts). Fallback to the deploy token is kept for compat.
             MINT_TOKEN="${DEDICATED_TURN_TOKEN:-$CLOUDFLARE_API_TOKEN}"
             # Defend against accidental whitespace/newlines from pasted secrets.
             MINT_TOKEN="$(printf '%s' "$MINT_TOKEN" | tr -d '[:space:]')"
-            MINT_TOKEN_OK="1"
             if [ -n "$DEDICATED_TURN_TOKEN" ]; then
-              echo "Using the dedicated CF_TURN_TOKEN for minting (deploy token untouched)."
-              # tokens/verify is permission-independent: it proves whether the
-              # VALUE is a real, active token. 401 mint + active verify = the
-              # token exists but lacks the TURN mint permission
-              # (Account -> Calls:Write and/or Realtime:Admin).
-              VCODE="$(curl -s -o /tmp/tv.json -w '%{http_code}' \
-                -H "Authorization: Bearer $MINT_TOKEN" \
-                "https://api.cloudflare.com/client/v4/user/tokens/verify" || true)"
-              VBODY="$(head -c 300 /tmp/tv.json 2>/dev/null || true)"
-              echo "CF_TURN_TOKEN verify probe: HTTP $VCODE $VBODY"
-              if echo "$VBODY" | grep -q '"status":"active"'; then
-                echo "CF_TURN_TOKEN value is valid + active — good."
-              else
-                MINT_TOKEN_OK="0"
-                echo "::warning::CF_TURN_TOKEN is NOT a valid active token (verify HTTP $VCODE). The Worker's mint secret was left untouched. Usual causes: (a) you pasted the Token ID instead of the shown-once secret VALUE, (b) the token was never fully created (missed the final Create Token button), (c) trailing characters lost on copy. FIX: dash.cloudflare.com -> My Profile -> API Tokens -> Create Token -> Custom -> Permissions: Account / Calls / Write AND Account / Realtime / Admin -> Create -> copy the VALUE -> update the GitHub secret CF_TURN_TOKEN -> re-run this workflow."
-              fi
+              echo "Using CF_TURN_TOKEN (the TURN key's dedicated API Token) as the mint secret."
             else
-              echo "No CF_TURN_TOKEN secret set — minting with the main CLOUDFLARE_API_TOKEN (needs Account -> Calls:Write + Realtime:Admin to succeed)."
+              echo "No CF_TURN_TOKEN secret set — falling back to the main CLOUDFLARE_API_TOKEN (this works ONLY if it is the TURN key's own token; My Profile tokens get 401 from the mint endpoint)."
             fi
             printf '%s' "$TURN_KEY_ID" | npx wrangler secret put TURN_KEY_ID
-            if [ "$MINT_TOKEN_OK" = "1" ]; then
-              printf '%s' "$MINT_TOKEN" | npx wrangler secret put CF_API_TOKEN
-            else
-              echo "Skipped binding CF_API_TOKEN (invalid CF_TURN_TOKEN value) — Worker keeps its previous mint secret."
-            fi
-            # Probe the mint API with the MINT token so the logs prove
-            # credential generation works with it.
-            PROBE="skipped"
-            if [ "$MINT_TOKEN_OK" = "1" ]; then
-              # Split diagnosis: (a) does Calls:Write actually work on
-              # api.cloudflare.com right now? (b) does the rtc mint plane
-              # accept the token? If (a) succeeds but (b) 401s, the mint
-              # plane either hasn't seen the new permissions yet (edge cache
-              # — wait a few minutes and re-run) or needs a different grant.
-              LISTCODE="$(curl -s -o /tmp/turn-list.json -w '%{http_code}' \
-                -H "Authorization: Bearer $MINT_TOKEN" \
-                "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/calls/turn_keys" || true)"
-              echo "turn_keys LIST with CF_TURN_TOKEN: HTTP $LISTCODE $(head -c 250 /tmp/turn-list.json 2>/dev/null || true)"
-              if [ "$LISTCODE" = "200" ]; then
-                echo "Calls:Write is ACTIVE on api.cloudflare.com — the token edit saved correctly."
-              else
-                echo "turn_keys LIST failed — the Calls:Write permission is NOT active on this token (edit not saved, or permission rows missing)."
-              fi
-              PROBE="$(curl -s -o /tmp/turn-probe.json -w '%{http_code}' -X POST \
-                -H "Authorization: Bearer $MINT_TOKEN" -H 'Content-Type: application/json' -d '{"ttl":600}' \
-                "https://rtc.live.cloudflare.com/v1/turn/keys/$TURN_KEY_ID/credentials/generate-ice-servers" || true)"
-              echo "TURN mint probe: HTTP $PROBE $(head -c 200 /tmp/turn-probe.json 2>/dev/null || true)"
-            fi
+            printf '%s' "$MINT_TOKEN" | npx wrangler secret put CF_API_TOKEN
+            # The mint call itself is the only valid probe for this token type
+            # (it is not a My Profile token, so tokens/verify does not apply).
+            PROBE="$(curl -s -o /tmp/turn-probe.json -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $MINT_TOKEN" -H 'Content-Type: application/json' -d '{"ttl":600}' \
+              "https://rtc.live.cloudflare.com/v1/turn/keys/$TURN_KEY_ID/credentials/generate-ice-servers" || true)"
+            echo "TURN mint probe: HTTP $PROBE $(head -c 200 /tmp/turn-probe.json 2>/dev/null || true)"
             if [ "$PROBE" != "200" ] && [ "$PROBE" != "201" ]; then
-              if [ "$MINT_TOKEN_OK" = "1" ] && [ -n "$DEDICATED_TURN_TOKEN" ]; then
-                if [ "$LISTCODE" = "200" ]; then
-                  echo "::warning::Calls:Write works on api.cloudflare.com but the rtc mint plane still says $PROBE — the mint plane has NOT picked up the new token permissions yet (edge-side cache; edits to an existing token can take up to ~15 min to reach rtc.live.cloudflare.com). No action needed: wait 10-15 minutes and re-run this workflow."
-                else
-                  echo "::warning::CF_TURN_TOKEN is active but neither turn_keys LIST nor the mint works — the permission edit did NOT save. Re-open My Profile -> API Tokens -> (your token) -> Edit and confirm BOTH rows exist: Account / Calls / Write AND Account / Realtime / Admin, then press 'Save' (the final save button), then re-run this workflow."
-                fi
-              else
-                echo "::warning::TURN key bound, but the mint token could not mint TURN credentials (HTTP $PROBE). Create a CUSTOM token with Account / Calls / Write AND Account / Realtime / Admin (My Profile -> API Tokens -> Create Token -> Custom), add it as the GitHub secret CF_TURN_TOKEN, and re-run this workflow — otherwise /api/turn keeps returning 502 and realtime keeps failing on carrier NATs. (The stock 'Edit Cloudflare Workers' template gives 401 invalid bearer token here.)"
-              fi
+              echo "::warning::TURN mint failed (HTTP $PROBE). The mint endpoint ONLY accepts the dedicated API Token that the dashboard shows ONCE when the TURN key is CREATED (Realtime -> TURN -> Create) — NOT a My Profile API token (those get 401 invalid bearer token even with Calls:Write + Realtime:Admin) and NOT the Key ID. If that token was lost: 1) dash.cloudflare.com -> Realtime -> TURN  2) delete the old key  3) Create a new key  4) copy BOTH values shown (Key ID + API Token)  5) repo Settings -> Secrets -> Actions -> update TURN_KEY_ID=<Key ID> AND CF_TURN_TOKEN=<API Token>  6) re-run this workflow. Until then /api/turn returns 502 and realtime falls back to STUN-only (no BD carrier NAT crossing)."
             else
-              echo "TURN mint OK — this token can mint credentials for rtc.live.cloudflare.com."
+              echo "TURN mint OK — realtime relay is fully operational."
             fi
           fi
 
@@ -253,7 +208,7 @@ jobs:
           elif [ "$TCODE" = "503" ]; then
             echo "::warning::/api/turn not configured (no TURN_KEY_ID/CF_API_TOKEN secrets bound) — realtime falls back to STUN-only and CANNOT cross BD carrier NATs. FIX: 1) dash.cloudflare.com -> Realtime -> TURN -> Create key, copy the key id  2) repo Settings -> Secrets -> Actions -> new secret TURN_KEY_ID=<key id>  3) re-run this workflow."
           elif [ "$TCODE" = "502" ]; then
-            echo "::warning::/api/turn mint failed upstream — key bound but the mint token cannot call rtc.live.cloudflare.com. FIX: edit the CF_TURN_TOKEN's Cloudflare token and add BOTH permissions: Account / Calls / Write AND Account / Realtime / Admin (there is no 'Realtime:Edit' in the picker), then re-run this workflow."
+            echo "::warning::/api/turn mint failed upstream — key bound but the mint token is not the TURN key's dedicated API Token. FIX: dash.cloudflare.com -> Realtime -> TURN -> delete the old key -> Create new key -> copy BOTH the Key ID and the API Token shown -> update GitHub secrets TURN_KEY_ID and CF_TURN_TOKEN -> re-run this workflow."
           else
             echo "::warning::Unexpected /api/turn response: $TCODE $TBODY"
           fi
