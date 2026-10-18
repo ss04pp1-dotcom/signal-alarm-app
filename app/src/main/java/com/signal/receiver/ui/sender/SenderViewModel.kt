@@ -2276,7 +2276,7 @@ init {
                 // Cleanup: sweep any leftover chunk docs + wipe the marker.
                 wipeCloudPayload {
                     app.firestoreRepository.clearSignalFileDoneField(signalId)
-                    app.firestoreRepository.deleteAllLiveChunks(signalId)
+                    runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
                 }
                 gate.cancel()
             }
@@ -2389,7 +2389,8 @@ init {
     }
 
     /** Save assembled bytes where the owner can find them (Downloads). */
-    private fun saveDownloadedFile(name: String, bytes: ByteArray): String? = try {
+    private fun saveDownloadedFile(name: String, bytes: ByteArray): String? {
+        return try {
         val safeName = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(120).ifBlank { "download" }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
