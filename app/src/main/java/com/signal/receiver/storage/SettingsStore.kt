@@ -9,7 +9,6 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.signal.receiver.model.SignalType
-import com.signal.receiver.util.Constants
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -39,7 +38,6 @@ class SettingsStore(private val context: Context) {
         val FCM_ERROR = stringPreferencesKey("fcm_error")
         val OWNER_UID = stringPreferencesKey("owner_uid")
         val ALARM_SOUND_URI = stringPreferencesKey("alarm_sound_uri")
-        val BACKEND_URL = stringPreferencesKey("backend_url")
         val ALARM_VOLUME = intPreferencesKey("alarm_volume")     // 0-100 (we map to 0-7 stream volume)
         val VIBRATION_ENABLED = booleanPreferencesKey("vibration_enabled")
         val FULLSCREEN_MESSAGE_ENABLED = booleanPreferencesKey("fullscreen_message_enabled")
@@ -62,7 +60,6 @@ class SettingsStore(private val context: Context) {
             fullscreenMessageEnabled = p[Keys.FULLSCREEN_MESSAGE_ENABLED] ?: true,
             defaultBehavior = SignalType.fromWire(p[Keys.DEFAULT_BEHAVIOR]) ?: SignalType.both,
             onboardingDone = p[Keys.ONBOARDING_DONE] ?: false,
-            backendUrl = p[Keys.BACKEND_URL] ?: Constants.DEFAULT_BACKEND_URL,
             lastSignalAt = p[Keys.LAST_SIGNAL_AT]?.toLong() ?: 0L,
         )
     }
@@ -91,12 +88,10 @@ class SettingsStore(private val context: Context) {
     suspend fun setOnboardingDone(done: Boolean) =
         context.dataStore.edit { it[Keys.ONBOARDING_DONE] = done }
 
-    suspend fun setBackendUrl(url: String) =
-        // Never persist a blank URL — the push backend is a hard dependency,
-        // so an accidental clear falls back to the pre-baked production URL.
-        context.dataStore.edit {
-            it[Keys.BACKEND_URL] = url.ifBlank { Constants.DEFAULT_BACKEND_URL }
-        }
+    // v1.10.5: setBackendUrl + the backend_url key REMOVED — push backends
+    // are fixed in Constants (PUSH_PRIMARY_URL + DEFAULT_BACKEND_URL) and
+    // are not user-editable in any build. A legacy "backend_url" value
+    // persisted by v1.10.4 or older is simply ignored (never read).
 }
 
 data class AppSettings(
@@ -112,6 +107,5 @@ data class AppSettings(
     val fullscreenMessageEnabled: Boolean,
     val defaultBehavior: SignalType,
     val onboardingDone: Boolean,
-    val backendUrl: String,
     val lastSignalAt: Long = 0L,
 )

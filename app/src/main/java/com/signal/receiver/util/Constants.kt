@@ -201,14 +201,21 @@ object Constants {
     // wrong app version). Kid flavor adds its "-kid" suffix automatically.
     val APP_VERSION = BuildConfig.VERSION_NAME
 
-    // --- Remote backend (Vercel) ---
+    // --- Remote push backends (FIXED since v1.10.5 — not user-editable) ---
     /**
-     * Pre-baked production backend. The app works out of the box with zero
-     * configuration — signals are pushed to the target device through this
-     * endpoint right after install (no manual URL entry needed).
-     *
-     * The Settings field still allows an override (e.g. for a private fork),
-     * but the default is always this deployed instance.
+     * PRIMARY push backend — the Cloudflare Worker (auto-deployed from this
+     * repo via .github/workflows/deploy-worker.yml). Chosen primary because
+     * *.vercel.app is DNS-blocked by several ISPs incl. several in
+     * Bangladesh, while *.workers.dev is currently not blocked there.
+     * Verified live (OAuth + Firestore REST round-trip ~500 ms).
+     */
+    const val PUSH_PRIMARY_URL = "https://signal-alarm-push.salman61902.workers.dev/api/send"
+
+    /**
+     * BACKUP push backend — the original Vercel deployment. Fired in
+     * parallel (fire-and-forget) with the primary on every signal; whichever
+     * push reaches the target first wins, the other is deduped by the
+     * receiver (mutex-protected processed-store, v1.10.1).
      */
     const val DEFAULT_BACKEND_URL = "https://signal-alarm-app-peach.vercel.app/api/send"
 }

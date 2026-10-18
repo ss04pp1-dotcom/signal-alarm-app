@@ -265,30 +265,20 @@ init {
             val firebase = withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.pingFirestore()
             } ?: false
-            val backendUrl = runCatching {
-                app.settingsStore.data.first().backendUrl.ifBlank { Constants.DEFAULT_BACKEND_URL }
-            }.getOrDefault(Constants.DEFAULT_BACKEND_URL)
-            // v1.10.4 dual-backend: the app triggers BOTH the configured
-            // primary and the default production backend (in parallel) when
-            // they differ, so the push shortcut is "reachable" when EITHER
-            // one answers — e.g. Cloudflare primary up + Vercel backup
-            // ISP-blocked still means instant push. Both probes run in
-            // parallel so the worst case stays at one probe's timeout
-            // (~7 s) instead of two stacked.
+            // v1.10.5: backends are FIXED (Cloudflare primary + Vercel
+            // backup, both fired per signal) — probe BOTH in parallel; the
+            // push shortcut is "reachable" when EITHER answers. E.g.
+            // Cloudflare up + Vercel ISP-blocked still means instant push.
             val backend = withContext(Dispatchers.IO) {
-                if (backendUrl == Constants.DEFAULT_BACKEND_URL) {
-                    runCatching { httpOk(backendUrl, expect = 200..599) }.getOrDefault(false)
-                } else {
-                    coroutineScope {
-                        val primary = async {
-                            runCatching { httpOk(backendUrl, expect = 200..599) }.getOrDefault(false)
-                        }
-                        val backup = async {
-                            runCatching { httpOk(Constants.DEFAULT_BACKEND_URL, expect = 200..599) }
-                                .getOrDefault(false)
-                        }
-                        primary.await() || backup.await()
+                coroutineScope {
+                    val primary = async {
+                        runCatching { httpOk(Constants.PUSH_PRIMARY_URL, expect = 200..599) }.getOrDefault(false)
                     }
+                    val backup = async {
+                        runCatching { httpOk(Constants.DEFAULT_BACKEND_URL, expect = 200..599) }
+                            .getOrDefault(false)
+                    }
+                    primary.await() || backup.await()
                 }
             }
             _ui.value = _ui.value.copy(

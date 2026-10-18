@@ -414,6 +414,40 @@ kid flavor untouched. `scripts/check_v1104.py` — 34 symbol + 5 negative +
 checks still pass (only the version-bump literals differ, established
 pattern).
 
+## v1.10.5 — FIXED backends, no editable URL anywhere
+
+The user-facing URL option is gone entirely — in BOTH builds the push
+backends are compiled in and cannot be changed:
+
+1. **Two fixed backends, both fired per signal.** `PUSH_PRIMARY_URL`
+   (the Cloudflare Worker, auto-deployed from this repo by
+   `deploy-worker.yml` and verified live — OAuth + Firestore REST
+   round-trip ~500 ms) is awaited inline with the same timing contract
+   as every previous version; `DEFAULT_BACKEND_URL` (Vercel) is the
+   backup, fired in parallel fire-and-forget on the app scope so a
+   blocked or slow backup can never delay the send. Whichever push
+   reaches the target phone first delivers instantly; the other is
+   deduped by the receiver (mutex-protected, v1.10.1).
+2. **Settings screen shows a read-only info card** ("Push Backend":
+   Primary (Cloudflare) + Backup (Vercel) rows) — no text field, no
+   reset button, nothing editable. The kid build never had a Settings
+   screen and never sends signals, so it is unaffected by design.
+3. **All backend-URL persistence removed.** The `backend_url` DataStore
+   key, `AppSettings.backendUrl`, `SettingsStore.setBackendUrl` and the
+   ViewModel wiring are gone; a legacy value persisted by v1.10.4 or
+   older is simply never read again.
+4. **CHECK CONNECTION probes both fixed backends in parallel** and is
+   green when EITHER answers (Cloudflare up + Vercel ISP-blocked still
+   means instant push).
+
+Compatibility: identical install over v1.10.4 (same pinned signing key,
+version 27 / 1.10.5); no manifest permissions, no Firestore/rules
+changes. `scripts/check_v1105.py` — 18 symbol + 9 negative (8 stale-
+pattern patterns swept across all 69 Kotlin files + 1 import) + 2
+URL-literal-count checks, ALL PASS. The Worker URL literal appears
+exactly once (Constants) and everywhere else goes through
+`Constants.PUSH_PRIMARY_URL`.
+
 ## License
 
 This project is provided as-is. You are free to use, modify, and distribute

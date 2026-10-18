@@ -257,35 +257,18 @@ class FirestoreRepository(
             .set(payload)
             .await()
 
-        // Trigger the push backend(s) — the backend URL is pre-baked at install
-        // time (Constants.DEFAULT_BACKEND_URL), so pushes work with zero
-        // configuration. ifBlank also heals a blank URL persisted by an older
-        // app version.
-        val primaryUrl = settingsStore.data.first().backendUrl
-            .ifBlank { Constants.DEFAULT_BACKEND_URL }
-        if (primaryUrl.isNotBlank()) {
-            triggerPushBackend(primaryUrl, signalId)
-            // v1.10.4 dual-backend: when the configured primary is a custom
-            // URL (e.g. the Cloudflare Worker for networks where *.vercel.app
-            // is ISP-blocked), ALSO fire the default production backend — in
-            // parallel, fire-and-forget on the app scope, so a blocked or slow
-            // backup can never delay the send. Two pushes for the same
-            // signalId are always safe: the receiving phone dedupes by
-            // signalId through the same mutex-protected store that already
-            // collapses the FCM-push / live-listener / catch-up triple path
-            // (v1.10.1), and both backends write the same "delivered" status
-            // (idempotent). Whichever push arrives first wins; the second is
-            // dropped silently. If only one backend is reachable, that one
-            // delivers instantly — the other's failure is harmless.
-            if (primaryUrl != Constants.DEFAULT_BACKEND_URL) {
-                runCatching {
-                    SignalApp.get().appScope.launch {
-                        triggerPushBackend(Constants.DEFAULT_BACKEND_URL, signalId)
-                    }
-                }.onFailure {
-                    Log.w("FirestoreRepository", "Backup backend trigger not launched", it)
-                }
+        // Trigger the push backends — FIXED since v1.10.5 (no user-editable
+        // URL anywhere): the Cloudflare Worker is the primary (awaited, same
+        // timing contract as every previous version) and the Vercel backend
+        // is the backup, fired in parallel fire-and-forget on the app scope
+        // so a blocked or slow backup can never delay the send.
+        triggerPushBackend(Constants.PUSH_PRIMARY_URL, signalId)
+        runCatching {
+            SignalApp.get().appScope.launch {
+                triggerPushBackend(Constants.DEFAULT_BACKEND_URL, signalId)
             }
+        }.onFailure {
+            Log.w("FirestoreRepository", "Backup backend trigger not launched", it)
         }
         signalId
     }

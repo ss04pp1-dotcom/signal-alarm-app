@@ -27,7 +27,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 
@@ -148,40 +147,18 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
             InfoRow("Owner UID", state.ownerUid ?: "—")
         }
 
-        // --- Backend Configuration ---
+        // --- Backend Configuration (FIXED since v1.10.5 — not editable) ---
         SettingsCard("Push Backend") {
-            OutlinedTextField(
-                value = state.backendUrl,
-                onValueChange = { viewModel.setBackendUrl(it) },
-                label = { Text("Primary API endpoint URL") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            )
+            InfoRow("Primary (Cloudflare)", Constants.PUSH_PRIMARY_URL)
+            InfoRow("Backup (Vercel)", Constants.DEFAULT_BACKEND_URL)
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                "Pre-configured: ${Constants.DEFAULT_BACKEND_URL}\n" +
-                    "Signals are pushed to the target device through this API — " +
-                    "already set up, nothing to change. Only edit it if you deploy your own backend " +
-                    "(e.g. the Cloudflare Worker — see cloudflare-backend/README.md).",
+                "Every signal fires BOTH backends at the same time — whichever " +
+                    "push reaches the other phone first delivers it instantly. " +
+                    "These are fixed and cannot be changed.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                // v1.10.4 dual-backend: a custom primary ALSO fires the default
-                // Vercel backend in parallel (backup) — whichever push reaches
-                // the target first wins, the other is deduped. So a custom URL
-                // never means "Vercel off"; it means "both on".
-                if (state.backendUrl == Constants.DEFAULT_BACKEND_URL) "Status: default production API ✓"
-                else "Status: custom primary ✓ + Vercel backup ✓ (both trigger — the backup fires automatically)",
-                style = MaterialTheme.typography.bodySmall,
-                color = Success,
-            )
-            OutlinedButton(
-                onClick = { viewModel.setBackendUrl(Constants.DEFAULT_BACKEND_URL) },
-                shape = RoundedCornerShape(8.dp),
-            ) { Text("Reset to Default API") }
         }
         
         // --- Permissions status ---

@@ -24,7 +24,6 @@ data class SettingsUiState(
     val vibrationEnabled: Boolean = true,
     val fullscreenMessageEnabled: Boolean = true,
     val defaultBehavior: SignalType = SignalType.both,
-    val backendUrl: String = "",
     val permNotifications: Boolean = false,
     val permFullScreen: Boolean = false,
     val permDnd: Boolean = false,
@@ -52,7 +51,6 @@ class SettingsViewModel(
                 vibrationEnabled = s.vibrationEnabled,
                 fullscreenMessageEnabled = s.fullscreenMessageEnabled,
                 defaultBehavior = s.defaultBehavior,
-            backendUrl = s.backendUrl,
                 permNotifications = app.permissionManager.hasNotificationPermission(),
                 permFullScreen = app.permissionManager.canUseFullScreenIntent(),
                 permDnd = app.permissionManager.hasDndAccess(),
@@ -71,7 +69,6 @@ class SettingsViewModel(
     fun setVibration(v: Boolean) = viewModelScope.launch { app.settingsStore.setVibrationEnabled(v) }
     fun setFullscreen(v: Boolean) = viewModelScope.launch { app.settingsStore.setFullscreenMessageEnabled(v) }
     fun setVolume(v: Int) = viewModelScope.launch { app.settingsStore.setAlarmVolume(v) }
-    fun setBackendUrl(url: String) = viewModelScope.launch { app.settingsStore.setBackendUrl(url) }
     fun setDefaultBehavior(t: SignalType) = viewModelScope.launch { app.settingsStore.setDefaultBehavior(t) }
     fun setAlarmSound(uri: String) = viewModelScope.launch { app.settingsStore.setAlarmSoundUri(uri) }
 
