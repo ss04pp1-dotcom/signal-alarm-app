@@ -51,6 +51,18 @@ data class LiveStreamUiState(
     val videoFrames: Int = 0,
     val latestFrameBase64: String? = null,
     val lastAudioBase64: String? = null,
+    // v1.10.8: live delivery feedback so the owner SEES what is happening
+    // instead of staring at "Waiting for the first frame…" forever:
+    //   sent     — command written, phone has not picked it up yet
+    //   stalled  — 20 s without the phone picking it up (frozen process —
+    //               measured in the wild: restart commands took ~2 MINUTES
+    //               to reach a frozen kid phone, 2 s while warm)
+    //   delivered— phone picked the command up, stream is starting
+    //   live     — first chunk arrived, frames/sound are flowing
+    //   failed   — the phone reported why it cannot stream (e.g. camera
+    //               permission missing) — see [statusText]
+    val phase: String = "",
+    val statusText: String = "",
 )
 
 /** State of a REALTIME (direct P2P) session — v1.7.0. */
@@ -735,6 +747,8 @@ init {
     // ------------------------------------------------------------ LIVE broadcast
 
     private var liveJob: Job? = null
+    /** v1.10.8: watches the live signal's own status doc (delivered/failed). */
+    private var liveStatusJob: Job? = null
     private val liveSeenSeq = mutableSetOf<Int>()
 
     // --- live audio playback (v1.6.0: gapless AudioTrack) ---
@@ -787,9 +801,14 @@ init {
                 _ui.value = _ui.value.copy(
                     sending = false,
                     resultText = "LIVE $kind started — streaming...",
-                    live = _ui.value.live.copy(signalId = signalId),
+                    live = _ui.value.live.copy(
+                        signalId = signalId,
+                        phase = "sent",
+                        statusText = "Command sent — waiting for the phone to pick it up...",
+                    ),
                 )
                 collectLiveChunks(signalId, kind)
+                watchLiveSignal(signalId, kind)
             }.onFailure { t ->
                 _ui.value = _ui.value.copy(
                     sending = false, isError = true,
@@ -830,6 +849,8 @@ init {
         }
         liveJob?.cancel()
         liveJob = null
+        liveStatusJob?.cancel()
+        liveStatusJob = null
         liveSeenSeq.clear()
         stopLiveAudio()
         _ui.value = _ui.value.copy(
@@ -857,14 +878,24 @@ init {
                             live = _ui.value.live.copy(
                                 videoFrames = _ui.value.live.videoFrames + 1,
                                 latestFrameBase64 = toPlainBase64(plainBytes),
+                                phase = "live",
+                                statusText = "",
                             )
                         )
                     } else {
                         // WAV in, raw PCM out; playback stays gapless even
                         // against an older receiver that still sends 5 s chunks.
+                        // (audioChunksPlayed stays owned by pumpLiveAudio —
+                        // counted when PLAYED, not when merely received.)
                         val pcm = wavToPcm(plainBytes) ?: return@observeLiveChunks
                         synchronized(livePcmLock) { livePcmQueue.addLast(pcm) }
                         pumpLiveAudio()
+                        _ui.value = _ui.value.copy(
+                            live = _ui.value.live.copy(
+                                phase = "live",
+                                statusText = "",
+                            )
+                        )
                     }
                     // Consume server-side too (keeps Firestore storage clean).
                     app.firestoreRepository.deleteLiveChunk(signalId, seq)
@@ -872,6 +903,98 @@ init {
                 onError = { },
             ).collect { /* events arrive via onChunk */ }
         }
+    }
+
+    /**
+     * v1.10.8 — live delivery feedback for the owner's screen.
+     *
+     * WHY: the "stop the stream, start it again and it never comes up"
+     * report was measured in the wild and is NOT an app logic bug. The kid
+     * phone's power manager freezes the process ~30 s after the stream
+     * ends; the next LIVE command then sits in the delivery queue for up to
+     * ~2 MINUTES (measured: 2 s while the process was warm, 120–127 s once
+     * frozen). The owner used to stare at "Waiting for the first frame..."
+     * with zero feedback and give up after ~15 s. This watcher surfaces the
+     * truth from the signal's own status doc:
+     *   sent → delivered → (chunks) live, plus a 20 s stall warning, and
+     *   failed with the exact reason (e.g. camera permission missing).
+     */
+    private fun watchLiveSignal(signalId: String, kind: String) {
+        liveStatusJob?.cancel()
+        liveStatusJob = viewModelScope.launch {
+            // 20 s stall warning — the command is written but the phone has
+            // not picked it up (frozen process delivers it late, not never).
+            val stall = launch {
+                delay(20_000L)
+                if (_ui.value.live.signalId == signalId && _ui.value.live.phase == "sent") {
+                    _ui.value = _ui.value.copy(
+                        live = _ui.value.live.copy(
+                            phase = "stalled",
+                            statusText = "The phone has not picked the command up yet — " +
+                                "its power manager may delay delivery by a minute or two. " +
+                                "Keep this screen open; the stream will start on its own.",
+                        )
+                    )
+                }
+            }
+            try {
+                app.firestoreRepository.observeSignalStatus(signalId).collect { st ->
+                    when (st) {
+                        SignalStatus.delivered -> {
+                            stall.cancel()
+                            if (_ui.value.live.signalId == signalId && _ui.value.live.phase != "live") {
+                                _ui.value = _ui.value.copy(
+                                    live = _ui.value.live.copy(
+                                        phase = "delivered",
+                                        statusText = "Phone picked it up — starting the $kind stream...",
+                                    )
+                                )
+                            }
+                        }
+                        SignalStatus.failed, SignalStatus.expired, SignalStatus.stopped -> {
+                            if (_ui.value.live.signalId != signalId) return@collect
+                            stall.cancel()
+                            val reason = friendlyLiveFailure(
+                                runCatching {
+                                    app.firestoreRepository.readFailReason(signalId)
+                                }.getOrNull() ?: ""
+                            )
+                            _ui.value = _ui.value.copy(
+                                isError = true,
+                                resultText = "LIVE $kind failed on the phone: $reason",
+                            )
+                            endLiveStreamLocally(false)
+                            return@collect
+                        }
+                        else -> { /* sent — covered by the stall watcher */ }
+                    }
+                }
+            } finally {
+                stall.cancel()
+            }
+        }
+    }
+
+    /** Human-readable cause for the LIVE card when the phone refuses. */
+    private fun friendlyLiveFailure(reason: String): String = when (reason) {
+        "camera_permission_missing" ->
+            "Camera permission is missing on that phone — open the app there once and grant Camera."
+        "microphone_permission_missing" ->
+            "Microphone permission is missing on that phone — open the app there once and grant Microphone."
+        "overlay_permission_missing" ->
+            "Display over other apps is disabled on that phone — enable it in the app there."
+        "screenshot_service_disabled" ->
+            "The Accessibility service is not enabled on that phone (needed for screen view)."
+        "screenshot_requires_android_11" ->
+            "That phone is too old for screen capture (needs Android 11)."
+        "live_video_camera_init_failed" ->
+            "The camera could not start on that phone (in use by another app?)."
+        "live_audio_init_failed" ->
+            "The microphone could not start on that phone."
+        "live_service_start_failed", "live_video_launch_failed",
+        "live_audio_launch_failed", "live_screen_launch_failed" ->
+            "The stream could not be launched on that phone."
+        else -> reason.ifBlank { "unknown reason" }
     }
 
     /**

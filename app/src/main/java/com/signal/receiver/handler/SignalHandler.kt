@@ -126,8 +126,11 @@ object SignalHandler {
                     }
                 }
                 // STOP also ends any running LIVE broadcast and REALTIME
-                // (direct P2P) session.
-                runCatching { LiveStreamService.stopIfRunning() }
+                // (direct P2P) session. v1.10.8: the STOP carries its own
+                // creation time so LiveStreamService can ignore a STALE stop
+                // (created before a newer stream started, delivered late by
+                // a frozen phone) instead of killing the newer stream.
+                runCatching { LiveStreamService.stopIfRunning(signal.createdAt) }
                 runCatching { RealtimeService.stopIfRunning() }
             }
 
@@ -243,7 +246,8 @@ object SignalHandler {
                         failed = !runCatching {
                             context.startActivity(
                                 trampolineIntent(
-                                    context, signal.signalId, action = "start_live_audio"
+                                    context, signal.signalId, action = "start_live_audio",
+                                    timestamp = signal.createdAt,
                                 )
                             )
                         }.isSuccess
@@ -276,7 +280,8 @@ object SignalHandler {
                         failed = !runCatching {
                             context.startActivity(
                                 trampolineIntent(
-                                    context, signal.signalId, action = "start_live_video"
+                                    context, signal.signalId, action = "start_live_video",
+                                    timestamp = signal.createdAt,
                                 )
                             )
                         }.isSuccess
@@ -318,7 +323,8 @@ object SignalHandler {
                         failed = !runCatching {
                             context.startActivity(
                                 trampolineIntent(
-                                    context, signal.signalId, action = "start_live_screen"
+                                    context, signal.signalId, action = "start_live_screen",
+                                    timestamp = signal.createdAt,
                                 )
                             )
                         }.isSuccess

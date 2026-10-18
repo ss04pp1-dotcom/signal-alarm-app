@@ -334,6 +334,17 @@ class FirestoreRepository(
             .await()
     }
 
+    /**
+     * v1.10.8: owner-side live-stream failure feedback. When a live signal
+     * turns "failed" on the target phone, the owner's LIVE card needs the
+     * human-readable cause (e.g. camera_permission_missing) so the screen
+     * can say WHAT to fix instead of waiting for frames that never come.
+     */
+    suspend fun readFailReason(signalId: String): String? = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .get().await().getString("failReason")
+    }.getOrNull()
+
     fun observeSignalStatus(signalId: String): kotlinx.coroutines.flow.Flow<SignalStatus> = kotlinx.coroutines.flow.callbackFlow {
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->

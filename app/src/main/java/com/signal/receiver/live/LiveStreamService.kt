@@ -102,14 +102,27 @@ class LiveStreamService : LifecycleService() {
         @Volatile var instance: LiveStreamService? = null
             private set
 
-        fun stopIfRunning() {
-            instance?.stopFromRemote()
+        /**
+         * v1.10.8: [stopCreatedAtMs] = wall-clock ms of the STOP signal's
+         * creation. When delivery is delayed by the phone's power manager
+         * (measured: up to ~2 min in the wild), a STOP created BEFORE the
+         * current stream started can arrive AFTER a newer stream has begun —
+         * and must not kill that newer stream.
+         */
+        fun stopIfRunning(stopCreatedAtMs: Long = 0L) {
+            instance?.stopFromRemote(stopCreatedAtMs)
         }
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var streamJob: Job? = null
     private var audioRecord: AudioRecord? = null
+
+    // v1.10.8 state:
+    /** When the RUNNING stream's own signal was created (stale-stop guard). */
+    @Volatile private var streamStartedAtMs = 0L
+    /** Post-stream 75 s warm-hold (see [scheduleEndOfStream]). */
+    private var graceJob: Job? = null
 
     // ---- video-only state ----
     private val cameraLifecycle = ActiveLifecycleOwner()
@@ -165,7 +178,14 @@ class LiveStreamService : LifecycleService() {
 
         // One stream at a time: a previous stream (if any) is replaced.
         stopStreamInternally()
+        // v1.10.8: a pending post-stream warm-hold is replaced by the new
+        // stream too (the async OLD finally may schedule one a moment
+        // later — its own isActive guard keeps it from stopping us).
+        graceJob?.cancel()
+        graceJob = null
         instance = this
+        streamStartedAtMs = intent?.getLongExtra("createdAt", 0L)?.takeIf { it > 0 }
+            ?: System.currentTimeMillis()
         acquireWakeLock()
 
         streamJob = lifecycleScope.launch {
@@ -180,7 +200,9 @@ class LiveStreamService : LifecycleService() {
                 }
             } finally {
                 releaseMic()
-                stopSelfClean()
+                // v1.10.8: end-of-stream hygiene (late chunk sweep + 75 s
+                // warm-hold) instead of a hard immediate stopSelfClean().
+                scheduleEndOfStream(signalId)
             }
         }
         return START_NOT_STICKY
@@ -524,8 +546,23 @@ class LiveStreamService : LifecycleService() {
 
     // ---------------------------------------------------------------- misc
 
-    fun stopFromRemote() {
-        lifecycleScope.launch(Dispatchers.Default) { stopStreamInternally() }
+    fun stopFromRemote(stopCreatedAtMs: Long = 0L) {
+        lifecycleScope.launch(Dispatchers.Default) {
+            // v1.10.8 stale-stop guard: a STOP whose signal was created
+            // BEFORE this stream's signal was created belongs to an OLDER
+            // stream — delayed delivery must not kill a newer one.
+            if (stopCreatedAtMs > 0 && streamStartedAtMs > 0 &&
+                stopCreatedAtMs < streamStartedAtMs
+            ) {
+                Log.i(
+                    TAG,
+                    "Ignoring stale stop: created ${streamStartedAtMs - stopCreatedAtMs} ms " +
+                        "before this stream's signal — it targets an older stream",
+                )
+                return@launch
+            }
+            stopStreamInternally()
+        }
     }
 
     private fun stopStreamInternally() {
@@ -578,8 +615,56 @@ class LiveStreamService : LifecycleService() {
         stopSelf()
     }
 
+    /**
+     * v1.10.8 — what happens when a stream ends (stop signal, safety cap or
+     * failure), running ONCE from the stream coroutine's finally block:
+     *
+     *  1. LATE CHUNK SWEEP (+60 s): every chunk doc of THIS stream the owner
+     *     never consumed is deleted from Firestore. The owner's app deletes
+     *     each chunk as it displays it, so anything still there a minute after
+     *     the stream ended is an orphan nobody will ever read. Before this
+     *     fix, abandoned streams piled up forever (225 orphan chunk docs were
+     *     measured in the wild from ONE abandoned 4.5-min stream).
+     *
+     *  2. GRACE WARM-HOLD (75 s): the service does NOT stop immediately. The
+     *     #1 "stop and restart doesn't work" complaint was NOT an app bug:
+     *     the stream ends -> the ROM freezes the process within ~30 s -> the
+     *     owner's next LIVE command sits in the queue ~2 MINUTES before the
+     *     phone wakes (measured on the kid phone: 2 s while warm, 120 s
+     *     once frozen). Staying foreground for 75 s after the stream ends
+     *     keeps the process warm, so a restart command sent within the next
+     *     minute lands in ~2 s, exactly like the first one did. The mic /
+     *     camera are already released by the stream's own finally blocks —
+     *     only process warmth remains.
+     */
+    private fun scheduleEndOfStream(streamId: String) {
+        val app = runCatching { SignalApp.get(this) }.getOrNull()
+        if (app != null) {
+            app.appScope.launch {
+                delay(60_000L)
+                runCatching { app.firestoreRepository.deleteAllLiveChunks(streamId) }
+                    .onFailure { Log.w(TAG, "late chunk sweep failed: ${it.message}") }
+                Log.i(TAG, "late chunk sweep done for $streamId")
+            }
+        }
+        if (graceJob?.isActive == true) return
+        graceJob = lifecycleScope.launch {
+            delay(75_000L)
+            if (streamJob?.isActive == true) {
+                // A newer stream took over while we were holding — leave it
+                // running; its own finally will re-schedule the hold.
+                Log.i(TAG, "warm-hold superseded by a newer stream — not stopping")
+                return@launch
+            }
+            Log.i(TAG, "grace warm-hold over — stopping service")
+            stopSelfClean()
+        }
+    }
+
     override fun onDestroy() {
         stopStreamInternally()
+        graceJob?.cancel()
+        graceJob = null
         runCatching { cameraLifecycle.destroy() }
         releaseWakeLock()
         instance = null

@@ -651,6 +651,22 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
+                    // v1.10.8: live delivery feedback — sent / stalled (phone
+                    // frozen, delivery may take ~2 min) / delivered / failed
+                    // (exact reason). Without this the owner stared at
+                    // "Waiting for the first frame..." forever.
+                    if (state.live.statusText.isNotBlank()) {
+                        Text(
+                            state.live.statusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = when (state.live.phase) {
+                                "stalled" -> Amber
+                                "failed" -> Error
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
                     if (state.live.kind == "video" || state.live.kind == "screen") {
                         val isScreen = state.live.kind == "screen"
                         Text(

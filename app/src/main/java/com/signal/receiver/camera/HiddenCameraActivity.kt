@@ -107,6 +107,10 @@ class HiddenCameraActivity : ComponentActivity() {
             val serviceIntent = Intent(this, LiveStreamService::class.java).apply {
                 putExtra("signalId", signalId)
                 putExtra(LiveStreamService.EXTRA_KIND, kind)
+                // v1.10.8: the stream's own creation time — lets the service
+                // ignore a STALE stop (created earlier, delivered late).
+                intent.getLongExtra("timestamp", 0L).takeIf { it > 0 }
+                    ?.let { putExtra("createdAt", it) }
             }
             runCatching { ContextCompat.startForegroundService(this, serviceIntent) }
                 .onFailure {
