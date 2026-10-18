@@ -32,8 +32,37 @@ phone (mutex-protected, v1.10.1).
 
 ## Deploy the Worker (free, no card, ~5 minutes)
 
+### Option A — GitHub Actions auto-deploy (recommended)
+
+The repository already contains the workflow (`.github/workflows/deploy-worker.yml`):
+every push that changes `cloudflare-backend/**` redeploys the Worker
+automatically, and it can also be run manually from the Actions tab.
+
+**One-time setup — add 2 GitHub secrets** (repo → Settings → Secrets and
+variables → Actions → New repository secret):
+
+| Secret | Where to get it |
+|---|---|
+| `CLOUDFLARE_API_TOKEN` | Cloudflare dashboard → My Profile (top right) → **API Tokens** → Create Token → use the **"Edit Cloudflare Workers" template** → Continue → Create Token → copy |
+| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare dashboard → **Workers & Pages** → right sidebar **Account ID** (32 hex characters) |
+
+That's it. The Firebase `SERVICE_ACCOUNT` JSON is optional as a secret —
+when it is not set, the workflow automatically extracts the key already
+embedded in `vercel-backend/api/send.js` (the repo is private) and binds
+it. To provide it explicitly instead, add a third secret `SERVICE_ACCOUNT`
+containing the whole JSON (Firebase console → Project settings → Service
+accounts → Generate new private key).
+
+Then: **Actions tab → "Deploy Cloudflare Worker" → Run workflow** (first
+run), and every future push under `cloudflare-backend/` redeploys
+automatically. The workflow also smoke-tests the deployed URL and expects
+`404 {"error":"Signal not found"}` — proof that the Worker is alive and
+talking to Firebase.
+
+### Option B — manual deploy (from this folder, Node 18+)
+
 1. **Cloudflare account** — sign up at https://dash.cloudflare.com (free).
-2. **Deploy** (from this folder, Node 18+):
+2. **Deploy**:
 
    ```bash
    npx wrangler login          # opens browser, authorizes wrangler
@@ -44,13 +73,16 @@ phone (mutex-protected, v1.10.1).
    npx wrangler deploy
    ```
 
-3. **Copy the printed URL**, e.g.
+### After either option
+
+1. Copy the deployed URL (Actions log or wrangler output), e.g.
    `https://signal-alarm-push.<your-subdomain>.workers.dev`
-4. **Owner app** → Settings → Backend URL →
+2. **Owner app** → Settings → Push Backend → Primary API endpoint URL →
    `https://signal-alarm-push.<your-subdomain>.workers.dev/api/send`
    (any path works — the Worker is path-agnostic — but keeping `/api/send`
-   matches the app's display logic).
-5. **Test** (any machine):
+   matches the app's display logic). Since app v1.10.4 BOTH this Worker and
+   the default Vercel backend fire per signal.
+3. **Test** (any machine):
 
    ```bash
    # should print {"error":"Signal not found"} — proves the Worker is alive

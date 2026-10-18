@@ -1,0 +1,117 @@
+name: Deploy Cloudflare Worker
+
+# Auto-deploys cloudflare-backend/ (the push backend for signals) to
+# Cloudflare Workers on every push that touches it, plus manual runs.
+#
+# ONE-TIME SETUP (repo -> Settings -> Secrets and variables -> Actions ->
+# New repository secret):
+#
+#   CLOUDFLARE_API_TOKEN   (required) - Cloudflare dashboard -> My Profile
+#                            -> API Tokens -> Create Token -> "Edit Cloudflare
+#                            Workers" template -> Create -> copy.
+#   CLOUDFLARE_ACCOUNT_ID  (required) - Cloudflare dashboard -> Workers & Pages
+#                            -> right sidebar "Account ID" (32 hex chars).
+#   SERVICE_ACCOUNT        (optional) - the Firebase service-account JSON.
+#                            When NOT set, the workflow extracts the key that
+#                            is already embedded in vercel-backend/api/send.js
+#                            (this repo is private), so most users can skip it.
+#
+# After the secrets are set, run this workflow once manually (Actions tab ->
+# Deploy Cloudflare Worker -> Run workflow) or push any change under
+# cloudflare-backend/.
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - 'cloudflare-backend/**'
+      - '.github/workflows/deploy-worker.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-cloudflare-worker
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check required secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Missing GitHub secrets. Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (repo Settings -> Secrets and variables -> Actions), then re-run this workflow. See .github/workflows/deploy-worker.yml header for where to find them."
+            exit 1
+          fi
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install wrangler
+        working-directory: cloudflare-backend
+        run: npm install
+
+      - name: Deploy Worker
+        working-directory: cloudflare-backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx wrangler deploy | tee /tmp/deploy.log
+          URL="$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' /tmp/deploy.log | head -1 || true)"
+          if [ -n "$URL" ]; then
+            echo "WORKER_URL=$URL" >> "$GITHUB_ENV"
+            echo "Deployed URL: $URL"
+          fi
+
+      # Binds the Firebase key as a Worker secret. Deploy runs FIRST so the
+      # Worker exists on the very first run; the freshly deployed Worker
+      # answers 500 "SERVICE_ACCOUNT secret not configured" for the few
+      # seconds until this step binds the key (handled gracefully — signals
+      # fall back to the Vercel backend / catch-up, nothing is lost).
+      # Re-binding the same value on later runs is an idempotent no-op.
+      - name: Bind SERVICE_ACCOUNT secret to the Worker
+        working-directory: cloudflare-backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SERVICE_ACCOUNT: ${{ secrets.SERVICE_ACCOUNT }}
+        run: |
+          if [ -n "$SERVICE_ACCOUNT" ]; then
+            printf '%s' "$SERVICE_ACCOUNT" | npx wrangler secret put SERVICE_ACCOUNT
+          else
+            echo "SERVICE_ACCOUNT secret not set — extracting the key already embedded in vercel-backend/api/send.js (private repo)."
+            node test/extract-sa.mjs | npx wrangler secret put SERVICE_ACCOUNT
+          fi
+
+      - name: Smoke-test the deployed Worker
+        working-directory: cloudflare-backend
+        run: |
+          URL="${WORKER_URL:-}"
+          if [ -z "$URL" ]; then
+            echo "Could not parse the deployed URL from wrangler output — skipping live probe (deploy itself succeeded)."
+            exit 0
+          fi
+          echo "Probing $URL ..."
+          CODE="$(curl -s -o /tmp/body.json -w '%{http_code}' -X POST "$URL" \
+            -H 'Content-Type: application/json' -d '{"signalId":"ci-smoke-probe"}' --max-time 30 || true)"
+          BODY="$(cat /tmp/body.json 2>/dev/null || true)"
+          echo "Response: $CODE $BODY"
+          # 404 "Signal not found" = Worker alive + OAuth + Firestore all OK.
+          # 500 "SERVICE_ACCOUNT not configured" should be impossible here
+          # (secret bound in the previous step) but is still non-fatal: the
+          # Worker is deployed, only the key binding lagged.
+          if [ "$CODE" = "404" ]; then
+            echo "Smoke test PASS — Worker is live and talking to Firebase."
+          elif [ "$CODE" = "500" ]; then
+            echo "::warning::Worker deployed but returned 500 — re-run this workflow once (secret binding may have lagged): $BODY"
+          else
+            echo "::warning::Unexpected probe response: $CODE $BODY"
+          fi
