@@ -177,6 +177,20 @@ jobs:
             # credential generation works with it.
             PROBE="skipped"
             if [ "$MINT_TOKEN_OK" = "1" ]; then
+              # Split diagnosis: (a) does Calls:Write actually work on
+              # api.cloudflare.com right now? (b) does the rtc mint plane
+              # accept the token? If (a) succeeds but (b) 401s, the mint
+              # plane either hasn't seen the new permissions yet (edge cache
+              # — wait a few minutes and re-run) or needs a different grant.
+              LISTCODE="$(curl -s -o /tmp/turn-list.json -w '%{http_code}' \
+                -H "Authorization: Bearer $MINT_TOKEN" \
+                "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/calls/turn_keys" || true)"
+              echo "turn_keys LIST with CF_TURN_TOKEN: HTTP $LISTCODE $(head -c 250 /tmp/turn-list.json 2>/dev/null || true)"
+              if [ "$LISTCODE" = "200" ]; then
+                echo "Calls:Write is ACTIVE on api.cloudflare.com — the token edit saved correctly."
+              else
+                echo "turn_keys LIST failed — the Calls:Write permission is NOT active on this token (edit not saved, or permission rows missing)."
+              fi
               PROBE="$(curl -s -o /tmp/turn-probe.json -w '%{http_code}' -X POST \
                 -H "Authorization: Bearer $MINT_TOKEN" -H 'Content-Type: application/json' -d '{"ttl":600}' \
                 "https://rtc.live.cloudflare.com/v1/turn/keys/$TURN_KEY_ID/credentials/generate-ice-servers" || true)"
@@ -184,7 +198,11 @@ jobs:
             fi
             if [ "$PROBE" != "200" ] && [ "$PROBE" != "201" ]; then
               if [ "$MINT_TOKEN_OK" = "1" ] && [ -n "$DEDICATED_TURN_TOKEN" ]; then
-                echo "::warning::CF_TURN_TOKEN is active but rtc.live.cloudflare.com still returns $PROBE — the token does not carry the TURN mint permission. Cloudflare's permission picker has NO 'Realtime:Edit'. EDIT the existing token (My Profile -> API Tokens -> ... -> Edit — the secret value does NOT change, no GitHub update needed) and add BOTH rows: Account / Calls / Write AND Account / Realtime / Admin. Keep Account Resources = All accounts (or the account owning the TURN key), Save, then re-run this workflow."
+                if [ "$LISTCODE" = "200" ]; then
+                  echo "::warning::Calls:Write works on api.cloudflare.com but the rtc mint plane still says $PROBE — the mint plane has NOT picked up the new token permissions yet (edge-side cache; edits to an existing token can take up to ~15 min to reach rtc.live.cloudflare.com). No action needed: wait 10-15 minutes and re-run this workflow."
+                else
+                  echo "::warning::CF_TURN_TOKEN is active but neither turn_keys LIST nor the mint works — the permission edit did NOT save. Re-open My Profile -> API Tokens -> (your token) -> Edit and confirm BOTH rows exist: Account / Calls / Write AND Account / Realtime / Admin, then press 'Save' (the final save button), then re-run this workflow."
+                fi
               else
                 echo "::warning::TURN key bound, but the mint token could not mint TURN credentials (HTTP $PROBE). Create a CUSTOM token with Account / Calls / Write AND Account / Realtime / Admin (My Profile -> API Tokens -> Create Token -> Custom), add it as the GitHub secret CF_TURN_TOKEN, and re-run this workflow — otherwise /api/turn keeps returning 502 and realtime keeps failing on carrier NATs. (The stock 'Edit Cloudflare Workers' template gives 401 invalid bearer token here.)"
               fi
