@@ -21,7 +21,6 @@ import com.signal.receiver.permission.PermissionManager
 import com.signal.receiver.ui.home.HomeViewModel
 import com.signal.receiver.util.AppMode
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 // ---------------------------------------------------------------------------
 // v1.10.6 NATIVE PERMISSION CHAIN (kid build)
