@@ -264,12 +264,15 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 } else {
                     StatusLine("Internet", c.internet)
                     StatusLine("Firebase (signal database)", c.firebase)
-                    // v1.10.1: the Vercel backend is a SPEED shortcut, not a
+                    // v1.10.1: the push backend is a SPEED shortcut, not a
                     // hard dependency — the Firestore write + the target's
                     // wake-time catch-up deliver the signal without it. An
                     // unreachable backend is a ⚠️ warning (some ISPs block
                     // *.vercel.app), never a red ❌ "you are broken" state.
-                    StatusLine("Push shortcut (Vercel)", c.backend, warn = true)
+                    // v1.10.4: with a custom primary set, BOTH it and the
+                    // default Vercel backend are triggered — the line is
+                    // green when EITHER answers.
+                    StatusLine("Push shortcut (instant push)", c.backend, warn = true)
                     if (c.internet == true && c.firebase == true && c.backend == true) {
                         Text("All good — signals will go through.", style = MaterialTheme.typography.bodySmall, color = Success)
                     } else if (c.internet == false) {
@@ -278,9 +281,9 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         Text("Firebase unreachable — wait a moment and check again.", style = MaterialTheme.typography.bodySmall, color = Error)
                     } else if (c.backend == false) {
                         Text(
-                            "Push shortcut unreachable on this network (some internet providers block it) — " +
-                                "signals STILL send. The other phone picks them up on its own (up to ~15 min late). " +
-                                "Try Wi-Fi for instant delivery.",
+                            "Both push backends unreachable on this network (some internet providers block " +
+                                "*.vercel.app / *.workers.dev) — signals STILL send. The other phone picks them " +
+                                "up on its own (up to ~15 min late). Try Wi-Fi for instant delivery.",
                             style = MaterialTheme.typography.bodySmall, color = Amber,
                         )
                     }

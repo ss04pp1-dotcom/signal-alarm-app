@@ -11,6 +11,8 @@ import com.signal.receiver.util.Extensions
 import com.signal.receiver.util.PayloadCrypto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -266,8 +268,28 @@ init {
             val backendUrl = runCatching {
                 app.settingsStore.data.first().backendUrl.ifBlank { Constants.DEFAULT_BACKEND_URL }
             }.getOrDefault(Constants.DEFAULT_BACKEND_URL)
+            // v1.10.4 dual-backend: the app triggers BOTH the configured
+            // primary and the default production backend (in parallel) when
+            // they differ, so the push shortcut is "reachable" when EITHER
+            // one answers — e.g. Cloudflare primary up + Vercel backup
+            // ISP-blocked still means instant push. Both probes run in
+            // parallel so the worst case stays at one probe's timeout
+            // (~7 s) instead of two stacked.
             val backend = withContext(Dispatchers.IO) {
-                runCatching { httpOk(backendUrl, expect = 200..599) }.getOrDefault(false)
+                if (backendUrl == Constants.DEFAULT_BACKEND_URL) {
+                    runCatching { httpOk(backendUrl, expect = 200..599) }.getOrDefault(false)
+                } else {
+                    coroutineScope {
+                        val primary = async {
+                            runCatching { httpOk(backendUrl, expect = 200..599) }.getOrDefault(false)
+                        }
+                        val backup = async {
+                            runCatching { httpOk(Constants.DEFAULT_BACKEND_URL, expect = 200..599) }
+                                .getOrDefault(false)
+                        }
+                        primary.await() || backup.await()
+                    }
+                }
             }
             _ui.value = _ui.value.copy(
                 connection = ConnectionUiState(

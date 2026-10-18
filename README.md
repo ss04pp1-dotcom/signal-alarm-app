@@ -358,25 +358,61 @@ can run simultaneously (the receiving phone dedupes double pushes):
 
 | | `vercel-backend/` (default) | `cloudflare-backend/` (NEW) | `functions/` (Firebase) |
 |---|---|---|---|
-| URL baked into app | ✅ `Constants.DEFAULT_BACKEND_URL` | via Settings → Backend URL (no app update) | **none — no HTTP call at all** |
+| URL baked into app | ✅ `Constants.DEFAULT_BACKEND_URL` | via Settings → Backend URL; since v1.10.4 BOTH it and Vercel fire per signal | **none — no HTTP call at all** |
 | Blocked by some BD/KR/MY ISPs? | ⚠️ YES — `*.vercel.app` is DNS-blocked by several ISPs, incl. several in Bangladesh (owner's trigger POST silently fails there; v1.10.1 catch-up covers delivery up to ~15 min late) | ✅ `*.workers.dev` currently not blocked in BD (it is still a shared domain — same *class* of risk as vercel.app, currently clean) | ✅ immune — fires on the Firestore write itself |
 | Cold start | 1–3 s after idle | ~0 ms | ~1–2 s (min-instance optional) |
 | firebase-admin SDK | ✅ | ❌ uses Firestore + FCM REST APIs instead (Admin SDK does not run on Workers) | ✅ |
 | Price | free (Hobby) | free (100k req/day) | Blaze plan required (card on file; 2M free invocations/mo covers this app) |
 | Deploy | Vercel dashboard (already live) | `npx wrangler secret put SERVICE_ACCOUNT && npx wrangler deploy` — see `cloudflare-backend/README.md` | `firebase deploy --only functions` |
 
-**Recommendation for Bangladesh networks:** deploy the Firebase Cloud
-Function (`functions/src/index.js` — already written) as the primary
-trigger if a card is available; otherwise deploy the Cloudflare Worker and
-point the owner app's Settings → Backend URL at it. Keep the Vercel
-instance as a redundant secondary — the app already tolerates a failed
-trigger gracefully (three delivery layers: FCM push, live Firestore
-listener, wake-time catch-up).
+**Recommendation for Bangladesh networks:** deploy the Cloudflare Worker
+(free, no card) and paste its URL into the owner app's
+**Settings → Backend URL** — since v1.10.4 the app then fires BOTH backends
+for every signal (custom primary + the default Vercel backup, in parallel),
+so instant push survives one domain being blocked. No card needed at any
+step. The Firebase Cloud Function remains the strongest option (zero HTTP
+call) but needs the Blaze plan.
 
 `cloudflare-backend/test/smoke.mjs` runs the actual Worker handler against
 the real Firebase project (OAuth JWT mint + Firestore REST read) without
 deploying anything: `node test/smoke.mjs` — 5/5 checks pass, ~300–400 ms
 per call including token mint.
+
+## v1.10.4 — dual-backend push trigger (Cloudflare + Vercel together)
+
+For owners on networks where `*.vercel.app` is ISP-blocked (several
+Bangladeshi ISPs), setting a custom backend URL used to mean switching the
+push shortcut from Vercel to that custom backend — one domain, one point
+of failure. Now **both run at the same time**:
+
+1. **Every signal fires the configured primary AND the default Vercel
+   backend in parallel.** The primary is awaited exactly as before (same
+   timing contract); the backup is fire-and-forget on the application
+   scope, so a blocked or slow backup can never delay the send — worst
+   case stays one request's timeout. When the primary IS the default
+   (normal installs, no custom URL), behavior is byte-identical to
+   v1.10.3: a single POST.
+2. **Double push is safe by construction.** The receiving phone already
+   dedupes by signalId through the mutex-protected processed-store that
+   collapses the FCM-push / live-listener / catch-up triple path
+   (v1.10.1) — a second push for the same signalId is dropped silently,
+   and the 25 < 30 min CATCHUP/DEDUP invariant guarantees no re-fire.
+   Both backends write the same `delivered` status (idempotent).
+   Whichever push reaches the target first wins; the other is a no-op.
+3. **CHECK CONNECTION now probes both backends in parallel** and reports
+   the push shortcut as reachable when EITHER answers — e.g. Cloudflare
+   primary up + Vercel backup blocked still shows green "All good".
+4. **Settings card renamed "Push Backend"** with a primary URL field; a
+   custom primary now shows "custom primary ✓ + Vercel backup ✓ (both
+   trigger)" so it's clear a custom URL means "both on", never "Vercel
+   off".
+
+Compatibility: identical install over v1.10.3 (same pinned signing key,
+version 26 / 1.10.4); no manifest permissions, no Firestore/rules changes;
+kid flavor untouched. `scripts/check_v1104.py` — 34 symbol + 5 negative +
+6 consistency + 1 invariant check, ALL PASS; v1.10.3 permission-flow
+checks still pass (only the version-bump literals differ, established
+pattern).
 
 ## License
 

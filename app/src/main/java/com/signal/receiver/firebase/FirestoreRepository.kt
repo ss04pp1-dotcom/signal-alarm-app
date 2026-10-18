@@ -15,6 +15,8 @@ import com.signal.receiver.util.AppMode
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
 import com.signal.receiver.util.PayloadCrypto
+import com.signal.receiver.SignalApp
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.Dispatchers
@@ -255,34 +257,69 @@ class FirestoreRepository(
             .set(payload)
             .await()
 
-        // Trigger Vercel webhook — the backend URL is pre-baked at install time
-        // (Constants.DEFAULT_BACKEND_URL), so pushes work with zero configuration.
-        // ifBlank also heals a blank URL persisted by an older app version.
-        val backendUrl = settingsStore.data.first().backendUrl
+        // Trigger the push backend(s) — the backend URL is pre-baked at install
+        // time (Constants.DEFAULT_BACKEND_URL), so pushes work with zero
+        // configuration. ifBlank also heals a blank URL persisted by an older
+        // app version.
+        val primaryUrl = settingsStore.data.first().backendUrl
             .ifBlank { Constants.DEFAULT_BACKEND_URL }
-        if (backendUrl.isNotBlank()) {
-            withContext(Dispatchers.IO) {
+        if (primaryUrl.isNotBlank()) {
+            triggerPushBackend(primaryUrl, signalId)
+            // v1.10.4 dual-backend: when the configured primary is a custom
+            // URL (e.g. the Cloudflare Worker for networks where *.vercel.app
+            // is ISP-blocked), ALSO fire the default production backend — in
+            // parallel, fire-and-forget on the app scope, so a blocked or slow
+            // backup can never delay the send. Two pushes for the same
+            // signalId are always safe: the receiving phone dedupes by
+            // signalId through the same mutex-protected store that already
+            // collapses the FCM-push / live-listener / catch-up triple path
+            // (v1.10.1), and both backends write the same "delivered" status
+            // (idempotent). Whichever push arrives first wins; the second is
+            // dropped silently. If only one backend is reachable, that one
+            // delivers instantly — the other's failure is harmless.
+            if (primaryUrl != Constants.DEFAULT_BACKEND_URL) {
                 runCatching {
-                    val url = URL(backendUrl)
-                    val conn = url.openConnection() as HttpURLConnection
-                    conn.connectTimeout = 5000
-                    conn.readTimeout = 5000
-                    conn.requestMethod = "POST"
-                    conn.setRequestProperty("Content-Type", "application/json")
-                    conn.doOutput = true
-                    val json = JSONObject().apply { put("signalId", signalId) }
-                    conn.outputStream.use { os ->
-                        os.write(json.toString().toByteArray())
+                    SignalApp.get().appScope.launch {
+                        triggerPushBackend(Constants.DEFAULT_BACKEND_URL, signalId)
                     }
-                    val code = conn.responseCode
-                    Log.d("FirestoreRepository", "Vercel API trigger response: $code")
-                    conn.disconnect()
                 }.onFailure {
-                    Log.e("FirestoreRepository", "Vercel API trigger failed", it)
+                    Log.w("FirestoreRepository", "Backup backend trigger not launched", it)
                 }
             }
         }
         signalId
+    }
+
+    /**
+     * POST {"signalId": …} to a push backend (the /api/send contract — the
+     * Vercel function and the Cloudflare Worker are interchangeable).
+     *
+     * The result is ignored on purpose: the trigger is a SPEED shortcut, not
+     * a hard dependency — the Firestore write plus the target's wake-time
+     * catch-up deliver the signal even when every trigger fails. Failures
+     * are logged for diagnosis only.
+     */
+    private suspend fun triggerPushBackend(backendUrl: String, signalId: String) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = URL(backendUrl)
+                val conn = url.openConnection() as HttpURLConnection
+                conn.connectTimeout = 5000
+                conn.readTimeout = 5000
+                conn.requestMethod = "POST"
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.doOutput = true
+                val json = JSONObject().apply { put("signalId", signalId) }
+                conn.outputStream.use { os ->
+                    os.write(json.toString().toByteArray())
+                }
+                val code = conn.responseCode
+                Log.d("FirestoreRepository", "Push backend trigger ($backendUrl) response: $code")
+                conn.disconnect()
+            }.onFailure {
+                Log.e("FirestoreRepository", "Push backend trigger failed ($backendUrl)", it)
+            }
+        }
     }
 
     /** Mark a received signal as delivered (called by SignalHandler). */

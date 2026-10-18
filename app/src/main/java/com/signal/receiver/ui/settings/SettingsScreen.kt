@@ -149,11 +149,11 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
         }
 
         // --- Backend Configuration ---
-        SettingsCard("Push Backend (Vercel)") {
+        SettingsCard("Push Backend") {
             OutlinedTextField(
                 value = state.backendUrl,
                 onValueChange = { viewModel.setBackendUrl(it) },
-                label = { Text("API endpoint URL") },
+                label = { Text("Primary API endpoint URL") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)
@@ -162,16 +162,21 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
             Text(
                 "Pre-configured: ${Constants.DEFAULT_BACKEND_URL}\n" +
                     "Signals are pushed to the target device through this API — " +
-                    "already set up, nothing to change. Only edit it if you deploy your own backend.",
+                    "already set up, nothing to change. Only edit it if you deploy your own backend " +
+                    "(e.g. the Cloudflare Worker — see cloudflare-backend/README.md).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
+                // v1.10.4 dual-backend: a custom primary ALSO fires the default
+                // Vercel backend in parallel (backup) — whichever push reaches
+                // the target first wins, the other is deduped. So a custom URL
+                // never means "Vercel off"; it means "both on".
                 if (state.backendUrl == Constants.DEFAULT_BACKEND_URL) "Status: default production API ✓"
-                else "Status: custom endpoint",
+                else "Status: custom primary ✓ + Vercel backup ✓ (both trigger — the backup fires automatically)",
                 style = MaterialTheme.typography.bodySmall,
-                color = if (state.backendUrl == Constants.DEFAULT_BACKEND_URL) Success else Amber,
+                color = Success,
             )
             OutlinedButton(
                 onClick = { viewModel.setBackendUrl(Constants.DEFAULT_BACKEND_URL) },
