@@ -63,6 +63,7 @@ CHECKS = {
         "lastAppliedAnswer", "currentEngine", "relay-only retry",
         "currentEngine.get()?.sendFrame", "RT_ANSWER_TIMEOUT_MS",
         "extraIceServers, forceRelay", "awaitCancellation()",
+        "runSession(sessionId: String, kind: String): Unit",
     ],
     "realtime/RealtimeClient.kt": [
         "answeredOffer", "newPcObserver", "pcEpoch", "scheduleConnectDeadline",

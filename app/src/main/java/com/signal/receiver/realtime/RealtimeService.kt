@@ -239,7 +239,7 @@ class RealtimeService : LifecycleService() {
      * own finally (local reference); the caller's finally then retires the
      * shared fields — but only when no newer session took them over.
      */
-    private suspend fun runSession(sessionId: String, kind: String) = coroutineScope {
+    private suspend fun runSession(sessionId: String, kind: String): Unit = coroutineScope {
         val eScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         engineScope = eScope
         val applied = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
