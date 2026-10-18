@@ -259,9 +259,34 @@ class RealtimeService : LifecycleService() {
         // gathered. relayCapable = the JSON really carries TURN urls (a
         // relay-only retry is only possible with a TURN server; STUN-only
         // must keep the old fail behavior).
-        val turnJson = runCatching {
+        //
+        // v1.15.1 OWNER-SHARED CREDENTIALS: when our OWN fetch fails (this
+        // network blocking the workers.dev credential endpoint is one of
+        // the two possible relay=0 causes — see the 2026-10-18 23:49
+        // failure: kid relay=0 while the owner gathered relay=6), we poll
+        // the session doc for the owner's copy. The credentials are not
+        // IP-bound and live 12 h, so the owner's JSON works verbatim here;
+        // this turns "kid relay=0" caused by a blocked endpoint into a
+        // normal relay session. Zero added latency when the own fetch
+        // succeeds.
+        val ownTurnJson = runCatching {
             TurnCredentials.iceServersJson(applicationContext)
         }.getOrNull()
+        val ownerIceJson = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        var turnJson = ownTurnJson
+        if (turnJson == null) {
+            var waited = 0L
+            while (turnJson == null && waited < Constants.RT_OWNER_ICE_WAIT_MS) {
+                turnJson = runCatching {
+                    RealtimeSignaling.getOwnerIce(sessionId)
+                }.getOrNull()
+                if (turnJson == null) {
+                    delay(1_500)
+                    waited += 1_500
+                }
+            }
+            turnJson?.let { ownerIceJson.set(it) }
+        }
         val extraIceServers = turnJson
             ?.let { RealtimeEngine.parseIceServersJson(it) }
             .orEmpty()
@@ -273,9 +298,20 @@ class RealtimeService : LifecycleService() {
         // now see "relay credentials were never available" instead of a
         // mystery. This is the single most likely same-WiFi killer: without
         // TURN there is NO path through an isolated router.
+        // v1.15.1: the text now also names WHICH source the credentials
+        // came from — "owner-shared" means our network blocks the
+        // credential endpoint itself (the fixable relay=0 cause).
         diag(
-            if (relayCapable) "turn: available (relay possible)"
-            else "turn: UNAVAILABLE — credential fetch failed, no relay possible from the kid phone"
+            when {
+                relayCapable && ownTurnJson != null ->
+                    "turn: available (relay possible)"
+                relayCapable ->
+                    "turn: available via OWNER-SHARED credentials " +
+                        "(own fetch failed — this network blocks the credential endpoint)"
+                else ->
+                    "turn: UNAVAILABLE — own credential fetch failed AND the " +
+                        "owner shared none; no relay possible from the kid phone"
+            }
         )
 
         // v1.14.0: the owner may answer TWICE (the relay retry publishes a
@@ -297,7 +333,10 @@ class RealtimeService : LifecycleService() {
         // retry per session; a second failure writes the honest `failed`.
         var relayRetried = false
 
-        fun buildEngine(forceRelay: Boolean): RealtimeEngine {
+        fun buildEngine(
+            forceRelay: Boolean,
+            iceServers: List<org.webrtc.PeerConnection.IceServer>,
+        ): RealtimeEngine {
             val eng = RealtimeEngine(
                 applicationContext, kind,
                 object : RealtimeEngine.EngineListener {
@@ -316,7 +355,14 @@ class RealtimeService : LifecycleService() {
                             }
                             "failed" -> {
                                 val dead = currentEngine.get()
-                                if (!relayRetried && relayCapable && dead != null) {
+                                // v1.15.1: re-resolve credentials at the
+                                // retry decision — the owner's shared copy may
+                                // have landed on the doc AFTER attempt 1
+                                // started gathering (own fetch failed AND the
+                                // initial share-poll window expired empty).
+                                val retryJson = ownTurnJson ?: ownerIceJson.get()
+                                val canRelayNow = retryJson?.contains("turn:") == true
+                                if (!relayRetried && canRelayNow && dead != null) {
                                     relayRetried = true
                                     Log.i(
                                         TAG,
@@ -335,8 +381,10 @@ class RealtimeService : LifecycleService() {
                                     )
                                     runCatching { dead.stop() }
                                     diag("attempt 2 started: relay-only engine (turn.cloudflare.com candidates only)")
+                                    val retryServers =
+                                        RealtimeEngine.parseIceServersJson(retryJson).orEmpty()
                                     currentEngine.set(
-                                        buildEngine(true).also { it.start() }
+                                        buildEngine(true, retryServers).also { it.start() }
                                     )
                                 } else {
                                     // v1.15.0: the final failure now carries
@@ -365,10 +413,11 @@ class RealtimeService : LifecycleService() {
                                                         "candidates (TURN unreachable from it)"
                                                 )
                                             }
-                                        } else if (!relayCapable) {
+                                        } else if (!relayCapable && ownerIceJson.get() == null) {
                                             append(
                                                 "no retry possible — relay credentials " +
-                                                    "were never available on the kid phone"
+                                                    "were never available on the kid phone " +
+                                                    "(own fetch failed, owner shared none)"
                                             )
                                         }
                                     }
@@ -389,14 +438,14 @@ class RealtimeService : LifecycleService() {
                         diag("live — selected pair: $info")
                     }
                 },
-                extraIceServers, forceRelay,
+                extraIceServers = iceServers, forceRelay,
             )
             engine = eng
             currentEngine.set(eng)
             return eng
         }
 
-        val first = buildEngine(false)
+        val first = buildEngine(false, extraIceServers)
         try {
             first.start()
 
@@ -404,6 +453,9 @@ class RealtimeService : LifecycleService() {
             launch {
                 RealtimeSignaling.observe(sessionId).collect { session ->
                     if (session == null) return@collect
+                    // v1.15.1: keep the freshest owner-shared credentials —
+                    // used by the retry re-resolve if attempt 1 dies.
+                    session.ownerIce?.let { ownerIceJson.compareAndSet(null, it) }
                     if (session.status == "stop" || session.status == "failed") {
                         this@coroutineScope.cancel("session ended by status")
                         return@collect

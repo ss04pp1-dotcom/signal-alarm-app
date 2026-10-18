@@ -174,6 +174,16 @@ class RealtimeClient(private val context: Context) {
             runCatching {
                 TurnCredentials.iceServersJson(context)?.let { json ->
                     RealtimeEngine.parseIceServersJson(json)?.let { dynamicIceServers = it }
+                    // v1.15.1: SHARE the credentials through the session doc.
+                    // If the kid's network blocks the credential endpoint
+                    // (workers.dev), its own fetch fails and it gathers ZERO
+                    // relay candidates — every pair dies (the 2026-10-18
+                    // 23:49 failure: kid relay=0, owner relay=6). The creds
+                    // are not IP-bound and live 12 h, so the kid can use our
+                    // copy verbatim. Same trust domain as the SDP/candidates
+                    // already on this auth-gated, random-id doc.
+                    runCatching { RealtimeSignaling.setOwnerIce(sessionId, json) }
+                        .onFailure { Log.w(TAG, "ownerIce share failed: ${it.message}") }
                 }
             }
             RealtimeSignaling.observe(sessionId).collect { session ->

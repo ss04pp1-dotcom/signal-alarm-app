@@ -27,6 +27,11 @@ import kotlinx.coroutines.tasks.await
  *                    when connected, the selected pair. The owner's UI shows
  *                    it with the failure so "which side broke" is no longer
  *                    a guessing game.
+ *   ownerIce         v1.15.1: the owner's `{"iceServers":[...]}` TURN
+ *                    credential JSON, shared through the doc. When the kid's
+ *                    network blocks the credential endpoint itself (its own
+ *                    fetch fails), it can still relay through the owner's
+ *                    copy — the creds are not IP-bound, only 12 h short-lived.
  *
  * The document carries no media and no personal data; it is tiny (a few KB)
  * and only lives for the duration of a session.
@@ -39,6 +44,7 @@ data class RtSession(
     val ownerCandidates: List<String> = emptyList(),
     val status: String = "pending",
     val kidDiag: String? = null,
+    val ownerIce: String? = null,
 )
 
 object RealtimeSignaling {
@@ -89,6 +95,21 @@ object RealtimeSignaling {
         doc(sessionId).update(mapOf("kidDiag" to text)).await()
     }
 
+    /**
+     * v1.15.1: the owner publishes its TURN credential JSON so the kid can
+     * relay even when its OWN credential fetch fails (its network blocking
+     * the workers.dev endpoint is one of the two possible relay=0 causes —
+     * the 2026-10-18 23:49 failure showed exactly that signature).
+     */
+    suspend fun setOwnerIce(sessionId: String, json: String): Result<Unit> = runCatching {
+        doc(sessionId).update(mapOf("ownerIce" to json)).await()
+    }
+
+    /** v1.15.1: one-shot read of the owner-shared credential JSON. */
+    suspend fun getOwnerIce(sessionId: String): String? = runCatching {
+        doc(sessionId).get().await().getString("ownerIce")
+    }.getOrNull()
+
     /** Live session view. Emits the CURRENT doc immediately, then on change. */
     @OptIn(ExperimentalCoroutinesApi::class)
     fun observe(sessionId: String): Flow<RtSession?> = callbackFlow {
@@ -109,6 +130,7 @@ object RealtimeSignaling {
                             ?.filterIsInstance<String>() ?: emptyList(),
                         status = snapshot.getString("status") ?: "pending",
                         kidDiag = snapshot.getString("kidDiag"),
+                        ownerIce = snapshot.getString("ownerIce"),
                     )
                 )
             }

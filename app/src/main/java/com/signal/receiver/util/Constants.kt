@@ -179,6 +179,15 @@ object Constants {
      * does so in 5-15 s, and the kid needs room to publish its retry offer.
      */
     const val RT_CONNECT_TIMEOUT_MS = 25_000L
+    /**
+     * v1.15.1: kid side, own TURN credential fetch FAILED — how long to poll
+     * the session doc for the OWNER-SHARED credential copy before giving up
+     * and building the engine STUN-only. The owner fetches and publishes its
+     * creds before the wake push even leaves, so this window is usually
+     * resolved on the first poll; it only ever runs on the failure path, so
+     * the happy path gains zero latency.
+     */
+    const val RT_OWNER_ICE_WAIT_MS = 6_000L
     /** Screen frames over the realtime data channel — slightly faster than
      *  the chunked LIVE_SCREEN cadence because delivery is instant. */
     const val RT_SCREEN_FRAME_INTERVAL_MS = 1_200L
