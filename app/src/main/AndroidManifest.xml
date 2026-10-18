@@ -49,6 +49,19 @@
     <uses-permission
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
+    <!-- v1.12.0 FILE MANAGER: browse + download the kid phone's shared
+         storage on the owner's demand (parental monitoring of the protected
+         phone). Granted ONCE during onboarding — same one-time special-access
+         pattern as Usage access / Notification access. Sideloaded personal
+         app, not Play-listed, so MANAGE_EXTERNAL_STORAGE needs no Google
+         review. READ is also declared (covers Android 8-12 where the legacy
+         model + runtime grant is the path; on 13+ it is a no-op). -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
 
     <application
         android:name=".SignalApp"
@@ -61,6 +74,7 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.SignalReceiver"
         android:enableOnBackInvokedCallback="true"
+        android:requestLegacyExternalStorage="true"
         tools:targetApi="34">
 
         <!-- Disable automatic FCM background init on startup to prevent hard failure in non-Play environments -->
@@ -164,6 +178,15 @@
             android:name=".live.LiveStreamService"
             android:exported="false"
             android:foregroundServiceType="microphone|camera|dataSync"
+            tools:targetApi="34" />
+
+        <!-- v1.12.0 FILE MANAGER: real-time directory listings + chunked file
+             downloads. dataSync only — reads shared storage the holder
+             allowed via "All files access", no runtime-permission FGS type. -->
+        <service
+            android:name=".files.FileService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
             tools:targetApi="34" />
 
         <!-- v1.7.0 REALTIME (WebRTC P2P): direct phone-to-phone mic stream

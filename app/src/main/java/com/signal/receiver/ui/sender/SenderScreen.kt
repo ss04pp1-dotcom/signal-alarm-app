@@ -29,6 +29,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
@@ -1357,6 +1358,198 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             }
         }
 
+        // --- v1.12.0 FILE MANAGER: browse + download the other phone's files ---
+        Spacer(modifier = Modifier.height(16.dp))
+        Text("Anti-theft: File Manager", style = MaterialTheme.typography.titleMedium, color = Amber)
+
+        if (!state.files.active) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = DarkCard),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        "Browse the other phone's files like a file manager — photos, downloads, " +
+                            "WhatsApp media, documents, everything on its storage. Every folder " +
+                            "opens a REAL-TIME listing from that phone (nothing is stored in any " +
+                            "database — the listing is read fresh each time), and any file up to " +
+                            "20 MB can be downloaded straight to this phone's Downloads. " +
+                            "Needs a ONE-TIME grant on that phone: this app -> Setup -> " +
+                            "\"10. All Files Access\".",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = { viewModel.openFileManager() },
+                        enabled = !state.files.requesting,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                    ) {
+                        Text(
+                            if (state.files.requesting) "OPENING…" else "OPEN FILES",
+                            color = Color.White, fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+        } else {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = DarkCard),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    // --- Path bar: UP / path / REFRESH / CLOSE ---
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(
+                            onClick = { viewModel.browseUp() },
+                            enabled = state.files.path != state.files.root,
+                        ) { Text("UP", color = Amber, fontWeight = FontWeight.Bold) }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Folder:",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                state.files.path.removePrefix(state.files.root).ifBlank { "/ (storage root)" },
+                                color = Amber, fontWeight = FontWeight.SemiBold,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                        TextButton(
+                            onClick = { viewModel.refreshFiles() },
+                            enabled = !state.files.requesting,
+                        ) { Text(if (state.files.requesting) "…" else "REFRESH", color = Amber) }
+                        TextButton(onClick = { viewModel.closeFileManager() }) {
+                            Text("CLOSE", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+
+                    // --- Status line (requesting / error / counts) ---
+                    if (state.files.requesting) {
+                        Text(state.files.statusText, color = Amber, style = MaterialTheme.typography.bodySmall)
+                    } else if (state.files.isError) {
+                        Text(state.files.statusText, color = Error, style = MaterialTheme.typography.bodySmall)
+                    } else if (state.files.truncated) {
+                        Text(
+                            "Showing the first ${state.files.entries.size} of ${state.files.total} " +
+                                "entries (folders first) — open a subfolder to see more.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    } else if (state.files.total > 0) {
+                        Text(
+                            "${state.files.total} items",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+
+                    // --- Entries (dirs first — same order the kid sent) ---
+                    if (!state.files.requesting || state.files.entries.isNotEmpty()) {
+                        var showAll by remember(state.files.path) { mutableStateOf(false) }
+                        val shown = if (showAll) state.files.entries
+                        else state.files.entries.take(100)
+                        shown.forEach { e ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !state.files.requesting) {
+                                        if (e.isDir) viewModel.browseFiles(e.path)
+                                        else viewModel.downloadFile(e)
+                                    }
+                                    .padding(vertical = 6.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    if (e.isDir) "${e.name}/" else e.name,
+                                    color = if (e.isDir) Amber else Color.White,
+                                    fontWeight = if (e.isDir) FontWeight.SemiBold else FontWeight.Normal,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (!e.isDir) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        formatFileSize(e.size),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                            }
+                        }
+                        if (!showAll && state.files.entries.size > 100) {
+                            TextButton(
+                                onClick = { showAll = true },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("SHOW ALL ${state.files.entries.size} ENTRIES", color = Amber) }
+                        }
+                        if (state.files.entries.isEmpty() && !state.files.requesting && !state.files.isError) {
+                            Text(
+                                "Empty folder.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- v1.12.0 download banner (progress / saved / failed) ---
+        val dl = state.fileDownload
+        if (dl.name.isNotBlank()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Card(
+                colors = CardDefaults.cardColors(containerColor = DarkCard),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(
+                        "Download: ${dl.name}",
+                        color = Amber, fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    if (dl.active) {
+                        if (dl.totalBytes > 0) {
+                            LinearProgressIndicator(
+                                progress = { (dl.bytesReceived.toFloat() / dl.totalBytes).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        Text(
+                            "${formatFileSize(dl.bytesReceived)}" +
+                                (if (dl.totalBytes > 0) " / ${formatFileSize(dl.totalBytes)}" else "") +
+                                " — ${dl.statusText}",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        TextButton(onClick = { viewModel.cancelFileDownload() }) {
+                            Text("CANCEL", color = Error)
+                        }
+                    } else {
+                        Text(
+                            dl.statusText,
+                            color = if (dl.isError) Error else Success,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        TextButton(onClick = { viewModel.clearFileDownloadBanner() }) {
+                            Text("DISMISS", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+
         Text("Anti-theft: Live Tracking", style = MaterialTheme.typography.titleMedium, color = Amber)
         
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1719,6 +1912,16 @@ private fun decodeBase64Bitmap(base64: String?): android.graphics.Bitmap? {
 private fun formatMinutes(totalMinutes: Long): String =
     if (totalMinutes >= 60) "${totalMinutes / 60} h ${totalMinutes % 60} min"
     else "$totalMinutes min"
+
+
+/** v1.12.0 FILE MANAGER: human-readable byte size. */
+private fun formatFileSize(bytes: Long): String = when {
+    bytes >= 1L shl 30 -> String.format(java.util.Locale.US, "%.1f GB", bytes / 1e9)
+    bytes >= 1L shl 20 -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1e6)
+    bytes >= 1L shl 10 -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1e3)
+    bytes >= 1 -> "$bytes B"
+    else -> "—"
+}
 
 
 @Composable

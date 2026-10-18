@@ -448,6 +448,54 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.12.0 — FILE MANAGER (real-time remote browse + download, no database)
+
+The owner's Sender screen gains an "Anti-theft: File Manager" section that
+browses the kid phone's shared storage exactly like a file manager — with
+**zero database** anywhere in the pipeline:
+
+1. **Real-time directory listings (`file_browse`).** Every folder tap sends
+   a signal whose `message` carries the path; the kid phone reads that
+   directory FRESH from the filesystem (`FileBrowser`, path-jail-checked to
+   the primary external storage root), packs name/isDir/size/mtime into
+   JSON (dirs first, 500-entry cap + truncated flag), AES-GCM encrypts it
+   into the signal doc, and the owner's app wipes the cloud copy the moment
+   the listing is on screen. Nothing is stored on either phone — reopen a
+   folder and it is re-read.
+2. **Chunked file download (`file_download`).** Tapping a file streams it
+   back through the SAME encrypted `{id}__c{seq}` chunk docs live streams
+   use (kind `"file"`, 512 KB chunks, 20 MB / 64-chunk cap, sequential
+   writes so the done-marker never overtakes a chunk). The owner collects
+   chunks as they arrive (deleting each), shows a progress bar, assembles
+   on the done-marker and saves to the owner's `Downloads/` via MediaStore
+   (app-dir fallback on Android 8-9). Leftover chunks are swept by the
+   kid's +60 s late sweep.
+3. **One-time permission, both storage models.** Onboarding card
+   "10. All Files Access": on Android 11+ it opens the All-files-access
+   toggle (`MANAGE_EXTERNAL_STORAGE`); on Android 10 and below it is a
+   plain READ_EXTERNAL_STORAGE runtime popup (legacy storage via
+   `requestLegacyExternalStorage="true"`). After the grant, browsing works
+   silently forever — same contract as Usage/Notification access.
+4. **Same lifecycle armor as the live streams** (`FileService`,
+   dataSync FGS): PARTIAL_WAKE_LOCK during downloads, generation counter
+   against old-finally kills, 4-minute warm-hold after every action so
+   folder-to-folder browsing stays snappy on aggressive ROMs (the v1.10.9
+   lesson), stale-stop guard on STOP, cancel-before-pickup honored.
+5. **Honest limits.** Other apps' private data (`/data/data`) and, on
+   Android 11+, other apps' `Android/data` folders are OS-sandboxed and
+   invisible to ANY non-root app (including this one and Google's own
+   Files app). Everything on the shared storage — DCIM, Pictures,
+   Download, Documents, WhatsApp/Telegram media, hidden folders — is
+   browsable and downloadable.
+
+Compatibility: identical install over v1.11.0 (same pinned signing key,
+version 33 / 1.12.0); no Firestore rules changes, no backend changes (the
+push backends already forward the `message` field). Old kid + new owner
+gets a clear "update the other phone" failure text; old owner + new kid is
+harmless (unknown signal types are ignored). `scripts/check_v1120.py`
+(50 symbol + manifest + version checks) and `scripts/scan_kotlin.py`
+(state-machine brace scanner) — ALL PASS.
+
 ## License
 
 This project is provided as-is. You are free to use, modify, and distribute

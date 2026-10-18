@@ -406,6 +406,52 @@ class PermissionManager(private val context: Context) {
             context.checkSelfPermission(android.Manifest.permission.READ_SMS) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
 
+    // --- v1.12.0 FILE MANAGER (All files access) ---
+
+    /**
+     * True when this app can read every file on the primary shared storage
+     * (the file-manager view). Covers BOTH Android storage models:
+     *  - Android 11+ (API 30+): the "All files access" special grant
+     *    (MANAGE_EXTERNAL_STORAGE), allowed once by hand in Settings —
+     *    same one-time pattern as Usage access.
+     *  - Android 10 and below: the plain READ_EXTERNAL_STORAGE runtime
+     *    permission (the legacy model; requestLegacyExternalStorage="true"
+     *    in the manifest keeps full File-path access on Android 10).
+     */
+    fun hasAllFilesAccess(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+            android.os.Environment.isExternalStorageManager()
+        else
+            context.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    /**
+     * Open the system page where "All files access" is allowed for this app
+     * (Android 11+). On Android 10 and below the runtime-permission dialog
+     * path is used instead (caller launches READ_EXTERNAL_STORAGE).
+     */
+    fun openAllFilesAccessSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            openAppSettings()
+            return
+        }
+        val intent = Intent(
+            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            Uri.parse("package:${context.packageName}"),
+        ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+        // Some ROMs lack the per-app page; fall back to the full list.
+        if (intent.resolveActivity(context.packageManager) == null) {
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+            return
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
     // --- App settings shortcut ---
 
     fun openAppSettings() {

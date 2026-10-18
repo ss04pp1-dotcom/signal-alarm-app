@@ -10,6 +10,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.signal.receiver.location.LocationService
 import com.signal.receiver.camera.HiddenCameraActivity
+import com.signal.receiver.files.FileService
 import com.signal.receiver.live.LiveStreamService
 import com.signal.receiver.realtime.RealtimeService
 import com.signal.receiver.screenshot.ScreenshotService
@@ -133,6 +134,9 @@ object SignalHandler {
                 // a frozen phone) instead of killing the newer stream.
                 runCatching { LiveStreamService.stopIfRunning(signal.createdAt) }
                 runCatching { RealtimeService.stopIfRunning() }
+                // v1.12.0: STOP also aborts a running file download (the
+                // owner's stop always means "stop what you're doing").
+                runCatching { FileService.stopIfRunning(signal.createdAt) }
             }
 
             SignalType.snapshot -> {
@@ -722,6 +726,117 @@ object SignalHandler {
                                 signal.signalId, report
                             )
                         }
+                    }
+                }
+            }
+
+            // v1.12.0 FILE MANAGER — real-time directory listing. The path to
+            // list rides in the signal's message field ("root" = storage
+            // root). Routed through the FileService foreground service via
+            // the overlay trampoline so (a) it is legal on Android 12+ via
+            // the fallback-listener path too, and (b) the service's 4-min
+            // warm-hold keeps folder-to-folder browsing snappy on aggressive
+            // ROMs (the v1.10.9 lesson — without it every second tap waits
+            // for a frozen phone to thaw).
+            SignalType.file_browse -> {
+                when {
+                    !app.permissionManager.hasAllFilesAccess() -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "All files access (needed for the file manager)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "file_access_missing"
+                        )
+                    }
+                    !hasOverlay(context) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Display over other apps (needed for the file manager)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "overlay_permission_missing"
+                        )
+                    }
+                    else -> {
+                        // v1.11.0 cancel-guard — see the live_audio branch.
+                        val cancelled = app.firestoreRepository
+                            .readSignalStatus(signal.signalId)
+                        if (cancelled == SignalStatus.stopped) {
+                            Log.i(
+                                TAG,
+                                "File browse ${signal.signalId} cancelled by owner " +
+                                    "before pickup — not starting"
+                            )
+                            return
+                        }
+                        failed = !runCatching {
+                            context.startActivity(
+                                trampolineIntent(
+                                    context, signal.signalId,
+                                    action = "file_browse",
+                                    message = signal.message,
+                                    timestamp = signal.createdAt,
+                                )
+                            )
+                        }.isSuccess
+                        if (failed) app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "file_browse_launch_failed"
+                        )
+                    }
+                }
+            }
+
+            // v1.12.0 FILE MANAGER — stream ONE file back in encrypted
+            // chunks (path in the message field). Same service + trampoline
+            // pattern as browse; the download runs on Dispatchers.IO inside
+            // the service with a wake lock, so a big file survives hostile
+            // power management.
+            SignalType.file_download -> {
+                when {
+                    !app.permissionManager.hasAllFilesAccess() -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "All files access (needed for the file manager)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "file_access_missing"
+                        )
+                    }
+                    !hasOverlay(context) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Display over other apps (needed for the file manager)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "overlay_permission_missing"
+                        )
+                    }
+                    else -> {
+                        // v1.11.0 cancel-guard — see the live_audio branch.
+                        val cancelled = app.firestoreRepository
+                            .readSignalStatus(signal.signalId)
+                        if (cancelled == SignalStatus.stopped) {
+                            Log.i(
+                                TAG,
+                                "File download ${signal.signalId} cancelled by owner " +
+                                    "before pickup — not starting"
+                            )
+                            return
+                        }
+                        failed = !runCatching {
+                            context.startActivity(
+                                trampolineIntent(
+                                    context, signal.signalId,
+                                    action = "file_download",
+                                    message = signal.message,
+                                    timestamp = signal.createdAt,
+                                )
+                            )
+                        }.isSuccess
+                        if (failed) app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "file_download_launch_failed"
+                        )
                     }
                 }
             }

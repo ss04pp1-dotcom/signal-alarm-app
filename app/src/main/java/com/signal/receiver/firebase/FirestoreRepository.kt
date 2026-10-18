@@ -820,6 +820,79 @@ class FirestoreRepository(
             .await()
     }
 
+    // --- v1.12.0 FILE MANAGER (real-time browse + chunked download) ---
+    // Same pattern as the usage/calls/notif reports: AES-GCM encrypted into
+    // the signal doc, observed by the owner's app, cloud copy wiped after
+    // display. NO database anywhere — every listing is read fresh from the
+    // kid phone's filesystem at request time.
+
+    /** Kid side: publish ONE directory listing (encrypted JSON). */
+    suspend fun updateSignalFileList(signalId: String, listJson: String): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update(
+                "fileList",
+                PayloadCrypto.encryptToPayload(listJson.toByteArray(Charsets.UTF_8)),
+                "status", "delivered",
+            )
+            .await()
+    }
+
+    /** Owner side: watch for the listing of a file_browse signal. */
+    fun observeSignalFileList(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
+        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null && snapshot.exists()) {
+                    trySend(snapshot.getString("fileList"))
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
+    suspend fun clearSignalFileListField(signalId: String): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update("fileList", FieldValue.delete())
+            .await()
+    }
+
+    /**
+     * Kid side: download completion marker (name + size + chunk count),
+     * written ONLY after every chunk doc is already in Firestore.
+     */
+    suspend fun updateSignalFileDone(signalId: String, doneJson: String): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update(
+                "fileDone",
+                PayloadCrypto.encryptToPayload(doneJson.toByteArray(Charsets.UTF_8)),
+                "status", "delivered",
+            )
+            .await()
+    }
+
+    /** Owner side: watch for the done marker of a file_download signal. */
+    fun observeSignalFileDone(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
+        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null && snapshot.exists()) {
+                    trySend(snapshot.getString("fileDone"))
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
+    suspend fun clearSignalFileDoneField(signalId: String): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update("fileDone", FieldValue.delete())
+            .await()
+    }
+
     /** Read the most recent N signals targeted at this device. */
     suspend fun listHistory(targetDeviceId: String, limit: Long = 50): Result<List<Signal>> = runCatching {
         val snapshot = fs.collection(Constants.FS_COLLECTION_SIGNALS)

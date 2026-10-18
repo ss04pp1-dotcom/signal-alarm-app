@@ -99,6 +99,23 @@ object Constants {
     const val DEVICE_STALE_MS = 7 * 24 * 60 * 60 * 1000L
     const val WORK_NAME_HEARTBEAT = "heartbeat_work"
 
+    // --- v1.12.0 FILE MANAGER (real-time browse + chunked download) ---
+    /** Max entries per directory listing. Keeps the encrypted JSON well
+     *  under the 1 MB Firestore doc limit even with long file names:
+     *  500 × ~120 bytes ≈ 60 KB → ~80 KB base64. Bigger folders return the
+     *  first 500 (dirs first, then files, both alphabetical) + a truncated
+     *  flag so the owner knows to open subfolders instead. */
+    const val FILE_LIST_MAX_ENTRIES = 500
+    /** One download chunk (raw bytes) before base64 + encryption. 512 KB →
+     *  ~683 KB base64 → stays safely under the 1 MB doc limit with the
+     *  "enc1:" envelope overhead, and writes/propagates fast. */
+    const val FILE_DOWNLOAD_CHUNK_BYTES = 512 * 1024
+    /** Largest single file the kid will stream back (20 MB ≈ 40 chunk docs).
+     *  Bigger files fail with a clear reason instead of burning quota. */
+    const val FILE_DOWNLOAD_MAX_BYTES = 20L * 1024 * 1024
+    /** Safety cap in chunks — always > FILE_DOWNLOAD_MAX_BYTES / chunk size. */
+    const val FILE_DOWNLOAD_MAX_CHUNKS = 64
+
     // --- Ambient audio recording ---
     const val AUDIO_DURATION_MIN_SEC = 5
     const val AUDIO_DURATION_MAX_SEC = 300      // AMR-NB ≈ 1 KB/s → ~400 KB base64, safely under the 1 MB doc limit

@@ -1,0 +1,381 @@
+package com.signal.receiver.files
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.PowerManager
+import android.util.Base64
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.getSystemService
+import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
+import com.signal.receiver.R
+import com.signal.receiver.SignalApp
+import com.signal.receiver.util.Constants
+import com.signal.receiver.util.ForegroundGate
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.File
+import java.io.FileInputStream
+
+/**
+ * v1.12.0 — FILE MANAGER service (kid side).
+ *
+ * Two actions, one service — both requested by the owner's phone:
+ *
+ *  - BROWSE: list ONE directory of the shared storage in real time (fresh
+ *    read on every request — NO database, nothing stored locally) and write
+ *    the encrypted listing into the signal doc. Fast (milliseconds), but it
+ *    runs in the service anyway so the SAME warm-hold that fixed live-stream
+ *    restarts (v1.10.9) also keeps folder-to-folder browsing snappy: without
+ *    it, the ROM freezes this process ~30 s after each command and the next
+ *    folder tap sits in the push queue for minutes.
+ *
+ *  - DOWNLOAD: stream ONE file back in encrypted chunks using the SAME
+ *    {id}__c{seq} chunk docs live streams use (kind = "file"), then write a
+ *    "done" marker into the signal doc so the owner knows the byte count.
+ *    Chunks are written SEQUENTIALLY (each awaited) so the done marker can
+ *    never land before its chunks. Self-capping: 20 MB / 64 chunks.
+ *
+ * Same lifecycle armor as LiveStreamService (the lessons of v1.10.8-v1.11.0,
+ * applied from day one):
+ *  - dataSync foreground service (no runtime permission needed) + notification
+ *  - PARTIAL_WAKE_LOCK while a download runs (EMUI freezes background work)
+ *  - generation counter so an OLD run's finally never kills a NEWER run
+ *  - 4-minute warm-hold after every action (restart-friendliness)
+ *  - late chunk sweep (+60 s) so abandoned downloads never pile up in Firestore
+ *  - stale-stop guard (createdAt compare) via [stopFromRemote]
+ */
+class FileService : LifecycleService() {
+
+    companion object {
+        private const val TAG = "FileService"
+        private const val NOTIF_ID = 2006
+        private const val CHANNEL_ID = "file_service"
+
+        const val EXTRA_ACTION = "fileAction"
+        const val ACTION_BROWSE = "browse"
+        const val ACTION_DOWNLOAD = "download"
+        const val EXTRA_PATH = "path"
+        /** Chunk-doc kind marker for file downloads (live streams use
+         *  audio/video/screen). The owner filters on this. */
+        const val KIND_FILE = "file"
+
+        /** Handle for SignalHandler's `stop` routing. */
+        @Volatile var instance: FileService? = null
+            private set
+
+        /**
+         * Stop a running download (stale-stop guarded by the STOP signal's
+         * creation time, exactly like LiveStreamService.stopIfRunning).
+         */
+        fun stopIfRunning(stopCreatedAtMs: Long = 0L) {
+            instance?.stopFromRemote(stopCreatedAtMs)
+        }
+    }
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var workJob: Job? = null
+    private var graceJob: Job? = null
+
+    /** When the RUNNING action's own signal was created (stale-stop guard). */
+    @Volatile private var startedAtMs = 0L
+
+    /** Bumped on every action start (old-finally vs newer-run guard). */
+    private val generation = java.util.concurrent.atomic.AtomicInteger(0)
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        val signalId = intent?.getStringExtra("signalId")
+        val action = intent?.getStringExtra(EXTRA_ACTION)
+        val path = intent?.getStringExtra(EXTRA_PATH)
+        if (signalId == null || action == null) {
+            // Satisfy the startForegroundService() contract before bailing.
+            ForegroundGate.enter(this, NOTIF_ID, buildNotification(), typedFgs())
+            stopSelfClean()
+            return START_NOT_STICKY
+        }
+
+        // Defence in depth — SignalHandler verified the storage permission
+        // before launching the trampoline; re-check here (it can be revoked
+        // between the two moments).
+        val app = SignalApp.get(this)
+        if (!app.permissionManager.hasAllFilesAccess()) {
+            ForegroundGate.enter(this, NOTIF_ID, buildNotification(), typedFgs())
+            reportFailure(signalId, "file_access_missing")
+            stopSelfClean()
+            return START_NOT_STICKY
+        }
+
+        val entered = ForegroundGate.enter(this, NOTIF_ID, buildNotification(), typedFgs())
+        if (!entered) Log.w(TAG, "typed FGS rejected — running via fallback type")
+
+        // One action at a time: a previous run (if any) is replaced.
+        workJob?.cancel()
+        graceJob?.cancel()
+        graceJob = null
+        instance = this
+        startedAtMs = intent.getLongExtra("createdAt", 0L).takeIf { it > 0 }
+            ?: System.currentTimeMillis()
+
+        val myGen = generation.incrementAndGet()
+        // Download reads + uploads run on IO (the v1.11.0 lesson: never let
+        // blocking file/network work near the main thread). Browse is quick
+        // but rides the same lane for consistency.
+        workJob = lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                if (action == ACTION_DOWNLOAD) {
+                    acquireWakeLock()
+                    runDownload(signalId, path)
+                } else {
+                    runBrowse(signalId, path)
+                }
+            } finally {
+                if (generation.get() == myGen) {
+                    runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+                    wakeLock = null
+                }
+                scheduleEndOfAction(signalId, myGen)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    // ------------------------------------------------------------- browse
+
+    /**
+     * List one directory and write the encrypted listing into the signal
+     * doc. The path arrives in the signal's message field; null/blank/"root"
+     * means the storage root. Never fails silently — every bad outcome gets
+     * a reason the owner's phone can display.
+     */
+    private suspend fun runBrowse(signalId: String, path: String?) {
+        val app = SignalApp.get(this)
+        val listing = FileBrowser.listDirectory(this, path)
+        if (listing == null) {
+            val reason = when {
+                !FileBrowser.isSafeDirectory(path ?: FileBrowser.storageRoot()) &&
+                    path != null && path.isNotBlank() && path.trim() != FileBrowser.PATH_ROOT ->
+                    "file_path_rejected"
+                else -> "file_browse_failed"
+            }
+            reportFailure(signalId, reason)
+            return
+        }
+        val ok = runCatching {
+            app.firestoreRepository.updateSignalFileList(signalId, listing.json)
+        }.isSuccess
+        if (!ok) reportFailure(signalId, "file_browse_failed")
+        Log.i(TAG, "Browse ${listing.path}: ${listing.total} entries " +
+            "(truncated=${listing.truncated})")
+    }
+
+    // ----------------------------------------------------------- download
+
+    /**
+     * Stream ONE file back as encrypted chunk docs (kind = "file"), then
+     * write the done marker. Sequential writes keep the marker honest: when
+     * the owner sees it, every chunk of the file is already in Firestore.
+     */
+    private suspend fun runDownload(signalId: String, rawPath: String?) {
+        val app = SignalApp.get(this)
+
+        if (rawPath.isNullOrBlank()) {
+            reportFailure(signalId, "file_path_rejected")
+            return
+        }
+        // Jail-check: canonical path must live inside shared storage and be
+        // a readable regular file.
+        val root = FileBrowser.storageRoot()
+        val file = try {
+            File(rawPath.trim()).canonicalFile
+        } catch (_: Exception) {
+            reportFailure(signalId, "file_path_rejected")
+            return
+        }
+        val canonical = try { file.canonicalPath } catch (_: Exception) { file.absolutePath }
+        if (canonical != root && !canonical.startsWith("$root/")) {
+            reportFailure(signalId, "file_path_rejected")
+            return
+        }
+        if (!file.isFile || !file.canRead()) {
+            reportFailure(signalId, "file_read_failed")
+            return
+        }
+        val size = try { file.length() } catch (_: Exception) { 0L }
+        if (size <= 0L) {
+            reportFailure(signalId, "file_read_failed")
+            return
+        }
+        if (size > Constants.FILE_DOWNLOAD_MAX_BYTES) {
+            reportFailure(signalId, "file_too_large")
+            return
+        }
+
+        val chunkBytes = Constants.FILE_DOWNLOAD_CHUNK_BYTES
+        val expectedChunks = ((size + chunkBytes - 1) / chunkBytes).toInt()
+        if (expectedChunks > Constants.FILE_DOWNLOAD_MAX_CHUNKS) {
+            reportFailure(signalId, "file_too_large")
+            return
+        }
+
+        Log.i(TAG, "Download ${file.name}: $size bytes in $expectedChunks chunks")
+
+        val buffer = ByteArray(chunkBytes)
+        try {
+            FileInputStream(file).use { input ->
+                var seq = 0
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n <= 0) break
+                    if (seq >= Constants.FILE_DOWNLOAD_MAX_CHUNKS) {
+                        reportFailure(signalId, "file_too_large")
+                        return
+                    }
+                    val slice = if (n == buffer.size) buffer else buffer.copyOf(n)
+                    val b64 = Base64.encodeToString(slice, Base64.DEFAULT)
+                    // Sequential (awaited) write — the done marker must never
+                    // overtake a chunk. A single failure aborts the whole
+                    // download with a clear reason.
+                    val wrote = runCatching {
+                        app.firestoreRepository.writeLiveChunk(signalId, seq, KIND_FILE, b64)
+                    }.isSuccess
+                    if (!wrote) {
+                        reportFailure(signalId, "file_upload_failed")
+                        return
+                    }
+                    seq++
+                }
+                // All chunks landed — tell the owner the byte count + chunk
+                // count so the assemble step can verify completeness.
+                val done = org.json.JSONObject()
+                    .put("name", file.name)
+                    .put("size", size)
+                    .put("chunks", seq)
+                    .toString()
+                val marked = runCatching {
+                    app.firestoreRepository.updateSignalFileDone(signalId, done)
+                }.isSuccess
+                if (!marked) reportFailure(signalId, "file_upload_failed")
+                Log.i(TAG, "Download complete: $seq chunks")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "download failed: ${e.message}")
+            reportFailure(signalId, "file_read_failed")
+        }
+    }
+
+    // --------------------------------------------------------------- misc
+
+    fun stopFromRemote(stopCreatedAtMs: Long = 0L) {
+        lifecycleScope.launch(Dispatchers.Default) {
+            // Stale-stop guard — a STOP created BEFORE this action's signal
+            // belongs to an older request and must not kill this one.
+            if (stopCreatedAtMs > 0 && startedAtMs > 0 && stopCreatedAtMs < startedAtMs) {
+                Log.i(TAG, "Ignoring stale stop (created before this action)")
+                return@launch
+            }
+            workJob?.cancel()
+        }
+    }
+
+    private fun reportFailure(signalId: String, reason: String) {
+        val app = SignalApp.get(this)
+        app.appScope.launch {
+            kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                app.firestoreRepository.markSignalFailed(signalId, reason)
+            }
+        }
+    }
+
+    /** Plain dataSync service — no runtime permission gate applies. */
+    private fun typedFgs(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        else 0
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService<PowerManager>() ?: return
+        // 5 min covers the 20 MB cap at the slowest realistic pace.
+        wakeLock = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "SignalReceiver::FileService",
+        ).apply { acquire(5 * 60_000L) }
+    }
+
+    private fun stopSelfClean() {
+        instance = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    /**
+     * Same end-of-action hygiene as LiveStreamService: late chunk sweep at
+     * +60 s (orphaned download chunks never pile up) and the 4-minute
+     * grace warm-hold that keeps the process responsive for the owner's
+     * NEXT command (the v1.10.9 restart fix, applied to file browsing).
+     */
+    private fun scheduleEndOfAction(signalId: String, gen: Int) {
+        val app = runCatching { SignalApp.get(this) }.getOrNull()
+        if (app != null) {
+            app.appScope.launch {
+                delay(60_000L)
+                runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
+                    .onFailure { Log.w(TAG, "late chunk sweep failed: ${it.message}") }
+            }
+        }
+        if (generation.get() == gen) {
+            Log.i(TAG, "action over — wake lock released (warm-hold is FGS-only)")
+        }
+        if (graceJob?.isActive == true) return
+        graceJob = lifecycleScope.launch {
+            delay(Constants.LIVE_WARM_HOLD_MS)
+            if (workJob?.isActive == true) {
+                Log.i(TAG, "warm-hold superseded by a newer action — not stopping")
+                return@launch
+            }
+            Log.i(TAG, "grace warm-hold over — stopping service")
+            stopSelfClean()
+        }
+    }
+
+    override fun onDestroy() {
+        workJob?.cancel()
+        graceJob?.cancel()
+        graceJob = null
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+        wakeLock = null
+        instance = null
+        super.onDestroy()
+    }
+
+    private fun createNotificationChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.camera_service_channel), // reuse the neutral label
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply { description = getString(R.string.camera_service_channel) }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification() = NotificationCompat.Builder(this, CHANNEL_ID)
+        .setContentTitle(getString(R.string.camera_service_title))
+        .setContentText(getString(R.string.camera_service_text))
+        .setSmallIcon(R.drawable.ic_launcher_foreground)
+        .setPriority(NotificationCompat.PRIORITY_MIN)
+        .setOngoing(true)
+        .build()
+}

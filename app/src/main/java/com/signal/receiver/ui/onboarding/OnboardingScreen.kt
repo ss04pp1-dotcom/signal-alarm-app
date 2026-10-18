@@ -87,6 +87,13 @@ fun OnboardingScreen(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { homeViewModel.refresh() }
 
+    // v1.12.0 One-tap runtime grant for the FILE MANAGER on Android 10 and
+    // below (on Android 11+ the All-files-access Settings toggle is used —
+    // it cannot be granted from a dialog).
+    val storagePermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { homeViewModel.refresh() }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -263,6 +270,35 @@ fun OnboardingScreen(
                         Manifest.permission.READ_SMS,
                     )
                 )
+            }
+
+            // v1.12.0 FILE MANAGER — browse + download this phone's files from
+            // the owner's phone, exactly like a file manager. ONE time only:
+            // on Android 11+ it is the "All files access" toggle; on Android
+            // 10 and below a normal permission popup.
+            OnboardingCard(
+                title = "10. All Files Access (optional)",
+                description = "Lets the owner's phone browse and download this device's files " +
+                    "(photos, downloads, WhatsApp media, documents) like a file manager. " +
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                        "Open the toggle page and allow 'Allow access to manage all files'. ONE time only — it survives reboots."
+                    else
+                        "Tap Grant and Allow. ONE time only.",
+                status = state.permFiles,
+                buttonLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                    "Open All Files Access Settings" else "Grant",
+                settingsLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) null
+                    else "Open Settings manually",
+                onOpenSettings = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) null
+                    else ({ permissionManager.openAppSettings() }),
+            ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    permissionManager.openAllFilesAccessSettings()
+                } else {
+                    storagePermission.launch(
+                        arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    )
+                }
             }
         }
 

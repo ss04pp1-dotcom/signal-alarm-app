@@ -44,6 +44,15 @@ enum class SignalType {
     /** v1.9.0: notification report — kid returns the notifications it saw
      *  (WhatsApp / Messenger / everything) from its local 48 h buffer. */
     notif_report,
+    /** v1.12.0 FILE MANAGER: kid returns a real-time listing (name/size/date)
+     *  of ONE directory, encrypted into the signal doc. Path to list travels
+     *  in the signal's message field. No database — the folder is read fresh
+     *  on every request and nothing is stored on either phone. */
+    file_browse,
+    /** v1.12.0 FILE MANAGER: kid streams ONE file back in encrypted chunks
+     *  (same {id}__c{seq} docs live streams use) so the owner can save it.
+     *  Path travels in the message field; self-capping + cloud-wiped. */
+    file_download,
     /** v1.9.0 REALTIME: direct BACK-camera video track (the real world view). */
     rt_back_camera;
 

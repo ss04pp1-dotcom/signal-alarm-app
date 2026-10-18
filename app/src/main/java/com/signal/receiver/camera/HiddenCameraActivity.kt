@@ -8,6 +8,7 @@ import androidx.activity.ComponentActivity
 import androidx.core.content.ContextCompat
 import com.signal.receiver.SignalApp
 import com.signal.receiver.audio.AudioService
+import com.signal.receiver.files.FileService
 import com.signal.receiver.location.LocationService
 import com.signal.receiver.live.LiveStreamService
 import com.signal.receiver.realtime.RealtimeService
@@ -116,6 +117,34 @@ class HiddenCameraActivity : ComponentActivity() {
                 .onFailure {
                     Log.e(TAG, "Could not start LiveStreamService", it)
                     markFailedAndFinish("live_service_start_failed")
+                    return
+                }
+            finish()
+            return
+        } else if (action == "file_browse" || action == "file_download") {
+            // v1.12.0 FILE MANAGER: hand off to FileService from this resumed
+            // activity (same legal-start pattern as the live streams). The
+            // directory/file path arrives in the "message" extra.
+            if (signalId == null) {
+                finish()
+                return
+            }
+            val serviceIntent = Intent(this, FileService::class.java).apply {
+                putExtra("signalId", signalId)
+                putExtra(
+                    FileService.EXTRA_ACTION,
+                    if (action == "file_download") FileService.ACTION_DOWNLOAD
+                    else FileService.ACTION_BROWSE
+                )
+                intent.getStringExtra("message")?.let { putExtra(FileService.EXTRA_PATH, it) }
+                // Stale-stop guard (same as live streams).
+                intent.getLongExtra("timestamp", 0L).takeIf { it > 0 }
+                    ?.let { putExtra("createdAt", it) }
+            }
+            runCatching { ContextCompat.startForegroundService(this, serviceIntent) }
+                .onFailure {
+                    Log.e(TAG, "Could not start FileService", it)
+                    markFailedAndFinish("file_service_start_failed")
                     return
                 }
             finish()

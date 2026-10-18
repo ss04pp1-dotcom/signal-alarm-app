@@ -1,0 +1,155 @@
+package com.signal.receiver.files
+
+import android.content.Context
+import android.os.Environment
+import com.signal.receiver.util.Constants
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * v1.12.0 — FILE MANAGER listing builder (kid side).
+ *
+ * Reads ONE directory of the primary shared storage in real time and packs
+ * the result into a small JSON object that FirestoreRepository encrypts and
+ * writes into the signal doc (usage_report flow — no database, nothing
+ * stored locally, the folder is re-read fresh on every request).
+ *
+ * Wire format:
+ *
+ *   {
+ *     "root": "/storage/emulated/0",
+ *     "path": "/storage/emulated/0/Download",
+ *     "total": 1234,            // real entry count (may exceed what we return)
+ *     "truncated": true,        // true when only the first N entries returned
+ *     "entries": [
+ *       {"n":"WhatsApp","d":true,"s":0,"m":1699999999999},
+ *       {"n":"report.pdf","d":false,"s":8123,"m":1699999999999},
+ *       ...
+ *     ]
+ *   }
+ *
+ *   n = file name, d = is-directory, s = size bytes (files only), m = last
+ *   modified epoch ms. Dirs sort first, then files, both case-insensitive
+ *   alphabetical — the order a parent expects in a file manager.
+ *
+ * SECURITY — path safety: only paths that canonicalize INSIDE the primary
+ * external storage root are listed. A tampered signal (or a hand-crafted
+ * Firestore doc) asking for /data/data/..., /proc/..., or a ../../ escape
+ * gets a rejection, never a listing. System-only areas outside shared
+ * storage are not part of this feature's contract.
+ */
+object FileBrowser {
+
+    /** Sentinel the owner sends to ask for the storage root. */
+    const val PATH_ROOT = "root"
+
+    /** Result of a listing attempt. */
+    data class Listing(
+        val path: String,
+        val root: String,
+        val total: Int,
+        val truncated: Boolean,
+        val json: String,
+    )
+
+    /** Resolve the device's primary external storage root, canonicalized. */
+    fun storageRoot(): String = try {
+        Environment.getExternalStorageDirectory().canonicalPath
+    } catch (_: Exception) {
+        Environment.getExternalStorageDirectory().absolutePath
+    }
+
+    /**
+     * True when [rawPath] canonicalizes inside the shared-storage root and
+     * refers to an existing directory we can read.
+     */
+    fun isSafeDirectory(rawPath: String): Boolean {
+        val root = storageRoot()
+        val canonical = try {
+            File(rawPath).canonicalPath
+        } catch (_: Exception) {
+            return false
+        }
+        if (canonical != root && !canonical.startsWith("$root/")) return false
+        val dir = File(canonical)
+        return dir.isDirectory && dir.canRead()
+    }
+
+    /**
+     * Build the listing JSON for [rawPath] (or the storage root when null /
+     * blank / "root"). Returns null when the directory cannot be read
+     * (revoked permission, deleted mid-run, not a directory) or the path is
+     * unsafe — the caller turns that into a failed status with a reason.
+     */
+    fun listDirectory(context: Context, rawPath: String?): Listing? {
+        val root = storageRoot()
+        val target = when {
+            rawPath.isNullOrBlank() || rawPath.trim() == PATH_ROOT -> File(root)
+            else -> File(rawPath.trim())
+        }
+
+        // Canonicalize + jail-check BEFORE touching the filesystem further.
+        val canonical = try {
+            target.canonicalPath
+        } catch (_: Exception) {
+            return null
+        }
+        if (canonical != root && !canonical.startsWith("$root/")) return null
+        val dir = File(canonical)
+        if (!dir.isDirectory) return null
+
+        val children = dir.listFiles() ?: return null
+
+        // Dirs first, then files; case-insensitive; stable within a group.
+        val sorted = children.sortedWith(
+            compareByDescending<File> { it.isDirectory }
+                .thenBy { it.name.lowercase() }
+        )
+
+        val total = sorted.size
+        val shown = sorted.take(Constants.FILE_LIST_MAX_ENTRIES)
+        val truncated = total > shown.size
+
+        val entries = JSONArray()
+        shown.forEach { f ->
+            // Defensive for pathological filesystems: skip nameless nodes.
+            val name = f.name ?: return@forEach
+            entries.put(
+                JSONObject()
+                    .put("n", name)
+                    .put("d", f.isDirectory)
+                    .put("s", if (f.isDirectory) 0L else safeLength(f))
+                    .put("m", safeLastModified(f))
+            )
+        }
+
+        val payload = JSONObject()
+            .put("root", root)
+            .put("path", canonical)
+            .put("total", total)
+            .put("truncated", truncated)
+            .put("entries", entries)
+
+        return Listing(
+            path = canonical,
+            root = root,
+            total = total,
+            truncated = truncated,
+            json = payload.toString(),
+        )
+    }
+
+    /** length() can throw on some ROMs for weird nodes — never fatal. */
+    private fun safeLength(f: File): Long = try {
+        f.length()
+    } catch (_: Exception) {
+        0L
+    }
+
+    private fun safeLastModified(f: File): Long = try {
+        f.lastModified()
+    } catch (_: Exception) {
+        0L
+    }
+}
