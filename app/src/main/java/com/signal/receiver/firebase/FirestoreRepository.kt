@@ -643,6 +643,56 @@ class FirestoreRepository(
 
     // --- v1.7.4 APP USAGE report (encrypted like every media payload) ---
 
+    /**
+     * v1.10.7 REPORT RECOVERY — newest signal of a given report type for a
+     * device, looked up by the owner BEFORE sending a fresh request.
+     *
+     * Why: a report signal that lands while the owner's screen is closed (or
+     * after the owner gave up watching) used to sit in Firestore unconsumed
+     * forever — the payload field stays filled, the cloud copy is never
+     * wiped, and the user sees "no report ever arrives" even though the kid
+     * did its job. With this lookup the owner can (a) display + wipe a
+     * report that already landed and (b) re-attach to a still-pending
+     * request instead of stacking duplicate signals.
+     *
+     * Uses the SAME indexed query shape as the History screen
+     * (targetDeviceId + createdAt DESC) — no new index needed.
+     */
+    data class RecentReportSignal(
+        val signalId: String,
+        val createdAtMs: Long,
+        val deliveredAtMs: Long,
+        val terminal: Boolean,
+        /** Encrypted payload when the report already landed, else null. */
+        val payload: String?,
+    )
+
+    suspend fun findRecentReportSignal(
+        targetDeviceId: String,
+        type: SignalType,
+        payloadField: String,
+    ): RecentReportSignal? = runCatching {
+        val snapshot = fs.collection(Constants.FS_COLLECTION_SIGNALS)
+            .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
+            .orderBy(Constants.FS_FIELD_CREATED_AT, com.google.firebase.firestore.Query.Direction.DESCENDING)
+            .limit(12)
+            .get()
+            .await()
+        val wire = type.name.lowercase()
+        for (doc in snapshot.documents) {
+            if (doc.getString(Constants.FS_FIELD_TYPE) != wire) continue
+            val status = (doc.getString(Constants.FS_FIELD_STATUS) ?: "").lowercase()
+            return RecentReportSignal(
+                signalId = doc.id,
+                createdAtMs = doc.getTimestamp(Constants.FS_FIELD_CREATED_AT)?.toDate()?.time ?: 0L,
+                deliveredAtMs = doc.getTimestamp("deliveredAt")?.toDate()?.time ?: 0L,
+                terminal = status == "failed" || status == "expired",
+                payload = doc.getString(payloadField),
+            )
+        }
+        null
+    }.getOrNull()
+
     suspend fun updateSignalUsage(signalId: String, reportJson: String): Result<Unit> = runCatching {
         // Same privacy envelope as audio/photos: AES-GCM before the cloud —
         // a hacked database reveals only ciphertext, and the owner's app

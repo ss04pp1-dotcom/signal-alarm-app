@@ -194,6 +194,19 @@ object SignalsListener {
             if (now - signal.createdAt > Constants.CATCHUP_SCAN_MS) break
             val status = (data[Constants.FS_FIELD_STATUS] as? String)?.lowercase()
             if (status == "stopped" || status == "failed" || status == "expired") continue
+            // v1.10.7: realtime wake signals are only useful while the owner
+            // is still waiting (RT_CHECK_TIMEOUT_MS + margin). Dispatching a
+            // stale one from a LATE catch-up wake starts a session nobody
+            // will answer — it wasted battery + trampolines, marked the
+            // signal "delivered" with no offer ever published (the
+            // pending-forever rt_sessions observed in the wild), and
+            // cancelled any NEWER realtime session the kid had just started.
+            if (signal.type.name.startsWith("rt_") &&
+                now - signal.createdAt > Constants.RT_STALE_SKIP_MS
+            ) {
+                Log.i(TAG, "Skipping stale realtime signal ${signal.signalId} in catch-up")
+                continue
+            }
             Log.i(TAG, "Catch-up dispatch of ${signal.type} signal ${signal.signalId}")
             scope.launch {
                 runCatching { SignalHandler.handle(app, signal) }

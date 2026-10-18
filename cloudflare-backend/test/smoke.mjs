@@ -108,4 +108,45 @@ function check(name, cond, detail = '') {
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
-process.exit(fail === 0 ? 0 : 1);
+
+// --- 7. /api/turn without secrets -> 503 turn_not_configured (v1.10.7) ---
+{
+  const res = await worker.fetch(new Request(BASE + '/api/turn', {
+    method: 'GET', headers: { 'X-Turn-Client': 'signal-alarm' },
+  }), env);
+  const body = await res.json();
+  check('GET /api/turn unconfigured returns 503 turn_not_configured',
+    res.status === 503 && body.error === 'turn_not_configured',
+    `got ${res.status} ${JSON.stringify(body)}`);
+}
+
+// --- 8. /api/turn without client header -> 403 (light abuse shield) ---
+{
+  const res = await worker.fetch(new Request(BASE + '/api/turn', { method: 'GET' }), env);
+  const body = await res.json();
+  check('GET /api/turn without X-Turn-Client returns 403',
+    res.status === 403 && body.error === 'forbidden',
+    `got ${res.status} ${JSON.stringify(body)}`);
+}
+
+// --- 9. /api/turn with fake creds -> 502 upstream failure, never 200/500-send ---
+{
+  const res = await worker.fetch(new Request(BASE + '/api/turn', {
+    method: 'GET',
+    headers: { 'X-Turn-Client': 'signal-alarm' },
+  }), { ...env, TURN_KEY_ID: 'fake-key', CF_API_TOKEN: 'fake-token' });
+  const body = await res.json();
+  check('GET /api/turn with bad creds returns 502 turn_generate_failed',
+    res.status === 502 && String(body.error || '').startsWith('turn_generate_failed'),
+    `got ${res.status} ${JSON.stringify(body)}`);
+}
+
+// --- 10. /api/send contract untouched: unknown path still 405 on GET ---
+{
+  const res = await worker.fetch(new Request(BASE + '/api/other', { method: 'GET' }), env);
+  check('GET on non-turn path still 405 (send contract intact)',
+    res.status === 405, `got ${res.status}`);
+}
+
+if (fail === 0) { console.log('ALL PASS'); process.exit(0); }
+process.exit(1);

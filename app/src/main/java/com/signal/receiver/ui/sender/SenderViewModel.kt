@@ -1164,6 +1164,45 @@ init {
                 sending = true, isError = false, resultText = "",
                 isRequestingUsage = true, usageApps = emptyList(),
             )
+            // v1.10.7 RECOVERY: a previous request's report may have landed
+            // while this screen was closed (kid was offline, push was slow —
+            // the payload just sat in Firestore unconsumed). Show + wipe it
+            // now instead of sending a duplicate; if one is still pending
+            // and fresh, re-attach to it instead of stacking signals.
+            val previous = runCatching {
+                app.firestoreRepository.findRecentReportSignal(
+                    _ui.value.targetDeviceId, SignalType.usage_report, "usageReport",
+                )
+            }.getOrNull()
+            if (previous != null && !previous.terminal) {
+                if (previous.payload != null) {
+                    val entries = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        decodeUsageReport(previous.payload)
+                    }
+                    if (entries != null) {
+                        _ui.value = _ui.value.copy(
+                            sending = false, isRequestingUsage = false,
+                            usageApps = entries,
+                            resultText = "Recovered the app-usage report " +
+                                formatReportAge(previous.deliveredAtMs, previous.createdAtMs) +
+                                " (it arrived while nobody was watching — cloud copy deleted).",
+                        )
+                        wipeCloudPayload {
+                            app.firestoreRepository.clearSignalUsageField(previous.signalId)
+                        }
+                        return@launch
+                    }
+                } else if (System.currentTimeMillis() - previous.createdAtMs < 10 * 60_000L) {
+                    _ui.value = _ui.value.copy(
+                        sending = false,
+                        resultText = "The previous request is still waiting — the other " +
+                            "phone has not picked it up yet. Watching it; the report " +
+                            "appears the moment that phone wakes (worst case ~15 min).",
+                    )
+                    observeUsageResult(previous.signalId)
+                    return@launch
+                }
+            }
             val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "App Usage",
@@ -1229,6 +1268,43 @@ init {
                         gate.cancel()
                     }
                 }
+        }
+        // v1.10.7 honest waiting: hint at 60 s, spinner off at 10 min. The
+        // collectors above stay attached — a report that lands late still
+        // displays and wipes its cloud copy.
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(60_000L)
+            if (_ui.value.isRequestingUsage) {
+                _ui.value = _ui.value.copy(
+                    resultText = "Still waiting — the other phone has not picked this " +
+                        "up yet (offline, dozing, or its push was missed). It lands " +
+                        "when that phone wakes; worst case ~15 min.",
+                )
+            }
+        }
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(10 * 60_000L)
+            if (_ui.value.isRequestingUsage) {
+                _ui.value = _ui.value.copy(
+                    sending = false, isRequestingUsage = false,
+                    resultText = "No pickup after 10 min — the other phone is offline " +
+                        "right now. The report will be recovered automatically the " +
+                        "next time you tap this button.",
+                )
+            }
+        }
+    }
+
+    /** v1.10.7: human "when" for a recovered report. */
+    private fun formatReportAge(deliveredAtMs: Long, createdAtMs: Long): String {
+        val t = if (deliveredAtMs > 0) deliveredAtMs else createdAtMs
+        if (t <= 0) return "from a previous request"
+        val min = (System.currentTimeMillis() - t) / 60_000L
+        return when {
+            min < 1 -> "that just landed"
+            min < 60 -> "from $min min ago"
+            min % 60 == 0L -> "from ${min / 60} h ago"
+            else -> "from ${min / 60} h ${min % 60} min ago"
         }
     }
 
@@ -1354,6 +1430,41 @@ init {
                 sending = true, isError = false, resultText = "",
                 isRequestingCalls = true, callEntries = emptyList(), smsEntries = emptyList(),
             )
+            // v1.10.7 RECOVERY — same rationale as requestUsageReport.
+            val previous = runCatching {
+                app.firestoreRepository.findRecentReportSignal(
+                    _ui.value.targetDeviceId, SignalType.callsms_report, "callsReport",
+                )
+            }.getOrNull()
+            if (previous != null && !previous.terminal) {
+                if (previous.payload != null) {
+                    val decoded = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        decodeCallsSmsReport(previous.payload)
+                    }
+                    if (decoded != null) {
+                        _ui.value = _ui.value.copy(
+                            sending = false, isRequestingCalls = false,
+                            callEntries = decoded.first, smsEntries = decoded.second,
+                            resultText = "Recovered the calls + SMS report " +
+                                formatReportAge(previous.deliveredAtMs, previous.createdAtMs) +
+                                " (it arrived while nobody was watching — cloud copy deleted).",
+                        )
+                        wipeCloudPayload {
+                            app.firestoreRepository.clearSignalCallsField(previous.signalId)
+                        }
+                        return@launch
+                    }
+                } else if (System.currentTimeMillis() - previous.createdAtMs < 10 * 60_000L) {
+                    _ui.value = _ui.value.copy(
+                        sending = false,
+                        resultText = "The previous request is still waiting — the other " +
+                            "phone has not picked it up yet. Watching it; the report " +
+                            "appears the moment that phone wakes (worst case ~15 min).",
+                    )
+                    observeCallsSmsResult(previous.signalId)
+                    return@launch
+                }
+            }
             val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Calls + SMS",
@@ -1421,6 +1532,28 @@ init {
                     }
                 }
         }
+        // v1.10.7 honest waiting (see observeUsageResult).
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(60_000L)
+            if (_ui.value.isRequestingCalls) {
+                _ui.value = _ui.value.copy(
+                    resultText = "Still waiting — the other phone has not picked this " +
+                        "up yet (offline, dozing, or its push was missed). It lands " +
+                        "when that phone wakes; worst case ~15 min.",
+                )
+            }
+        }
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(10 * 60_000L)
+            if (_ui.value.isRequestingCalls) {
+                _ui.value = _ui.value.copy(
+                    sending = false, isRequestingCalls = false,
+                    resultText = "No pickup after 10 min — the other phone is offline " +
+                        "right now. The report will be recovered automatically the " +
+                        "next time you tap this button.",
+                )
+            }
+        }
     }
 
     /** Encrypted payload -> (calls, sms) rows (null = undecodable). */
@@ -1486,6 +1619,41 @@ init {
                 sending = true, isError = false, resultText = "",
                 isRequestingNotif = true, notifEntries = emptyList(),
             )
+            // v1.10.7 RECOVERY — same rationale as requestUsageReport.
+            val previous = runCatching {
+                app.firestoreRepository.findRecentReportSignal(
+                    _ui.value.targetDeviceId, SignalType.notif_report, "notifReport",
+                )
+            }.getOrNull()
+            if (previous != null && !previous.terminal) {
+                if (previous.payload != null) {
+                    val entries = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        decodeNotifReport(previous.payload)
+                    }
+                    if (entries != null) {
+                        _ui.value = _ui.value.copy(
+                            sending = false, isRequestingNotif = false,
+                            notifEntries = entries,
+                            resultText = "Recovered the notification report " +
+                                formatReportAge(previous.deliveredAtMs, previous.createdAtMs) +
+                                " (it arrived while nobody was watching — cloud copy deleted).",
+                        )
+                        wipeCloudPayload {
+                            app.firestoreRepository.clearSignalNotifField(previous.signalId)
+                        }
+                        return@launch
+                    }
+                } else if (System.currentTimeMillis() - previous.createdAtMs < 10 * 60_000L) {
+                    _ui.value = _ui.value.copy(
+                        sending = false,
+                        resultText = "The previous request is still waiting — the other " +
+                            "phone has not picked it up yet. Watching it; the report " +
+                            "appears the moment that phone wakes (worst case ~15 min).",
+                    )
+                    observeNotifResult(previous.signalId)
+                    return@launch
+                }
+            }
             val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Notifications",
@@ -1551,6 +1719,28 @@ init {
                         gate.cancel()
                     }
                 }
+        }
+        // v1.10.7 honest waiting (see observeUsageResult).
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(60_000L)
+            if (_ui.value.isRequestingNotif) {
+                _ui.value = _ui.value.copy(
+                    resultText = "Still waiting — the other phone has not picked this " +
+                        "up yet (offline, dozing, or its push was missed). It lands " +
+                        "when that phone wakes; worst case ~15 min.",
+                )
+            }
+        }
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(10 * 60_000L)
+            if (_ui.value.isRequestingNotif) {
+                _ui.value = _ui.value.copy(
+                    sending = false, isRequestingNotif = false,
+                    resultText = "No pickup after 10 min — the other phone is offline " +
+                        "right now. The report will be recovered automatically the " +
+                        "next time you tap this button.",
+                )
+            }
         }
     }
 

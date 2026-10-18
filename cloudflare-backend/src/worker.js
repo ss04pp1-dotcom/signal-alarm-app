@@ -192,8 +192,98 @@ function extractFcmError(text) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// /api/turn — short-lived Cloudflare Realtime TURN credentials (v1.10.7)
+// ---------------------------------------------------------------------------
+// WHY: the app's realtime (WebRTC) sessions between BD networks need a TURN
+// relay — the old free openrelay.metered.ca TURN is dead (its DNS now points
+// at a TEST-NET placeholder), and STUN alone cannot cross the carrier NATs
+// both phones sit behind. Cloudflare's TURN (turn.cloudflare.com, anycast,
+// ports 3478/443/80) is reachable from BD and needs only short-lived
+// credentials minted per session.
+//
+// The Worker mints them with the SAME Cloudflare account that hosts it:
+//   POST https://rtc.live.cloudflare.com/v1/turn/keys/{keyId}/credentials/generate-ice-servers
+//   Bearer CF_API_TOKEN (bound by deploy-worker.yml together with TURN_KEY_ID)
+// Credentials live 12 h; the response is cached in the isolate for 11 h so
+// the Cloudflare API is hit at most ~2x/day.
+//
+// Responses: 200 {iceServers:[…]} · 403 wrong client header ·
+// 503 turn_not_configured (key/token secrets not bound — the app falls back
+// to STUN-only) · 502 mint failed upstream.
+
+let cachedTurnBody = null;
+let cachedTurnExpiresAt = 0; // epoch ms
+const TURN_CRED_TTL_SEC = 43200; // 12 h
+const TURN_CACHE_MS = 11 * 3600 * 1000;
+
+async function handleTurn(request, env) {
+  if (request.method !== 'GET' && request.method !== 'POST') {
+    return json({ error: 'Method not allowed' }, 405);
+  }
+  // Light shield: only the app's own fetches (random scanners usually skip
+  // custom headers). Not a real secret — the TURN creds themselves are only
+  // usable for relay traffic.
+  if (request.headers.get('x-turn-client') !== 'signal-alarm') {
+    return json({ error: 'forbidden' }, 403);
+  }
+  if (!env.TURN_KEY_ID || !env.CF_API_TOKEN) {
+    return json({ error: 'turn_not_configured' }, 503);
+  }
+  const now = Date.now();
+  if (cachedTurnBody && cachedTurnExpiresAt > now) {
+    return new Response(cachedTurnBody, {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+  let res;
+  try {
+    res = await fetch(
+      'https://rtc.live.cloudflare.com/v1/turn/keys/' +
+        encodeURIComponent(env.TURN_KEY_ID) +
+        '/credentials/generate-ice-servers',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + env.CF_API_TOKEN,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ ttl: TURN_CRED_TTL_SEC }),
+      }
+    );
+  } catch (e) {
+    return json({ error: 'turn_generate_failed: ' + (e && e.message) }, 502);
+  }
+  if (!res.ok) {
+    const text = (await res.text()).slice(0, 200);
+    return json({ error: 'turn_generate_failed: ' + res.status + ' ' + text }, 502);
+  }
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    return json({ error: 'turn_bad_response' }, 502);
+  }
+  if (!data || !Array.isArray(data.iceServers) || data.iceServers.length === 0) {
+    return json({ error: 'turn_bad_response' }, 502);
+  }
+  cachedTurnBody = JSON.stringify({ iceServers: data.iceServers });
+  cachedTurnExpiresAt = now + TURN_CACHE_MS;
+  return new Response(cachedTurnBody, {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
 export default {
   async fetch(request, env) {
+    // v1.10.7 route: /api/turn serves short-lived TURN relay credentials
+    // for the app's realtime sessions. Everything else is /api/send.
+    const path = new URL(request.url).pathname.toLowerCase();
+    if (path === '/api/turn' || path.endsWith('/turn')) {
+      return handleTurn(request, env);
+    }
     if (request.method !== 'POST') {
       return json({ error: 'Method not allowed' }, 405);
     }

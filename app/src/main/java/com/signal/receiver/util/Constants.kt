@@ -218,4 +218,25 @@ object Constants {
      * receiver (mutex-protected processed-store, v1.10.1).
      */
     const val DEFAULT_BACKEND_URL = "https://signal-alarm-app-peach.vercel.app/api/send"
+
+    /**
+     * v1.10.7 REALTIME — short-lived TURN relay credentials endpoint on the
+     * same Cloudflare Worker. The old free openrelay.metered.ca TURN is dead
+     * (DNS -> TEST-NET placeholder), which is why realtime sessions between
+     * the two phones never got a relay candidate and always failed on
+     * carrier NATs. The Worker mints credentials for Cloudflare's anycast
+     * TURN fleet (turn.cloudflare.com) with the account that already hosts
+     * it. 503 = not configured -> the app silently falls back to STUN-only.
+     */
+    const val PUSH_TURN_URL = "https://signal-alarm-push.salman61902.workers.dev/api/turn"
+
+    /**
+     * v1.10.7 — catch-up must NOT dispatch realtime wake signals older than
+     * this: the owner's client gives up after [RT_CHECK_TIMEOUT_MS] (45 s),
+     * so a late dispatch only starts a session nobody answers — it wasted
+     * trampolines, marked the signal "delivered" without an offer ever
+     * being published (exactly the pending-forever rt_sessions seen in the
+     * wild), and cancelled any NEWER realtime session the kid just started.
+     */
+    const val RT_STALE_SKIP_MS = 60 * 1000L
 }

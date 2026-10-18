@@ -197,6 +197,19 @@ class RealtimeService : LifecycleService() {
         val answerSet = java.util.concurrent.atomic.AtomicBoolean(false)
         val applied = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
+        // v1.10.7: dynamic TURN relay credentials — fetched BEFORE the engine
+        // builds its PeerConnection so relay candidates are actually
+        // gathered. This is the fix for "the network is blocking a direct
+        // connection": without a TURN relay, two carrier-NAT phones can
+        // never connect. Failure is non-fatal (STUN-only, like v1.10.6).
+        val extraIceServers = runCatching {
+            TurnCredentials.iceServersJson(applicationContext)
+                ?.let { RealtimeEngine.parseIceServersJson(it) }
+        }.getOrNull().orEmpty()
+        if (extraIceServers.isEmpty()) {
+            Log.i(TAG, "No dynamic TURN servers — falling back to STUN-only")
+        }
+
         val eng = RealtimeEngine(applicationContext, kind, object : RealtimeEngine.EngineListener {
             override fun onLocalOffer(sdp: String) {
                 eScope.launch { RealtimeSignaling.publishOffer(sessionId, sdp) }
@@ -218,7 +231,7 @@ class RealtimeService : LifecycleService() {
             }
 
             override fun onPong(timestampMs: Long) { /* owner measures, not us */ }
-        })
+        }, extraIceServers)
         engine = eng
         eng.start()
 

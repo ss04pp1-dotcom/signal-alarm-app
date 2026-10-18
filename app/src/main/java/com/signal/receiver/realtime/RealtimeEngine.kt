@@ -44,13 +44,16 @@ import java.util.concurrent.Executors
  * The engine is PURE WebRTC: all Firestore signaling is done by its owner
  * (RealtimeService) through the [EngineListener] callbacks.
  *
- * ICE: Google's free STUN server plus the free OpenRelay TURN as a fallback
- * for strict NATs — no paid infrastructure anywhere in this path.
+ * ICE (v1.10.7): Google + Cloudflare STUN statically, PLUS dynamic TURN
+ * relay credentials ([extraIceServers], fetched from the Worker's /api/turn
+ * by the service before the engine starts) — without a working TURN relay,
+ * sessions between two BD carrier-NAT phones can never connect.
  */
 class RealtimeEngine(
     private val context: Context,
     private val kind: String,
     private val listener: EngineListener,
+    private val extraIceServers: List<PeerConnection.IceServer> = emptyList(),
 ) {
     interface EngineListener {
         /** Local SDP offer is ready to be published to the session doc. */
@@ -69,21 +72,52 @@ class RealtimeEngine(
     companion object {
         private const val TAG = "RealtimeEngine"
 
-        /** Free STUN (two independent servers) + free public TURN fallback. */
+        /**
+         * v1.10.7: static ICE list is STUN-only. The old free
+         * openrelay.metered.ca TURN entries were REMOVED — that service is
+         * dead (DNS -> TEST-NET placeholder) and a dead TURN only wastes
+         * ICE gathering time. Real relay capacity now comes from
+         * [TurnCredentials] (Cloudflare's anycast TURN via the Worker's
+         * /api/turn), merged in by whoever builds the PeerConnection.
+         */
         fun iceServers(): List<PeerConnection.IceServer> = listOf(
             PeerConnection.IceServer.builder("stun:stun.l.google.com:19302")
                 .createIceServer(),
             PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302")
                 .createIceServer(),
-            PeerConnection.IceServer.builder("turn:openrelay.metered.ca:80")
-                .setUsername("openrelayproject")
-                .setPassword("openrelayproject")
-                .createIceServer(),
-            PeerConnection.IceServer.builder("turn:openrelay.metered.ca:443?transport=tcp")
-                .setUsername("openrelayproject")
-                .setPassword("openrelayproject")
+            PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478")
                 .createIceServer(),
         )
+
+        /**
+         * v1.10.7 — parse the `{"iceServers":[…]}` JSON served by
+         * /api/turn into WebRTC ICE servers (urls may be a string or an
+         * array; username/credential are optional per entry — e.g. the
+         * STUN entries have none). Null on any malformed input; callers
+         * treat that as "no dynamic TURN this session".
+         */
+        fun parseIceServersJson(json: String?): List<PeerConnection.IceServer>? = runCatching {
+            if (json.isNullOrBlank()) return null
+            val arr = org.json.JSONObject(json).getJSONArray("iceServers")
+            val out = ArrayList<PeerConnection.IceServer>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val urlsRaw: Any = o.opt("urls") ?: continue
+                val urls: List<String> = when (urlsRaw) {
+                    is String -> if (urlsRaw.isBlank()) continue else listOf(urlsRaw)
+                    is org.json.JSONArray ->
+                        (0 until urlsRaw.length())
+                            .mapNotNull { idx -> urlsRaw.optString(idx).takeIf { it.isNotBlank() } }
+                    else -> continue
+                }
+                if (urls.isEmpty()) continue
+                val builder = PeerConnection.IceServer.builder(urls)
+                o.optString("username").takeIf { it.isNotBlank() }?.let { builder.setUsername(it) }
+                o.optString("credential").takeIf { it.isNotBlank() }?.let { builder.setPassword(it) }
+                out.add(builder.createIceServer())
+            }
+            out
+        }.getOrNull()
 
         /** "sdpMid|sdpMLineIndex|sdp" — ICE SDP never contains '|'. */
         fun candidateToString(c: IceCandidate): String =
@@ -135,7 +169,7 @@ class RealtimeEngine(
                     .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBase.eglBaseContext))
                     .createPeerConnectionFactory()
 
-                val config = PeerConnection.RTCConfiguration(iceServers()).apply {
+                val config = PeerConnection.RTCConfiguration(iceServers() + extraIceServers).apply {
                     sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
                 }
                 pc = factory!!.createPeerConnection(config, pcObserver)

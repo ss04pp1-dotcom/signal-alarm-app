@@ -90,6 +90,13 @@ class RealtimeClient(private val context: Context) {
     @Volatile private var stopped = false
     @Volatile private var gotRtt = false
     @Volatile private var tornDown = false
+
+    /** v1.10.7: dynamic TURN relay servers fetched from the Worker's
+     *  /api/turn before the PeerConnection is built — the fix for the
+     *  "network is blocking a direct connection" failure between two
+     *  carrier-NAT phones (the old openrelay TURN is dead). */
+    @Volatile private var dynamicIceServers: List<PeerConnection.IceServer> = emptyList()
+
     private var listener: Listener? = null
     private var sessionId: String? = null
     private var kind: String = RealtimeService.KIND_CHECK
@@ -108,6 +115,15 @@ class RealtimeClient(private val context: Context) {
         listener.onPhase("connecting", "Waiting for the other phone to wake and connect…")
 
         scope.launch {
+            // v1.10.7: fetch TURN relay credentials FIRST (cached, ~0-4 s on
+            // a cold miss) so the kid's offer — which may land seconds after
+            // the wake push — is answered by a PeerConnection that can
+            // actually gather relay candidates. Non-fatal on failure.
+            runCatching {
+                TurnCredentials.iceServersJson(context)?.let { json ->
+                    RealtimeEngine.parseIceServersJson(json)?.let { dynamicIceServers = it }
+                }
+            }
             RealtimeSignaling.observe(sessionId).collect { session ->
                 if (session == null) return@collect
                 if (session.status == "stop" || session.status == "failed") {
@@ -187,7 +203,9 @@ class RealtimeClient(private val context: Context) {
                     .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBase.eglBaseContext))
                     .createPeerConnectionFactory()
 
-                val config = PeerConnection.RTCConfiguration(RealtimeEngine.iceServers()).apply {
+                val config = PeerConnection.RTCConfiguration(
+                    RealtimeEngine.iceServers() + dynamicIceServers
+                ).apply {
                     sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
                 }
                 pc = factory!!.createPeerConnection(config, pcObserver)
