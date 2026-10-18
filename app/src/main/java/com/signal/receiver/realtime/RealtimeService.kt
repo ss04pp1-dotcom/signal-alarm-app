@@ -244,6 +244,16 @@ class RealtimeService : LifecycleService() {
         engineScope = eScope
         val applied = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
+        /** v1.15.0: every OWNER candidate string we have ever seen on the
+         *  session doc — counted by typ so the diag can say whether the
+         *  owner side ever produced relay candidates. */
+        val ownerCandidatesSeen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+        /** v1.15.0: rolling diagnosis written to the session doc. */
+        fun diag(text: String) {
+            eScope.launch { runCatching { RealtimeSignaling.setKidDiag(sessionId, text) } }
+        }
+
         // v1.14.0: dynamic TURN relay credentials — fetched BEFORE the engine
         // builds its PeerConnection so relay candidates are actually
         // gathered. relayCapable = the JSON really carries TURN urls (a
@@ -259,6 +269,14 @@ class RealtimeService : LifecycleService() {
         if (extraIceServers.isEmpty()) {
             Log.i(TAG, "No dynamic TURN servers — falling back to STUN-only")
         }
+        // v1.15.0: say it in the doc too — an owner reading a failure will
+        // now see "relay credentials were never available" instead of a
+        // mystery. This is the single most likely same-WiFi killer: without
+        // TURN there is NO path through an isolated router.
+        diag(
+            if (relayCapable) "turn: available (relay possible)"
+            else "turn: UNAVAILABLE — credential fetch failed, no relay possible from the kid phone"
+        )
 
         // v1.14.0: the owner may answer TWICE (the relay retry publishes a
         // fresh offer with a fresh SDP session id) — every NEW answer string
@@ -305,11 +323,56 @@ class RealtimeService : LifecycleService() {
                                         "direct ICE failed — automatic relay-only retry " +
                                             "(turn.cloudflare.com)"
                                     )
+                                    // v1.15.0: snapshot BOTH sides' candidate
+                                    // counts at the moment attempt 1 died —
+                                    // relay=0 on a side = that side could not
+                                    // allocate a TURN relay from its network.
+                                    diag(
+                                        "attempt 1 (all transports) dead — kid " +
+                                            (dead.ownCandidateCounts()) +
+                                            "; owner " +
+                                            RealtimeEngine.countCandidates(ownerCandidatesSeen)
+                                    )
                                     runCatching { dead.stop() }
+                                    diag("attempt 2 started: relay-only engine (turn.cloudflare.com candidates only)")
                                     currentEngine.set(
                                         buildEngine(true).also { it.start() }
                                     )
                                 } else {
+                                    // v1.15.0: the final failure now carries
+                                    // its full story in the doc — which side
+                                    // had how many relay candidates, and a
+                                    // plain-language verdict when a side had
+                                    // none (TURN allocation blocked there).
+                                    val second = currentEngine.get()
+                                    val kidCounts = second?.ownCandidateCounts()
+                                        ?: "(engine gone)"
+                                    val ownerCounts =
+                                        RealtimeEngine.countCandidates(ownerCandidatesSeen)
+                                    val verdict = buildString {
+                                        if (relayRetried) {
+                                            append("attempt 2 (relay-only) dead — kid ")
+                                            append(kidCounts)
+                                            append("; owner ").append(ownerCounts)
+                                            if (kidCounts.contains("relay=0")) {
+                                                append(
+                                                    " — the kid phone could NOT allocate " +
+                                                        "a TURN relay from its network"
+                                                )
+                                            } else if (ownerCounts.contains("relay=0")) {
+                                                append(
+                                                    " — the OWNER phone produced no relay " +
+                                                        "candidates (TURN unreachable from it)"
+                                                )
+                                            }
+                                        } else if (!relayCapable) {
+                                            append(
+                                                "no retry possible — relay credentials " +
+                                                    "were never available on the kid phone"
+                                            )
+                                        }
+                                    }
+                                    if (verdict.isNotBlank()) diag(verdict)
                                     eScope.launch {
                                         RealtimeSignaling.setStatus(sessionId, "failed")
                                     }
@@ -319,6 +382,12 @@ class RealtimeService : LifecycleService() {
                     }
 
                     override fun onPong(timestampMs: Long) { /* owner measures, not us */ }
+
+                    override fun onSelectedPair(info: String) {
+                        // v1.15.0: connected — record WHICH path actually won
+                        // (host = true direct, relay = TURN detour) + its RTT.
+                        diag("live — selected pair: $info")
+                    }
                 },
                 extraIceServers, forceRelay,
             )
@@ -350,6 +419,7 @@ class RealtimeService : LifecycleService() {
                         engNow.onRemoteAnswer(answer)
                     }
                     session.ownerCandidates.forEach { c ->
+                        ownerCandidatesSeen.add(c)
                         val eng2 = currentEngine.get()
                         if (eng2 != null && applied.add(c)) eng2.onRemoteCandidate(c)
                     }

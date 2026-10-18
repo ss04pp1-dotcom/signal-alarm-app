@@ -1353,6 +1353,10 @@ init {
             // Atomic: the listener fires on the client's IO threads, the
             // retry loop reads it from the main thread.
             val phoneAnswered = java.util.concurrent.atomic.AtomicBoolean(false)
+            // v1.15.0: selected-pair report (direct vs TURN relay + its rtt) —
+            // threaded into the check result so "why is it a bit slower" is
+            // answered in plain sight: a relay detour simply costs some ms.
+            val pairInfo = java.util.concurrent.atomic.AtomicReference<String?>(null)
             val client = RealtimeClient(app)
             rtClient = client
             client.start(
@@ -1383,9 +1387,21 @@ init {
                                 checking = false, checkOk = true,
                                 checkText = "Realtime is AVAILABLE — connection speed " +
                                     "$roundTripMs ms. Screen / camera / audio will be " +
-                                    "near-instant.",
+                                    "near-instant." +
+                                    (pairInfo.get()?.let { "\nPath: $it" } ?: ""),
                             )
                         )
+                    }
+
+                    override fun onPairInfo(info: String) {
+                        pairInfo.set(info)
+                        val r = _ui.value.rt
+                        if (r.checkOk == true && !r.checking &&
+                            !r.checkText.contains("Path:")) {
+                            _ui.value = _ui.value.copy(
+                                rt = r.copy(checkText = r.checkText + "\nPath: $info")
+                            )
+                        }
                     }
                 },
             )
@@ -1494,6 +1510,16 @@ init {
                 }
 
                 override fun onRtt(roundTripMs: Long) { /* stream mode — not used */ }
+
+                override fun onPairInfo(info: String) {
+                    val r = _ui.value.rt
+                    if (!r.active) return
+                    _ui.value = _ui.value.copy(
+                        rt = r.copy(
+                            statusText = "Direct connection live — this is REALTIME ($label). Path: $info"
+                        )
+                    )
+                }
                 },
             )
             // v1.13.0 COLD-WAKE LOOP: keep pushing fresh wake signals for the

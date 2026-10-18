@@ -21,6 +21,8 @@ import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RTCStatsReport
+import org.webrtc.RTCStatsReportCallback
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SessionDescription
@@ -56,6 +58,13 @@ class RealtimeClient(private val context: Context) {
         fun onFrame(jpeg: ByteArray)
         fun onVideoTrack(track: VideoTrack)
         fun onRtt(roundTripMs: Long)
+
+        /**
+         * v1.15.0: the SELECTED candidate pair once CONNECTED (from
+         * pc.getStats) — e.g. "owner: relay via turn:…; kid: relay; rtt 63 ms".
+         * Default no-op so existing listeners keep compiling.
+         */
+        fun onPairInfo(info: String) {}
     }
 
     companion object {
@@ -116,6 +125,15 @@ class RealtimeClient(private val context: Context) {
      *  carrier-NAT phones (the old openrelay TURN is dead). */
     @Volatile private var dynamicIceServers: List<PeerConnection.IceServer> = emptyList()
 
+    /** v1.15.0: the LATEST pc's OWN gathered candidates — per-pc (cleared at
+     *  every rebuild) so a failure diag speaks about the pc that died, not
+     *  the one before it. */
+    private val ownCandidates = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** v1.15.0: newest session snapshot seen — source of kidDiag + the kid's
+     *  candidate counts at failure time. */
+    @Volatile private var lastSession: RtSession? = null
+
     private var listener: Listener? = null
     private var sessionId: String? = null
     private var kind: String = RealtimeService.KIND_CHECK
@@ -159,13 +177,15 @@ class RealtimeClient(private val context: Context) {
             }
             RealtimeSignaling.observe(sessionId).collect { session ->
                 if (session == null) return@collect
+                lastSession = session
                 if (session.status == "stop" || session.status == "failed") {
                     if (!stopped) {
                         stopped = true
                         listener.onPhase(
                             if (session.status == "failed") "failed" else "stopped",
                             if (session.status == "failed")
-                                "The other phone could not start the connection."
+                                "The other phone could not start the connection." +
+                                    failureDiag()
                             else "The other phone ended the session."
                         )
                         teardown()
@@ -189,7 +209,11 @@ class RealtimeClient(private val context: Context) {
                             "Direct link blocked — retrying through the TURN relay…"
                         else "The phone is up — setting up the direct link…"
                     )
-                    createPcAndAnswer(sessionId, offer)
+                    // v1.15.0: the kid's relay-only retry only has TURN
+                    // candidates; answer it in kind — a host/srflx gathering
+                    // on this side would only add pairs that the isolated
+                    // router kills anyway.
+                    createPcAndAnswer(sessionId, offer, forceRelay = isRetry)
                 }
                 // Trickled kid candidates (applied whenever they arrive).
                 session.kidCandidates.forEach { c ->
@@ -233,7 +257,7 @@ class RealtimeClient(private val context: Context) {
 
     // ---------------------------------------------------------------- pc
 
-    private fun createPcAndAnswer(sessionId: String, offerSdp: String) {
+    private fun createPcAndAnswer(sessionId: String, offerSdp: String, forceRelay: Boolean) {
         executor.execute {
             if (stopped) return@execute
             runCatching {
@@ -248,6 +272,9 @@ class RealtimeClient(private val context: Context) {
                 }
                 pc = null
                 dataChannel = null
+                // v1.15.0: counts are per-pc — a rebuild resets them so a
+                // failure diag describes the pc that actually died.
+                ownCandidates.clear()
 
                 if (factory == null) {
                     PeerConnectionFactory.initialize(
@@ -270,6 +297,12 @@ class RealtimeClient(private val context: Context) {
                     RealtimeEngine.iceServers() + dynamicIceServers
                 ).apply {
                     sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                    // v1.15.0: answering the kid's relay-only retry in kind —
+                    // host/srflx candidates on this side can never pair
+                    // through an isolated same-WiFi router anyway.
+                    iceTransportsType = if (forceRelay)
+                        PeerConnection.IceTransportsType.RELAY
+                    else PeerConnection.IceTransportsType.ALL
                 }
                 pc = factory!!.createPeerConnection(config, newPcObserver(epoch))
                     ?: error("createPeerConnection returned null")
@@ -345,6 +378,7 @@ class RealtimeClient(private val context: Context) {
 
             override fun onIceCandidate(candidate: IceCandidate) {
                 if (!current()) return
+                ownCandidates.add(candidate.sdp)
                 val sid = sessionId ?: return
                 scope.launch {
                     RealtimeSignaling.addOwnerCandidate(
@@ -362,6 +396,10 @@ class RealtimeClient(private val context: Context) {
                         // ROMs reset routing when the audio unit spins up.
                         if (routedAudio) RtAudioRoute.apply(context, speakerPref)
                         listener?.onPhase("live", "")
+                        // v1.15.0: which path actually won (direct vs TURN)
+                        // and its measured RTT — the owner's answer to "why
+                        // is it a bit slower": a relay detour costs some ms.
+                        reportSelectedPair()
                     }
                     PeerConnection.PeerConnectionState.FAILED -> {
                         if (!stopped && !gotRtt) {
@@ -451,10 +489,18 @@ class RealtimeClient(private val context: Context) {
                             val rtt = SystemClock.elapsedRealtime() - sentAt
                             listener?.onRtt(rtt)
                             if (kind == RealtimeService.KIND_CHECK) {
-                                // Check complete — close politely (kid tears
-                                // down when it sees status=stop).
+                                // Check complete — close politely. v1.15.0: also
+                                // write status=stop so the KID tears down NOW —
+                                // before, its service lingered with a wake lock
+                                // until the 10-minute cap for no reason at all.
                                 stopped = true
                                 listener?.onPhase("stopped", "")
+                                val sid = sessionId
+                                if (sid != null) {
+                                    SignalApp.get(context).appScope.launch {
+                                        runCatching { RealtimeSignaling.setStatus(sid, "stop") }
+                                    }
+                                }
                                 teardown()
                             }
                         }
@@ -527,7 +573,8 @@ class RealtimeClient(private val context: Context) {
                 "The network is blocking the connection. This happens when BOTH " +
                     "phones are on the SAME WiFi (the router blocks phone-to-phone " +
                     "links) or the relay could not get through either. Try " +
-                    "different networks — e.g. one phone on mobile data."
+                    "different networks — e.g. one phone on mobile data." +
+                    failureDiag()
             )
             val sid = sessionId
             if (sid != null) {
@@ -535,6 +582,88 @@ class RealtimeClient(private val context: Context) {
             }
             teardown()
         }
+    }
+
+    /**
+     * v1.15.0: the diagnosis block appended to every honest failure — the
+     * kid's own report from the session doc plus THIS phone's counts. This
+     * is what turns "wifi diye kaj kore na" into a one-look answer: which
+     * side produced zero relay candidates is written right there.
+     */
+    private fun failureDiag(): String {
+        val s = lastSession
+        val kidReport = s?.kidDiag
+        val kidCounts = RealtimeEngine.countCandidates(s?.kidCandidates ?: emptyList())
+        val own = RealtimeEngine.countCandidates(ownCandidates)
+        return buildString {
+            if (!kidReport.isNullOrBlank()) {
+                append("\nKid phone: ").append(kidReport)
+            }
+            append("\nKid candidates seen: ").append(kidCounts)
+            append("\nThis phone: ").append(own)
+            when {
+                own.contains("relay=0") -> append(
+                    " — this phone produced NO relay candidates: its network " +
+                        "is blocking the TURN relay (or the credential fetch failed)"
+                )
+                kidCounts.contains("relay=0") -> append(
+                    " — the kid phone produced NO relay candidates: its network " +
+                        "is blocking the TURN relay"
+                )
+            }
+        }
+    }
+
+    /**
+     * v1.15.0: pc.getStats -> selected pair. Every layer wrapped in
+     * runCatching — diagnostics must never break a live session.
+     */
+    private fun reportSelectedPair() {
+        val p = pc ?: return
+        runCatching {
+            p.getStats(object : RTCStatsReportCallback {
+                override fun onStatsDelivered(report: RTCStatsReport?) {
+                    runCatching {
+                        if (report == null) return
+                        val stats = report.statsStats ?: return
+                        var pairId: String? = null
+                        var rttMs: Long? = null
+                        for (s in stats.values) {
+                            if (s.type != "candidate-pair") continue
+                            val selected = s.members["selected"] as? Boolean
+                            val nominated = s.members["nominated"] as? Boolean
+                            val state = s.members["state"] as? String
+                            if (selected == true || (nominated == true && state == "succeeded")) {
+                                pairId = s.id
+                                (s.members["currentRoundTripTime"] as? Number)
+                                    ?.let { rttMs = (it.toDouble() * 1000).toLong() }
+                                break
+                            }
+                        }
+                        val pid = pairId ?: return
+                        val pair = stats[pid] ?: return
+                        val localId = pair.members["localCandidateId"] as? String
+                        val remoteId = pair.members["remoteCandidateId"] as? String
+                        fun cand(label: String, id: String?): String {
+                            val c = id?.let { stats[it] } ?: return "$label:?"
+                            val typ = (c.members["candidateType"] as? String) ?: "?"
+                            val url = c.members["url"] as? String
+                            return if (typ == "relay" && url != null)
+                                "$label: relay via $url"
+                            else "$label: $typ"
+                        }
+                        val info = buildString {
+                            append(cand("owner", localId))
+                            append("; ")
+                            append(cand("kid", remoteId))
+                            if (rttMs != null) append("; rtt ").append(rttMs).append(" ms")
+                        }
+                        Log.i(TAG, "selected pair: $info")
+                        listener?.onPairInfo(info)
+                    }.onFailure { Log.w(TAG, "stats parse failed: ${it.message}") }
+                }
+            })
+        }.onFailure { Log.w(TAG, "getStats failed: ${it.message}") }
     }
 
     private fun teardown() {

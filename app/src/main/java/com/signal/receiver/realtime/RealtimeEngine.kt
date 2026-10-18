@@ -14,6 +14,8 @@ import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RTCStatsReport
+import org.webrtc.RTCStatsReportCallback
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SessionDescription
@@ -58,6 +60,13 @@ class RealtimeEngine(
 
         /** Check mode: the owner's ping timestamp echoed back (unused here). */
         fun onPong(timestampMs: Long)
+
+        /**
+         * v1.15.0: the SELECTED candidate pair once CONNECTED, from
+         * pc.getStats — e.g. "kid: relay via turn:...; owner: relay; rtt 63 ms".
+         * Default no-op so existing listeners keep compiling.
+         */
+        fun onSelectedPair(info: String) {}
     }
 
     companion object {
@@ -120,6 +129,33 @@ class RealtimeEngine(
             val index = parts[1].toIntOrNull() ?: return null
             return IceCandidate(parts[0], index, parts[2])
         }
+
+        /**
+         * v1.15.0 DIAGNOSTICS: "host=2 srflx=2 relay=2" for a set of
+         * candidate strings (the SDP part carries " typ host|srflx|relay").
+         * Works for BOTH local (gathered) and remote (signaling doc)
+         * candidates — this is how each side reports how many RELAY
+         * candidates it actually produced, the number that decides whether
+         * a same-WiFi (router-isolated) link can ever work.
+         */
+        fun countCandidates(sdps: Collection<String>): String {
+            var host = 0; var srflx = 0; var relay = 0; var prflx = 0
+            val typ = Regex("\\btyp (host|srflx|relay|prflx)")
+            for (s in sdps) {
+                when (typ.find(s)?.groupValues?.getOrNull(1)) {
+                    "host" -> host++
+                    "srflx" -> srflx++
+                    "relay" -> relay++
+                    "prflx" -> prflx++
+                }
+            }
+            return buildString {
+                append("host=").append(host)
+                append(" srflx=").append(srflx)
+                append(" relay=").append(relay)
+                if (prflx > 0) append(" prflx=").append(prflx)
+            }
+        }
     }
 
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -133,6 +169,10 @@ class RealtimeEngine(
     private var pc: PeerConnection? = null
     private var dataChannel: DataChannel? = null
     private val appliedCandidates = HashSet<String>()
+
+    /** v1.15.0: this engine's OWN gathered candidates (SDP strings) — the
+     *  relay count answers "did the TURN allocation actually work here?". */
+    private val ownCandidates = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var stopped = false
@@ -375,13 +415,19 @@ class RealtimeEngine(
 
     private val pcObserver = object : PeerConnection.Observer {
         override fun onIceCandidate(candidate: IceCandidate) {
+            ownCandidates.add(candidate.sdp)
             listener.onLocalCandidate(candidateToString(candidate))
         }
 
         override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
             when (newState) {
-                PeerConnection.PeerConnectionState.CONNECTED ->
+                PeerConnection.PeerConnectionState.CONNECTED -> {
                     listener.onStateChanged("connected")
+                    // v1.15.0: report the SELECTED pair — which candidate
+                    // type actually won (host = true direct, relay = TURN)
+                    // and the measured RTT of that exact path.
+                    reportSelectedPair("kid", "owner")
+                }
                 PeerConnection.PeerConnectionState.FAILED ->
                     listener.onStateChanged("failed")
                 PeerConnection.PeerConnectionState.CLOSED ->
@@ -430,5 +476,62 @@ class RealtimeEngine(
         runCatching {
             dc.send(DataChannel.Buffer(ByteBuffer.wrap(message.toByteArray(Charsets.UTF_8)), false))
         }
+    }
+
+    /** This engine's own candidate counts — "host=2 srflx=2 relay=2". */
+    fun ownCandidateCounts(): String = countCandidates(ownCandidates)
+
+    /**
+     * v1.15.0: pc.getStats -> the SELECTED candidate pair. Wrapped in
+     * runCatching at every level; on ANY surprise the diag silently falls
+     * back to the candidate-count summary — diagnostics must never be able
+     * to break a live session.
+     */
+    private fun reportSelectedPair(localLabel: String, remoteLabel: String) {
+        val p = pc ?: return
+        runCatching {
+            p.getStats(object : RTCStatsReportCallback {
+                override fun onStatsDelivered(report: RTCStatsReport?) {
+                    runCatching {
+                        if (report == null) return
+                        val stats = report.statsStats ?: return
+                        var pairId: String? = null
+                        var rttMs: Long? = null
+                        for (s in stats.values) {
+                            if (s.type != "candidate-pair") continue
+                            val selected = s.members["selected"] as? Boolean
+                            val nominated = s.members["nominated"] as? Boolean
+                            val state = s.members["state"] as? String
+                            if (selected == true || (nominated == true && state == "succeeded")) {
+                                pairId = s.id
+                                (s.members["currentRoundTripTime"] as? Number)
+                                    ?.let { rttMs = (it.toDouble() * 1000).toLong() }
+                                break
+                            }
+                        }
+                        val pid = pairId ?: return
+                        val pair = stats[pid] ?: return
+                        val localId = pair.members["localCandidateId"] as? String
+                        val remoteId = pair.members["remoteCandidateId"] as? String
+                        fun cand(label: String, id: String?): String {
+                            val c = id?.let { stats[it] } ?: return "$label:?"
+                            val typ = (c.members["candidateType"] as? String) ?: "?"
+                            val url = c.members["url"] as? String
+                            return if (typ == "relay" && url != null)
+                                "$label: relay via $url"
+                            else "$label: $typ"
+                        }
+                        val info = buildString {
+                            append(cand(localLabel, localId))
+                            append("; ")
+                            append(cand(remoteLabel, remoteId))
+                            if (rttMs != null) append("; rtt ").append(rttMs).append(" ms")
+                        }
+                        Log.i(TAG, "selected pair: $info")
+                        listener.onSelectedPair(info)
+                    }.onFailure { Log.w(TAG, "stats parse failed: ${it.message}") }
+                }
+            })
+        }.onFailure { Log.w(TAG, "getStats failed: ${it.message}") }
     }
 }

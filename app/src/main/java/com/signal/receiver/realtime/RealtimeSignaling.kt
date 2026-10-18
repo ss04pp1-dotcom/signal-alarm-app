@@ -22,6 +22,11 @@ import kotlinx.coroutines.tasks.await
  *   kidCandidates[]  ICE candidates, trickled as they are gathered
  *   ownerCandidates[]  same, owner side
  *   status           pending -> live -> stop   (stop = either side ends it)
+ *   kidDiag          v1.15.0: the kid side's plain-text connection report —
+ *                    TURN availability, per-attempt candidate counts and,
+ *                    when connected, the selected pair. The owner's UI shows
+ *                    it with the failure so "which side broke" is no longer
+ *                    a guessing game.
  *
  * The document carries no media and no personal data; it is tiny (a few KB)
  * and only lives for the duration of a session.
@@ -33,6 +38,7 @@ data class RtSession(
     val kidCandidates: List<String> = emptyList(),
     val ownerCandidates: List<String> = emptyList(),
     val status: String = "pending",
+    val kidDiag: String? = null,
 )
 
 object RealtimeSignaling {
@@ -74,6 +80,15 @@ object RealtimeSignaling {
         doc(sessionId).update(mapOf("status" to status)).await()
     }
 
+    /**
+     * v1.15.0: the kid side's rolling connection report. Overwritten at
+     * every key moment (credentials resolved, attempt dead, retry started,
+     * connected) so the LAST value is always the freshest diagnosis.
+     */
+    suspend fun setKidDiag(sessionId: String, text: String): Result<Unit> = runCatching {
+        doc(sessionId).update(mapOf("kidDiag" to text)).await()
+    }
+
     /** Live session view. Emits the CURRENT doc immediately, then on change. */
     @OptIn(ExperimentalCoroutinesApi::class)
     fun observe(sessionId: String): Flow<RtSession?> = callbackFlow {
@@ -93,6 +108,7 @@ object RealtimeSignaling {
                         ownerCandidates = (snapshot.get("ownerCandidates") as? List<*>)
                             ?.filterIsInstance<String>() ?: emptyList(),
                         status = snapshot.getString("status") ?: "pending",
+                        kidDiag = snapshot.getString("kidDiag"),
                     )
                 )
             }
