@@ -14,8 +14,9 @@ import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RTCStats
+import org.webrtc.RTCStatsCollectorCallback
 import org.webrtc.RTCStatsReport
-import org.webrtc.RTCStatsReportCallback
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SessionDescription
@@ -490,33 +491,37 @@ class RealtimeEngine(
     private fun reportSelectedPair(localLabel: String, remoteLabel: String) {
         val p = pc ?: return
         runCatching {
-            p.getStats(object : RTCStatsReportCallback {
+            p.getStats(object : RTCStatsCollectorCallback {
                 override fun onStatsDelivered(report: RTCStatsReport?) {
                     runCatching {
                         if (report == null) return
-                        val stats = report.statsStats ?: return
+                        val stats = report.getStatsMap() as? Map<String, Any?> ?: return
                         var pairId: String? = null
                         var rttMs: Long? = null
-                        for (s in stats.values) {
-                            if (s.type != "candidate-pair") continue
-                            val selected = s.members["selected"] as? Boolean
-                            val nominated = s.members["nominated"] as? Boolean
-                            val state = s.members["state"] as? String
+                        for (anyS in stats.values) {
+                            val s = anyS as? RTCStats ?: continue
+                            if (s.getType() != "candidate-pair") continue
+                            val m = s.getMembers() as? Map<String, Any?>
+                            val selected = m?.get("selected") as? Boolean
+                            val nominated = m?.get("nominated") as? Boolean
+                            val state = m?.get("state") as? String
                             if (selected == true || (nominated == true && state == "succeeded")) {
-                                pairId = s.id
-                                (s.members["currentRoundTripTime"] as? Number)
+                                pairId = s.getId()
+                                (m?.get("currentRoundTripTime") as? Number)
                                     ?.let { rttMs = (it.toDouble() * 1000).toLong() }
                                 break
                             }
                         }
                         val pid = pairId ?: return
-                        val pair = stats[pid] ?: return
-                        val localId = pair.members["localCandidateId"] as? String
-                        val remoteId = pair.members["remoteCandidateId"] as? String
+                        val pair = stats[pid] as? RTCStats ?: return
+                        val pm = pair.getMembers() as? Map<String, Any?>
+                        val localId = pm?.get("localCandidateId") as? String
+                        val remoteId = pm?.get("remoteCandidateId") as? String
                         fun cand(label: String, id: String?): String {
-                            val c = id?.let { stats[it] } ?: return "$label:?"
-                            val typ = (c.members["candidateType"] as? String) ?: "?"
-                            val url = c.members["url"] as? String
+                            val c = id?.let { stats[it] } as? RTCStats ?: return "$label:?"
+                            val cm = c.getMembers() as? Map<String, Any?>
+                            val typ = (cm?.get("candidateType") as? String) ?: "?"
+                            val url = cm?.get("url") as? String
                             return if (typ == "relay" && url != null)
                                 "$label: relay via $url"
                             else "$label: $typ"
