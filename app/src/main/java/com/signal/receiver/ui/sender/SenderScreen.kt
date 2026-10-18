@@ -274,6 +274,25 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     // default Vercel backend are triggered — the line is
                     // green when EITHER answers.
                     StatusLine("Push shortcut (instant push)", c.backend, warn = true)
+                    // v1.13.0: the RECEIVER's own freshness — the one link
+                    // this check could never see. A phone last seen long ago
+                    // is deeply asleep: commands still go through, but the
+                    // first one may need the automatic cold-wake retries.
+                    val mins = c.receiverLastSeenMin
+                    if (mins != null) {
+                        when {
+                            mins <= 45 -> Text(
+                                "Receiver phone: alive (last seen ${if (mins < 1) "just now" else "$mins min ago"})",
+                                style = MaterialTheme.typography.bodySmall, color = Success,
+                            )
+                            else -> Text(
+                                "Receiver phone: last seen $mins min ago — it is deeply asleep. " +
+                                    "Commands still go through, but the first LIVE/REALTIME start " +
+                                    "may take a couple of minutes of automatic wake-up tries.",
+                                style = MaterialTheme.typography.bodySmall, color = Amber,
+                            )
+                        }
+                    }
                     if (c.internet == true && c.firebase == true && c.backend == true) {
                         Text("All good — signals will go through.", style = MaterialTheme.typography.bodySmall, color = Success)
                     } else if (c.internet == false) {
@@ -865,7 +884,11 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     // ---- active realtime session ----
                     Text(
                         "REALTIME ${state.rt.kind.uppercase()} — " +
-                            (if (state.rt.phase == "live") "LIVE" else "connecting…"),
+                            (when (state.rt.phase) {
+                                "live" -> "LIVE"
+                                "negotiating" -> "linking…"   // v1.13.0: phone answered, WebRTC handshake
+                                else -> "waking…"             // v1.13.0: honest — cold-wake pushes going out
+                            }),
                         color = Amber, fontWeight = FontWeight.Bold,
                     )
                     Spacer(modifier = Modifier.height(8.dp))

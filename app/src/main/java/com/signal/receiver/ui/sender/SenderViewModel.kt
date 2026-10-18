@@ -45,6 +45,11 @@ data class ConnectionUiState(
     val internet: Boolean? = null,
     val firebase: Boolean? = null,
     val backend: Boolean? = null,
+    /** v1.13.0: minutes since the RECEIVER phone's last heartbeat
+     *  (null = unknown). The old check proved the OWNER's links were fine
+     *  while the target phone lay dead in Doze — the exact reason “check
+     *  says all OK” but live stayed stuck on “connecting”. */
+    val receiverLastSeenMin: Long? = null,
 )
 
 /** State of a LIVE broadcast session (near-live audio, video or screen feed). */
@@ -342,12 +347,22 @@ init {
                     primary.await() || backup.await()
                 }
             }
+            // v1.13.0: the RECEIVER's own freshness (heartbeat every ~15 min)
+            // — the one link this check could never see before. A stale
+            // receiver explains “everything OK but live won't connect”:
+            // the phone is deeply asleep and needs the cold-wake retries.
+            val receiverMin = runCatching {
+                app.firestoreRepository.getDevices().getOrNull()
+                    ?.firstOrNull { it.deviceId == _ui.value.targetDeviceId }
+                    ?.let { (System.currentTimeMillis() - it.lastSeen) / 60_000L }
+            }.getOrNull()
             _ui.value = _ui.value.copy(
                 connection = ConnectionUiState(
                     checking = false,
                     internet = internet,
                     firebase = firebase,
                     backend = backend,
+                    receiverLastSeenMin = receiverMin,
                 )
             )
         }
@@ -795,7 +810,20 @@ init {
 
     // ------------------------------------------------------------ LIVE broadcast
 
-    private var liveJob: Job? = null
+    /** One chunk collector per wake-retry signal — all feed the same UI. */
+    private val liveCollectors = mutableListOf<Job>()
+    /** One status watcher per wake-retry signal. */
+    private val liveWatchers = mutableListOf<Job>()
+    /** v1.13.0 COLD-WAKE: the wake loop itself (sends the retry signals). */
+    private var liveWakeJob: Job? = null
+    /** Every signal id sent for the current live session (for the end-of-
+     *  session chunk sweep + cancel-before-pickup on STOP). */
+    private val liveWakeIds = mutableListOf<String>()
+    /** Signal ids the kid already picked up (delivered) — the others get
+     *  status=stopped so their delayed pushes are skipped by the kid. */
+    private val livePickedUp = mutableSetOf<String>()
+    /** Doc-key dedupe "{sid}:{seq}" — seq numbers restart per retry signal. */
+    private val liveSeenDocs = mutableSetOf<String>()
 
     // v1.12.0 FILE MANAGER — one gate per browse so a new folder tap
     // immediately replaces the previous request's listeners.
@@ -803,9 +831,6 @@ init {
     // v1.12.0 FILE MANAGER — one gate for the active download (chunk
     // collector + done-marker watcher + failure watcher).
     private var fileDownloadJob: Job? = null
-    /** v1.10.8: watches the live signal's own status doc (delivered/failed). */
-    private var liveStatusJob: Job? = null
-    private val liveSeenSeq = mutableSetOf<Int>()
 
     // --- live audio playback (v1.6.0: gapless AudioTrack) ---
     // v1.5.x created a MediaPlayer per 5 s chunk: every chunk boundary had
@@ -839,38 +864,64 @@ init {
         if (_ui.value.live.active) return
         setType(type)
 
-        viewModelScope.launch {
-            _ui.value = _ui.value.copy(
-                sending = true, isError = false, resultText = "",
-                live = LiveStreamUiState(active = true, kind = kind),
-            )
-            val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
-                app.firestoreRepository.sendSignal(
-                    title = title,
-                    message = title,
-                    type = type,
-                    targetDeviceId = _ui.value.targetDeviceId,
-                )
-            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+        liveWakeJob?.cancel()
+        cancelLiveJobs()
+        _ui.value = _ui.value.copy(
+            sending = true, isError = false, resultText = "",
+            live = LiveStreamUiState(active = true, kind = kind),
+        )
 
-            result.onSuccess { signalId ->
+        // v1.13.0 COLD-WAKE LOOP: on a deeply frozen kid phone the first
+        // push can sit in the delivery queue for 2-6 MINUTES. Re-send a
+        // fresh signal every 25 s while the phone has not picked ANY of
+        // them up — whichever push penetrates wakes the process, and the
+        // kid answers (chunks flow from whichever signal it picked up; a
+        // later duplicate start replaces the stream and its collector
+        // follows seamlessly). This is the user's manual "stop, tap again,
+        // it works" workaround — automated.
+        liveWakeJob = viewModelScope.launch {
+            for (push in 1..Constants.WAKE_RETRY_MAX_PUSHES) {
+                if (!isActive) return@launch
+                val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    app.firestoreRepository.sendSignal(
+                        title = if (push == 1) title else "$title (wake retry)",
+                        message = title,
+                        type = type,
+                        targetDeviceId = _ui.value.targetDeviceId,
+                    )
+                }
+                val sid = result?.getOrNull()
+                if (sid == null) {
+                    // Own network hiccup — try the next push soon (the loop
+                    // budget keeps this from spinning forever).
+                    if (push == Constants.WAKE_RETRY_MAX_PUSHES) break
+                    kotlinx.coroutines.delay(2_000L)
+                    continue
+                }
+                liveWakeIds.add(sid)
+                startLiveCollectorFor(sid, kind)
+                startLiveWatcherFor(sid, kind)
+                if (_ui.value.live.signalId.isBlank()) {
+                    _ui.value = _ui.value.copy(sending = false)
+                }
                 _ui.value = _ui.value.copy(
-                    sending = false,
-                    resultText = "LIVE $kind started — streaming...",
                     live = _ui.value.live.copy(
-                        signalId = signalId,
+                        signalId = sid,
                         phase = "sent",
-                        statusText = "Command sent — waiting for the phone to pick it up...",
+                        statusText = if (push == 1)
+                            "Command sent — waiting for the phone to pick it up..."
+                        else
+                            "Still waking the phone — wake push $push/" +
+                                "${Constants.WAKE_RETRY_MAX_PUSHES} sent (a deeply " +
+                                "sleeping phone can take a couple of minutes)…",
                     ),
                 )
-                collectLiveChunks(signalId, kind)
-                watchLiveSignal(signalId, kind)
-            }.onFailure { t ->
-                _ui.value = _ui.value.copy(
-                    sending = false, isError = true,
-                    resultText = "Failed to start live stream: ${t.message}",
-                    live = LiveStreamUiState(),
-                )
+                if (push == Constants.WAKE_RETRY_MAX_PUSHES) break
+                kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
+                // A signal was picked up (delivered/live) or the session
+                // ended — no more pushes needed.
+                val ph = _ui.value.live.phase
+                if (ph != "sent" && ph != "stalled") break
             }
         }
     }
@@ -879,22 +930,23 @@ init {
     fun stopLiveStream(keepResultText: Boolean = true) {
         if (!_ui.value.live.active) return
         viewModelScope.launch {
-            // v1.11.0 CANCEL-BEFORE-PICKUP: when the stream command is still
+            // v1.11.0 CANCEL-BEFORE-PICKUP (v1.13.0: now for EVERY wake-retry
+            // signal, not just one): when the stream command(s) are still
             // undelivered ("sent"/"stalled" — frozen phone), the kid has not
-            // seen it yet. Marking the signal doc status=stopped NOW means
-            // the kid will SKIP it when the delayed push finally lands,
-            // instead of starting a stream seconds before our (equally
-            // delayed) stop signal kills it — the old behavior looked like
-            // "the restart comes up for 5 seconds and then stops itself".
+            // seen them yet. Marking each unpicked signal doc status=stopped
+            // NOW means the kid will SKIP it when the delayed push finally
+            // lands, instead of starting a stream the owner already gave
+            // up on.
             val phase = _ui.value.live.phase
-            val sid = _ui.value.live.signalId
-            if ((phase == "sent" || phase == "stalled") && sid.isNotBlank()) {
-                runCatching { app.firestoreRepository.markSignalStopped(sid) }
-                    .onFailure {
-                        android.util.Log.w(
-                            "SenderViewModel", "cancel-before-pickup write failed: ${it.message}"
-                        )
-                    }
+            if (phase == "sent" || phase == "stalled") {
+                liveWakeIds.filter { it !in livePickedUp }.forEach { sid ->
+                    runCatching { app.firestoreRepository.markSignalStopped(sid) }
+                        .onFailure {
+                            android.util.Log.w(
+                                "SenderViewModel", "cancel-before-pickup write failed: ${it.message}"
+                            )
+                        }
+                }
             }
             kotlinx.coroutines.withTimeoutOrNull(8000L) {
                 app.firestoreRepository.sendSignal(
@@ -909,22 +961,22 @@ init {
     }
 
     private fun endLiveStreamLocally(keepResultText: Boolean) {
-        // Sweep any leftover chunk docs of THIS stream (the receiver may
-        // still write a few for a moment after STOP — those get swept by the
-        // next stream's docs; chunks are encrypted, so leftovers are inert).
-        val sid = _ui.value.live.signalId
-        if (sid.isNotBlank()) {
+        liveWakeJob?.cancel()
+        liveWakeJob = null
+        cancelLiveJobs()
+        // Sweep any leftover chunk docs of EVERY wake signal of this session
+        // (the receiver may still write a few for a moment after STOP —
+        // chunks are encrypted, so leftovers are inert).
+        val sids = liveWakeIds.toList()
+        if (sids.isNotEmpty()) {
             viewModelScope.launch {
-                kotlinx.coroutines.withTimeoutOrNull(8000L) {
-                    app.firestoreRepository.deleteAllLiveChunks(sid)
+                sids.forEach { sid ->
+                    kotlinx.coroutines.withTimeoutOrNull(8000L) {
+                        app.firestoreRepository.deleteAllLiveChunks(sid)
+                    }
                 }
             }
         }
-        liveJob?.cancel()
-        liveJob = null
-        liveStatusJob?.cancel()
-        liveStatusJob = null
-        liveSeenSeq.clear()
         stopLiveAudio()
         _ui.value = _ui.value.copy(
             live = LiveStreamUiState(),
@@ -932,14 +984,24 @@ init {
         )
     }
 
-    private fun collectLiveChunks(signalId: String, kind: String) {
-        liveJob?.cancel()
-        liveSeenSeq.clear()
-        liveJob = viewModelScope.launch {
+    /** Cancel every collector/watcher of the current live session. */
+    private fun cancelLiveJobs() {
+        liveCollectors.forEach { it.cancel() }
+        liveCollectors.clear()
+        liveWatchers.forEach { it.cancel() }
+        liveWatchers.clear()
+        liveWakeIds.clear()
+        livePickedUp.clear()
+        liveSeenDocs.clear()
+    }
+
+    private fun startLiveCollectorFor(signalId: String, kind: String) {
+        liveCollectors += viewModelScope.launch {
             app.firestoreRepository.observeLiveChunks(
                 signalId,
                 onChunk = { seq, chunkKind, data ->
-                    if (!liveSeenSeq.add(seq)) return@observeLiveChunks  // dedupe
+                    // Dedupe by sid+seq — seq restarts on every retry signal.
+                    if (!liveSeenDocs.add("$signalId:$seq")) return@observeLiveChunks
                     // Chunks are encrypted in the cloud (owner-only privacy)
                     // — decode here, then hand PLAIN base64 to the existing
                     // playback / frame-render paths.
@@ -980,21 +1042,18 @@ init {
 
     /**
      * v1.10.8 — live delivery feedback for the owner's screen.
+     * v1.13.0 — one watcher PER wake-retry signal (all alive at once; the
+     * first delivery wins, the others get cancel-marked).
      *
-     * WHY: the "stop the stream, start it again and it never comes up"
-     * report was measured in the wild and is NOT an app logic bug. The kid
-     * phone's power manager freezes the process ~30 s after the stream
-     * ends; the next LIVE command then sits in the delivery queue for up to
-     * ~2 MINUTES (measured: 2 s while the process was warm, 120–127 s once
-     * frozen). The owner used to stare at "Waiting for the first frame..."
-     * with zero feedback and give up after ~15 s. This watcher surfaces the
-     * truth from the signal's own status doc:
-     *   sent → delivered → (chunks) live, plus a 20 s stall warning, and
-     *   failed with the exact reason (e.g. camera permission missing).
+     * WHY: the kid phone's power manager freezes the process ~30 s after
+     * the stream ends; the next LIVE command then sits in the delivery
+     * queue for up to ~2 MINUTES (measured: 2 s while the process was
+     * warm, 120-367 s once frozen). This watcher surfaces the truth from
+     * the signal's own status doc: sent → delivered → (chunks) live, plus
+     * a 20 s stall warning, and failed with the exact reason.
      */
-    private fun watchLiveSignal(signalId: String, kind: String) {
-        liveStatusJob?.cancel()
-        liveStatusJob = viewModelScope.launch {
+    private fun startLiveWatcherFor(signalId: String, kind: String) {
+        liveWatchers += viewModelScope.launch {
             // 20 s stall warning — the command is written but the phone has
             // not picked it up (frozen process delivers it late, not never).
             val stall = launch {
@@ -1005,7 +1064,8 @@ init {
                             phase = "stalled",
                             statusText = "The phone has not picked the command up yet — " +
                                 "its power manager may delay delivery by a minute or two. " +
-                                "Keep this screen open; the stream will start on its own.",
+                                "Keep this screen open; this app keeps re-sending the " +
+                                "wake-up automatically and the stream will start on its own.",
                         )
                     )
                 }
@@ -1015,6 +1075,21 @@ init {
                     when (st) {
                         SignalStatus.delivered -> {
                             stall.cancel()
+                            livePickedUp.add(signalId)
+                            // v1.13.0: this signal was picked up — cancel the
+                            // other still-undelivered retries so their delayed
+                            // pushes cannot replace the stream that is about
+                            // to start.
+                            val others = liveWakeIds.filter { it != signalId && it !in livePickedUp }
+                            if (others.isNotEmpty()) {
+                                viewModelScope.launch {
+                                    others.forEach { sid ->
+                                        runCatching {
+                                            app.firestoreRepository.markSignalStopped(sid)
+                                        }
+                                    }
+                                }
+                            }
                             if (_ui.value.live.signalId == signalId && _ui.value.live.phase != "live") {
                                 _ui.value = _ui.value.copy(
                                     live = _ui.value.live.copy(
@@ -1025,7 +1100,15 @@ init {
                             }
                         }
                         SignalStatus.failed, SignalStatus.expired, SignalStatus.stopped -> {
+                            // Only the CURRENT signal's terminal state ends
+                            // the session — cancelled retry signals (we
+                            // marked them stopped ourselves) and superseded
+                            // ones must not.
                             if (_ui.value.live.signalId != signalId) return@collect
+                            if (st == SignalStatus.stopped && signalId !in livePickedUp) {
+                                // Our own cancel-before-pickup marking.
+                                return@collect
+                            }
                             stall.cancel()
                             val reason = friendlyLiveFailure(
                                 runCatching {
@@ -1203,6 +1286,9 @@ init {
     /**
      * THE CHECK BUTTON: proves whether a direct (realtime) connection is
      * possible RIGHT NOW, and reports the measured round-trip time.
+     * v1.13.0: cold-wake retry — re-pushes the same session up to
+     * [Constants.WAKE_RETRY_MAX_PUSHES] times while still waiting, because
+     * a deeply frozen kid phone delivers the FIRST push minutes late.
      */
     fun rtCheck() {
         if (_ui.value.targetDeviceId.isBlank()) return
@@ -1212,7 +1298,8 @@ init {
         rtClient = null
         _ui.value = _ui.value.copy(
             rt = cur.copy(
-                checking = true, checkOk = null, checkText = "",
+                checking = true, checkOk = null, checkText =
+                "Waking the other phone (push 1/${Constants.WAKE_RETRY_MAX_PUSHES})…",
             )
         )
         viewModelScope.launch {
@@ -1226,37 +1313,51 @@ init {
                 )
                 return@launch
             }
+            // v1.13.0: any phase change beyond "connecting" means the phone
+            // answered (negotiating/live/stopped/failed) — stop re-pushing.
+            // Atomic: the listener fires on the client's IO threads, the
+            // retry loop reads it from the main thread.
+            val phoneAnswered = java.util.concurrent.atomic.AtomicBoolean(false)
             val client = RealtimeClient(app)
             rtClient = client
-            client.start(sid, RealtimeService.KIND_CHECK, object : RealtimeClient.Listener {
-                override fun onPhase(phase: String, message: String) {
-                    if (phase == "failed" || phase == "stopped") {
-                        if (_ui.value.rt.checking && _ui.value.rt.checkOk == null) {
-                            _ui.value = _ui.value.copy(
-                                rt = _ui.value.rt.copy(
-                                    checking = false, checkOk = false,
-                                    checkText = message.ifBlank { "Realtime is NOT available right now." },
+            client.start(
+                sid, RealtimeService.KIND_CHECK,
+                wakeTimeoutMs = rtWakeBudgetMs(),
+                listener = object : RealtimeClient.Listener {
+                    override fun onPhase(phase: String, message: String) {
+                        if (phase != "connecting") phoneAnswered.set(true)
+                        if (phase == "failed" || phase == "stopped") {
+                            if (_ui.value.rt.checking && _ui.value.rt.checkOk == null) {
+                                _ui.value = _ui.value.copy(
+                                    rt = _ui.value.rt.copy(
+                                        checking = false, checkOk = false,
+                                        checkText = message.ifBlank { "Realtime is NOT available right now." },
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
-                }
 
-                override fun onFrame(jpeg: ByteArray) { /* not in check mode */ }
+                    override fun onFrame(jpeg: ByteArray) { /* not in check mode */ }
 
-                override fun onVideoTrack(track: VideoTrack) { /* not in check mode */ }
+                    override fun onVideoTrack(track: VideoTrack) { /* not in check mode */ }
 
-                override fun onRtt(roundTripMs: Long) {
-                    _ui.value = _ui.value.copy(
-                        rt = _ui.value.rt.copy(
-                            checking = false, checkOk = true,
-                            checkText = "Realtime is AVAILABLE — connection speed " +
-                                "$roundTripMs ms. Screen / camera / audio will be " +
-                                "near-instant.",
+                    override fun onRtt(roundTripMs: Long) {
+                        _ui.value = _ui.value.copy(
+                            rt = _ui.value.rt.copy(
+                                checking = false, checkOk = true,
+                                checkText = "Realtime is AVAILABLE — connection speed " +
+                                    "$roundTripMs ms. Screen / camera / audio will be " +
+                                    "near-instant.",
+                            )
                         )
-                    )
-                }
-            })
+                    }
+                },
+            )
+            // v1.13.0 COLD-WAKE LOOP: the first push may sit minutes in a
+            // frozen phone's delivery queue; each fresh push is another
+            // chance to be the one that lands while fresh (< 60 s stale-skip).
+            rtWakeRetryLoop(sid, SignalType.rt_check) { phoneAnswered.get() }
         }
     }
 
@@ -1284,7 +1385,8 @@ init {
         rtClient = null
         _ui.value = _ui.value.copy(
             rt = RtUiState(active = true, kind = kind, phase = "connecting",
-                statusText = "Waking the other phone and connecting directly…")
+                statusText = "Waking the other phone (push 1/${Constants.WAKE_RETRY_MAX_PUSHES}) " +
+                    "and connecting directly…")
         )
         viewModelScope.launch {
             val sid = newRtSessionId()
@@ -1299,31 +1401,42 @@ init {
                 )
                 return@launch
             }
+            // v1.13.0: set the moment the kid's offer arrives ("negotiating")
+            // or the session ends — the cold-wake loop stops pushing then.
+            val phoneAnswered = java.util.concurrent.atomic.AtomicBoolean(false)
             val client = RealtimeClient(app)
             rtClient = client
-            client.start(sid, kind, object : RealtimeClient.Listener {
-                override fun onPhase(phase: String, message: String) {
-                    val r = _ui.value.rt
-                    if (!r.active) return
-                    when (phase) {
-                        "live" -> _ui.value = _ui.value.copy(
-                            rt = r.copy(phase = "live", statusText = "Direct connection live — this is REALTIME ($label).")
-                        )
-                        "stopped" -> _ui.value = _ui.value.copy(
-                            rt = RtUiState(checkOk = r.checkOk, checkText = r.checkText)
-                                .let { it.copy(statusText = "") }
-                        )
-                        "failed" -> {
-                            _ui.value = _ui.value.copy(
-                                rt = RtUiState(
-                                    checkOk = r.checkOk, checkText = r.checkText,
-                                ),
-                                resultText = message.ifBlank { "Realtime $label failed." },
-                                isError = true,
+            client.start(
+                sid, kind,
+                wakeTimeoutMs = rtWakeBudgetMs(),
+                listener = object : RealtimeClient.Listener {
+                    override fun onPhase(phase: String, message: String) {
+                        if (phase != "connecting") phoneAnswered.set(true)
+                        val r = _ui.value.rt
+                        if (!r.active) return
+                        when (phase) {
+                            "negotiating" -> _ui.value = _ui.value.copy(
+                                rt = r.copy(phase = "negotiating",
+                                    statusText = "The phone is up — setting up the direct link…")
                             )
+                            "live" -> _ui.value = _ui.value.copy(
+                                rt = r.copy(phase = "live", statusText = "Direct connection live — this is REALTIME ($label).")
+                            )
+                            "stopped" -> _ui.value = _ui.value.copy(
+                                rt = RtUiState(checkOk = r.checkOk, checkText = r.checkText)
+                                    .let { it.copy(statusText = "") }
+                            )
+                            "failed" -> {
+                                _ui.value = _ui.value.copy(
+                                    rt = RtUiState(
+                                        checkOk = r.checkOk, checkText = r.checkText,
+                                    ),
+                                    resultText = message.ifBlank { "Realtime $label failed." },
+                                    isError = true,
+                                )
+                            }
                         }
                     }
-                }
 
                 override fun onFrame(jpeg: ByteArray) {
                     val r = _ui.value.rt
@@ -1343,9 +1456,65 @@ init {
                 }
 
                 override fun onRtt(roundTripMs: Long) { /* stream mode — not used */ }
-            })
+                },
+            )
+            // v1.13.0 COLD-WAKE LOOP: keep pushing fresh wake signals for the
+            // SAME session until the phone answers — the automated version
+            // of the "stop, tap again, now it works" workaround.
+            rtWakeRetryLoop(sid, type) { phoneAnswered.get() }
         }
     }
+
+    /**
+     * v1.13.0 COLD-WAKE LOOP — shared by rtCheck and rtStart. Re-sends the
+     * wake signal for [sessionId] every [Constants.WAKE_RETRY_INTERVAL_MS]
+     * until [answered]() turns true or the push budget is spent. Each send
+     * is a fresh high-priority FCM push (dual backend): on a frozen kid
+     * phone the first push can take 2-6 MINUTES, but any push that
+     * penetrates wakes the process — and the next fresh one then lands in
+     * ~2 s and starts this session (fresh signals are never stale-skipped;
+     * duplicate wakes for a running session are ignored by the kid).
+     */
+    private suspend fun rtWakeRetryLoop(
+        sessionId: String,
+        type: SignalType,
+        answered: () -> Boolean,
+    ) {
+        var pushes = 1
+        while (pushes < Constants.WAKE_RETRY_MAX_PUSHES) {
+            kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
+            if (answered()) return
+            pushes++
+            val sent = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Realtime session (wake retry)",
+                    message = sessionId,
+                    type = type,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            }
+            if (sent?.isSuccess != true) continue
+            // Honest progress — the owner sees it is still trying, not stuck.
+            val r = _ui.value.rt
+            if (r.active || r.checking) {
+                _ui.value = _ui.value.copy(
+                    rt = if (r.active) r.copy(
+                        statusText = "Still waking the other phone — push $pushes/" +
+                            "${Constants.WAKE_RETRY_MAX_PUSHES} sent (a deeply sleeping " +
+                            "phone can take a couple of minutes; this keeps trying)…"
+                    ) else r.copy(
+                        checkText = "Still waking the other phone — push $pushes/" +
+                            "${Constants.WAKE_RETRY_MAX_PUSHES} sent…"
+                    )
+                )
+            }
+        }
+    }
+
+    /** Total no-answer budget: last push + the standard response window. */
+    private fun rtWakeBudgetMs(): Long =
+        (Constants.WAKE_RETRY_MAX_PUSHES - 1) * Constants.WAKE_RETRY_INTERVAL_MS +
+            Constants.RT_CHECK_TIMEOUT_MS
 
     // =====================================================================
     // v1.7.4 APP USAGE — remote app-usage report (Usage access on the kid)
@@ -2011,30 +2180,48 @@ init {
                     statusText = "Sending the folder request…",
                 ),
             )
-            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "File browser",
-                    message = wirePath,
-                    type = SignalType.file_browse,
-                    targetDeviceId = _ui.value.targetDeviceId,
-                )
-            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+            var sentAny = false
+            // v1.13.0 COLD-WAKE: a frozen kid phone can hold the first push
+            // for minutes; re-send (light budget) while nobody answered.
+            for (push in 1..Constants.FILES_WAKE_MAX_PUSHES) {
+                if (!isActive) return@launch
+                val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    app.firestoreRepository.sendSignal(
+                        title = "File browser",
+                        message = wirePath,
+                        type = SignalType.file_browse,
+                        targetDeviceId = _ui.value.targetDeviceId,
+                    )
+                } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
-            result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(
-                    files = _ui.value.files.copy(
-                        requesting = true,
-                        statusText = "Command sent — waiting for the other phone…",
-                    ),
-                )
-                observeFileListing(signalId, gate)
-            }.onFailure { t ->
-                _ui.value = _ui.value.copy(
-                    files = _ui.value.files.copy(
-                        requesting = false, isError = true,
-                        statusText = "Failed to send: ${t.message}",
-                    ),
-                )
+                result.onSuccess { signalId ->
+                    sentAny = true
+                    _ui.value = _ui.value.copy(
+                        files = _ui.value.files.copy(
+                            requesting = true,
+                            statusText = if (push == 1)
+                                "Command sent — waiting for the other phone…"
+                            else
+                                "Still waking the phone — push $push/" +
+                                    "${Constants.FILES_WAKE_MAX_PUSHES} sent…",
+                        ),
+                    )
+                    observeFileListing(signalId, gate)
+                }.onFailure { t ->
+                    if (!sentAny) {
+                        _ui.value = _ui.value.copy(
+                            files = _ui.value.files.copy(
+                                requesting = false, isError = true,
+                                statusText = "Failed to send: ${t.message}",
+                            ),
+                        )
+                        return@launch
+                    }
+                }
+                if (push == Constants.FILES_WAKE_MAX_PUSHES) break
+                kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
+                // Listing arrived / error shown / user moved on → stop.
+                if (!_ui.value.files.requesting || !gate.isActive) break
             }
         }
     }
@@ -2162,29 +2349,51 @@ init {
                     statusText = "Sending the download command…",
                 ),
             )
-            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "File download",
-                    message = entry.path,
-                    type = SignalType.file_download,
-                    targetDeviceId = _ui.value.targetDeviceId,
-                )
-            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+            var sentAny = false
+            // v1.13.0 COLD-WAKE: same light retry as the folder listing —
+            // re-send the download command while the phone has not picked
+            // any of them up (fresh pushes land ~2 s after the process
+            // wakes; the kid's file service is idempotent per signal doc).
+            for (push in 1..Constants.FILES_WAKE_MAX_PUSHES) {
+                if (!isActive) return@launch
+                val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    app.firestoreRepository.sendSignal(
+                        title = "File download",
+                        message = entry.path,
+                        type = SignalType.file_download,
+                        targetDeviceId = _ui.value.targetDeviceId,
+                    )
+                } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
-            result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(
-                    fileDownload = _ui.value.fileDownload.copy(
-                        statusText = "Command sent — waiting for the other phone…",
-                    ),
-                )
-                collectFileChunks(signalId, gate)
-            }.onFailure { t ->
-                _ui.value = _ui.value.copy(
-                    fileDownload = _ui.value.fileDownload.copy(
-                        isError = true,
-                        statusText = "Failed to send: ${t.message}",
-                    ),
-                )
+                result.onSuccess { signalId ->
+                    sentAny = true
+                    _ui.value = _ui.value.copy(
+                        fileDownload = _ui.value.fileDownload.copy(
+                            statusText = if (push == 1)
+                                "Command sent — waiting for the other phone…"
+                            else
+                                "Still waking the phone — push $push/" +
+                                    "${Constants.FILES_WAKE_MAX_PUSHES} sent…",
+                        ),
+                    )
+                    collectFileChunks(signalId, gate)
+                }.onFailure { t ->
+                    if (!sentAny) {
+                        _ui.value = _ui.value.copy(
+                            fileDownload = _ui.value.fileDownload.copy(
+                                isError = true,
+                                statusText = "Failed to send: ${t.message}",
+                            ),
+                        )
+                        return@launch
+                    }
+                }
+                if (push == Constants.FILES_WAKE_MAX_PUSHES) break
+                kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
+                // Chunks started / error shown / user cancelled → stop.
+                if (_ui.value.fileDownload.bytesReceived > 0L ||
+                    _ui.value.fileDownload.isError || !gate.isActive
+                ) break
             }
         }
     }

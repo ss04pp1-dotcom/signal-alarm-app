@@ -107,8 +107,20 @@ class RealtimeClient(private val context: Context) {
      * Watch the session doc; when the kid's offer lands, answer it. Works
      * for BOTH the connectivity check and real streams (kind decides what
      * happens after the connection is up).
+     *
+     * v1.13.0: [wakeTimeoutMs] replaces the fixed RT_CHECK_TIMEOUT_MS — the
+     * owner's cold-wake retry keeps re-pushing for up to ~2.5 min, and the
+     * "no response" watchdog must cover that whole budget instead of
+     * failing at 45 s while pushes are still going out. A NEW phase
+     * "negotiating" is emitted the moment the kid's offer arrives, so the
+     * owner knows the phone is up (and the retry loop can stop pushing).
      */
-    fun start(sessionId: String, kind: String, listener: Listener) {
+    fun start(
+        sessionId: String,
+        kind: String,
+        listener: Listener,
+        wakeTimeoutMs: Long = Constants.RT_CHECK_TIMEOUT_MS,
+    ) {
         this.sessionId = sessionId
         this.kind = kind
         this.listener = listener
@@ -144,6 +156,13 @@ class RealtimeClient(private val context: Context) {
                 val offer = session.offerSdp
                 if (offer != null && pc == null && !stopped && !answering) {
                     answering = true
+                    // v1.13.0: the phone is UP and offering — tell the owner
+                    // (also stops the cold-wake retry loop; further pushes
+                    // are pointless once the session exists).
+                    listener.onPhase(
+                        "negotiating",
+                        "The phone is up — setting up the direct link…"
+                    )
                     createPcAndAnswer(sessionId, offer)
                 }
                 // Trickled kid candidates (applied whenever they arrive).
@@ -166,8 +185,10 @@ class RealtimeClient(private val context: Context) {
         // Overall watchdog: if the kid never answers the wake signal say so
         // clearly, including the REAL cause on Chinese-ROM kid phones (the
         // app force-closed by a swipe, or frozen by the power manager).
+        // v1.13.0: timed by [wakeTimeoutMs] so a cold-wake retry budget
+        // (multiple pushes over minutes) is not killed at the old 45 s.
         scope.launch {
-            delay(Constants.RT_CHECK_TIMEOUT_MS)
+            delay(wakeTimeoutMs)
             if (!stopped && pc == null) {
                 stopped = true
                 listener.onPhase(

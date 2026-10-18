@@ -98,6 +98,13 @@ class RealtimeService : LifecycleService() {
     private var engine: RealtimeEngine? = null
     private var engineScope: CoroutineScope? = null
 
+    /** v1.13.0: the session id this service instance is CURRENTLY running.
+     *  The owner's cold-wake retry pushes the SAME session id several
+     *  times; a duplicate wake must restart NOTHING (a restart would tear
+     *  down a mid-handshake engine and orphan the owner's already-sent
+     *  answer). Cleared when the session + warm-hold fully retire. */
+    @Volatile private var currentSessionId: String? = null
+
     /** v1.11.0: post-session warm-hold (see [scheduleWarmHold]). */
     private var graceJob: Job? = null
 
@@ -172,6 +179,18 @@ class RealtimeService : LifecycleService() {
         }
         acquireWakeLock()
         instance = this
+
+        // v1.13.0 COLD-WAKE: the owner re-sends the wake signal for the SAME
+        // session every 25 s while it is still "connecting". A duplicate
+        // wake for the session we are ALREADY running must be a no-op — the
+        // old code cancelled and rebuilt the engine, which orphaned the
+        // owner's answer to the previous offer (the push lands, the owner
+        // sees "negotiating", the duplicate restart kills it again).
+        if (sessionId == currentSessionId && sessionJob?.isActive == true) {
+            Log.i(TAG, "duplicate wake for running session $sessionId — ignoring")
+            return START_NOT_STICKY
+        }
+        currentSessionId = sessionId
 
         // One realtime session at a time — a new signal replaces the old one.
         sessionJob?.cancel()
@@ -373,12 +392,14 @@ class RealtimeService : LifecycleService() {
 
     private fun stopSelfClean() {
         instance = null
+        currentSessionId = null
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
         instance = null
+        currentSessionId = null
         graceJob?.cancel()
         graceJob = null
         engine?.stop()

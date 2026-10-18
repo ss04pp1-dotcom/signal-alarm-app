@@ -184,6 +184,23 @@ object Constants {
      */
     const val RT_WARM_HOLD_MS = 240_000L
 
+    // --- v1.13.0 COLD-WAKE RETRY -----------------------------------------
+    // THE BUG THIS KILLS: after a LONG idle the kid process is deep-frozen.
+    // Measured (CLK-LX2): the first push takes 2-6 MINUTES to deliver — but
+    // once ANY push penetrates, the process wakes and every following push
+    // lands in ~2 s. The old owner flow sent ONE push and failed at 45 s
+    // (realtime) or just waited (live), forcing the user to do the manual
+    // "stop, tap again, now it works" dance. The owner now re-sends the
+    // wake command on a cadence — the manual workaround, automated:
+    // whatever push penetrates the frozen process wakes it, and the NEXT
+    // fresh push (delivered ~2 s later) starts the session.
+    /** Gap between automatic wake re-sends (realtime + live + files). */
+    const val WAKE_RETRY_INTERVAL_MS = 25_000L
+    /** Realtime / live: up to 7 pushes ≈ 2.5 min of automatic retrying. */
+    const val WAKE_RETRY_MAX_PUSHES = 7
+    /** File manager: lighter budget (3 pushes ≈ 50 s). */
+    const val FILES_WAKE_MAX_PUSHES = 3
+
     // --- v1.9.0 Notification listener buffer (kid side) ---
     /** On-disk ring buffer of captured notifications: newest 300 kept, older
      *  than 48 h dropped on every write. Feeds the remote NOTIFICATIONS
