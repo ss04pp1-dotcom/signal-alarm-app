@@ -197,8 +197,6 @@ fun NativePermissionChain(
     // top — only then does a later ON_RESUME count as "the user came back".
     var awaitingReturn by remember { mutableStateOf(false) }
 
-    val scope = rememberCoroutineScope()
-
     // One launcher serves every runtime step. Granted or denied, the chain
     // simply moves on to the next step — the dialog WAS the ask. (A denied
     // runtime permission is never re-asked in the same session; the FAB /
