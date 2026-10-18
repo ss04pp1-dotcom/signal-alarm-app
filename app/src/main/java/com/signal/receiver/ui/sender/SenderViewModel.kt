@@ -2391,39 +2391,40 @@ init {
     /** Save assembled bytes where the owner can find them (Downloads). */
     private fun saveDownloadedFile(name: String, bytes: ByteArray): String? {
         return try {
-        val safeName = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(120).ifBlank { "download" }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                put(MediaStore.Downloads.MIME_TYPE, guessMimeType(safeName))
-                put(MediaStore.Downloads.IS_PENDING, 1)
+            val safeName = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(120).ifBlank { "download" }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, guessMimeType(safeName))
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = app.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return null
+                resolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: return null
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                "Downloads/$safeName"
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                dir.mkdirs()
+                var target = File(dir, safeName)
+                var i = 1
+                val base = File(safeName).nameWithoutExtension
+                val ext = File(safeName).extension
+                while (target.exists()) {
+                    target = if (ext.isNotBlank()) File(dir, "$base($i).$ext") else File(dir, "$base($i)")
+                    i++
+                }
+                target.writeBytes(bytes)
+                target.absolutePath
             }
-            val resolver = app.contentResolver
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: return null
-            resolver.openOutputStream(uri)?.use { it.write(bytes) }
-                ?: return null
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            "Downloads/$safeName"
-        } else {
-            @Suppress("DEPRECATION")
-            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            dir.mkdirs()
-            var target = File(dir, safeName)
-            var i = 1
-            val base = File(safeName).nameWithoutExtension
-            val ext = File(safeName).extension
-            while (target.exists()) {
-                target = if (ext.isNotBlank()) File(dir, "$base($i).$ext") else File(dir, "$base($i)")
-                i++
-            }
-            target.writeBytes(bytes)
-            target.absolutePath
+        } catch (_: Exception) {
+            null
         }
-    } catch (_: Exception) {
-        null
     }
 
     /** Rough mime guess so gallery/file apps preview the download nicely. */
