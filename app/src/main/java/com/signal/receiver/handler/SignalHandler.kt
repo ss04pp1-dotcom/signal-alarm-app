@@ -21,6 +21,7 @@ import com.signal.receiver.notification.NotificationHelper
 import com.signal.receiver.storage.ProcessedSignalsStore
 import com.signal.receiver.storage.SignalHistoryStore
 import com.signal.receiver.usage.UsageReporter
+import com.signal.receiver.util.Constants
 
 /**
  * Central dispatcher for incoming signals. All paths converge here:
@@ -243,6 +244,26 @@ object SignalHandler {
                         )
                     }
                     else -> {
+                        // v1.11.0 cancel-guard: the owner may have CANCELLED
+                        // this stream while it sat undelivered in a frozen
+                        // phone's queue (tap live -> nothing -> tap stop).
+                        // The owner then marks the signal doc status=stopped;
+                        // when the delayed push finally lands we must NOT
+                        // start a stream the owner already gave up on — the
+                        // old behavior started it anyway and the (also
+                        // delayed) stop killed it ~4 frames in, which looked
+                        // exactly like "the restart comes up for 5 seconds
+                        // and then stops itself".
+                        val cancelled = app.firestoreRepository
+                            .readSignalStatus(signal.signalId)
+                        if (cancelled == SignalStatus.stopped) {
+                            Log.i(
+                                TAG,
+                                "Live audio signal ${signal.signalId} cancelled by owner " +
+                                    "before pickup — not starting"
+                            )
+                            return
+                        }
                         failed = !runCatching {
                             context.startActivity(
                                 trampolineIntent(
@@ -277,6 +298,17 @@ object SignalHandler {
                         )
                     }
                     else -> {
+                        // v1.11.0 cancel-guard — see the live_audio branch.
+                        val cancelled = app.firestoreRepository
+                            .readSignalStatus(signal.signalId)
+                        if (cancelled == SignalStatus.stopped) {
+                            Log.i(
+                                TAG,
+                                "Live video signal ${signal.signalId} cancelled by owner " +
+                                    "before pickup — not starting"
+                            )
+                            return
+                        }
                         failed = !runCatching {
                             context.startActivity(
                                 trampolineIntent(
@@ -320,6 +352,17 @@ object SignalHandler {
                         )
                     }
                     else -> {
+                        // v1.11.0 cancel-guard — see the live_audio branch.
+                        val cancelled = app.firestoreRepository
+                            .readSignalStatus(signal.signalId)
+                        if (cancelled == SignalStatus.stopped) {
+                            Log.i(
+                                TAG,
+                                "Live screen signal ${signal.signalId} cancelled by owner " +
+                                    "before pickup — not starting"
+                            )
+                            return
+                        }
                         failed = !runCatching {
                             context.startActivity(
                                 trampolineIntent(
@@ -413,6 +456,23 @@ object SignalHandler {
             SignalType.rt_camera, SignalType.rt_cam_audio,
             SignalType.rt_screen, SignalType.rt_screen_audio,
             SignalType.rt_back_camera -> {
+                // v1.11.0: FCM can deliver a realtime wake signal MINUTES late
+                // on a frozen kid phone — by then the owner's client has long
+                // given up (45 s watchdog) and the session doc is dead.
+                // Starting a session nobody answers is pure waste (and a
+                // lingering old session could even collide with a NEWER one
+                // the owner just started). The catch-up path already skips
+                // these (RT_STALE_SKIP_MS); the FCM path now does too.
+                if (System.currentTimeMillis() - signal.createdAt >
+                    Constants.RT_STALE_SKIP_MS
+                ) {
+                    Log.i(
+                        TAG,
+                        "Realtime wake signal ${signal.signalId} is stale " +
+                            "(older than ${Constants.RT_STALE_SKIP_MS / 1000} s) — the owner already gave up"
+                    )
+                    return
+                }
                 val sessionId = signal.message.trim()
                 val kind = when (signal.type) {
                     SignalType.rt_check -> RealtimeService.KIND_CHECK

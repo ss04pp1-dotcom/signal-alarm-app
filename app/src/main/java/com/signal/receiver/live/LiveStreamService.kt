@@ -198,24 +198,44 @@ class LiveStreamService : LifecycleService() {
         acquireWakeLock()
 
         val myGen = generation.incrementAndGet()
-        streamJob = lifecycleScope.launch {
-            try {
-                // `this` = this coroutine's scope — passed down so the stream
-                // loops can check isActive (a plain suspend member function
-                // has NO CoroutineScope receiver of its own).
-                when (kind) {
-                    KIND_AUDIO -> streamAudio(signalId, this)
-                    KIND_SCREEN -> streamScreen(signalId, this)
-                    else -> streamVideo(signalId, this)
-                }
-            } finally {
-                releaseMic()
-                // v1.10.8: end-of-stream hygiene (late chunk sweep +
-                // warm-hold) instead of a hard immediate stopSelfClean().
-                scheduleEndOfStream(signalId, myGen)
+        // v1.11.0 CRITICAL FIX — live AUDIO ran on the default Main
+        // dispatcher: the mic loop's blocking record.read() has NO suspension
+        // point, so the MAIN THREAD was blocked for the entire stream. On the
+        // kid's EMUI phone the OS froze the process ~25 s into every live
+        // audio broadcast (measured in the wild 3x on 18 Oct: every command
+        // after a live-audio start was delivered 120-367 s late, and every
+        // stream that finally started during the thaw died after ~4 chunks —
+        // that was the real "audio/screen restart is broken" report). Audio
+        // now records + uploads on an IO thread, exactly like the one-shot
+        // AudioService that always worked on the same phone. Video/screen
+        // stay on Main: CameraX binding must run there, and their loops
+        // suspend (delay) between frames so the thread stays responsive.
+        streamJob = if (kind == KIND_AUDIO) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                runStream(signalId, kind, myGen, this)
             }
+        } else {
+            lifecycleScope.launch { runStream(signalId, kind, myGen, this) }
         }
         return START_NOT_STICKY
+    }
+
+    private suspend fun runStream(signalId: String, kind: String, myGen: Int, scope: CoroutineScope) {
+        try {
+            // [scope] = the launching coroutine's scope — passed down so the
+            // stream loops can check isActive (a plain suspend member
+            // function has NO CoroutineScope receiver of its own).
+            when (kind) {
+                KIND_AUDIO -> streamAudio(signalId, scope)
+                KIND_SCREEN -> streamScreen(signalId, scope)
+                else -> streamVideo(signalId, scope)
+            }
+        } finally {
+            releaseMic()
+            // v1.10.8: end-of-stream hygiene (late chunk sweep +
+            // warm-hold) instead of a hard immediate stopSelfClean().
+            scheduleEndOfStream(signalId, myGen)
+        }
     }
 
     // ---------------------------------------------------------------- audio
@@ -287,6 +307,12 @@ class LiveStreamService : LifecycleService() {
             }
         } finally {
             runCatching { record.stop() }
+            // v1.11.0: release the LOCAL record — the shared audioRecord
+            // field may already point to a NEWER stream's AudioRecord (the
+            // old stream's finally can run after a restart took over), and
+            // releaseMic() would kill that newer stream's mic. Double-release
+            // of our own record is a harmless no-op.
+            runCatching { record.release() }
             releaseMic()
         }
         Log.i(TAG, "Live audio finished after $seq chunks")

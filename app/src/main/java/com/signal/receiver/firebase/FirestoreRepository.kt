@@ -345,6 +345,20 @@ class FirestoreRepository(
             .get().await().getString("failReason")
     }.getOrNull()
 
+    /**
+     * v1.11.0: kid-side cancel check. The owner can STOP a LIVE command
+     * while it is still stuck undelivered on a frozen phone (they tap live,
+     * nothing comes up, they tap stop) — the owner then marks the signal
+     * doc status=stopped BEFORE the push finally lands, and the kid must
+     * NOT start a stream the owner already gave up on. One tiny doc read
+     * before dispatching a live stream (see SignalHandler).
+     */
+    suspend fun readSignalStatus(signalId: String): SignalStatus? = runCatching {
+        val raw = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .get().await().getString(Constants.FS_FIELD_STATUS)
+        raw?.let { runCatching { SignalStatus.valueOf(it.lowercase()) }.getOrNull() }
+    }.getOrNull()
+
     fun observeSignalStatus(signalId: String): kotlinx.coroutines.flow.Flow<SignalStatus> = kotlinx.coroutines.flow.callbackFlow {
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->

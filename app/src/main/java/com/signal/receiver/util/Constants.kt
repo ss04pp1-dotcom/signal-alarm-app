@@ -155,6 +155,17 @@ object Constants {
     /** Screen frames over the realtime data channel — slightly faster than
      *  the chunked LIVE_SCREEN cadence because delivery is instant. */
     const val RT_SCREEN_FRAME_INTERVAL_MS = 1_200L
+    /**
+     * v1.11.0: how long the realtime service stays foreground AFTER a session
+     * ends — the exact same "grace warm-hold" fix LIVE streams got in
+     * v1.10.8/9. The kid ROM freezes the process ~30 s after the last work
+     * stops; a frozen process then receives the owner's next REALTIME
+     * command 2-6 MINUTES late (measured in the wild on CLK-LX2). Staying
+     * foreground keeps the process warm so a restart inside this window
+     * lands in ~2 s. The wake lock is released at session end, so the hold
+     * costs only the cheap foreground service.
+     */
+    const val RT_WARM_HOLD_MS = 240_000L
 
     // --- v1.9.0 Notification listener buffer (kid side) ---
     /** On-disk ring buffer of captured notifications: newest 300 kept, older

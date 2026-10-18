@@ -98,6 +98,22 @@ class RealtimeService : LifecycleService() {
     private var engine: RealtimeEngine? = null
     private var engineScope: CoroutineScope? = null
 
+    /** v1.11.0: post-session warm-hold (see [scheduleWarmHold]). */
+    private var graceJob: Job? = null
+
+    /**
+     * v1.11.0: bumped on EVERY session start. An OLD session's finally block
+     * runs asynchronously after its job is cancelled — possibly AFTER a newer
+     * session's onStartCommand already re-armed everything. Comparing
+     * generations lets the old finally know a newer session took over, so it
+     * must NOT release the new session's wake lock, cancel the new engine
+     * scope, or stopSelf() the service out from under it. (The exact bug
+     * class v1.10.9 fixed in LiveStreamService — RealtimeService never got
+     * it, which is why a realtime restart while the service was alive could
+     * kill the NEW session.)
+     */
+    private val generation = java.util.concurrent.atomic.AtomicInteger(0)
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -159,6 +175,11 @@ class RealtimeService : LifecycleService() {
 
         // One realtime session at a time — a new signal replaces the old one.
         sessionJob?.cancel()
+        // v1.11.0: a pending warm-hold from a PREVIOUS session is replaced by
+        // this new session too (its own finally will re-schedule the hold).
+        graceJob?.cancel()
+        graceJob = null
+        val myGen = generation.incrementAndGet()
         sessionJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 runSession(sessionId, kind)
@@ -170,15 +191,21 @@ class RealtimeService : LifecycleService() {
                     RealtimeSignaling.setStatus(sessionId, "failed")
                 }
             } finally {
-                // Full teardown of the WebRTC engine — this runs whenever the
-                // session scope ends (owner STOP, 10-min cap, watchdog,
-                // connection failure or crash).
-                engine?.stop()
-                engine = null
-                engineScope?.cancel()
-                engineScope = null
-                releaseWakeLock()
-                stopSelf()
+                // v1.11.0: our session's OWN engine was already stopped inside
+                // runSession's finally (via its local reference). Here we only
+                // retire the shared fields — and ONLY if no newer session took
+                // them over. The old unconditional stopSelf() was the restart
+                // killer: a new session starting while the old one unwound got
+                // its service stopped ~200-600 ms later, mid-engine-build.
+                if (generation.get() == myGen) {
+                    engine = null
+                    engineScope?.cancel()
+                    engineScope = null
+                    releaseWakeLock()
+                    scheduleWarmHold()
+                } else {
+                    Log.i(TAG, "newer realtime session took over — leaving shared state alone")
+                }
             }
         }
         return START_NOT_STICKY
@@ -188,8 +215,9 @@ class RealtimeService : LifecycleService() {
      * The whole kid-side session, structured as concurrent supervised jobs:
      * the signaling observer, the screen frame pump, and the watchdogs all
      * run beside each other; the FIRST one that says "enough" cancels the
-     * rest via the parent scope (engine teardown happens in the caller's
-     * finally — coroutineScope suspends here until every child is done).
+     * rest via the parent scope. OUR engine is stopped in this function's
+     * own finally (local reference); the caller's finally then retires the
+     * shared fields — but only when no newer session took them over.
      */
     private suspend fun runSession(sessionId: String, kind: String) = coroutineScope {
         val eScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -233,7 +261,15 @@ class RealtimeService : LifecycleService() {
             override fun onPong(timestampMs: Long) { /* owner measures, not us */ }
         }, extraIceServers)
         engine = eng
-        eng.start()
+        try {
+            eng.start()
+        } finally {
+            // v1.11.0: stop OUR engine through the LOCAL reference. The shared
+            // `engine` field may already point to a NEWER session's engine by
+            // the time this finally runs — stopping that one here would kill
+            // the new session's WebRTC stack mid-handshake.
+            runCatching { eng.stop() }
+        }
 
         // A) Signaling: owner's answer + ICE candidates + remote stop.
         launch {
@@ -310,8 +346,44 @@ class RealtimeService : LifecycleService() {
         sessionJob?.cancel()
     }
 
+    /**
+     * v1.11.0 warm-hold — mirrors LiveStreamService's proven v1.10.9 fix.
+     * The kid ROM freezes this process ~30 s after the last work stops; a
+     * frozen process then receives the owner's next REALTIME command 2-6
+     * MINUTES late (the exact failure v1.10.8/9 fixed for LIVE streams —
+     * RealtimeService never got the treatment, so realtime restarts after a
+     * stop hit the same frozen-process wall). Staying foreground for 4 min
+     * keeps the process warm; the wake lock is already released at session
+     * end, so the hold costs only the cheap foreground service.
+     */
+    private fun scheduleWarmHold() {
+        if (graceJob?.isActive == true) return
+        graceJob = lifecycleScope.launch {
+            delay(Constants.RT_WARM_HOLD_MS)
+            if (sessionJob?.isActive == true) {
+                // A newer session took over while we were holding — leave it
+                // running; its own finally will re-schedule the hold.
+                Log.i(TAG, "warm-hold superseded by a newer realtime session — not stopping")
+                return@launch
+            }
+            Log.i(TAG, "realtime warm-hold over — stopping service")
+            stopSelfClean()
+        }
+    }
+
+    private fun stopSelfClean() {
+        instance = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     override fun onDestroy() {
         instance = null
+        graceJob?.cancel()
+        graceJob = null
+        engine?.stop()
+        engineScope?.cancel()
+        releaseWakeLock()
         super.onDestroy()
     }
 

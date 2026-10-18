@@ -823,6 +823,23 @@ init {
     fun stopLiveStream(keepResultText: Boolean = true) {
         if (!_ui.value.live.active) return
         viewModelScope.launch {
+            // v1.11.0 CANCEL-BEFORE-PICKUP: when the stream command is still
+            // undelivered ("sent"/"stalled" — frozen phone), the kid has not
+            // seen it yet. Marking the signal doc status=stopped NOW means
+            // the kid will SKIP it when the delayed push finally lands,
+            // instead of starting a stream seconds before our (equally
+            // delayed) stop signal kills it — the old behavior looked like
+            // "the restart comes up for 5 seconds and then stops itself".
+            val phase = _ui.value.live.phase
+            val sid = _ui.value.live.signalId
+            if ((phase == "sent" || phase == "stalled") && sid.isNotBlank()) {
+                runCatching { app.firestoreRepository.markSignalStopped(sid) }
+                    .onFailure {
+                        android.util.Log.w(
+                            "SenderViewModel", "cancel-before-pickup write failed: ${it.message}"
+                        )
+                    }
+            }
             kotlinx.coroutines.withTimeoutOrNull(8000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Stop live",
