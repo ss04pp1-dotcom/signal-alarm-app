@@ -93,43 +93,58 @@ jobs:
 
       # v1.10.7 — TURN relay setup (Cloudflare Realtime TURN key). The app's
       # realtime (WebRTC) sessions need a TURN relay; the old free
-      # openrelay.metered.ca TURN is dead. This step:
-      #   1. lists existing Calls TURN keys (reuse the first), or creates one
-      #   2. binds TURN_KEY_ID + CF_API_TOKEN as Worker secrets so the
-      #      Worker's /api/turn endpoint can mint short-lived credentials
-      #   3. probes the mint API once so the logs show whether THIS token can
-      #      actually generate credentials.
-      # Needs the token to carry the "Calls Write" account permission. Most
-      # "Edit Cloudflare Workers" template tokens do NOT have it — the step
-      # then warns (non-fatal): the push backend keeps working, the app falls
-      # back to STUN-only realtime. To enable: Cloudflare dashboard -> My
-      # Profile -> API Tokens -> Create Token (add Account -> Calls -> Edit)
-      # -> update the CLOUDFLARE_API_TOKEN secret -> re-run this workflow.
+      # openrelay.metered.ca TURN is dead. Two paths:
+      #
+      #   MANUAL (most reliable): create the key yourself in the dashboard
+      #     (Realtime -> TURN -> Create key) and set the GitHub secret
+      #     TURN_KEY_ID to the key id. This step then binds it directly —
+      #     no extra API permission needed for key creation.
+      #
+      #   AUTO: this step lists existing TURN keys (reuse the first) or
+      #     creates one. Needs the token to carry the account permission
+      #     "Realtime: Edit" (older name: "Calls: Edit"). The stock
+      #     "Edit Cloudflare Workers" template token does NOT have it —
+      #     observed live: code 10000 "Authentication error" on the
+      #     turn_keys API, so /api/turn kept answering 503 and both apps
+      #     fell back to STUN-only (realtime still fails on carrier NAT).
+      #
+      #   Either way the mint probe proves whether THIS token can actually
+      #   generate credentials for rtc.live.cloudflare.com.
+      #
+      # To fix realtime: dashboard -> My Profile -> API Tokens -> Create
+      # Token (Custom) -> add Account: Account Settings Read + Workers
+      # Scripts Edit + Realtime Edit (+ User Details Read) -> update the
+      # CLOUDFLARE_API_TOKEN secret -> re-run this workflow.
       - name: Set up TURN relay key for /api/turn
         working-directory: cloudflare-backend
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MANUAL_TURN_KEY_ID: ${{ secrets.TURN_KEY_ID }}
         run: |
           set -u
           API="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/calls/turn_keys"
           AUTH="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
-          TURN_KEY_ID=""
-          LIST="$(curl -s -H "$AUTH" "$API" || true)"
-          if echo "$LIST" | grep -q '"success":true'; then
-            TURN_KEY_ID="$(echo "$LIST" | grep -oE '"uid":"[a-f0-9]+"' | head -1 | cut -d'"' -f4 || true)"
-          fi
-          if [ -z "$TURN_KEY_ID" ]; then
-            CREATE="$(curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
-              -d '{"name":"signal-alarm-push"}' "$API" || true)"
-            if echo "$CREATE" | grep -q '"success":true'; then
-              TURN_KEY_ID="$(echo "$CREATE" | grep -oE '"uid":"[a-f0-9]+"' | head -1 | cut -d'"' -f4 || true)"
-              echo "Created new TURN key: $TURN_KEY_ID"
-            else
-              echo "::warning::Could not list/create a Cloudflare TURN key (token likely lacks the Calls:Edit permission). TURN relay stays disabled — the app falls back to STUN-only realtime. Details: $(echo "$CREATE" | head -c 300)"
-            fi
+          TURN_KEY_ID="${MANUAL_TURN_KEY_ID:-}"
+          if [ -n "$TURN_KEY_ID" ]; then
+            echo "Using the manually provided TURN_KEY_ID GitHub secret — skipping the turn_keys API entirely."
           else
-            echo "Reusing existing TURN key: $TURN_KEY_ID"
+            LIST="$(curl -s -H "$AUTH" "$API" || true)"
+            if echo "$LIST" | grep -q '"success":true'; then
+              TURN_KEY_ID="$(echo "$LIST" | grep -oE '"uid":"[a-f0-9]+"' | head -1 | cut -d'"' -f4 || true)"
+            fi
+            if [ -z "$TURN_KEY_ID" ]; then
+              CREATE="$(curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+                -d '{"name":"signal-alarm-push"}' "$API" || true)"
+              if echo "$CREATE" | grep -q '"success":true'; then
+                TURN_KEY_ID="$(echo "$CREATE" | grep -oE '"uid":"[a-f0-9]+"' | head -1 | cut -d'"' -f4 || true)"
+                echo "Created new TURN key: $TURN_KEY_ID"
+              else
+                echo "::warning::Could not list/create a Cloudflare TURN key — the token lacks Account -> Realtime:Edit (a.k.a. Calls:Edit). TURN relay stays disabled and the app keeps falling back to STUN-only (realtime will keep failing on carrier NATs). FIX (2 min): 1) dash.cloudflare.com -> Realtime -> TURN -> Create key, copy the key id  2) repo Settings -> Secrets -> Actions -> add secret TURN_KEY_ID=<that id>  3) re-run this workflow.  Details: $(echo "$CREATE" | head -c 300)"
+              fi
+            else
+              echo "Reusing existing TURN key: $TURN_KEY_ID"
+            fi
           fi
           if [ -n "$TURN_KEY_ID" ]; then
             printf '%s' "$TURN_KEY_ID" | npx wrangler secret put TURN_KEY_ID
@@ -140,8 +155,10 @@ jobs:
               -H "$AUTH" -H 'Content-Type: application/json' -d '{"ttl":600}' \
               "https://rtc.live.cloudflare.com/v1/turn/keys/$TURN_KEY_ID/credentials/generate-ice-servers" || true)"
             echo "TURN mint probe: HTTP $PROBE $(head -c 200 /tmp/turn-probe.json 2>/dev/null || true)"
-            if [ "$PROBE" != "200" ]; then
-              echo "::warning::TURN key bound, but this API token could not mint TURN credentials (HTTP $PROBE). If /api/turn returns 502 in the smoke test, create a token with Account -> Calls -> Edit and update CLOUDFLARE_API_TOKEN."
+            if [ "$PROBE" != "200" ] && [ "$PROBE" != "201" ]; then
+              echo "::warning::TURN key bound, but this API token could not mint TURN credentials (HTTP $PROBE). Create a custom token with Account -> Realtime:Edit (older name: Calls:Edit), update the CLOUDFLARE_API_TOKEN secret, and re-run this workflow — otherwise /api/turn keeps returning 502 and realtime keeps failing on carrier NATs."
+            else
+              echo "TURN mint OK — this token can mint credentials for rtc.live.cloudflare.com."
             fi
           fi
 
@@ -185,7 +202,9 @@ jobs:
           if [ "$TCODE" = "200" ]; then
             echo "TURN relay live — realtime sessions will have a relay path."
           elif [ "$TCODE" = "503" ]; then
-            echo "::warning::/api/turn not configured (no TURN_KEY_ID/CF_API_TOKEN secrets) — realtime falls back to STUN-only."
+            echo "::warning::/api/turn not configured (no TURN_KEY_ID/CF_API_TOKEN secrets bound) — realtime falls back to STUN-only and CANNOT cross BD carrier NATs. FIX: 1) dash.cloudflare.com -> Realtime -> TURN -> Create key, copy the key id  2) repo Settings -> Secrets -> Actions -> new secret TURN_KEY_ID=<key id>  3) re-run this workflow."
+          elif [ "$TCODE" = "502" ]; then
+            echo "::warning::/api/turn mint failed upstream — TURN key bound but the CLOUDFLARE_API_TOKEN cannot call rtc.live.cloudflare.com (needs Account -> Realtime:Edit). Update the token and re-run."
           else
             echo "::warning::Unexpected /api/turn response: $TCODE $TBODY"
           fi
