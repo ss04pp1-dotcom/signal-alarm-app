@@ -215,7 +215,13 @@ function extractFcmError(text) {
 let cachedTurnBody = null;
 let cachedTurnExpiresAt = 0; // epoch ms
 const TURN_CRED_TTL_SEC = 43200; // 12 h
-const TURN_CACHE_MS = 11 * 3600 * 1000;
+// v1.15.2: 11 h -> 10 h. The isolate cache serves the SAME minted creds
+// for its whole window; with an 11 h window a client fetching near the end
+// received creds with as little as 1 h of life — and the app then cached
+// them for 10 h MORE, using expired creds (relay=0 with "turn: available").
+// 10 h keeps >= 2 h of life in every served credential, and the response
+// now carries expiresAt so honest clients cache by REAL remaining life.
+const TURN_CACHE_MS = 10 * 3600 * 1000;
 
 async function handleTurn(request, env) {
   if (request.method !== 'GET' && request.method !== 'POST') {
@@ -268,7 +274,15 @@ async function handleTurn(request, env) {
   if (!data || !Array.isArray(data.iceServers) || data.iceServers.length === 0) {
     return json({ error: 'turn_bad_response' }, 502);
   }
-  cachedTurnBody = JSON.stringify({ iceServers: data.iceServers });
+  // v1.15.2: expiresAt (epoch ms) = the mint timestamp + the credential
+  // TTL. Clients (app v1.15.2+) cache the JSON for min(default, remaining
+  // life - 30 min safety) instead of a blind 10 h, so a credential fetched
+  // near the end of this isolate window is never USED past its real death.
+  // Old clients ignore the unknown field — fully backward compatible.
+  cachedTurnBody = JSON.stringify({
+    iceServers: data.iceServers,
+    expiresAt: now + TURN_CRED_TTL_SEC * 1000,
+  });
   cachedTurnExpiresAt = now + TURN_CACHE_MS;
   return new Response(cachedTurnBody, {
     status: 200,

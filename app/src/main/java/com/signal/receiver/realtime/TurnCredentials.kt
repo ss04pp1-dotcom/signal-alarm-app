@@ -48,6 +48,13 @@ object TurnCredentials {
     /** v1.14.0: retries for one cold fetch (see [iceServersJson]). */
     private const val FETCH_ATTEMPTS = 3
     private const val CACHE_TTL_MS = 10 * 60 * 60 * 1000L // 10 h (creds live 12 h)
+    /** v1.15.2: safety margin subtracted from a credential's REAL expiry
+     *  before trusting it for caching — clock skew + in-flight time. */
+    private const val EXPIRY_SAFETY_MS = 30 * 60 * 1000L
+    /** v1.15.2: when a SHARED credential JSON carries no expiresAt (old
+     *  worker), assume the worst case — it was minted at the very start of
+     *  the worker's serving window, so only ~1 h of life is provable. */
+    private const val SHARED_FALLBACK_TTL_MS = 60 * 60 * 1000L
 
     @Volatile
     private var memoryCache: String? = null
@@ -79,7 +86,9 @@ object TurnCredentials {
         }
         if (fetched != null) {
             memoryCache = fetched
-            writeCache(context, fetched)
+            // v1.15.2: cache by the credential's REAL remaining life when the
+            // worker reports expiresAt — never a blind 10 h over an expiry.
+            writeCache(context, fetched, cacheTtlFor(fetched))
         } else {
             Log.w(TAG, "TURN credentials unavailable after $attempt attempts — falling back to STUN-only")
         }
@@ -88,24 +97,49 @@ object TurnCredentials {
 
     // ---------------------------------------------------------------- cache
 
+    /**
+     * v1.15.2: the cache entry carries its own ttlMs. Entries written by
+     * older versions (and by the plain own-fetch path when the worker did
+     * not report an expiry) have no ttlMs and default to [CACHE_TTL_MS] —
+     * byte-compatible with every cache file already on a phone.
+     */
     private fun readCache(context: Context): String? = runCatching {
         val f = File(context.filesDir, CACHE_FILE)
         if (!f.exists()) return null
         val obj = JSONObject(f.readText())
         val fetchedAt = obj.optLong("fetchedAt", 0L)
+        val ttlMs = obj.optLong("ttlMs", CACHE_TTL_MS)
         val json = obj.optString("iceServers", "")
-        if (System.currentTimeMillis() - fetchedAt < CACHE_TTL_MS && json.isNotBlank()) json else null
+        if (System.currentTimeMillis() - fetchedAt < ttlMs && json.isNotBlank()) json else null
     }.getOrNull()
 
-    private fun writeCache(context: Context, json: String) {
+    private fun writeCache(context: Context, json: String, ttlMs: Long = CACHE_TTL_MS) {
         runCatching {
             File(context.filesDir, CACHE_FILE).writeText(
                 JSONObject()
                     .put("fetchedAt", System.currentTimeMillis())
+                    .put("ttlMs", ttlMs)
                     .put("iceServers", json)
                     .toString()
             )
         }.onFailure { Log.w(TAG, "TURN cache write failed: ${it.message}") }
+    }
+
+    /**
+     * v1.15.2: how long a credential JSON may be cached, from its optional
+     * expiresAt (epoch ms, served by worker v1.15.2+). No expiresAt -> the
+     * classic 10 h (an own fresh fetch — the worker's window trims the
+     * worst case). Otherwise: remaining life minus a safety margin, never
+     * more than 10 h and never below 5 min (a dying cred is still better
+     * than none for the session that is starting right now).
+     */
+    private fun cacheTtlFor(json: String, fallbackMs: Long = CACHE_TTL_MS): Long {
+        val expiresAt = runCatching {
+            JSONObject(json).optLong("expiresAt", 0L)
+        }.getOrDefault(0L)
+        if (expiresAt <= 0L) return fallbackMs
+        val remaining = expiresAt - System.currentTimeMillis() - EXPIRY_SAFETY_MS
+        return remaining.coerceIn(5 * 60 * 1000L, CACHE_TTL_MS)
     }
 
     // ---------------------------------------------------------------- fetch
@@ -125,9 +159,36 @@ object TurnCredentials {
             val parsed = JSONObject(body)
             val servers = parsed.optJSONArray("iceServers") ?: return null
             if (servers.length() == 0) return null
-            JSONObject().put("iceServers", servers).toString()
+            // v1.15.2: preserve expiresAt (worker v1.15.2+) — it rides along
+            // to the disk cache decision AND to any phone this JSON is shared
+            // with, so every holder caches by the credential's REAL life.
+            val out = JSONObject().put("iceServers", servers)
+            val expiresAt = parsed.optLong("expiresAt", 0L)
+            if (expiresAt > 0L) out.put("expiresAt", expiresAt)
+            out.toString()
         } finally {
             conn.disconnect()
         }
     }.getOrNull()
+
+    /**
+     * v1.15.2 KID-SIDE SEEDING: cache a credential JSON that arrived via the
+     * session doc (the owner's copy — see RealtimeService). Without this,
+     * a kid whose own network blocks the credential endpoint re-fails its
+     * 3-attempt fetch (~13.6 s) and re-polls the doc on EVERY session; with
+     * it, the next session resolves credentials instantly from disk.
+     * The TTL honors expiresAt when present; without it (old worker) only
+     * 1 h is provably safe, because the owner's copy may be near the end of
+     * the worker's serving window.
+     */
+    fun seedFromShared(context: Context, json: String?) {
+        if (json.isNullOrBlank()) return
+        runCatching {
+            val servers = JSONObject(json).optJSONArray("iceServers")
+            if (servers == null || servers.length() == 0) return
+            memoryCache = json
+            writeCache(context, json, cacheTtlFor(json, SHARED_FALLBACK_TTL_MS))
+            Log.i(TAG, "seeded TURN cache from owner-shared credentials")
+        }.onFailure { Log.w(TAG, "TURN seed failed: ${it.message}") }
+    }
 }

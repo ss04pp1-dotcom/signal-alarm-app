@@ -285,14 +285,28 @@ class RealtimeService : LifecycleService() {
                     waited += 1_500
                 }
             }
-            turnJson?.let { ownerIceJson.set(it) }
+            turnJson?.let {
+                ownerIceJson.set(it)
+                // v1.15.2: seed the disk cache — the next session on this
+                // blocked network resolves credentials instantly instead of
+                // re-failing the 3-attempt fetch (~13.6 s) every time.
+                TurnCredentials.seedFromShared(applicationContext, it)
+            }
         }
         val extraIceServers = turnJson
             ?.let { RealtimeEngine.parseIceServersJson(it) }
             .orEmpty()
-        val relayCapable = turnJson?.contains("turn:") == true
+        // v1.15.2: relay-capability now comes from the PARSED server list, not
+        // a raw contains("turn:") on the JSON — a payload that mentions turn:
+        // but fails to parse (or parses without TURN entries) must NOT enable
+        // a relay-only retry, or attempt 2 would run with zero TURN servers
+        // and die with a misleading "kid relay=0" verdict.
+        val relayCapable =
+            extraIceServers.any { s -> s.urls.any { it.startsWith("turn") } }
         if (extraIceServers.isEmpty()) {
             Log.i(TAG, "No dynamic TURN servers — falling back to STUN-only")
+        } else if (!relayCapable) {
+            Log.i(TAG, "Dynamic ICE list has no TURN entries — relay not possible")
         }
         // v1.15.0: say it in the doc too — an owner reading a failure will
         // now see "relay credentials were never available" instead of a
@@ -361,7 +375,13 @@ class RealtimeService : LifecycleService() {
                                 // started gathering (own fetch failed AND the
                                 // initial share-poll window expired empty).
                                 val retryJson = ownTurnJson ?: ownerIceJson.get()
-                                val canRelayNow = retryJson?.contains("turn:") == true
+                                // v1.15.2: can-relay comes from the PARSED list
+                                // (same reason as relayCapable above).
+                                val retryServers = retryJson
+                                    ?.let { RealtimeEngine.parseIceServersJson(it) }
+                                    .orEmpty()
+                                val canRelayNow =
+                                    retryServers.any { s -> s.urls.any { it.startsWith("turn") } }
                                 if (!relayRetried && canRelayNow && dead != null) {
                                     relayRetried = true
                                     Log.i(
@@ -381,8 +401,12 @@ class RealtimeService : LifecycleService() {
                                     )
                                     runCatching { dead.stop() }
                                     diag("attempt 2 started: relay-only engine (turn.cloudflare.com candidates only)")
-                                    val retryServers =
-                                        RealtimeEngine.parseIceServersJson(retryJson).orEmpty()
+                                    if (ownTurnJson == null) {
+                                        // v1.15.2: this retry runs on the owner's
+                                        // shared credentials — seed the cache so
+                                        // the NEXT session starts at full speed.
+                                        TurnCredentials.seedFromShared(applicationContext, retryJson)
+                                    }
                                     currentEngine.set(
                                         buildEngine(true, retryServers).also { it.start() }
                                     )
