@@ -11,10 +11,19 @@ name: Deploy Cloudflare Worker
 #                            Workers" template -> Create -> copy.
 #   CLOUDFLARE_ACCOUNT_ID  (required) - Cloudflare dashboard -> Workers & Pages
 #                            -> right sidebar "Account ID" (32 hex chars).
-#   SERVICE_ACCOUNT        (optional) - the Firebase service-account JSON.
-#                            When NOT set, the workflow extracts the key that
-#                            is already embedded in vercel-backend/api/send.js
-#                            (this repo is private), so most users can skip it.
+#   SERVICE_ACCOUNT        (required) - the Firebase service-account JSON on a
+#                            single line. NEVER embed it in source: the copy
+#                            that used to live in vercel-backend/api/send.js
+#                            was detected by GitHub secret scanning and
+#                            disabled by Google on 2026-10-19, which took BOTH
+#                            push backends down. Rotation = paste the NEW
+#                            service-account JSON here (or update the secret)
+#                            and re-run this workflow. Nothing else changes.
+#
+#                            Create it: console.cloud.google.com -> IAM & Admin
+#                            -> Service Accounts -> firebase-adminsdk-fbsvc@
+#                            signalalarm.iam.gserviceaccount.com -> Keys ->
+#                            Add key -> Create new key -> JSON.
 #
 # After the secrets are set, run this workflow once manually (Actions tab ->
 # Deploy Cloudflare Worker -> Run workflow) or push any change under
@@ -43,9 +52,14 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SERVICE_ACCOUNT: ${{ secrets.SERVICE_ACCOUNT }}
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::error::Missing GitHub secrets. Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (repo Settings -> Secrets and variables -> Actions), then re-run this workflow. See .github/workflows/deploy-worker.yml header for where to find them."
+            exit 1
+          fi
+          if [ -z "$SERVICE_ACCOUNT" ]; then
+            echo "::error::SERVICE_ACCOUNT secret not set. Add it (repo Settings -> Secrets and variables -> Actions -> New repository secret): the full NEW service-account JSON on one line (console.cloud.google.com -> IAM & Admin -> Service Accounts -> firebase-adminsdk-fbsvc@signalalarm.iam.gserviceaccount.com -> Keys -> Add key -> Create new key -> JSON). The old key was disabled by Google on 2026-10-19 (exposed in vercel-backend/api/send.js)."
             exit 1
           fi
 
@@ -77,6 +91,8 @@ jobs:
       # seconds until this step binds the key (handled gracefully — signals
       # fall back to the Vercel backend / catch-up, nothing is lost).
       # Re-binding the same value on later runs is an idempotent no-op.
+      # The key is REQUIRED — the old "extract from send.js" fallback was
+      # the path that propagated the leaked key into this Worker.
       - name: Bind SERVICE_ACCOUNT secret to the Worker
         working-directory: cloudflare-backend
         env:
@@ -84,12 +100,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SERVICE_ACCOUNT: ${{ secrets.SERVICE_ACCOUNT }}
         run: |
-          if [ -n "$SERVICE_ACCOUNT" ]; then
-            printf '%s' "$SERVICE_ACCOUNT" | npx wrangler secret put SERVICE_ACCOUNT
-          else
-            echo "SERVICE_ACCOUNT secret not set — extracting the key already embedded in vercel-backend/api/send.js (private repo)."
-            node test/extract-sa.mjs | npx wrangler secret put SERVICE_ACCOUNT
-          fi
+          printf '%s' "$SERVICE_ACCOUNT" | npx wrangler secret put SERVICE_ACCOUNT
 
       # v1.10.7 — TURN relay setup (Cloudflare Realtime TURN key). The app's
       # realtime (WebRTC) sessions need a TURN relay; the old free
