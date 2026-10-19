@@ -396,18 +396,20 @@ class RealtimeEngine(
     }
 
     /**
-     * v1.17.0: real camera events handler shared by every camera kind.
-     * Camera2Capturer calls these on ITS capturer thread — the listener
-     * hop below (onCameraError) only touches thread-safe surfaces (Log +
-     * the engine listener, which the service routes through its own scope).
+     * v1.17.0: real camera events handler shared by every camera kind —
+     * the exact org.webrtc.CameraVideoCapturer.CameraEventsHandler of
+     * stream-webrtc 1.1.3 (verified against the library source):
+     * error / disconnected / freezed / opening / firstFrame / closed.
+     * Camera2Capturer calls these on ITS capturer thread — the hop below
+     * (onCameraError) only touches thread-safe surfaces.
      */
     private fun cameraEvents(): CameraVideoCapturer.CameraEventsHandler =
         object : CameraVideoCapturer.CameraEventsHandler {
-            override fun onCameraOpening(cameraId: String) {
-                Log.i(TAG, "camera opening: $cameraId")
+            override fun onCameraOpening(cameraName: String) {
+                Log.i(TAG, "camera opening: $cameraName")
             }
-            override fun onCameraOpened() {
-                Log.i(TAG, "camera opened — capturer delivering frames")
+            override fun onFirstFrameAvailable() {
+                Log.i(TAG, "camera FIRST FRAME available — capturer really delivering")
             }
             override fun onCameraClosed() {
                 Log.i(TAG, "camera closed")
@@ -419,6 +421,10 @@ class RealtimeEngine(
             override fun onCameraFreezed(errorDescription: String) {
                 Log.e(TAG, "camera froze: $errorDescription")
                 listener.onCameraError("frozen: $errorDescription")
+            }
+            override fun onCameraDisconnected() {
+                Log.e(TAG, "camera disconnected — frames will never come")
+                listener.onCameraError("camera disconnected")
             }
         }
 

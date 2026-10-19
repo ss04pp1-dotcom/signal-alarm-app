@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Constants
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -12,7 +13,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
@@ -763,16 +763,14 @@ class RealtimeClient(private val context: Context) {
      * v1.17.0: total framesDecoded across this pc's inbound RTP video
      * receivers, or null when stats cannot be read. Counting ALL inbound-rtp
      * entries that carry a framesDecoded member naturally ignores the audio
-     * receiver (it has none). getStats is ASYNC — this suspends until the
-     * callback delivers (a plain synchronous return would always read null
-     * before the callback thread ever ran).
+     * receiver (it has none). getStats is ASYNC — a CompletableDeferred
+     * bridges the callback; suspendCancellableCoroutine's resume(null)
+     * trips Kotlin's resume(value, onCancellation) overload resolution, the
+     * deferred sidesteps it entirely.
      */
-    private suspend fun framesDecodedNow(): Long? = suspendCancellableCoroutine { cont ->
-        val p = pc
-        if (p == null) {
-            cont.resume(null)
-            return@suspendCancellableCoroutine
-        }
+    private suspend fun framesDecodedNow(): Long? {
+        val p = pc ?: return null
+        val result = CompletableDeferred<Long?>()
         val queued = runCatching {
             p.getStats(object : RTCStatsCollectorCallback {
                 override fun onStatsDelivered(report: RTCStatsReport?) {
@@ -791,11 +789,12 @@ class RealtimeClient(private val context: Context) {
                         }
                         if (sawVideo) total else null
                     }.getOrNull()
-                    if (cont.isActive) cont.resume(value)
+                    if (result.isActive) result.complete(value)
                 }
             })
         }.isSuccess
-        if (!queued && cont.isActive) cont.resume(null)
+        if (!queued) result.complete(null)
+        return result.await()
     }
 
     private fun teardown() {
