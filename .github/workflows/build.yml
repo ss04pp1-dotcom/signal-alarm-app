@@ -75,13 +75,15 @@ jobs:
           RC=$?
           if [ $RC -ne 0 ]; then
             echo "==== LINT REPORTS (lintVital) ===="
-            find app/build/reports -type f \( -name 'lint*.txt' -o -name 'lint*.xml' \) 2>/dev/null | while read -r f; do
-              echo "---- $f ----"
+            ./gradlew lintVitalFullRelease --continue >/dev/null 2>&1 || true
+            find app/build -type f -iname '*lint*' 2>/dev/null | while read -r f; do
               case "$f" in
-                *.xml) python3 scripts/lint_summary.py "$f" ;;
-                *) sed -n '1,160p' "$f" ;;
+                *.xml) echo "---- $f ----"; python3 scripts/lint_summary.py "$f" ;;
+                *.html|*.txt) echo "---- $f ----"; sed -n '1,120p' "$f" ;;
               esac
             done
+            echo "==== any lint file list ===="
+            find app/build -type f -iname '*lint*' 2>/dev/null || true
             exit $RC
           fi
           set -e
