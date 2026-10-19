@@ -551,6 +551,57 @@ new kid still works, and a new owner + old kid simply keeps the old
 This project is provided as-is. You are free to use, modify, and distribute
 it for your own use. No warranty is expressed or implied.
 
+## v1.19.1 — worker pairing channel (new kid phones work even after the rules lock) + first-setup sign-in fix
+
+**Fix 1 — the owner sign-in error.** On newer Firebase projects
+*email-enumeration protection* makes an unknown account, a wrong password
+and a disabled provider all return the SAME generic error
+(`The supplied auth credential is incorrect, malformed or has expired`) —
+which v1.18.0–v1.19.0 treated as "bad password", so the FIRST phone could
+never create the account. `signInOrCreate` now attempts account creation on
+any non-terminal failure; a genuine wrong password still surfaces as such
+(create collides → original error re-thrown), and a disabled
+Email/Password provider produces an actionable message (enable it in
+Firebase Console → Authentication → Sign-in method). **If you saw that
+error on the owner phone: enable Email/Password in the console AND install
+v1.19.1, then sign in again.**
+
+**Fix 2 — adding a NEW kid phone after the locked-rules deploy.** v1.19.0's
+link delivery needs the kid phone to READ an `account_link` signal doc from
+Firestore — impossible for an anonymous, unlinked phone once the rules are
+locked. A new phone (replacement, factory reset, a third phone) would have
+been un-linkable forever. v1.19.1 adds a **pairing channel on the Cloudflare
+Worker** — the only things an unlinked phone can do, and exactly enough to
+get linked:
+
+- `POST /api/pair/register` — the unlinked phone publishes its device doc
+  (name, FCM token, battery, permission health, RSA **linkPublicKey**)
+  through the worker's service account, verified by its anonymous Firebase
+  ID token. `FirestoreRepository.registerDevice` falls back to this
+  automatically whenever the direct Firestore write is denied.
+- `POST /api/pair/poll` — fetches the pending `account_link` CIPHERTEXT for
+  that device; served only to the anonymous session that registered it
+  (`pairAnonUid` binding), at most 3 times, then the doc is marked failed.
+  The credentials remain RSA-encrypted end-to-end — the worker relays
+  ciphertext it cannot read.
+
+Delivery is now three-layered for an unlinked phone: FCM wake → instant
+poll (seconds), the background poll loop (≤45 s while the app process is
+alive), the ~15-min heartbeat (process was killed). **New kid phone
+procedure (works before AND after the rules lock): install the v1.19.1 kid
+APK → open it once → owner: Sender → Manage devices → tap Link on the new
+device → done. Nothing ever appears on the kid phone.**
+
+Reinstall note: a reinstalled kid app reuses the same deviceId
+(`dev_<ANDROID_ID>`) but generates a NEW RSA keypair — the worker refuses to
+overwrite an already-LINKED device doc through the anonymous channel
+(anti-hijack guard). If a reinstalled phone won't link: delete its entry in
+Manage devices, then Link again.
+
+**Deploy:** re-run the Deploy Backends workflow (`deploy_worker=true`) so
+the pairing routes go live — do this BEFORE the locked-rules deploy.
+`/api/pair/*` has no grace window and never existed for old clients.
+
 ## v1.19.0 — account UI on the OWNER phone only; kid phones link invisibly
 
 **What changed:** the Account screen (email + password sign-in) now exists

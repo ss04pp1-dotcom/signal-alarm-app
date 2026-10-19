@@ -131,6 +131,15 @@ class SignalApp : Application(), Configuration.Provider {
         // in SignalHandler makes FCM + listener double delivery safe.
         SignalsListener.ensureStarted(this)
 
+        // v1.19.1 — WORKER PAIRING LOOP: while this phone is NOT yet on the
+        // shared account (a freshly installed kid phone), register + poll
+        // the Cloudflare Worker pairing channel for the owner-delivered
+        // account_link. Covers every wake path (any process entry creates
+        // the Application first). Goes inert the moment the phone is
+        // linked — and never runs anything on a phone that signs in via the
+        // Account screen (owner build).
+        com.signal.receiver.firebase.PairLinkPoller.ensureStarted(this)
+
         // Presence heartbeat: refresh lastSeen every ~15 min so the sender's
         // device list shows an honest Active / Seen state (the old build only
         // updated lastSeen at registration, so protected phones always looked

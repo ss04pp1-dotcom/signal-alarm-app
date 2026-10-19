@@ -327,6 +327,19 @@ object Constants {
     const val PUSH_TURN_URL = "https://signal-alarm-push.salman61902.workers.dev/api/turn"
 
     /**
+     * v1.19.1 WORKER PAIRING CHANNEL — the two routes a freshly installed,
+     * not-yet-linked kid phone uses while the LOCKED Firestore rules deny it
+     * every direct database access. /api/pair/register publishes this
+     * phone's device doc (incl. its RSA linkPublicKey) through the worker's
+     * service account; /api/pair/poll fetches the pending account_link
+     * ciphertext the owner sent. Both require a Firebase ID token of this
+     * project (anonymous allowed — the worker binds polls to the exact
+     * anonymous session that registered the device). See PairLinkClient.
+     */
+    const val PAIR_REGISTER_URL = "https://signal-alarm-push.salman61902.workers.dev/api/pair/register"
+    const val PAIR_POLL_URL = "https://signal-alarm-push.salman61902.workers.dev/api/pair/poll"
+
+    /**
      * v1.10.7 — catch-up must NOT dispatch realtime wake signals older than
      * this: the owner's client gives up after [RT_CHECK_TIMEOUT_MS] (45 s),
      * so a late dispatch only starts a session nobody answers — it wasted

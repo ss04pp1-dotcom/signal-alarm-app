@@ -71,8 +71,17 @@ class FirebaseAuthGate(
      * phone set up), creates it. On success: persists uid + email, derives
      * and stores the media key from the password, and returns the user.
      *
-     * A dedicated error string is returned for known failures so the UI can
-     * show something actionable instead of a raw exception message.
+     * v1.19.1 FIX: newer Firebase projects ship EMAIL-ENUMERATION
+     * PROTECTION — an unknown account, a wrong password AND a disabled
+     * Email/Password provider all return the SAME generic
+     * "The supplied auth credential is incorrect, malformed or has expired"
+     * error. v1.18.0–v1.19.0 only fell through to account creation on
+     * "no user record" / "user-not-found", so on those projects the FIRST
+     * setup could never create the account (the exact error seen on the
+     * owner phone 2026-10-19). Now: unless the failure is clearly terminal
+     * (rate limit / network / provider config), we attempt to CREATE the
+     * account; if it already exists the create collides and the ORIGINAL
+     * sign-in error is re-thrown — a wrong password still reads as one.
      */
     suspend fun signInOrCreate(
         email: String,
@@ -85,21 +94,15 @@ class FirebaseAuthGate(
         val account: FirebaseUser = (try {
             auth.signInWithEmailAndPassword(trimmedEmail, password).await().user
         } catch (first: Exception) {
-            // Wrong password vs no-such-account: only create on the latter.
-            val noSuchAccount = first.message?.contains("no user record", ignoreCase = true) == true ||
-                first.message?.contains("user-not-found", ignoreCase = true) == true
-            if (!noSuchAccount) {
-                // Bad password / network / disabled account — surface as-is.
-                throw first
-            }
+            if (isTerminalSignInError(first)) throw mapAuthConfigError(first)
             try {
                 auth.createUserWithEmailAndPassword(trimmedEmail, password).await().user
             } catch (second: Exception) {
-                // Raced: the OTHER phone created it between our two calls.
-                if (second is FirebaseAuthUserCollisionException ||
-                    second.message?.contains("email already in use", ignoreCase = true) == true) {
-                    auth.signInWithEmailAndPassword(trimmedEmail, password).await().user
-                } else throw second
+                // Raced (the other phone created it) or it simply existed
+                // all along with a different password — either way the
+                // ORIGINAL sign-in error was the real cause.
+                if (isAccountCollision(second)) throw first
+                throw mapAuthConfigError(second)
             }
         }) ?: error("Auth returned no user")
         // Persist identity + derive the media key (audit S4). Both phones
@@ -110,6 +113,56 @@ class FirebaseAuthGate(
         PayloadCrypto.setDerivedKey(keyBytes)
         settingsStore.setMediaKeyB64(Base64.getEncoder().encodeToString(keyBytes))
         account
+    }
+
+    /**
+     * v1.19.1: sign-in failures that must NOT trigger a create-account
+     * attempt — signUp would either fail the same server-side way (config)
+     * or burn the rate-limit / waste a round-trip the user retries anyway.
+     */
+    private fun isTerminalSignInError(e: Exception): Boolean {
+        val m = e.message?.lowercase() ?: return false
+        return m.contains("operation not allowed") ||          // provider disabled
+            m.contains("configuration_not_found") ||            // provider not set up
+            m.contains("admin-restricted-operation") ||         // auth disabled entirely
+            m.contains("too many requests") ||                   // rate limited
+            m.contains("network error")                          // offline
+    }
+
+    /** The account already exists — the FIRST error was the truth. */
+    private fun isAccountCollision(e: Exception): Boolean =
+        e is FirebaseAuthUserCollisionException ||
+            e.message?.lowercase()?.let {
+                it.contains("email already in use") || it.contains("credential already in use")
+            } == true
+
+    /**
+     * Turn server-side CONFIG failures into a message the owner can act
+     * on tonight instead of a raw Identity-Toolkit string.
+     */
+    private fun mapAuthConfigError(e: Exception): Exception {
+        val m = e.message?.lowercase() ?: return e
+        if (m.contains("operation not allowed") ||
+            m.contains("configuration_not_found") ||
+            m.contains("admin-restricted-operation")
+        ) {
+            return IllegalStateException(
+                "Email/Password sign-in is not enabled for this Firebase project. " +
+                    "Open Firebase Console → Authentication → Sign-in method, enable " +
+                    "Email/Password, then tap Sign in again.",
+            )
+        }
+        if (m.contains("incorrect, malformed or has expired")) {
+            // Enumeration-protected generic error on the SIGN-UP call too:
+            // the account does not exist and the password is fine, but the
+            // provider is almost certainly disabled in the console.
+            return IllegalStateException(
+                "Could not sign in or create the account. Most common cause: " +
+                    "Email/Password is not enabled — Firebase Console → Authentication → " +
+                    "Sign-in method. If the account already exists, check the password.",
+            )
+        }
+        return e
     }
 
     /** Sign out and clear local identity + derived media key. */
@@ -162,6 +215,16 @@ class FirebaseAuthGate(
     suspend fun currentIdToken(forceRefresh: Boolean = false): String? = runCatching {
         val user = accountUser() ?: return@runCatching null
         user.getIdToken(forceRefresh).await()?.token
+    }.getOrNull()
+
+    /**
+     * v1.19.1: an ID token for ANY signed-in session — anonymous included.
+     * Used ONLY by the pairing channel (PairLinkClient): registering +
+     * polling for the owner-delivered account is the one thing an
+     * unlinked phone is allowed to do with an anonymous identity.
+     */
+    suspend fun anyIdToken(): String? = runCatching {
+        auth.currentUser?.getIdToken(false)?.await()?.token
     }.getOrNull()
 
     fun currentUserUid(): String? = auth.currentUser?.uid

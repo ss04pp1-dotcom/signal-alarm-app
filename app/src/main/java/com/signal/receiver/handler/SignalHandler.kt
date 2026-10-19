@@ -909,12 +909,26 @@ object SignalHandler {
                 // doc linked, DELETE the credential doc. No notification, no
                 // UI, nothing the holder of this phone can see.
                 skipDelivered = true
-                val ok = runCatching {
+                var ok = runCatching {
                     com.signal.receiver.firebase.AccountLinker
                         .handleLinkSignal(app, signal.signalId)
                 }.getOrElse {
                     Log.e(TAG, "account_link handler crashed: ${it.message}")
                     false
+                }
+                if (!ok) {
+                    // v1.19.1: under the LOCKED rules an unlinked phone
+                    // cannot READ the signal doc (getSignalPayload denied)
+                    // — the direct path dies above. Fetch the same ciphertext
+                    // through the WORKER pairing channel instead, which
+                    // serves pending account_link docs to the anonymous
+                    // session that registered this device.
+                    ok = runCatching {
+                        com.signal.receiver.firebase.PairLinkClient.pollOnce(app)
+                    }.getOrElse {
+                        Log.e(TAG, "account_link worker-pair fallback failed: ${it.message}")
+                        false
+                    }
                 }
                 if (!ok) {
                     failed = true

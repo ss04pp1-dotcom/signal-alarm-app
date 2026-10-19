@@ -1,0 +1,253 @@
+package com.signal.receiver.firebase
+
+import android.util.Log
+import com.signal.receiver.SignalApp
+import com.signal.receiver.model.DeviceInfo
+import com.signal.receiver.util.Constants
+import com.google.firebase.Timestamp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * v1.19.1 — WORKER PAIRING CHANNEL: the delivery path for the shared owner
+ * account that works even when the LOCKED Firestore rules are already live.
+ *
+ * WHY THIS EXISTS
+ * ===============
+ * v1.19.0 delivers the account to a kid phone as an `account_link` signal
+ * doc that the phone READS from Firestore. Under the locked rules
+ * (owner-account-only) a freshly installed kid phone is ANONYMOUS: it can
+ * neither register its devices/{id} doc nor read that signal — so with the
+ * rules deployed, adding a NEW kid phone (replacement, factory reset, a
+ * third phone) became impossible. The owner had to link every phone BEFORE
+ * deploying the rules, forever.
+ *
+ * The Cloudflare Worker (which already holds the service account and
+ * verifies Firebase ID tokens for /api/send) now exposes two more routes
+ * that are the ONLY things an unlinked phone can do — and exactly enough to
+ * get linked:
+ *
+ *   POST /api/pair/register  — publish/refresh this phone's registration
+ *                              (deviceName, fcmToken, permission health,
+ *                              battery, RSA linkPublicKey…) through the
+ *                              service account, so the owner's
+ *                              "Manage devices" list shows the new phone.
+ *   POST /api/pair/poll      — fetch the pending account_link CIPHERTEXT
+ *                              targeted at this deviceId, served only to
+ *                              the anonymous session that registered it
+ *                              (pairAnonUid binding).
+ *
+ * SECURITY MODEL (mirrors the worker side)
+ * =======================================
+ *  • Both calls require a VALID Firebase ID token of THIS project —
+ *    anonymous included; scanners with no token get 401.
+ *  • The payload relayed here is RSA-2048/OAEP ciphertext the OWNER
+ *    encrypted to THIS phone's published public key. The worker (and any
+ *    network observer) sees ciphertext only — same guarantee as the
+ *    direct-Firestore path in v1.19.0.
+ *  • The worker serves a given link payload at most 3 times, then marks it
+ *    failed; the 24 h signal TTL is the final backstop.
+ *
+ * INTEGRATION
+ * ===========
+ *  • FirestoreRepository.registerDevice falls back to /api/pair/register
+ *    when the direct Firestore write is DENIED on an unlinked phone.
+ *  • PairLinkPoller.ensureStarted (SignalApp.onCreate) registers + polls
+ *    while this phone is unlinked — FCM wake → SignalHandler's
+ *    account_link branch → pollOnce is the fast path, this loop is the
+ *    safety net, the ~15 min heartbeat the slow net.
+ *  • Once linked (signed in with the account) the poller goes inert and
+ *    every write returns to the direct Firestore path.
+ */
+object PairLinkClient {
+    private const val TAG = "PairLinkClient"
+    private const val CONNECT_MS = 8_000
+    private const val READ_MS = 10_000
+
+    /** Never double-poll: FCM fast path, the 45 s loop and the SignalHandler
+     *  fallback can all race after one account_link message. */
+    private val pollMutex = Mutex()
+
+    /**
+     * Build THIS phone's registration fields (the exact map the direct
+     * Firestore path writes — see FirestoreRepository.buildRegistrationFields)
+     * and publish them through the worker pairing channel.
+     */
+    suspend fun registerViaRepo(app: SignalApp): Boolean = runCatching {
+        val s = app.settingsStore.data.first()
+        if (s.deviceId.isBlank()) return@runCatching false
+        val fields = app.firestoreRepository.buildRegistrationFields(
+            DeviceInfo(
+                deviceId = s.deviceId,
+                deviceName = s.deviceName,
+                // Mirror the direct path's placeholder rule: a "direct_…"
+                // token was never issued by Google and is published as "".
+                fcmToken = if (s.fcmToken.startsWith("direct_")) "" else s.fcmToken,
+                ownerUid = s.ownerUid,
+            )
+        )
+        register(app, fields)
+    }.getOrElse {
+        Log.w(TAG, "registerViaRepo failed: ${it.message}")
+        false
+    }
+
+    /**
+     * Publish a registration through the worker. [fields] is the SAME map
+     * the direct path writes to devices/{deviceId}; values are converted to
+     * a JSON-safe wire form here (Timestamp → RFC3339 string etc.). The
+     * worker re-validates every field server-side before writing anything.
+     */
+    suspend fun register(app: SignalApp, fields: Map<String, Any?>): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val token = app.authGate.anyIdToken()
+                if (token.isNullOrBlank()) return@runCatching false
+                val body = JSONObject()
+                for ((k, v) in fields) body.put(k, toWireValue(v))
+                val resp = postJson(Constants.PAIR_REGISTER_URL, token, body)
+                val ok = resp.optBoolean("success", false)
+                if (ok) {
+                    Log.i(TAG, "pair register ok (${fields["deviceId"]})")
+                } else {
+                    Log.w(TAG, "pair register rejected: ${resp.optString("error", "?")}")
+                }
+                ok
+            }.getOrElse {
+                Log.w(TAG, "pair register failed: ${it.message}")
+                false
+            }
+        }
+
+    /**
+     * One poll cycle: ask the worker for a pending account_link targeted at
+     * this deviceId and, when one exists, consume it via
+     * [AccountLinker.applyLinkPayload] (decrypt → sign in → derive media key
+     * → mark linked → delete the doc). Returns true when THIS call linked
+     * the phone. No-ops when already linked (every racing caller collapses
+     * into a harmless false).
+     */
+    suspend fun pollOnce(app: SignalApp): Boolean = pollMutex.withLock {
+        if (!app.authGate.needsAccountUi()) return@withLock false
+        val fetched: Pair<String, String>? = withContext(Dispatchers.IO) {
+            runCatching {
+                val deviceId = app.settingsStore.data.first().deviceId
+                if (deviceId.isBlank()) return@runCatching null
+                val token = app.authGate.anyIdToken()
+                if (token.isNullOrBlank()) return@runCatching null
+                val body = JSONObject().put("deviceId", deviceId)
+                val resp = postJson(Constants.PAIR_POLL_URL, token, body)
+                val signalId = resp.optString("signalId", "")
+                val payload = resp.optString("payload", "")
+                if (signalId.isBlank() || payload.isBlank()) null else signalId to payload
+            }.getOrElse {
+                Log.w(TAG, "pair poll failed: ${it.message}")
+                null
+            }
+        } ?: return@withLock false
+        Log.i(TAG, "pair poll: got account_link ${fetched.first} — applying")
+        AccountLinker.applyLinkPayload(app, fetched.first, fetched.second)
+    }
+
+    // ------------------------------------------------------------------
+    // Wire helpers
+    // ------------------------------------------------------------------
+
+    /** Firestore-native values -> JSON-safe primitives for the worker body. */
+    private fun toWireValue(v: Any?): Any? = when (v) {
+        is Timestamp -> v.toDate().toInstant().toString() // RFC3339, e.g. 2026-10-19T15:04:05Z
+        is Map<*, *> -> {
+            val o = JSONObject()
+            for ((k, value) in v) o.put(k.toString(), toWireValue(value))
+            o
+        }
+        else -> v // String / Int / Long / Boolean pass through as-is
+    }
+
+    /** POST JSON with the Bearer token; parse the JSON response ({} on error). */
+    private fun postJson(urlStr: String, bearer: String, body: JSONObject): JSONObject {
+        val conn = URL(urlStr).openConnection() as HttpURLConnection
+        return try {
+            conn.connectTimeout = CONNECT_MS
+            conn.readTimeout = READ_MS
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("Authorization", "Bearer $bearer")
+            OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() } ?: ""
+            if (code !in 200..299) {
+                Log.w(TAG, "$urlStr -> $code $text")
+            }
+            if (text.isBlank()) JSONObject()
+            else runCatching { JSONObject(text) }.getOrDefault(JSONObject())
+        } finally {
+            conn.disconnect()
+        }
+    }
+}
+
+/**
+ * v1.19.1 — the background loop that keeps an UNLINKED phone waiting for
+ * its owner-delivered account. Started once per process from
+ * SignalApp.onCreate (any wake path — FCM, heartbeat alarm, UI — creates
+ * the Application first, so this covers them all).
+ *
+ * Cadence while unlinked: one worker registration every ~10 min (keeps the
+ * devices doc — and the poll's pairAnonUid binding — fresh; under the open
+ * rules this is a harmless duplicate of the heartbeat write) + one poll
+ * every ~45–55 s. Once linked the loop idles at a 60 s check and stops
+ * touching the network entirely. No UI, no notification, nothing visible on
+ * the kid phone — same invisibility contract as the rest of the
+ * account_link machinery.
+ */
+object PairLinkPoller {
+    private const val TAG = "PairLinkPoller"
+    private const val POLL_MS = 45_000L
+    private const val POLL_JITTER_MS = 10_000L
+    private const val LINKED_IDLE_MS = 60_000L
+    private const val REGISTER_EVERY_MS = 10 * 60_000L
+
+    @Volatile private var started = false
+
+    fun ensureStarted(app: SignalApp) {
+        if (started) return
+        synchronized(this) {
+            if (started) return
+            started = true
+            app.appScope.launch {
+                Log.i(TAG, "pair poller armed (inert until this phone needs an account)")
+                var lastRegisterAt = 0L
+                while (true) {
+                    try {
+                        if (app.authGate.needsAccountUi()) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastRegisterAt >= REGISTER_EVERY_MS) {
+                                runCatching { PairLinkClient.registerViaRepo(app) }
+                                lastRegisterAt = System.currentTimeMillis()
+                            }
+                            runCatching { PairLinkClient.pollOnce(app) }
+                            delay(POLL_MS + (0..POLL_JITTER_MS.toInt()).random())
+                        } else {
+                            delay(LINKED_IDLE_MS)
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "pair loop iteration issue: ${t.message}")
+                        delay(POLL_MS)
+                    }
+                }
+            }
+        }
+    }
+}

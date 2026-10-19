@@ -148,27 +148,43 @@ object AccountLinker {
     // -------------------------------------------------------------------------
 
     /**
-     * Consume an incoming account_link signal doc. Returns true on success.
-     * Every failure path clears the doc's payload (and marks it failed) so
-     * credentials never linger in the database — even as ciphertext.
+     * Consume an incoming account_link signal doc (the FIRESTORE delivery
+     * path — live listener / FCM wake / catch-up, which all read the doc
+     * directly). Returns true on success.
      */
     suspend fun handleLinkSignal(app: SignalApp, signalId: String): Boolean {
-        val context = app.applicationContext
-        val repo = app.firestoreRepository
         // 1. Fetch the encrypted payload.
-        val payload = repo.getSignalPayload(signalId)
+        val payload = app.firestoreRepository.getSignalPayload(signalId)
         if (payload.isNullOrBlank()) {
             Log.w(TAG, "account_link $signalId has no payload — ignoring")
             return false
         }
-        // 2. Decrypt with THIS phone's private key.
-        val creds = runCatching { decryptWithLocalKey(context, payload) }.getOrNull()
+        return applyLinkPayload(app, signalId, payload)
+    }
+
+    /**
+     * v1.19.1: the decrypt → sign-in → cleanup tail, shared by BOTH
+     * delivery paths:
+     *  • handleLinkSignal — Firestore direct read (open rules / already
+     *    linked phones);
+     *  • PairLinkClient.pollOnce — the WORKER pairing channel, for a
+     *    freshly installed kid phone under the LOCKED rules, which cannot
+     *    read the signal doc but still holds the RSA private key.
+     * The payload is the same base64 RSA-OAEP ciphertext either way. Every
+     * failure path clears the doc's payload (and marks it failed) so
+     * credentials never linger in the database — even as ciphertext.
+     */
+    suspend fun applyLinkPayload(app: SignalApp, signalId: String, payloadB64: String): Boolean {
+        val context = app.applicationContext
+        val repo = app.firestoreRepository
+        // 1. Decrypt with THIS phone's private key.
+        val creds = runCatching { decryptWithLocalKey(context, payloadB64) }.getOrNull()
         if (creds == null) {
             Log.e(TAG, "account_link $signalId could not be decrypted (no/wrong key)")
             repo.clearSignalPayload(signalId)
             return false
         }
-        // 3. Sign in with the shared account — exactly the same tail as the
+        // 2. Sign in with the shared account — exactly the same tail as the
         //    Account screen path (persist identity, derive + store media key).
         val signedIn = app.authGate.signInAccountFromLink(creds.first, creds.second)
         if (signedIn.isFailure) {
@@ -176,12 +192,14 @@ object AccountLinker {
             repo.clearSignalPayload(signalId)
             return false
         }
-        // 4. Success: mark this device linked (fast feedback for the owner's
+        // 3. Success: mark this device linked (fast feedback for the owner's
         //    Manage-devices list; the next heartbeat re-confirms it anyway)
         //    and refresh presence under the new (account) session.
         runCatching { repo.markDeviceLinked(creds.first) }
         runCatching { app.presenceTick() }
-        // 5. DELETE the credential doc — never leave the ciphertext behind.
+        // 4. DELETE the credential doc — never leave the ciphertext behind.
+        //    (After the sign-in above this phone IS the owner account, so
+        //    the delete is allowed even under the locked rules.)
         val deleted = repo.deleteSignal(signalId).isSuccess
         if (!deleted) {
             // At minimum wipe the payload field; TTL cleanup takes the doc later.

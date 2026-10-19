@@ -177,22 +177,54 @@ class FirestoreRepository(
     }.getOrDefault(false)
 
     suspend fun registerDevice(device: DeviceInfo): Result<Unit> = runCatching {
+        val doc = fs.collection(Constants.FS_COLLECTION_DEVICES).document(device.deviceId)
+        val data = buildRegistrationFields(device)
+        try {
+            // merge() so keys not present here (createdAt on refreshes, crumbs,
+            // location…) are preserved on the existing doc.
+            doc.set(data.toMap(), com.google.firebase.firestore.SetOptions.merge()).await()
+        } catch (direct: Exception) {
+            // v1.19.1 WORKER PAIRING FALLBACK: under the LOCKED rules an
+            // unlinked (anonymous) phone is denied every Firestore write —
+            // including this registration. That must not brick a freshly
+            // installed kid phone: route the SAME field map through the
+            // Cloudflare Worker pairing channel (service-account write,
+            // anonymous ID token verified server-side) so the owner still
+            // sees the device in Manage devices and can LINK it.
+            val anonymous = auth.currentUser?.isAnonymous != false // null or anonymous
+            if (anonymous) {
+                val viaWorker = com.signal.receiver.firebase.PairLinkClient.register(
+                    com.signal.receiver.SignalApp.get(), data
+                )
+                if (viaWorker) return@runCatching
+            }
+            throw direct
+        }
+    }
+
+    /**
+     * v1.19.1: the device-doc field map, extracted so the DIRECT Firestore
+     * write ([registerDevice]) and the WORKER pairing channel
+     * (PairLinkClient.registerViaRepo) publish byte-identical data.
+     */
+    suspend fun buildRegistrationFields(device: DeviceInfo): Map<String, Any?> {
         // v1.9.0 phone status (battery + network) — refreshed on every
-        // registration AND heartbeat (heartbeat re-runs this method).
+        // registration AND heartbeat (heartbeat re-runs registerDevice).
         val status = com.signal.receiver.util.PhoneStatus.read(context)
         val doc = fs.collection(Constants.FS_COLLECTION_DEVICES).document(device.deviceId)
 
         // v1.18.0 (audit D1): PRESERVE the original createdAt. Every
-        // heartbeat re-runs this method, and the map used to carry
+        // heartbeat re-runs registration, and the map used to carry
         // "createdAt: now" — merge() only keeps keys NOT present in the
         // map, so the original creation timestamp was OVERWRITTEN every
         // ~15 minutes since v1.4.0. Now: read the existing doc once (cheap,
-        // offline-tolerant); set createdAt ONLY when the doc has none (true
-        // first registration, or the self-healing recreate of a deleted
-        // doc). lastSeen/updatedAt keep refreshing as before.
+        // offline-tolerant — and rule-denied under the locked rules, which
+        // the runCatching swallows); set createdAt ONLY when the doc has
+        // none (true first registration, or the self-healing recreate of a
+        // deleted doc). lastSeen/updatedAt keep refreshing as before.
         val existing = runCatching { doc.get().await() }.getOrNull()
         val existingCreatedAt = existing?.takeIf { it.exists() }?.getTimestamp("createdAt")
-        val data = mutableMapOf(
+        val data = mutableMapOf<String, Any?>(
             "deviceId" to device.deviceId,
             "deviceName" to device.deviceName,
             Constants.FS_FIELD_FCM_TOKEN to device.fcmToken,
@@ -203,9 +235,9 @@ class FirestoreRepository(
             // "kid" = sold device) — lets the sender UI tell them apart.
             "appType" to AppMode.APP_TYPE,
             // v1.8.0 PERMISSION HEALTH: refreshed with every registration AND
-            // heartbeat (heartbeat re-runs this method). The owner's phone
-            // shows which grants went missing on a protected phone without
-            // touching it — OEM ROMs silently reset these after updates.
+            // heartbeat. The owner's phone shows which grants went missing on
+            // a protected phone without touching it — OEM ROMs silently reset
+            // these after updates.
             "perm" to permissionHealth(),
             // v1.9.0 PHONE STATUS (merged with every heartbeat):
             //   batt = battery %, chg = charging,
@@ -228,9 +260,7 @@ class FirestoreRepository(
             .publicKeyForRegistration(context)
             ?.let { data["linkPublicKey"] = it }
         data["accountLinked"] = (auth.currentUser?.isAnonymous == false)
-        // merge() so keys not present here (createdAt on refreshes, crumbs,
-        // location…) are preserved on the existing doc.
-        doc.set(data.toMap(), com.google.firebase.firestore.SetOptions.merge()).await()
+        return data
     }
 
     /**

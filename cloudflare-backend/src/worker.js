@@ -160,10 +160,14 @@ function b64UrlDecodeToStr(s) {
 
 /**
  * Verify the caller's Firebase ID token.
- * Returns { ok: true, email } or { ok: false, reason }.
+ * Returns { ok: true, email, uid } or { ok: false, reason }.
  * Requires the service account (for the project id used in iss/aud).
+ * v1.19.1: opts.requireEmail === false skips the email-claim requirement
+ * for the PAIRING routes — anonymous tokens have no email but are still
+ * valid, verified project identities (the routes bind polls to the uid).
  */
-async function verifyIdToken(request, sa) {
+async function verifyIdToken(request, sa, opts) {
+  const requireEmail = !opts || opts.requireEmail !== false;
   const header = request.headers.get('Authorization') || '';
   if (!header.toLowerCase().startsWith('bearer ')) {
     return { ok: false, reason: 'missing_token' };
@@ -194,8 +198,11 @@ async function verifyIdToken(request, sa) {
   if (typeof p.iat !== 'number' || p.iat > nowSec + 300) {
     return { ok: false, reason: 'bad_iat' };
   }
-  if (!p.email || typeof p.email !== 'string') {
+  if (requireEmail && (!p.email || typeof p.email !== 'string')) {
     return { ok: false, reason: 'no_email_claim' };
+  }
+  if (!p.user_id && !p.sub) {
+    return { ok: false, reason: 'no_subject' };
   }
 
   const set = await getJwks();
@@ -229,7 +236,7 @@ async function finishVerify(jwk, parts, payload) {
     dataBytes
   );
   if (!valid) return { ok: false, reason: 'bad_signature' };
-  return { ok: true, email: payload.email };
+  return { ok: true, email: payload.email || null, uid: payload.user_id || payload.sub || null };
 }
 
 function b64UrlToBytes(s) {
@@ -327,6 +334,39 @@ async function fsPatchFields(projectId, token, path, fields) {
   if (!res.ok) {
     throw new Error('firestore_patch_failed: ' + res.status + ' ' + (await res.text()).slice(0, 200));
   }
+}
+
+/**
+ * v1.19.1 — run a Firestore structured query (equality filters only in our
+ * usage, so the auto single-field indexes serve it — no composite index
+ * needed). Returns [{ id, fields }].
+ */
+async function fsRunQuery(projectId, token, structuredQuery) {
+  const res = await fetch(
+    'https://firestore.googleapis.com/v1/projects/' +
+      encodeURIComponent(projectId) +
+      '/databases/(default)/documents:runQuery',
+    {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ structuredQuery }),
+    }
+  );
+  if (!res.ok) {
+    throw new Error('firestore_query_failed: ' + res.status + ' ' + (await res.text()).slice(0, 200));
+  }
+  const rows = await res.json();
+  const out = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (row && row.document && row.document.name) {
+      const fields = {};
+      for (const [k, v] of Object.entries(row.document.fields || {})) {
+        fields[k] = unwrapValue(v);
+      }
+      out.push({ id: row.document.name.split('/').pop(), fields });
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -471,6 +511,256 @@ async function handleTurn(request, env) {
 }
 
 // ---------------------------------------------------------------------------
+// v1.19.1 /api/pair/* — DEVICE PAIRING CHANNEL
+// ---------------------------------------------------------------------------
+// With the locked Firestore rules live, a freshly installed kid phone
+// (anonymous, unlinked) can neither write its devices/{id} registration nor
+// read the account_link signal the owner sends it — Firestore is
+// owner-account-only. These two routes are the ONLY things an unlinked
+// phone can do, and they are exactly enough to get linked:
+//   POST /api/pair/register — publish/refresh this device's registration
+//        (incl. its RSA linkPublicKey) through the service account.
+//   POST /api/pair/poll — fetch the pending account_link ciphertext
+//        targeted at this device.
+// Security model:
+//   • Any VALID Firebase ID token of THIS project (anonymous included) —
+//     verified against Google's JWKS like /api/send. No grace window:
+//     these routes did not exist for old clients, so they fail closed.
+//   • Polls are bound to the anonymous uid that last registered the device
+//     doc (pairAnonUid) — a different session cannot fetch another phone's
+//     link payload.
+//   • The credentials never travel in the clear: the payload is
+//     RSA-2048/OAEP ciphertext the OWNER encrypted to the device's
+//     published public key. This worker relays ciphertext only.
+//   • Register validates every field against a strict whitelist + size
+//     caps (the write happens with the service account, which BYPASSES the
+//     Firestore rules — so this code IS the rules for this path).
+//   • A link payload is served at most PAIR_SERVE_MAX times, then marked
+//     failed; the 24 h signal TTL is the final backstop.
+
+const PAIR_REG_LIMIT = 30;   // per 5 min per uid
+const PAIR_POLL_LIMIT = 90;  // per 5 min per uid (client polls ~every 45 s)
+const PAIR_SERVE_MAX = 3;
+const pairServeCounts = new Map(); // signalId -> serves (per isolate)
+
+/** Verify a pairing-route caller: valid project token, any provider. */
+async function pairIdentity(request, env) {
+  const sa = serviceAccount(env);
+  if (!sa) return { error: json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500) };
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok || !verdict.uid) {
+    return { error: json({ error: 'unauthorized: ' + (verdict.reason || 'no_uid') }, 401) };
+  }
+  return { sa, uid: verdict.uid };
+}
+
+/** Valid timestamp string (RFC3339) or null. */
+function parseTs(v) {
+  if (typeof v !== 'string' || v.length > 40) return null;
+  const t = Date.parse(v);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+}
+
+async function handlePairRegister(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const id = await pairIdentity(request, env);
+  if (id.error) return id.error;
+  if (!allowRequest('pairreg/' + id.uid, PAIR_REG_LIMIT, SEND_WINDOW_MS)) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  if (!body || typeof body !== 'object') return json({ error: 'Invalid body' }, 400);
+
+  // ---- strict whitelist validation (this code is the rule set) ----
+  const deviceId = body.deviceId;
+  if (!deviceId || typeof deviceId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(deviceId)) {
+    return json({ error: 'Invalid deviceId' }, 400);
+  }
+  const str = (v, max) => (typeof v === 'string' && v.length <= max ? v : null);
+  const deviceName = str(body.deviceName, 120) ?? '';
+  const fcmToken = str(body.fcmToken, 4096) ?? '';
+  const ownerUid = str(body.ownerUid, 128) ?? '';
+  const platform = str(body.platform, 40) ?? 'android';
+  const appVersion = str(body.appVersion, 40) ?? '';
+  const appType = body.appType === 'kid' || body.appType === 'full' ? body.appType : null;
+  const net = str(body.net, 20) ?? '';
+  const wifi = str(body.wifi, 64) ?? '';
+  const linkPublicKey = str(body.linkPublicKey, 1000) ?? '';
+  if (linkPublicKey && !/^[A-Za-z0-9+/=\r\n]+$/.test(linkPublicKey)) {
+    return json({ error: 'Invalid linkPublicKey' }, 400);
+  }
+  let perm = null;
+  if (body.perm != null) {
+    if (typeof body.perm !== 'object' || Array.isArray(body.perm)) {
+      return json({ error: 'Invalid perm' }, 400);
+    }
+    const keys = Object.keys(body.perm);
+    if (keys.length > 24) return json({ error: 'Invalid perm' }, 400);
+    const clean = {};
+    for (const k of keys) {
+      if (k.length > 24 || typeof body.perm[k] !== 'boolean') {
+        return json({ error: 'Invalid perm' }, 400);
+      }
+      clean[k] = body.perm[k];
+    }
+    perm = clean;
+  }
+  let batt = null;
+  if (body.batt != null) {
+    if (typeof body.batt !== 'number' || !Number.isInteger(body.batt) || body.batt < -1 || body.batt > 100) {
+      return json({ error: 'Invalid batt' }, 400);
+    }
+    batt = body.batt;
+  }
+  const chg = typeof body.chg === 'boolean' ? body.chg : null;
+
+  try {
+    const token = await getAccessToken(id.sa);
+    const pid = id.sa.project_id;
+    const path = 'devices/' + encodeURIComponent(deviceId);
+    const existing = await fsGetDoc(pid, token, path);
+    // GUARD: an ALREADY-LINKED device doc must not be overwritten through
+    // the anonymous pairing channel — otherwise an attacker who knows a
+    // deviceId could swap its linkPublicKey/fcmToken and wait for the owner
+    // to re-link (credential theft) or silently kill its push channel
+    // (DoS). A legit REINSTALL (same deviceId, fresh anonymous session)
+    // hits this too: the recovery is the owner deleting the stale entry in
+    // Manage devices — the next poller register then creates a fresh doc
+    // with the new public key. (Linked phones never use this channel:
+    // they write directly as the account.)
+    if (existing && existing.accountLinked === true) {
+      return json({ error: 'device_linked' }, 409);
+    }
+    const nowIso = new Date().toISOString();
+
+    const fields = {
+      deviceId: { stringValue: deviceId },
+      deviceName: { stringValue: deviceName },
+      fcmToken: { stringValue: fcmToken },
+      ownerUid: { stringValue: ownerUid || id.uid },
+      platform: { stringValue: platform },
+      appVersion: { stringValue: appVersion },
+      updatedAt: { timestampValue: nowIso },
+      lastSeen: { timestampValue: nowIso },
+      // Pairing identity + state are SERVER-DECIDED, never client-supplied:
+      // the caller uid binds the doc, and a worker registration always
+      // means "not on the account yet" (the owner re-links after reinstall
+      // or password change — both need a fresh encrypted delivery anyway).
+      pairAnonUid: { stringValue: id.uid },
+      accountLinked: { booleanValue: false },
+      linkedEmail: { stringValue: '' },
+      linkedAt: { nullValue: null },
+    };
+    if (appType) fields.appType = { stringValue: appType };
+    if (perm) {
+      const pf = {};
+      for (const [k, v] of Object.entries(perm)) pf[k] = { booleanValue: v };
+      fields.perm = { mapValue: { fields: pf } };
+    }
+    if (batt != null) fields.batt = { integerValue: String(batt) };
+    if (chg != null) fields.chg = { booleanValue: chg };
+    if (net) fields.net = { stringValue: net };
+    if (wifi) fields.wifi = { stringValue: wifi };
+    if (linkPublicKey) fields.linkPublicKey = { stringValue: linkPublicKey };
+    if (!existing) {
+      fields.createdAt = { timestampValue: parseTs(body.createdAt) || nowIso };
+    }
+    await fsPatchFields(pid, token, path, fields);
+    return json({ success: true }, 200);
+  } catch (error) {
+    console.error('pair/register error:', error && error.message);
+    return json({ error: (error && error.message) || 'internal_error' }, 500);
+  }
+}
+
+async function handlePairPoll(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const id = await pairIdentity(request, env);
+  if (id.error) return id.error;
+  if (!allowRequest('pairpoll/' + id.uid, PAIR_POLL_LIMIT, SEND_WINDOW_MS)) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  const deviceId = body && body.deviceId;
+  if (!deviceId || typeof deviceId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(deviceId)) {
+    return json({ error: 'Invalid deviceId' }, 400);
+  }
+
+  try {
+    const token = await getAccessToken(id.sa);
+    const pid = id.sa.project_id;
+    const device = await fsGetDoc(pid, token, 'devices/' + encodeURIComponent(deviceId));
+    if (!device) return json({ error: 'pair_not_registered' }, 404);
+    if (device.pairAnonUid !== id.uid) {
+      // Only the session that registered this device may fetch its link.
+      return json({ error: 'pair_not_registered' }, 409);
+    }
+
+    // Equality-only query -> served by auto single-field indexes (no
+    // composite index needed). Newest of up to 5 candidates is picked in
+    // JS below (a pending link is rare — retries after a failed consume).
+    const rows = await fsRunQuery(pid, token, {
+      from: [{ collectionId: 'signals' }],
+      where: {
+        compositeFilter: {
+          op: 'AND',
+          filters: [
+            { fieldFilter: { field: { fieldPath: 'targetDeviceId' }, op: 'EQUAL', value: { stringValue: deviceId } } },
+            { fieldFilter: { field: { fieldPath: 'type' }, op: 'EQUAL', value: { stringValue: 'account_link' } } },
+            { fieldFilter: { field: { fieldPath: 'status' }, op: 'EQUAL', value: { stringValue: 'sent' } } },
+          ],
+        },
+      },
+      limit: 5,
+    });
+    const now = Date.now();
+    let best = null;
+    for (const r of rows) {
+      if (!r.fields.payload || typeof r.fields.payload !== 'string' || !r.fields.payload) continue;
+      if (r.fields.expiresAt && Date.parse(r.fields.expiresAt) < now) continue;
+      const created = r.fields.createdAt ? Date.parse(r.fields.createdAt) : 0;
+      if (!best || created > best.created) best = { id: r.id, payload: r.fields.payload, created };
+    }
+    if (!best) return json({ pending: false }, 200);
+
+    const serves = (pairServeCounts.get(best.id) || 0) + 1;
+    if (serves > PAIR_SERVE_MAX) {
+      // Consumed too many times without the doc being deleted — the link
+      // keeps failing client-side (e.g. password rotated between send and
+      // consume). Retire it so the owner's list shows accountLinked=false
+      // and they can send a fresh one.
+      pairServeCounts.delete(best.id);
+      await fsPatchFields(pid, token, 'signals/' + encodeURIComponent(best.id), {
+        status: { stringValue: 'failed' },
+        reason: { stringValue: 'link_serve_limit' },
+        payload: { stringValue: '' },
+      });
+      return json({ pending: false, reason: 'serve_limit' }, 200);
+    }
+    pairServeCounts.set(best.id, serves);
+    return json({ signalId: best.id, payload: best.payload, serve: serves }, 200);
+  } catch (error) {
+    console.error('pair/poll error:', error && error.message);
+    return json({ error: (error && error.message) || 'internal_error' }, 500);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // /api/send — FCM push for a signal doc
 // ---------------------------------------------------------------------------
 
@@ -479,6 +769,12 @@ export default {
     const path = new URL(request.url).pathname.toLowerCase();
     if (path === '/api/turn' || path.endsWith('/turn')) {
       return handleTurn(request, env);
+    }
+    if (path === '/api/pair/register') {
+      return handlePairRegister(request, env);
+    }
+    if (path === '/api/pair/poll') {
+      return handlePairPoll(request, env);
     }
     if (request.method !== 'POST') {
       return json({ error: 'Method not allowed' }, 405);
