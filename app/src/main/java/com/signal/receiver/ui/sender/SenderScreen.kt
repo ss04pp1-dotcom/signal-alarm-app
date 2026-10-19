@@ -1116,6 +1116,10 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         color = Amber, fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(modifier = Modifier.height(6.dp))
+                    // v1.16.1: version health on the status card too — the
+                    // picker row is transient, this card is the reference view.
+                    VersionLine(selectedDevice)
+                    Spacer(modifier = Modifier.height(4.dp))
                     val batt = selectedDevice.batteryPct
                     val chg = selectedDevice.charging
                     val net = selectedDevice.net
@@ -1989,6 +1993,39 @@ private fun presenceLabel(device: DeviceInfo): String =
     else "Seen ${Extensions.relativeTime(device.lastSeen)} ago"
 
 /**
+ * v1.16.1: the OTHER phone's app version vs THIS phone's — equal = green
+ * "up to date", older = amber "update that phone", newer = amber "update
+ * YOUR phone" (the owner being the stale one), not reported = neutral note
+ * (old build or heartbeat has not run yet — never a scare, always true).
+ */
+@Composable
+private fun VersionLine(device: DeviceInfo) {
+    val theirs = versionSemver(device.appVersion)
+    val mine = versionSemver(Constants.APP_VERSION)
+    val (text, color) = when {
+        theirs == null ->
+            "App version not reported yet (old build or first heartbeat pending) — update that phone" to
+                MaterialTheme.colorScheme.onSurfaceVariant
+        mine == null ->
+            "App v${device.appVersion}" to MaterialTheme.colorScheme.onSurfaceVariant
+        theirs == mine ->
+            "App v${device.appVersion} — up to date ✓" to Success
+        theirs < mine ->
+            "App v${device.appVersion} — older than yours (v${Constants.APP_VERSION}); update that phone" to Amber
+        else ->
+            "App v${device.appVersion} — newer than yours (v${Constants.APP_VERSION}); update YOUR phone" to Amber
+    }
+    Text(text, style = MaterialTheme.typography.bodySmall, color = color)
+}
+
+/** "1.16.0" -> (1,16,0); null when absent or unparseable. */
+private fun versionSemver(v: String?): Triple<Int, Int, Int>? {
+    val m = Regex("(\\d+)\\.(\\d+)\\.(\\d+)").find(v ?: return null) ?: return null
+    val (a, b, c) = m.destructured
+    return runCatching { Triple(a.toInt(), b.toInt(), c.toInt()) }.getOrNull()
+}
+
+/**
  * v1.8.0 permission-health line for a device row. Reports ONLY what is off
  * (a fully-healthy phone gets a single quiet ✓). Null = the phone runs an
  * older app version that does not report yet — show nothing instead of a
@@ -2028,6 +2065,10 @@ private fun DeviceOptionLabel(device: DeviceInfo) {
     Column {
         Text("$marker ${device.deviceName}$tag — $status")
         Text(device.deviceId, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        // v1.16.1: app-version line — a stale build on the OTHER phone is
+        // visible right in the picker (the 2026-10-19 WiFi relay=0 case was
+        // exactly a stale kid app; nothing on screen could say so).
+        VersionLine(device)
         permHealthLabel(device)?.let {
             Text(
                 it,

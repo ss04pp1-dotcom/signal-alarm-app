@@ -17,7 +17,13 @@ data class DeviceInfo(
     val fcmToken: String,
     val ownerUid: String?,
     val platform: String = "android",
-    val appVersion: String = com.signal.receiver.util.Constants.APP_VERSION,
+    // v1.16.1: nullable type. Local/registration DeviceInfo still defaults to
+    // THIS phone's real version (unchanged write behavior); the PARSED device
+    // (getDevices) can now carry null = the doc had no version — the old
+    // non-null default painted stale phones as "current", which is exactly
+    // how the 2026-10-19 kid-relay=0 cause (an old app with a dead TURN list)
+    // stayed invisible in the picker.
+    val appVersion: String? = com.signal.receiver.util.Constants.APP_VERSION,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
     val lastSeen: Long = System.currentTimeMillis(),

@@ -92,6 +92,11 @@ class FirestoreRepository(
                 fcmToken = doc.getString(Constants.FS_FIELD_FCM_TOKEN) ?: "",
                 ownerUid = doc.getString(Constants.FS_FIELD_OWNER_UID),
                 appType = doc.getString("appType"),
+                // v1.16.1: the OTHER phone's real app version, null when the
+                // doc has none (very old build / heartbeat not run yet). Must
+                // NOT fall back to the data-class default — that default is
+                // THIS phone's version and would mask a stale phone.
+                appVersion = doc.getString("appVersion")?.takeIf { it.isNotBlank() },
                 lastSeen = (doc.get("lastSeen") as? com.google.firebase.Timestamp)?.toDate()?.time ?: 0L,
                 // v1.8.0 permission health snapshot (absent on old versions).
                 perm = (doc.get("perm") as? Map<*, *>)?.entries
