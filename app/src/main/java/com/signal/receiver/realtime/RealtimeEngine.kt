@@ -68,6 +68,18 @@ class RealtimeEngine(
          * Default no-op so existing listeners keep compiling.
          */
         fun onSelectedPair(info: String) {}
+
+        /**
+         * v1.17.0: the camera failed to open or froze while streaming.
+         * THE black-video fix: until now the capturer was built with a NULL
+         * events handler (createCapturer(name, null)), so a camera that
+         * failed to open (HAL busy, device held elsewhere, dead camera
+         * service) failed COMPLETELY SILENTLY — the session connected, the
+         * owner's screen stayed black, and nobody on either side was told.
+         * The service overrides this to fail the session honestly.
+         * Default no-op so existing listeners keep compiling.
+         */
+        fun onCameraError(reason: String) {}
     }
 
     companion object {
@@ -245,7 +257,7 @@ class RealtimeEngine(
                         surfaceHelper = SurfaceTextureHelper.create(
                             "rt_cam", eglBase.eglBaseContext
                         )
-                        val capturer = enumerator.createCapturer(cameraName, null)
+                        val capturer = enumerator.createCapturer(cameraName, cameraEvents())
                         capturer.initialize(
                             surfaceHelper, context, videoSource!!.capturerObserver
                         )
@@ -266,7 +278,10 @@ class RealtimeEngine(
                         surfaceHelper = SurfaceTextureHelper.create(
                             "rt_cam", eglBase.eglBaseContext
                         )
-                        val capturer = enumerator.createCapturer(cameraName, null)
+                        // v1.17.0: was createCapturer(cameraName, null) — a
+                        // null events handler made every camera failure
+                        // SILENT (connected session, black video, no error).
+                        val capturer = enumerator.createCapturer(cameraName, cameraEvents())
                         capturer.initialize(
                             surfaceHelper, context, videoSource!!.capturerObserver
                         )
@@ -290,7 +305,9 @@ class RealtimeEngine(
                         surfaceHelper = SurfaceTextureHelper.create(
                             "rt_cam", eglBase.eglBaseContext
                         )
-                        val capturer = enumerator.createCapturer(cameraName, null)
+                        // v1.17.0: was createCapturer(cameraName, null) — see
+                        // the KIND_CAMERA note; same silent-black fix here.
+                        val capturer = enumerator.createCapturer(cameraName, cameraEvents())
                         capturer.initialize(
                             surfaceHelper, context, videoSource!!.capturerObserver
                         )
@@ -379,6 +396,33 @@ class RealtimeEngine(
     }
 
     /**
+     * v1.17.0: real camera events handler shared by every camera kind.
+     * Camera2Capturer calls these on ITS capturer thread — the listener
+     * hop below (onCameraError) only touches thread-safe surfaces (Log +
+     * the engine listener, which the service routes through its own scope).
+     */
+    private fun cameraEvents(): CameraVideoCapturer.CameraEventsHandler =
+        object : CameraVideoCapturer.CameraEventsHandler {
+            override fun onCameraOpening(cameraId: String) {
+                Log.i(TAG, "camera opening: $cameraId")
+            }
+            override fun onCameraOpened() {
+                Log.i(TAG, "camera opened — capturer delivering frames")
+            }
+            override fun onCameraClosed() {
+                Log.i(TAG, "camera closed")
+            }
+            override fun onCameraError(errorDescription: String) {
+                Log.e(TAG, "camera error: $errorDescription")
+                listener.onCameraError(errorDescription)
+            }
+            override fun onCameraFreezed(errorDescription: String) {
+                Log.e(TAG, "camera froze: $errorDescription")
+                listener.onCameraError("frozen: $errorDescription")
+            }
+        }
+
+    /**
      * Screen mode: send one JPEG frame. Returns false when the channel is
      * not open yet (the caller simply skips this tick).
      */
@@ -388,6 +432,16 @@ class RealtimeEngine(
         return runCatching {
             dc.send(DataChannel.Buffer(ByteBuffer.wrap(jpeg), true))
         }.isSuccess
+    }
+
+    /**
+     * v1.17.0: tell the owner "the camera on this phone died" over the
+     * data channel — instantly, even mid-LIVE. Falls back silently when the
+     * channel is not open (the session doc status=failed is the guaranteed
+     * path; this is the instant bonus for a session already connected).
+     */
+    fun sendCameraError(reason: String) {
+        sendText("camfail:$reason")
     }
 
     /** Tear everything down. Safe to call multiple times. */

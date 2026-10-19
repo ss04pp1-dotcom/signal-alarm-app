@@ -12,6 +12,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
@@ -411,6 +412,15 @@ class RealtimeClient(private val context: Context) {
                         // and its measured RTT — the owner's answer to "why
                         // is it a bit slower": a relay detour costs some ms.
                         reportSelectedPair()
+                        // v1.17.0: for the camera kinds, watch that video
+                        // frames actually arrive — a connected-but-silent
+                        // capturer (kid camera never opened, or opened then
+                        // froze without ever calling onError) must end as an
+                        // honest failure, not a black rectangle.
+                        if (kind == RealtimeService.KIND_CAMERA ||
+                            kind == RealtimeService.KIND_CAM_AUDIO ||
+                            kind == RealtimeService.KIND_BACK_CAMERA
+                        ) startNoFramesWatchdog()
                     }
                     PeerConnection.PeerConnectionState.FAILED -> {
                         if (!stopped && !gotRtt) {
@@ -493,6 +503,31 @@ class RealtimeClient(private val context: Context) {
                     listener?.onFrame(bytes)
                 } else {
                     val message = String(bytes, Charsets.UTF_8)
+                    // v1.17.0 THE BLACK-VIDEO FIX (owner side): the kid's
+                    // engine now reports camera failures here. Until v1.16.x
+                    // a dead camera on the kid meant a CONNECTED session with
+                    // a black rectangle and no error anywhere — this message
+                    // turns it into the honest failure the moment it happens,
+                    // even while the session is already LIVE.
+                    if (message.startsWith("camfail:")) {
+                        val reason = message.removePrefix("camfail:").take(140)
+                        if (!stopped) {
+                            stopped = true
+                            listener?.onPhase(
+                                "failed",
+                                "Connected, but the other phone's CAMERA did not start " +
+                                    "($reason). Retry, or use a different camera mode / AUDIO."
+                            )
+                            val sid = sessionId
+                            if (sid != null) {
+                                SignalApp.get(context).appScope.launch {
+                                    runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                                }
+                            }
+                            teardown()
+                        }
+                        return
+                    }
                     if (message.startsWith("pong:")) {
                         val sentAt = message.removePrefix("pong:").toLongOrNull() ?: return
                         if (!gotRtt) {
@@ -679,6 +714,88 @@ class RealtimeClient(private val context: Context) {
                 }
             })
         }.onFailure { Log.w(TAG, "getStats failed: ${it.message}") }
+    }
+
+    /**
+     * v1.17.0: connected-but-black-video watchdog (owner side, defense in
+     * depth behind the kid's camfail message). Polls pc.getStats every 2 s
+     * for up to 10 s: if the inbound video track decoded ZERO frames the
+     * whole time while the session is still live, fail honestly — "the
+     * other phone's camera did not start". Any decoded frame cancels it.
+     * Every layer is runCatching — a diagnostics path can never break a
+     * healthy session.
+     */
+    private fun startNoFramesWatchdog() {
+        scope.launch {
+            var polls = 0
+            while (polls < 5 && !stopped) {
+                delay(2_000L)
+                polls++
+                val decoded = framesDecodedNow()
+                if (decoded != null && decoded > 0) return@launch
+                if (decoded == null) {
+                    // Stats unreadable this round — treat as unknown, keep
+                    // watching; the kid-side camfail path remains the primary.
+                    continue
+                }
+            }
+            if (stopped) return@launch
+            // Still connected with zero decoded frames — but double-check the
+            // connection state so a mid-poll disconnect is not misreported.
+            val stillLive = pc?.connectionState() ==
+                PeerConnection.PeerConnectionState.CONNECTED
+            if (!stillLive) return@launch
+            stopped = true
+            listener?.onPhase(
+                "failed",
+                "Connected, but no video frames arrived from the other phone — " +
+                    "its camera did not start. Retry, or use a different camera mode / AUDIO."
+            )
+            val sid = sessionId
+            if (sid != null) {
+                runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+            }
+            teardown()
+        }
+    }
+
+    /**
+     * v1.17.0: total framesDecoded across this pc's inbound RTP video
+     * receivers, or null when stats cannot be read. Counting ALL inbound-rtp
+     * entries that carry a framesDecoded member naturally ignores the audio
+     * receiver (it has none). getStats is ASYNC — this suspends until the
+     * callback delivers (a plain synchronous return would always read null
+     * before the callback thread ever ran).
+     */
+    private suspend fun framesDecodedNow(): Long? = suspendCancellableCoroutine { cont ->
+        val p = pc
+        if (p == null) {
+            cont.resume(null)
+            return@suspendCancellableCoroutine
+        }
+        val queued = runCatching {
+            p.getStats(object : RTCStatsCollectorCallback {
+                override fun onStatsDelivered(report: RTCStatsReport?) {
+                    val value = runCatching {
+                        if (report == null) return@runCatching null
+                        val stats = report.getStatsMap() as? Map<String, Any?> ?: return@runCatching null
+                        var total = 0L
+                        var sawVideo = false
+                        for (anyS in stats.values) {
+                            val s = anyS as? RTCStats ?: continue
+                            if (s.getType() != "inbound-rtp") continue
+                            val m = s.getMembers() as? Map<String, Any?> ?: continue
+                            val fd = m["framesDecoded"] as? Number ?: continue
+                            sawVideo = true
+                            total += fd.toLong()
+                        }
+                        if (sawVideo) total else null
+                    }.getOrNull()
+                    if (cont.isActive) cont.resume(value)
+                }
+            })
+        }.isSuccess
+        if (!queued && cont.isActive) cont.resume(null)
     }
 
     private fun teardown() {

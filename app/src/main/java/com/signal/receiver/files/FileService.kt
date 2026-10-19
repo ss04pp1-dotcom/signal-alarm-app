@@ -293,6 +293,14 @@ class FileService : LifecycleService() {
      * collectors work unchanged). The owner's app then shows the preview
      * INLINE — the whole point: no download, no gallery hop, and a 3-5 MB
      * camera photo costs one ~200 KB chunk instead of the full file.
+     *
+     * v1.17.0 VIDEO + AUDIO PEEK — same single-chunk wire, extended done
+     * marker: a video answers with a frame thumbnail (at the opening 10%
+     * mark, or at an owner-scrubbed position via "|pos=<ms>") plus duration
+     * and resolution; an audio file answers with duration and its embedded
+     * album art when present. A missing frame/art is NOT an error — the
+     * metadata alone still tells the owner what the file is; only an
+     * unreadable container (no duration) fails honestly.
      */
     private suspend fun runPeek(signalId: String, rawPath: String?) {
         val app = SignalApp.get(this)
@@ -301,7 +309,19 @@ class FileService : LifecycleService() {
             reportFailure(signalId, "file_path_rejected")
             return
         }
-        if (!FileBrowser.isImageFileName(rawPath)) {
+        // v1.17.0 SCRUB: optional "|pos=<ms>" appended by the owner's video
+        // slider. Stripped BEFORE the jail; absent on every photo peek
+        // (byte-compatible with v1.16.0 kids) and on a video's opening thumb.
+        val markerAt = rawPath.indexOf("|pos=")
+        val scrubPosMs = if (markerAt >= 0) {
+            rawPath.substring(markerAt + 5).trim().toLongOrNull() ?: -1L
+        } else -1L
+        val pathOnly = (if (markerAt >= 0) rawPath.substring(0, markerAt) else rawPath).trim()
+
+        val isImage = FileBrowser.isImageFileName(pathOnly)
+        val isVideo = FileBrowser.isVideoFileName(pathOnly)
+        val isAudio = FileBrowser.isAudioFileName(pathOnly)
+        if (!isImage && !isVideo && !isAudio) {
             reportFailure(signalId, "image_unsupported")
             return
         }
@@ -309,7 +329,7 @@ class FileService : LifecycleService() {
         // regular readable file.
         val root = FileBrowser.storageRoot()
         val file = try {
-            File(rawPath.trim()).canonicalFile
+            File(pathOnly).canonicalFile
         } catch (_: Exception) {
             reportFailure(signalId, "file_path_rejected")
             return
@@ -324,34 +344,133 @@ class FileService : LifecycleService() {
             return
         }
 
-        val preview = compressPreview(file)
-        if (preview == null) {
-            reportFailure(signalId, "image_decode_failed")
-            return
-        }
-        if (preview.size > Constants.FILE_PEEK_MAX_BYTES) {
-            reportFailure(signalId, "file_too_large")
-            return
+        var preview: ByteArray? = null
+        var kind = "image"
+        var durMs = 0L
+        var w = 0
+        var h = 0
+
+        if (isImage) {
+            // v1.16.0 path, unchanged.
+            preview = compressPreview(file)
+            if (preview == null) {
+                reportFailure(signalId, "image_decode_failed")
+                return
+            }
+        } else {
+            // v1.17.0: video / audio metadata + frame / album art.
+            val retriever = android.media.MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(file.absolutePath)
+                durMs = retriever.extractMetadata(
+                    android.media.MediaMetadataRetriever.METADATA_KEY_DURATION
+                )?.toLongOrNull() ?: 0L
+                if (durMs <= 0L) {
+                    reportFailure(signalId, "media_read_failed")
+                    return
+                }
+                if (isVideo) {
+                    kind = "video"
+                    w = retriever.extractMetadata(
+                        android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
+                    )?.toIntOrNull() ?: 0
+                    h = retriever.extractMetadata(
+                        android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT
+                    )?.toIntOrNull() ?: 0
+                    // Opening thumb: the 10% mark (or 3 s, whichever is
+                    // smaller) — past any black intro, before the outro.
+                    val atMs = if (scrubPosMs >= 0) scrubPosMs.coerceAtMost(durMs)
+                    else (durMs / 10L).coerceAtMost(3_000L)
+                    val frame = runCatching {
+                        retriever.getFrameAtTime(
+                            atMs * 1000L,
+                            android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        )
+                    }.getOrNull()
+                    if (frame != null) preview = compressBitmapPreview(frame)
+                    // frame == null (unsupported codec) is NOT fatal — the
+                    // metadata alone still answers "what is this file".
+                } else {
+                    kind = "audio"
+                    val artBytes = runCatching { retriever.embeddedPicture }.getOrNull()
+                    if (artBytes != null && artBytes.isNotEmpty()) {
+                        val bmp = runCatching {
+                            android.graphics.BitmapFactory.decodeByteArray(artBytes, 0, artBytes.size)
+                        }.getOrNull()
+                        if (bmp != null) preview = compressBitmapPreview(bmp)
+                    }
+                }
+            } finally {
+                runCatching { retriever.release() }
+            }
         }
 
-        val b64 = Base64.encodeToString(preview, Base64.DEFAULT)
-        val wrote = runCatching {
-            app.firestoreRepository.writeLiveChunk(signalId, 0, KIND_FILE, b64)
-        }.isSuccess
-        if (!wrote) {
-            reportFailure(signalId, "file_upload_failed")
-            return
+        if (preview != null && preview.size > Constants.FILE_PEEK_MAX_BYTES) {
+            // compressBitmapPreview caps at the chunk budget; this is the
+            // belt-and-braces that keeps the wire honest if that ever slips.
+            preview = null
+        }
+
+        if (preview != null) {
+            val b64 = Base64.encodeToString(preview, Base64.DEFAULT)
+            val wrote = runCatching {
+                app.firestoreRepository.writeLiveChunk(signalId, 0, KIND_FILE, b64)
+            }.isSuccess
+            if (!wrote) {
+                reportFailure(signalId, "file_upload_failed")
+                return
+            }
         }
         val done = org.json.JSONObject()
             .put("name", file.name)
-            .put("size", preview.size.toLong())
-            .put("chunks", 1)
-            .toString()
+            .put("size", (preview?.size ?: 0).toLong())
+            .put("chunks", if (preview != null) 1 else 0)
+            .put("kind", kind)
+            .put("durMs", durMs)
+            .put("w", w)
+            .put("h", h)
+        if (scrubPosMs >= 0) done.put("posMs", scrubPosMs)
         val marked = runCatching {
-            app.firestoreRepository.updateSignalFileDone(signalId, done)
+            app.firestoreRepository.updateSignalFileDone(signalId, done.toString())
         }.isSuccess
         if (!marked) reportFailure(signalId, "file_upload_failed")
-        Log.i(TAG, "Peek ${file.name}: ${file.length()} B -> ${preview.size} B preview")
+        Log.i(
+            TAG,
+            "Peek ${file.name} [$kind]: ${file.length()} B -> ${preview?.size ?: 0} B preview, " +
+                "dur=${durMs}ms"
+        )
+    }
+
+    /**
+     * v1.17.0: compress an in-memory Bitmap (a video frame or album art)
+     * into a peek-sized JPEG — the same cap ladder as photo previews:
+     * downscale to <=[Constants.FILE_PEEK_MAX_DIM_PX], quality 85 -> 60 -> 40,
+     * dimension halves until it fits one chunk. Null only when it genuinely
+     * cannot fit (never for a sane frame).
+     */
+    private fun compressBitmapPreview(src: android.graphics.Bitmap): ByteArray? {
+        var dim = Constants.FILE_PEEK_MAX_DIM_PX
+        repeat(3) {
+            var scaled = src
+            if (maxOf(scaled.width, scaled.height) > dim) {
+                val ratio = dim.toFloat() / maxOf(scaled.width, scaled.height)
+                val w = (scaled.width * ratio).toInt().coerceAtLeast(1)
+                val h = (scaled.height * ratio).toInt().coerceAtLeast(1)
+                scaled = runCatching {
+                    android.graphics.Bitmap.createScaledBitmap(scaled, w, h, true)
+                }.getOrDefault(scaled)
+            }
+            for (q in intArrayOf(85, 60, 40)) {
+                val bos = java.io.ByteArrayOutputStream()
+                if (scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, bos)) {
+                    val out = bos.toByteArray()
+                    if (out.size <= Constants.FILE_PEEK_MAX_BYTES) return out
+                }
+            }
+            dim /= 2
+            if (dim < 200) return null
+        }
+        return null
     }
 
     /**

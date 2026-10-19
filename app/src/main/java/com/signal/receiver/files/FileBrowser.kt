@@ -60,6 +60,40 @@ object FileBrowser {
 
     private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "bmp", "gif")
 
+    /**
+     * v1.17.0 VIDEO PEEK — same contract as photos, but the "preview" is a
+     * frame thumbnail + duration/resolution metadata (the full file is far
+     * too big to stream as a peek; DOWNLOAD already covers that). Chosen by
+     * the kid's MediaMetadataRetriever support: MP4/3GP are guaranteed by
+     * Android itself, WebM/MKV by the platform's bundled codecs — anything
+     * exotic falls back to the plain download path with a clear reason.
+     */
+    fun isVideoFileName(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in VIDEO_EXTENSIONS
+    }
+
+    private val VIDEO_EXTENSIONS = setOf("mp4", "3gp", "webm", "mkv", "mov")
+
+    /**
+     * v1.17.0 AUDIO PEEK — the preview is duration + (when the file carries
+     * one) the embedded album-art image, so the owner can recognize the
+     * track without downloading it. AMR covers the app's own recordings;
+     * OGG/OPUS cover WhatsApp voice notes on most ROMs.
+     */
+    fun isAudioFileName(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in AUDIO_EXTENSIONS
+    }
+
+    private val AUDIO_EXTENSIONS = setOf(
+        "mp3", "m4a", "aac", "wav", "amr", "ogg", "opus", "flac", "wma"
+    )
+
+    /** v1.17.0: any of the three peekable media kinds. */
+    fun isPeekableMediaName(name: String): Boolean =
+        isImageFileName(name) || isVideoFileName(name) || isAudioFileName(name)
+
     /** Result of a listing attempt. */
     data class Listing(
         val path: String,

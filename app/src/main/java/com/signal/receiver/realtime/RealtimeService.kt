@@ -240,6 +240,11 @@ class RealtimeService : LifecycleService() {
      * shared fields — but only when no newer session took them over.
      */
     private suspend fun runSession(sessionId: String, kind: String): Unit = coroutineScope {
+        // v1.17.0: captured so the engine listener (created inside
+        // buildEngine below) can kill THIS session from a capturer thread —
+        // Job.cancel() is thread-safe; the scope's finally then stops the
+        // engine, exactly like a remote STOP would.
+        val sessionScope = this
         val eScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         engineScope = eScope
         val applied = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -460,6 +465,30 @@ class RealtimeService : LifecycleService() {
                         // v1.15.0: connected — record WHICH path actually won
                         // (host = true direct, relay = TURN detour) + its RTT.
                         diag("live — selected pair: $info")
+                    }
+
+                    /**
+                     * v1.17.0 THE BLACK-VIDEO FIX (kid side): the engine's
+                     * capturer was built with a NULL camera-events handler,
+                     * so a camera that failed to open or froze died in
+                     * COMPLETE silence — the session still connected, the
+                     * owner watched a black rectangle, and neither phone
+                     * reported anything. Now the engine tells us here, and
+                     * we (a) tell the owner instantly over the data channel,
+                     * (b) write the honest failure into the session doc the
+                     * owner is listening to, and (c) end this session.
+                     * Fires on the capturer's own thread — every hop below
+                     * is thread-safe (Log, engine.sendCameraError → data
+                     * channel send, eScope.launch, Job.cancel).
+                     */
+                    override fun onCameraError(reason: String) {
+                        Log.w(TAG, "camera failed on this phone: $reason")
+                        diag("camera failed on this phone: $reason")
+                        currentEngine.get()?.sendCameraError(reason)
+                        eScope.launch {
+                            runCatching { RealtimeSignaling.setStatus(sessionId, "failed") }
+                        }
+                        sessionScope.cancel("camera failed: $reason")
                     }
                 },
                 extraIceServers = iceServers, forceRelay,

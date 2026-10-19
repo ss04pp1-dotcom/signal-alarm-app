@@ -27,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.DropdownMenuItem
@@ -66,6 +67,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.signal.receiver.realtime.RealtimeService
 import com.signal.receiver.files.FileBrowser
 import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -967,30 +969,31 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                             val track = state.rt.videoTrack
                             val eglCtx = viewModel.rtEglContext
                             if (track != null && eglCtx != null) {
+                                // v1.17.0 RACE FIX: the old code attached the
+                                // sink in a DisposableEffect(track) that read
+                                // rendererRef.value at effect time — but the
+                                // AndroidView factory may not have run yet at
+                                // that instant, so the renderer was null, the
+                                // addSink was SKIPPED, and nothing ever retried
+                                // → connected session, live audio, BLACK video
+                                // (the exact "অনেক সময় ব্লাক হয়ে থাকে" report).
+                                // The attach now happens INSIDE the factory
+                                // (the renderer exists at that exact moment —
+                                // it IS `this`) and the `update` lambda swaps
+                                // sinks idempotently if the track object ever
+                                // changes mid-session (relay-retry rebuild).
                                 val rendererRef = remember { mutableStateOf<SurfaceViewRenderer?>(null) }
-                                // v1.7.5 FIX: the old code only removed the sink on
-                                // dispose — SurfaceViewRenderer.release() was NEVER
-                                // called, so every realtime video session leaked one
-                                // EGL surface + GL resources (black video / GL
-                                // exhaustion after several sessions). This effect
-                                // runs its disposal ONLY when the whole video view
-                                // leaves composition (session end / track -> null),
-                                // so a mid-session track change still reuses the
-                                // same renderer safely.
+                                val sinkTrack = remember { mutableStateOf<VideoTrack?>(null) }
                                 DisposableEffect(Unit) {
                                     onDispose {
-                                        runCatching { rendererRef.value?.release() }
+                                        runCatching {
+                                            val r = rendererRef.value
+                                            val t = sinkTrack.value
+                                            if (r != null && t != null) t.removeSink(r)
+                                            r?.release()
+                                        }
                                         rendererRef.value = null
-                                    }
-                                }
-                                // Attach / detach the sink whenever the track changes.
-                                DisposableEffect(track) {
-                                    val renderer = rendererRef.value
-                                    if (renderer != null) {
-                                        runCatching { track.addSink(renderer) }
-                                    }
-                                    onDispose {
-                                        runCatching { renderer?.let { track.removeSink(it) } }
+                                        sinkTrack.value = null
                                     }
                                 }
                                 // v1.9.0: the BACK camera is a real-world view —
@@ -1005,7 +1008,18 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                                 setMirror(mirror)
                                                 setEnableHardwareScaler(true)
                                             }
+                                            runCatching { track.addSink(this) }
+                                            sinkTrack.value = track
                                             rendererRef.value = this
+                                        }
+                                    },
+                                    update = { renderer ->
+                                        if (sinkTrack.value !== track) {
+                                            sinkTrack.value?.let { old ->
+                                                runCatching { old.removeSink(renderer) }
+                                            }
+                                            runCatching { track.addSink(renderer) }
+                                            sinkTrack.value = track
                                         }
                                     },
                                     modifier = Modifier.fillMaxWidth().height(320.dp),
@@ -1561,13 +1575,20 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         val shown = if (showAll) state.files.entries
                         else state.files.entries.take(100)
                         shown.forEach { e ->
+                            // v1.17.0: VIEW covers all three peekable media
+                            // kinds — a photo shows itself, a video shows a
+                            // seekable frame thumbnail, an audio shows its
+                            // duration + album art. Everything else downloads.
                             val isPhoto = !e.isDir && FileBrowser.isImageFileName(e.name)
+                            val isVideo = !e.isDir && FileBrowser.isVideoFileName(e.name)
+                            val isAudio = !e.isDir && FileBrowser.isAudioFileName(e.name)
+                            val isPeekable = isPhoto || isVideo || isAudio
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable(enabled = !state.files.requesting) {
                                         if (e.isDir) viewModel.browseFiles(e.path)
-                                        else if (isPhoto) viewModel.peekFile(e)
+                                        else if (isPeekable) viewModel.peekFile(e)
                                         else viewModel.downloadFile(e)
                                     }
                                     .padding(vertical = 6.dp, horizontal = 4.dp),
@@ -1581,10 +1602,14 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
                                 if (!e.isDir) {
-                                    if (isPhoto) {
+                                    if (isPeekable) {
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Text(
-                                            "VIEW",
+                                            when {
+                                                isVideo -> "FRAMES"
+                                                isAudio -> "INFO"
+                                                else -> "VIEW"
+                                            },
                                             color = Success,
                                             fontWeight = FontWeight.Bold,
                                             style = MaterialTheme.typography.bodySmall,
@@ -1664,7 +1689,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             }
         }
 
-        // --- v1.16.0 photo peek viewer (inline preview, no download) ---
+        // --- v1.16.0/v1.17.0 media peek viewer (inline preview, no download) ---
         val pk = state.filePeek
         if (pk.name.isNotBlank()) {
             Spacer(modifier = Modifier.height(8.dp))
@@ -1675,7 +1700,11 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text(
-                        "Photo: ${pk.name}",
+                        when (pk.kind) {
+                            "video" -> "Video: ${pk.name}"
+                            "audio" -> "Audio: ${pk.name}"
+                            else -> "Photo: ${pk.name}"
+                        },
                         color = Amber, fontWeight = FontWeight.SemiBold,
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -1694,23 +1723,106 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         TextButton(onClick = { viewModel.clearFilePeekViewer() }) {
                             Text("DISMISS", color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                    } else if (pk.photoBase64 != null) {
-                        val peekBitmap = remember(pk.photoBase64) { decodeBase64Bitmap(pk.photoBase64) }
-                        if (peekBitmap != null) {
-                            Image(
-                                bitmap = peekBitmap.asImageBitmap(),
-                                contentDescription = "Photo preview",
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 8.dp),
+                    } else {
+                        // ---- the arrived preview: photo / video frame / audio art ----
+                        if (pk.photoBase64 != null) {
+                            val peekBitmap = remember(pk.photoBase64) { decodeBase64Bitmap(pk.photoBase64) }
+                            if (peekBitmap != null) {
+                                Image(
+                                    bitmap = peekBitmap.asImageBitmap(),
+                                    contentDescription = when (pk.kind) {
+                                        "video" -> "Video frame preview"
+                                        "audio" -> "Album art preview"
+                                        else -> "Photo preview"
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 8.dp),
+                                )
+                            }
+                        } else if (pk.kind == "video") {
+                            Text(
+                                "No thumbnail for this video (codec not supported on that " +
+                                    "phone) — the facts below still identify it.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else if (pk.kind == "audio") {
+                            Text(
+                                "🎵 No album art in this file — the facts below still identify it.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
+
+                        // ---- per-kind facts line ----
+                        val durLabel = pk.durationMs.let { d ->
+                            if (d > 0) {
+                                val s = d / 1000
+                                "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
+                            } else null
+                        }
                         Text(
-                            "Preview sent by the other phone — ${formatFileSize(pk.previewBytes)}. " +
-                                "SAVE brings the original over at full quality.",
+                            buildString {
+                                when (pk.kind) {
+                                    "video" -> {
+                                        if (pk.width > 0 && pk.height > 0) append("${pk.width}×${pk.height}")
+                                        durLabel?.let { append(if (isNotBlank()) " • " else "").append(it) }
+                                        if (pk.fullSizeBytes > 0) append(" • full file ${formatFileSize(pk.fullSizeBytes)}")
+                                    }
+                                    "audio" -> {
+                                        durLabel?.let { append(it) }
+                                        if (pk.fullSizeBytes > 0) append(if (isNotBlank()) " • " else "").append("full file ${formatFileSize(pk.fullSizeBytes)}")
+                                    }
+                                    else -> append("Preview ${formatFileSize(pk.previewBytes)} — original ${formatFileSize(pk.fullSizeBytes)}")
+                                }
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+
+                        // ---- v1.17.0 VIDEO SCRUB: drag, release, the frame at
+                        //      that position arrives from the other phone ----
+                        if (pk.kind == "video" && pk.durationMs > 0) {
+                            var sliderPos by remember(pk.name, pk.durationMs) { mutableStateOf(0f) }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                if (pk.posMs >= 0)
+                                    "Showing the frame at ${(pk.posMs / 1000 / 60)}:${((pk.posMs / 1000) % 60).toString().padStart(2, '0')} — drag the slider to jump."
+                                else
+                                    "Drag to any moment — release, and that exact frame arrives from the other phone.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Success,
+                            )
+                            Slider(
+                                value = sliderPos,
+                                onValueChange = { sliderPos = it },
+                                onValueChangeFinished = {
+                                    viewModel.scrubVideoPeek((sliderPos * pk.durationMs).toLong())
+                                },
+                                valueRange = 0f..pk.durationMs.toFloat(),
+                            )
+                            Text(
+                                "The full video never leaves the other phone — only the one " +
+                                    "frame you asked for.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else if (pk.kind == "audio") {
+                            Text(
+                                "Peek shows the track's facts + art. DOWNLOAD brings the " +
+                                    "full file over to play it.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            Text(
+                                "Preview sent by the other phone — ${formatFileSize(pk.previewBytes)}. " +
+                                    "SAVE brings the original over at full quality.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         Row {
                             TextButton(onClick = { viewModel.downloadPeekedFile() }) {
                                 Text("SAVE FULL COPY", color = Success, fontWeight = FontWeight.Bold)

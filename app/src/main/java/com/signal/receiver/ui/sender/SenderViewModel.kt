@@ -174,7 +174,14 @@ data class FileDownloadUiState(
 /** v1.16.0 PHOTO PEEK — an in-app photo preview requested from the file
  *  browser. The kid compresses the image on ITS phone; the preview lands
  *  here as base64 and is decoded in the Screen (same pattern as the camera
- *  snapshots) — no download, no gallery hop. */
+ *  snapshots) — no download, no gallery hop.
+ *
+ *  v1.17.0: extended to VIDEO + AUDIO — [kind] says which; a video carries
+ *  a frame thumbnail + [durationMs]/[width]/[height] and remembers [posMs]
+ *  (what the shown frame was seeked to, -1 = opening thumb); an audio file
+ *  carries duration + album art (photoBase64 then holds the art image).
+ *  [fullSizeBytes] is the ORIGINAL file size — the whole point of a peek
+ *  is seeing what a 200 MB video is without moving 200 MB. */
 data class FilePeekUiState(
     val active: Boolean = false,
     val name: String = "",
@@ -184,6 +191,17 @@ data class FilePeekUiState(
     val photoBase64: String? = null,
     /** Byte size of the preview the kid compressed (shown under the photo). */
     val previewBytes: Long = 0,
+    /** v1.17.0: "image" | "video" | "audio". */
+    val kind: String = "image",
+    /** v1.17.0: media duration in ms (0 when the kid could not read it). */
+    val durationMs: Long = 0,
+    /** v1.17.0: video resolution (0x0 for photos/audio). */
+    val width: Int = 0,
+    val height: Int = 0,
+    /** v1.17.0: what the shown frame was seeked to; -1 = opening thumbnail. */
+    val posMs: Long = -1,
+    /** v1.17.0: the ORIGINAL file's size on the other phone. */
+    val fullSizeBytes: Long = 0,
 )
 
 data class SenderUiState(
@@ -2631,10 +2649,20 @@ init {
      * Same cold-wake pushes as a download (fresh pushes land ~2 s after the
      * process wakes; the service is idempotent per signal doc), then collect
      * the single preview chunk + done marker, decode it and show it inline.
+     *
+     * v1.17.0: [posMs] >= 0 asks for the VIDEO frame at that position (the
+     * scrub slider) — appended to the wire as "|pos=<ms>"; every other peek
+     * (photo / video opening thumb / audio) sends the plain path, exactly
+     * the v1.16.0 bytes, so an OLD kid still answers photo peeks.
      */
-    fun peekFile(entry: FileEntry) {
+    fun peekFile(entry: FileEntry, posMs: Long = -1L) {
         if (_ui.value.targetDeviceId.isBlank() || entry.isDir) return
-        if (!FileBrowser.isImageFileName(entry.name)) return
+        val isImage = FileBrowser.isImageFileName(entry.name)
+        val isVideo = FileBrowser.isVideoFileName(entry.name)
+        val isAudio = FileBrowser.isAudioFileName(entry.name)
+        if (!isImage && !isVideo && !isAudio) return
+        // Only a VIDEO can be scrubbed — the slider only exists for videos.
+        val scrub = isVideo && posMs >= 0
         filePeekJob?.cancel()
         lastPeekedEntry = entry
         val gate = Job()
@@ -2645,7 +2673,12 @@ init {
                 filePeek = FilePeekUiState(
                     active = true,
                     name = entry.name,
-                    statusText = "Opening from the other phone…",
+                    kind = when { isVideo -> "video"; isAudio -> "audio"; else -> "image" },
+                    fullSizeBytes = entry.size,
+                    statusText = when {
+                        scrub -> "Seeking to ${formatPosMs(posMs)}…"
+                        else -> "Opening from the other phone…"
+                    },
                 ),
             )
             var sentAny = false
@@ -2653,8 +2686,8 @@ init {
                 if (!isActive) return@launch
                 val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                     app.firestoreRepository.sendSignal(
-                        title = "Photo peek",
-                        message = entry.path,
+                        title = when { isVideo -> "Video peek"; isAudio -> "Audio peek"; else -> "Photo peek" },
+                        message = if (scrub) "${entry.path}|pos=$posMs" else entry.path,
                         type = SignalType.file_peek,
                         targetDeviceId = _ui.value.targetDeviceId,
                     )
@@ -2722,20 +2755,57 @@ init {
         viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalFileDone(signalId).collect { payload ->
                 if (payload == null) return@collect
+                // v1.17.0: the done marker now also carries the media facts
+                // (kind / durMs / w / h / posMs). Old kids send none of those
+                // — every read is opt* and falls back to image/0/0x0, so the
+                // v1.16.0 photo flow is byte-compatible.
                 val done = kotlinx.coroutines.withContext(Dispatchers.IO) {
                     runCatching {
                         val bytes = PayloadCrypto.decodePayload(payload) ?: return@withContext null
                         val o = org.json.JSONObject(String(bytes, Charsets.UTF_8))
-                        Triple(o.optString("name"), o.optLong("size"), o.optInt("chunks"))
+                        DoneMarker(
+                            name = o.optString("name"),
+                            size = o.optLong("size"),
+                            chunks = o.optInt("chunks"),
+                            kind = o.optString("kind", "image"),
+                            durMs = o.optLong("durMs", 0L),
+                            w = o.optInt("w", 0),
+                            h = o.optInt("h", 0),
+                            posMs = o.optLong("posMs", -1L),
+                        )
                     }.getOrNull()
                 }
                 if (done == null) return@collect
-                val (name, size, chunkCount) = done
+
+                // v1.17.0: a metadata-only answer (audio without album art,
+                // or a video whose codec gave no frame) sends ZERO chunks by
+                // design — complete immediately with the facts and no image.
+                if (done.chunks == 0) {
+                    _ui.value = _ui.value.copy(
+                        filePeek = _ui.value.filePeek.copy(
+                            active = false, isError = false,
+                            photoBase64 = null,
+                            previewBytes = 0,
+                            kind = done.kind,
+                            durationMs = done.durMs,
+                            width = done.w,
+                            height = done.h,
+                            posMs = done.posMs,
+                            statusText = "",
+                        ),
+                    )
+                    wipeCloudPayload {
+                        app.firestoreRepository.clearSignalFileDoneField(signalId)
+                        runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
+                    }
+                    gate.cancel()
+                    return@collect
+                }
 
                 val settled = kotlinx.coroutines.withTimeoutOrNull(15_000L) {
                     while (true) {
                         val have = synchronized(peekLock) { chunks.size }
-                        if (have >= chunkCount) return@withTimeoutOrNull true
+                        if (have >= done.chunks) return@withTimeoutOrNull true
                         delay(250L)
                     }
                     @Suppress("UNREACHABLE_CODE")
@@ -2744,19 +2814,24 @@ init {
 
                 val assembled = kotlinx.coroutines.withContext(Dispatchers.IO) {
                     val expected = synchronized(peekLock) {
-                        (0 until chunkCount).map { chunks[it] }
+                        (0 until done.chunks).map { chunks[it] }
                     }
                     if (!settled || expected.any { it == null } || expected.isEmpty()) null
                     else expected.filterNotNull().reduce { acc, b -> acc + b }
                 }
 
-                if (assembled != null && size in 1..assembled.size.toLong() * 2) {
+                if (assembled != null && done.size in 1..assembled.size.toLong() * 2) {
                     val b64 = android.util.Base64.encodeToString(assembled, android.util.Base64.NO_WRAP)
                     _ui.value = _ui.value.copy(
                         filePeek = _ui.value.filePeek.copy(
                             active = false, isError = false,
                             photoBase64 = b64,
                             previewBytes = assembled.size.toLong(),
+                            kind = done.kind,
+                            durationMs = done.durMs,
+                            width = done.w,
+                            height = done.h,
+                            posMs = done.posMs,
                             statusText = "",
                         ),
                     )
@@ -2826,6 +2901,40 @@ init {
         lastPeekedEntry?.let { downloadFile(it) }
     }
 
+    /**
+     * v1.17.0: the video slider settled — re-peek the SAME file for the
+     * frame at [posMs]. Only valid for a video (the slider only exists
+     * there); guarded again inside so a stale call can never browse-spam.
+     */
+    fun scrubVideoPeek(posMs: Long) {
+        val entry = lastPeekedEntry ?: return
+        if (!FileBrowser.isVideoFileName(entry.name)) return
+        if (posMs < 0) return
+        peekFile(entry, posMs)
+    }
+
+    /** "1:23" / "0:07" — shared by the seeking status and the slider labels. */
+    private fun formatPosMs(ms: Long): String {
+        val total = (ms.coerceAtLeast(0L) / 1000L)
+        return "${total / 60}:${(total % 60).toString().padStart(2, '0')}"
+    }
+
+    /**
+     * v1.17.0: the peek done-marker JSON, parsed once in
+     * [collectPeekChunks]. kind/durMs/w/h/posMs are absent on old kids —
+     * the opt defaults keep those answers byte-compatible with v1.16.0.
+     */
+    private data class DoneMarker(
+        val name: String,
+        val size: Long,
+        val chunks: Int,
+        val kind: String,
+        val durMs: Long,
+        val w: Int,
+        val h: Int,
+        val posMs: Long,
+    )
+
     /** Decrypt + parse a file listing payload. */
     private data class DecodedListing(
         val path: String, val root: String,
@@ -2890,6 +2999,9 @@ init {
         "image_decode_failed" ->
             "The other phone could not decode that image (corrupted or an " +
                 "unreadable format). Try DOWNLOAD instead."
+        "media_read_failed" ->
+            "The other phone could not read that media file (corrupt container " +
+                "or an unsupported codec). Try DOWNLOAD instead."
         "file_peek_launch_failed", "file_service_start_failed" ->
             "Could not start the preview on the other phone. Try again."
         else ->
