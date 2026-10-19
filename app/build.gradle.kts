@@ -139,6 +139,16 @@ android {
         buildConfig = true
     }
 
+    lint {
+        // v1.18.0: lintVital (release-only, first time this app has release
+        // builds) flags InvalidFragmentVersionForActivityResult on
+        // MainActivity.registerForActivityResult — a known lint FALSE
+        // POSITIVE: MainActivity extends ComponentActivity and the activity
+        // library is 1.9.2 (>= 1.2.0 required by the check). Verified
+        // manually; only this single check is disabled.
+        disable += "InvalidFragmentVersionForActivityResult"
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
