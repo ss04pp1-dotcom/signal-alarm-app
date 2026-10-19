@@ -2010,7 +2010,7 @@ private fun VersionLine(device: DeviceInfo) {
             "App v${device.appVersion}" to MaterialTheme.colorScheme.onSurfaceVariant
         theirs == mine ->
             "App v${device.appVersion} — up to date ✓" to Success
-        theirs < mine ->
+        semverLess(theirs, mine) ->
             "App v${device.appVersion} — older than yours (v${Constants.APP_VERSION}); update that phone" to Amber
         else ->
             "App v${device.appVersion} — newer than yours (v${Constants.APP_VERSION}); update YOUR phone" to Amber
@@ -2024,6 +2024,13 @@ private fun versionSemver(v: String?): Triple<Int, Int, Int>? {
     val (a, b, c) = m.destructured
     return runCatching { Triple(a.toInt(), b.toInt(), c.toInt()) }.getOrNull()
 }
+
+/** Lexicographic (a<b) for version triples — Triple is NOT Comparable in
+ *  Kotlin, so `a < b` does not compile; the explicit walk is the fix. */
+private fun semverLess(a: Triple<Int, Int, Int>, b: Triple<Int, Int, Int>): Boolean =
+    a.first < b.first ||
+        (a.first == b.first && (a.second < b.second ||
+            (a.second == b.second && a.third < b.third)))
 
 /**
  * v1.8.0 permission-health line for a device row. Reports ONLY what is off
