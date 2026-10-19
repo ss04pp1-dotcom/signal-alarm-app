@@ -187,8 +187,22 @@ class RealtimeService : LifecycleService() {
         // old code cancelled and rebuilt the engine, which orphaned the
         // owner's answer to the previous offer (the push lands, the owner
         // sees "negotiating", the duplicate restart kills it again).
-        if (sessionId == currentSessionId && sessionJob?.isActive == true) {
-            Log.i(TAG, "duplicate wake for running session $sessionId — ignoring")
+        //
+        // v1.17.3 (audit F5): the guard now ALSO covers the post-session
+        // 4-minute warm-hold. `sessionJob != null` holds for the service's
+        // whole lifetime after the first session, while `currentSessionId`
+        // is only cleared when the warm-hold retires (stopSelfClean) — so a
+        // late duplicate push arriving while the session is already
+        // TERMINAL no longer restarts it. The old check
+        // (`sessionJob?.isActive == true`) let that restart through: it
+        // published a fresh offer nobody was waiting for (the owner's brief
+        // "negotiating" flicker) and burned a full engine build plus the
+        // 40 s answer watchdog for nothing.
+        if (sessionId == currentSessionId && sessionJob != null) {
+            Log.i(
+                TAG,
+                "duplicate wake for session $sessionId (running or in warm-hold) — ignoring"
+            )
             return START_NOT_STICKY
         }
         currentSessionId = sessionId
@@ -598,13 +612,53 @@ class RealtimeService : LifecycleService() {
             //    capture speed is limited only by Android's rate limit).
             //    v1.8.0: KIND_SCREEN_AUDIO streams the SAME frames beside the
             //    voice track — one session, two senses.
+            //
+            //    v1.17.3 (audit F1) — THE BLACK-REALTIME-SCREEN FIX, kid
+            //    side. The pump used to swallow capture failures FOREVER:
+            //    when the accessibility takeScreenshot API dies mid-session
+            //    (service killed by the ROM, display stuck in a bad state)
+            //    the session stayed CONNECTED while streaming NOTHING — the
+            //    owner watched a black rectangle until the 10-min cap. The
+            //    Firestore screen stream has had a 5-streak guard since
+            //    v1.6.0 (LiveStreamService.streamScreen); this pump never
+            //    got one. Same rule here: 5 consecutive failed captures
+            //    (each already internally retried by ScreenshotService)
+            //    means capture is genuinely dead -> tell the owner over the
+            //    data channel, write the honest failure into the session
+            //    doc, and end the session.
             if (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO) {
                 launch {
+                    var consecutiveFailures = 0
                     while (isActive) {
                         val started = SystemClock.elapsedRealtime()
                         val bytes = withTimeoutOrNull(8_000L) { captureScreenFrame() }
                         if (bytes != null && bytes.isNotEmpty()) {
+                            consecutiveFailures = 0
                             currentEngine.get()?.sendFrame(bytes)
+                        } else {
+                            consecutiveFailures++
+                            if (consecutiveFailures >= 5) {
+                                Log.w(
+                                    TAG,
+                                    "screen capture failed $consecutiveFailures times in a " +
+                                        "row — ending realtime session"
+                                )
+                                diag(
+                                    "screen capture failed 5x in a row — the " +
+                                        "accessibility screenshot API stopped delivering " +
+                                        "frames on this phone"
+                                )
+                                currentEngine.get()?.sendScreenCaptureError(
+                                    "accessibility capture failed repeatedly"
+                                )
+                                eScope.launch {
+                                    runCatching {
+                                        RealtimeSignaling.setStatus(sessionId, "failed")
+                                    }
+                                }
+                                this@coroutineScope.cancel("screen capture failed")
+                                return@launch
+                            }
                         }
                         val spent = SystemClock.elapsedRealtime() - started
                         delay((Constants.RT_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(250L))

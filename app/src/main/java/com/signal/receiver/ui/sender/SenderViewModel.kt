@@ -1196,8 +1196,16 @@ init {
             "That phone is too old for screen capture (needs Android 11)."
         "live_video_camera_init_failed" ->
             "The camera could not start on that phone (in use by another app?)."
+        "live_video_capture_failed" ->
+            "The camera stopped delivering frames on that phone — in use by another app, or frozen."
         "live_audio_init_failed" ->
             "The microphone could not start on that phone."
+        "live_audio_mic_failed" ->
+            "The microphone produced no audio on that phone (blocked by another app or its battery manager?)."
+        "live_audio_stopped_early" ->
+            "The microphone stopped mid-stream on that phone."
+        "screen_capture_failed" ->
+            "Screen capture failed repeatedly on that phone — its Accessibility service may have stopped; re-enable it in the app there."
         "live_service_start_failed", "live_video_launch_failed",
         "live_audio_launch_failed", "live_screen_launch_failed" ->
             "The stream could not be launched on that phone."

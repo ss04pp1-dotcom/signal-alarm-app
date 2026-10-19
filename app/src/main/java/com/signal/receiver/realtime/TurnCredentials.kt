@@ -60,6 +60,30 @@ object TurnCredentials {
     private var memoryCache: String? = null
 
     /**
+     * v1.17.3 (audit F3): when the IN-MEMORY copy expires. The kid phone's
+     * process lives for DAYS (persistent foreground service + heartbeat
+     * worker), and the old memoryCache was served FOREVER once set: after
+     * ~12 h of uptime every new session built its PeerConnection with
+     * DEAD credentials, gathered relay=0 and could only connect on
+     * NAT-friendly networks (the "realtime worked yesterday, fails today
+     * until I restart the app" failure). The disk cache always had a
+     * TTL — now the memory one dies with it.
+     */
+    @Volatile
+    private var memoryCacheExpiresAt = 0L
+
+    /**
+     * v1.17.3 (audit F3): put a credential JSON into the memory cache with
+     * its REAL remaining life (from expiresAt when the worker reports it,
+     * otherwise [fallbackMs] — for a disk hit that is the disk entry's own
+     * remaining life, so memory never outlives disk).
+     */
+    private fun rememberInMemory(json: String, fallbackMs: Long = CACHE_TTL_MS) {
+        memoryCache = json
+        memoryCacheExpiresAt = System.currentTimeMillis() + cacheTtlFor(json, fallbackMs)
+    }
+
+    /**
      * The raw `{"iceServers":[...]}` JSON (cached), or null when no
      * credentials are available right now. Always cheap: disk/memory cache
      * first, network only on a miss.
@@ -71,11 +95,20 @@ object TurnCredentials {
      * the "both phones on one WiFi can never connect" failure.
      */
     suspend fun iceServersJson(context: Context): String? = withContext(Dispatchers.IO) {
+        // v1.17.3 (audit F3): the memory copy now EXPIRES like the disk one.
+        val now = System.currentTimeMillis()
+        if (memoryCache != null && now >= memoryCacheExpiresAt) {
+            Log.i(TAG, "in-memory TURN credentials expired — refetching")
+            memoryCache = null
+            memoryCacheExpiresAt = 0L
+        }
         memoryCache?.let { return@withContext it }
         val cached = readCache(context)
         if (cached != null) {
-            memoryCache = cached
-            return@withContext cached
+            // The memory entry dies exactly when the DISK entry dies (its
+            // own remaining life) — never later.
+            rememberInMemory(cached.first, cached.second)
+            return@withContext cached.first
         }
         var fetched: String? = null
         var attempt = 0
@@ -85,7 +118,7 @@ object TurnCredentials {
             if (fetched == null && attempt < FETCH_ATTEMPTS) delay(800)
         }
         if (fetched != null) {
-            memoryCache = fetched
+            rememberInMemory(fetched)
             // v1.15.2: cache by the credential's REAL remaining life when the
             // worker reports expiresAt — never a blind 10 h over an expiry.
             writeCache(context, fetched, cacheTtlFor(fetched))
@@ -102,15 +135,19 @@ object TurnCredentials {
      * older versions (and by the plain own-fetch path when the worker did
      * not report an expiry) have no ttlMs and default to [CACHE_TTL_MS] —
      * byte-compatible with every cache file already on a phone.
+     * v1.17.3 (audit F3): returns the json PLUS the entry's REMAINING
+     * life, so the memory cache (see [rememberInMemory]) expires together
+     * with the disk entry instead of living forever.
      */
-    private fun readCache(context: Context): String? = runCatching {
+    private fun readCache(context: Context): Pair<String, Long>? = runCatching {
         val f = File(context.filesDir, CACHE_FILE)
         if (!f.exists()) return null
         val obj = JSONObject(f.readText())
         val fetchedAt = obj.optLong("fetchedAt", 0L)
         val ttlMs = obj.optLong("ttlMs", CACHE_TTL_MS)
         val json = obj.optString("iceServers", "")
-        if (System.currentTimeMillis() - fetchedAt < ttlMs && json.isNotBlank()) json else null
+        val remaining = ttlMs - (System.currentTimeMillis() - fetchedAt)
+        if (remaining > 0 && json.isNotBlank()) json to remaining else null
     }.getOrNull()
 
     private fun writeCache(context: Context, json: String, ttlMs: Long = CACHE_TTL_MS) {
@@ -186,7 +223,7 @@ object TurnCredentials {
         runCatching {
             val servers = JSONObject(json).optJSONArray("iceServers")
             if (servers == null || servers.length() == 0) return
-            memoryCache = json
+            rememberInMemory(json, SHARED_FALLBACK_TTL_MS)
             writeCache(context, json, cacheTtlFor(json, SHARED_FALLBACK_TTL_MS))
             Log.i(TAG, "seeded TURN cache from owner-shared credentials")
         }.onFailure { Log.w(TAG, "TURN seed failed: ${it.message}") }

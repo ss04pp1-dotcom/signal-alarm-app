@@ -98,6 +98,16 @@ class RealtimeClient(private val context: Context) {
     @Volatile private var gotRtt = false
     @Volatile private var tornDown = false
 
+    /** v1.17.3 (audit F1): at least one binary DataChannel message (a
+     *  screen frame) has arrived — see [startScreenFramesWatchdog]. Screen
+     *  frames are the ONLY binary traffic on this channel (ping/pong and
+     *  the failure notices are text), so one flag covers both screen kinds. */
+    @Volatile private var gotDataChannelFrame = false
+
+    /** v1.17.3 (audit F1): the screen-frames watchdog runs at most ONCE
+     *  per client — a relay-retry rebuild can fire CONNECTED twice. */
+    @Volatile private var screenWatchdogStarted = false
+
     /** v1.14.0: the offer string we last answered. A DIFFERENT string means
      *  the kid rebuilt its engine (relay-only retry) — we rebuild our side.
      *  Set synchronously in the collector; only that coroutine writes it. */
@@ -421,6 +431,18 @@ class RealtimeClient(private val context: Context) {
                             kind == RealtimeService.KIND_CAM_AUDIO ||
                             kind == RealtimeService.KIND_BACK_CAMERA
                         ) startNoFramesWatchdog()
+                        // v1.17.3 (audit F1): the screen kinds stream JPEGs
+                        // over the DATA CHANNEL, so framesDecodedNow() (RTP
+                        // stats) sees NOTHING for them — and until now no
+                        // watchdog covered them at all: a dead kid-side
+                        // capture or a broken channel meant a LIVE black
+                        // screen. The kid's 5-streak guard reports most
+                        // cases instantly; this is the owner-side safety
+                        // net (a silent pump, a channel that opened but
+                        // delivers nothing).
+                        if (kind == RealtimeService.KIND_SCREEN ||
+                            kind == RealtimeService.KIND_SCREEN_AUDIO
+                        ) startScreenFramesWatchdog()
                     }
                     PeerConnection.PeerConnectionState.FAILED -> {
                         if (!stopped && !gotRtt) {
@@ -500,6 +522,7 @@ class RealtimeClient(private val context: Context) {
                 val bytes = ByteArray(buffer.data.remaining())
                 buffer.data.get(bytes)
                 if (buffer.binary) {
+                    gotDataChannelFrame = true
                     listener?.onFrame(bytes)
                 } else {
                     val message = String(bytes, Charsets.UTF_8)
@@ -517,6 +540,26 @@ class RealtimeClient(private val context: Context) {
                                 "failed",
                                 "Connected, but the other phone's CAMERA did not start " +
                                     "($reason). Retry, or use a different camera mode / AUDIO."
+                            )
+                            val sid = sessionId
+                            if (sid != null) {
+                                SignalApp.get(context).appScope.launch {
+                                    runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                                }
+                            }
+                            teardown()
+                        }
+                        return
+                    }
+                    if (message.startsWith("capfail:")) {
+                        val reason = message.removePrefix("capfail:").take(140)
+                        if (!stopped) {
+                            stopped = true
+                            listener?.onPhase(
+                                "failed",
+                                "Connected, but the other phone's SCREEN capture did not " +
+                                    "start or stopped ($reason). Its Accessibility service " +
+                                    "may have stopped — retry, or use a different mode / AUDIO."
                             )
                             val sid = sessionId
                             if (sid != null) {
@@ -750,6 +793,47 @@ class RealtimeClient(private val context: Context) {
                 "failed",
                 "Connected, but no video frames arrived from the other phone — " +
                     "its camera did not start. Retry, or use a different camera mode / AUDIO."
+            )
+            val sid = sessionId
+            if (sid != null) {
+                runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+            }
+            teardown()
+        }
+    }
+
+    /**
+     * v1.17.3 (audit F1): connected-but-no-SCREEN-frames watchdog — the
+     * data-channel twin of [startNoFramesWatchdog]. The kid's screen pump
+     * sends one JPEG roughly every 1.2 s, so if CONNECTED and NOTHING
+     * binary ever arrives for ~10 s, the capture on the other phone is
+     * dead or the channel is broken: fail honestly instead of a black
+     * rectangle. Any binary message cancels it (screen frames are the only
+     * binary traffic on this channel). The kid-side 5-streak guard is the
+     * primary fix; this net catches the cases it cannot report.
+     */
+    private fun startScreenFramesWatchdog() {
+        if (screenWatchdogStarted) return
+        screenWatchdogStarted = true
+        scope.launch {
+            var polls = 0
+            while (polls < 5 && !stopped) {
+                delay(2_000L)
+                polls++
+                if (gotDataChannelFrame) return@launch
+            }
+            if (stopped || gotDataChannelFrame) return@launch
+            // Still connected with zero frames — but double-check the
+            // connection state so a mid-poll disconnect is not misreported.
+            val stillLive = pc?.connectionState() ==
+                PeerConnection.PeerConnectionState.CONNECTED
+            if (!stillLive) return@launch
+            stopped = true
+            listener?.onPhase(
+                "failed",
+                "Connected, but no screen frames arrived from the other phone — " +
+                    "its screen capture did not start (the Accessibility service may " +
+                    "have stopped). Retry, or use a different mode / AUDIO."
             )
             val sid = sessionId
             if (sid != null) {

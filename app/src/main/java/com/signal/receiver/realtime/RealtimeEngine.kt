@@ -450,6 +450,18 @@ class RealtimeEngine(
         sendText("camfail:$reason")
     }
 
+    /**
+     * v1.17.3 (audit F1): tell the owner "the SCREEN capture on this phone
+     * died" over the data channel — the same instant path as
+     * [sendCameraError], but for the accessibility screenshot pump (screen
+     * / screen+voice realtime sessions). Owners on v1.17.2- do not know
+     * this message and simply fall back to the session doc's status=failed,
+     * so sharing this across versions is safe.
+     */
+    fun sendScreenCaptureError(reason: String) {
+        sendText("capfail:$reason")
+    }
+
     /** Tear everything down. Safe to call multiple times. */
     fun stop() {
         if (stopped) return

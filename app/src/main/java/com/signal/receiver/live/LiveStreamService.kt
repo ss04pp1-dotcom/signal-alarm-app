@@ -231,7 +231,15 @@ class LiveStreamService : LifecycleService() {
                 else -> streamVideo(signalId, scope)
             }
         } finally {
-            releaseMic()
+            // v1.17.3 (audit F4): generation-guarded. This finally unwinds
+            // asynchronously — it can run AFTER a newer stream's
+            // streamAudio() already put ITS AudioRecord into the shared
+            // field, and the old unconditional releaseMic() here KILLED
+            // that newer stream's mic (its next read failed and the fresh
+            // stream died "mysteriously" right after a restart). Only the
+            // paths that intentionally kill the CURRENT stream
+            // (stopStreamInternally, onDestroy) keep the unguarded variant.
+            if (generation.get() == myGen) releaseMic()
             // v1.10.8: end-of-stream hygiene (late chunk sweep +
             // warm-hold) instead of a hard immediate stopSelfClean().
             scheduleEndOfStream(signalId, myGen)
@@ -288,7 +296,25 @@ class LiveStreamService : LifecycleService() {
                         if (n <= 0) break
                         filled += n
                     }
-                    if (filled <= 0) break
+                    if (filled <= 0) {
+                        // v1.17.3 (audit F2): read() delivered NOTHING — the
+                        // mic died (input stolen by another app, ROM killed
+                        // audio input). This used to break SILENTLY: the
+                        // owner's LIVE card waited for chunks that never
+                        // arrived. An honest failure instead — seq==0 means
+                        // the mic never produced anything at all. The
+                        // isActive guard keeps a mid-chunk STOP signal from
+                        // being misreported as a mic failure (a cancelled
+                        // scope also exits the fill loop with filled==0).
+                        if (scope.isActive) {
+                            reportFailure(
+                                streamId,
+                                if (seq == 0) "live_audio_mic_failed"
+                                else "live_audio_stopped_early"
+                            )
+                        }
+                        break
+                    }
 
                     val b64 = Base64.encodeToString(
                         wavBytes(pcm.copyOf(filled), sampleRate), Base64.DEFAULT
@@ -307,13 +333,16 @@ class LiveStreamService : LifecycleService() {
             }
         } finally {
             runCatching { record.stop() }
-            // v1.11.0: release the LOCAL record — the shared audioRecord
-            // field may already point to a NEWER stream's AudioRecord (the
-            // old stream's finally can run after a restart took over), and
-            // releaseMic() would kill that newer stream's mic. Double-release
-            // of our own record is a harmless no-op.
+            // v1.11.0 + v1.17.3 (audit F4): release ONLY our own record.
+            // The shared audioRecord field may already point to a NEWER
+            // stream's AudioRecord (this finally unwinds asynchronously,
+            // possibly after a restart took over) — the old trailing
+            // releaseMic() here killed that newer stream's mic. Null the
+            // shared field only when it still points at OUR record; the
+            // generation-guarded releaseMic() in runStream's finally covers
+            // the exception paths between the field assignment and this try.
             runCatching { record.release() }
-            releaseMic()
+            if (audioRecord === record) audioRecord = null
         }
         Log.i(TAG, "Live audio finished after $seq chunks")
     }
@@ -404,6 +433,14 @@ class LiveStreamService : LifecycleService() {
         }
 
         var seq = 0
+        // v1.17.3 (audit F2): a dead/stolen camera used to spin the capture
+        // loop FOREVER — seq only advances on a successful frame, so the
+        // loop had NO exit; the owner got a silent black feed and no
+        // failure was ever reported. The same 5-streak rule the screen
+        // stream has had since v1.6.0 (each failure below already timed out
+        // or errored inside captureFrame — 5 in a row is a genuinely dead
+        // camera, not a transient).
+        var consecutiveFailures = 0
         try {
             coroutineScope {
                 val inFlight = Semaphore(2) // keep Firestore writes off the capture path
@@ -411,6 +448,7 @@ class LiveStreamService : LifecycleService() {
                     val started = SystemClock.elapsedRealtime()
                     val b64 = withTimeoutOrNull(8_000L) { captureFrame(imageCapture) }
                     if (b64 != null) {
+                        consecutiveFailures = 0
                         val mySeq = seq
                         launch {
                             inFlight.withPermit {
@@ -421,6 +459,12 @@ class LiveStreamService : LifecycleService() {
                             }
                         }
                         seq++
+                    } else {
+                        consecutiveFailures++
+                        if (consecutiveFailures >= 5) {
+                            reportFailure(streamId, "live_video_capture_failed")
+                            break
+                        }
                     }
                     // Steady cadence: time already spent capturing counts
                     // against the interval, so the loop never overshoots.
