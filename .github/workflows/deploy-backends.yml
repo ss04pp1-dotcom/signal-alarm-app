@@ -94,7 +94,7 @@ jobs:
       - name: Run rules unit tests (Firestore emulator)
         working-directory: firestore-rules/tests
         run: |
-          npm ci
+          npm install --no-fund --no-audit
           npm i -g firebase-tools@13
           npm test
       - name: Summary
