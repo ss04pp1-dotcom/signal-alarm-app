@@ -120,7 +120,7 @@ jobs:
               || { echo "::error::$APK: versionName mismatch (expected $VERSION)"; exit 1; }
             echo "$BADGING" | grep -q "launchable-activity" \
               || { echo "::error::$APK: no launchable activity"; exit 1; }
-            echo "$BADGING" | grep -q "uses-permission:'android.permission.INTERNET'" \
+            echo "$BADGING" | grep -qE "uses-permission.*android\.permission\.INTERNET" \
               || { echo "::error::$APK: INTERNET permission missing"; exit 1; }
             # Signature: v2 scheme must verify.
             "$AAPT" dump badging "$APK" > /dev/null
