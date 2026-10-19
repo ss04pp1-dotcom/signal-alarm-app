@@ -5,10 +5,10 @@
   "description": "Firestore rules unit tests (audit D6 / Phase-7 rules verification) — run against the local Firestore emulator with a test-substituted owner email.",
   "scripts": {
     "gen:rules": "sed \"s/__OWNER_EMAIL__/rules-test-owner@example.com/g\" ../firestore.rules > rules.test.rules",
-    "test": "npm run gen:rules && firebase emulators:exec --only firestore --config firebase.test.json --project rules-test --dir . --export-on-exit=./data \"npx jest --runInBand\""
+    "test": "npm run gen:rules && firebase emulators:exec --only firestore --config firebase.test.json --project rules-test --export-on-exit=./data \"npx jest --runInBand\""
   },
   "devDependencies": {
-    "@firebase/rules-unit-testing": "^3.0.4",
+    "@firebase/rules-unit-testing": "^2.0.0",
     "jest": "^29.7.0"
   }
 }

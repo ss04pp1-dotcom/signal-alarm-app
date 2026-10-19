@@ -8,58 +8,60 @@
  * Identity matrix verified here:
  *   1. The owner account (rules-test-owner@example.com) — full access.
  *   2. A DIFFERENT authenticated account (attacker) — denied everywhere.
- *   3. An anonymous user — denied everywhere.
+ *   3. An authenticated user with NO email claim (anonymous-equivalent) —
+ *      denied everywhere (the rules require a non-null email).
  *   4. Unauthenticated (no auth at all) — denied everywhere.
- * Plus integrity guards: signalId must match the doc id; string/size
- * validation on sensitive fields.
+ * Plus integrity guards: signalId/deviceId must match the doc id.
+ *
+ * Uses the @firebase/rules-unit-testing v2 API
+ * (initializeTestEnvironment + authenticatedContext).
  */
 const fs = require('fs');
 const {
-  initializeTestApp,
-  initializeAdminApp,
-  loadFirestoreRules,
+  initializeTestEnvironment,
   assertSucceeds,
   assertFails,
-  clearFirestoreData,
 } = require('@firebase/rules-unit-testing');
 
 const PROJECT_ID = 'rules-test';
-const OWNER = { email: 'rules-test-owner@example.com' };
-const ATTACKER = { email: 'attacker@example.com' };
-const ANON = { sign_in_provider: 'anonymous' };
+const OWNER_EMAIL = 'rules-test-owner@example.com';
 
-function ownerApp() {
-  return initializeTestApp({ projectId: PROJECT_ID, auth: OWNER });
-}
-function attackerApp() {
-  return initializeTestApp({ projectId: PROJECT_ID, auth: ATTACKER });
-}
-function anonApp() {
-  return initializeTestApp({ projectId: PROJECT_ID, auth: ANON });
-}
-function unauthApp() {
-  return initializeTestApp({ projectId: PROJECT_ID });
-}
+let testEnv;
 
 beforeAll(async () => {
-  // Load the GENERATED test rules (gen:runs first via jest setup below —
-  // the npm test script already generated it before jest started).
   const rules = fs.readFileSync(__dirname + '/rules.test.rules', 'utf8');
-  await loadFirestoreRules({ projectId: PROJECT_ID, rules });
+  testEnv = await initializeTestEnvironment({
+    projectId: PROJECT_ID,
+    firestore: { rules },
+  });
 });
 
 beforeEach(async () => {
-  await clearFirestoreData({ projectId: PROJECT_ID });
+  await testEnv.clearFirestore();
 });
 
 afterAll(async () => {
-  await Promise.all([
-    ownerApp().delete(),
-    attackerApp().delete(),
-    anonApp().delete(),
-    unauthApp().delete(),
-  ]);
+  await testEnv.cleanup();
 });
+
+function ownerDb() {
+  // v2 authenticatedContext sets only sub/user_id — the email claim must
+  // ride in tokenOptions (exactly like a real Firebase ID token).
+  return testEnv.authenticatedContext('uid-owner', { email: OWNER_EMAIL }).firestore();
+}
+function attackerDb() {
+  return testEnv
+    .authenticatedContext('uid-attacker', { email: 'attacker@example.com' })
+    .firestore();
+}
+function noEmailDb() {
+  // Authenticated but with NO email claim — the anonymous-session
+  // equivalent. These rules must deny it just like any wrong account.
+  return testEnv.authenticatedContext('anon-session', {}).firestore();
+}
+function unauthDb() {
+  return testEnv.unauthenticatedContext().firestore();
+}
 
 const validDevice = {
   deviceId: 'dev_test1',
@@ -87,7 +89,7 @@ const validSignal = {
 
 describe('devices collection', () => {
   it('owner can create + read + update + delete', async () => {
-    const db = ownerApp().firestore();
+    const db = ownerDb();
     await assertSucceeds(
       db.collection('devices').doc('dev_test1').set(validDevice, { merge: true })
     );
@@ -99,36 +101,34 @@ describe('devices collection', () => {
   });
 
   it('attacker account is denied everything', async () => {
-    const db = attackerApp().firestore();
+    const db = attackerDb();
     await assertFails(db.collection('devices').get());
     await assertFails(db.collection('devices').doc('dev_test1').set(validDevice));
     await assertFails(db.collection('devices').doc('dev_test1').update({ x: 1 }));
     await assertFails(db.collection('devices').doc('dev_test1').delete());
   });
 
-  it('anonymous user is denied everything', async () => {
-    const db = anonApp().firestore();
+  it('authenticated-without-email (anonymous session) is denied everything', async () => {
+    const db = noEmailDb();
     await assertFails(db.collection('devices').get());
     await assertFails(db.collection('devices').doc('dev_test1').set(validDevice));
   });
 
   it('unauthenticated caller is denied everything', async () => {
-    const db = unauthApp().firestore();
+    const db = unauthDb();
     await assertFails(db.collection('devices').get());
     await assertFails(db.collection('devices').doc('dev_test1').set(validDevice));
   });
 
   it('owner create with mismatched deviceId (doc id) is rejected', async () => {
-    const db = ownerApp().firestore();
-    await assertFails(
-      db.collection('devices').doc('dev_other').set({ ...validDevice })
-    );
+    const db = ownerDb();
+    await assertFails(db.collection('devices').doc('dev_other').set(validDevice));
   });
 });
 
 describe('signals collection', () => {
   it('owner can create + read + update + delete', async () => {
-    const db = ownerApp().firestore();
+    const db = ownerDb();
     await assertSucceeds(db.collection('signals').doc('sig_1').set(validSignal));
     await assertSucceeds(db.collection('signals').doc('sig_1').get());
     await assertSucceeds(
@@ -138,18 +138,23 @@ describe('signals collection', () => {
   });
 
   it('attacker cannot create a command even with a valid shape', async () => {
-    const db = attackerApp().firestore();
+    const db = attackerDb();
     await assertFails(db.collection('signals').doc('sig_1').set(validSignal));
     await assertFails(db.collection('signals').get());
   });
 
-  it('anonymous cannot create a command', async () => {
-    const db = anonApp().firestore();
+  it('authenticated-without-email cannot create a command', async () => {
+    const db = noEmailDb();
+    await assertFails(db.collection('signals').doc('sig_1').set(validSignal));
+  });
+
+  it('unauthenticated cannot create a command', async () => {
+    const db = unauthDb();
     await assertFails(db.collection('signals').doc('sig_1').set(validSignal));
   });
 
   it('owner create whose signalId field differs from the doc id is rejected (integrity)', async () => {
-    const db = ownerApp().firestore();
+    const db = ownerDb();
     await assertFails(
       db.collection('signals').doc('sig_999').set(validSignal) // signalId: 'sig_1' != 'sig_999'
     );
@@ -166,7 +171,7 @@ describe('rt_sessions collection', () => {
   };
 
   it('owner can create + read + update + delete', async () => {
-    const db = ownerApp().firestore();
+    const db = ownerDb();
     await assertSucceeds(db.collection('rt_sessions').doc('sess_1').set(validSession));
     await assertSucceeds(db.collection('rt_sessions').doc('sess_1').get());
     await assertSucceeds(
@@ -176,13 +181,18 @@ describe('rt_sessions collection', () => {
   });
 
   it('attacker is denied everything', async () => {
-    const db = attackerApp().firestore();
+    const db = attackerDb();
     await assertFails(db.collection('rt_sessions').doc('sess_1').set(validSession));
     await assertFails(db.collection('rt_sessions').get());
   });
 
-  it('anonymous is denied everything', async () => {
-    const db = anonApp().firestore();
+  it('authenticated-without-email is denied everything', async () => {
+    const db = noEmailDb();
+    await assertFails(db.collection('rt_sessions').doc('sess_1').set(validSession));
+  });
+
+  it('unauthenticated is denied everything', async () => {
+    const db = unauthDb();
     await assertFails(db.collection('rt_sessions').doc('sess_1').set(validSession));
   });
 });
