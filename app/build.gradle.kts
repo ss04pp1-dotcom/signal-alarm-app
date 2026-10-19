@@ -94,8 +94,15 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            // v1.18.0: minify OFF for this release. R8 (AGP 8.5.2) fails
+            // reading material-icons-extended's classes.jar entries
+            // ("Could not read file … DashboardCustomizeKt.class") — a known
+            // R8 bug with this artifact. The debug builds this app has always
+            // shipped were never minified either, so the APK size stays in
+            // the same ~43 MB range the phones already install. Enabling
+            // shrinking again needs an AGP/R8 bump (documented under D4).
+            isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
