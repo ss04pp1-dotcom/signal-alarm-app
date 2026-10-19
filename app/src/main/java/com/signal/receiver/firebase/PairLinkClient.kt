@@ -138,7 +138,7 @@ object PairLinkClient {
      */
     suspend fun pollOnce(app: SignalApp): Boolean = pollMutex.withLock {
         if (!app.authGate.needsAccountUi()) return@withLock false
-        val fetched: Pair<String, String>? = withContext(Dispatchers.IO) {
+        val fetched = withContext(Dispatchers.IO) {
             runCatching {
                 val deviceId = app.settingsStore.data.first().deviceId
                 if (deviceId.isBlank()) return@runCatching null
@@ -153,7 +153,11 @@ object PairLinkClient {
                 Log.w(TAG, "pair poll failed: ${it.message}")
                 null
             }
-        } ?: return@withLock false
+        }
+        // Explicit null check (not an elvis on the declaration) — the only
+        // pattern that guarantees the smart cast below on every Kotlin
+        // version: after this line `fetched` is non-null.
+        if (fetched == null) return@withLock false
         Log.i(TAG, "pair poll: got account_link ${fetched.first} — applying")
         AccountLinker.applyLinkPayload(app, fetched.first, fetched.second)
     }
