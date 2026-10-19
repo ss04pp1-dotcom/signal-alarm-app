@@ -13,26 +13,46 @@
  * What it deliberately does NOT do: create or push any real signal.
  * The 404 "Signal not found" path exercises OAuth + Firestore read only.
  *
- * Run:  node test/smoke.mjs   (from cloudflare-backend/, Node >= 18)
+ * Run:  SERVICE_ACCOUNT="$(cat service-account.json)" node test/smoke.mjs
+ *       (from cloudflare-backend/, Node >= 18; without SERVICE_ACCOUNT the
+ *       suite skips with instructions instead of failing)
  */
 
-import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const worker = (await import(join(here, '..', 'src', 'worker.js'))).default;
 
-// --- 1. Extract the service account embedded in vercel-backend/api/send.js ---
-const sendJs = readFileSync(join(here, '..', '..', 'vercel-backend', 'api', 'send.js'), 'utf8');
-const m = sendJs.match(/const serviceAccount = (\{[\s\S]*?\n\});/);
-if (!m) {
-  console.error('FAIL: could not locate serviceAccount object in vercel-backend/api/send.js');
+// --- 1. Service account: the SAME SERVICE_ACCOUNT secret the Worker runs
+// with (env var / `wrangler secret`). It is never embedded in source — the
+// old inline copy in vercel-backend/api/send.js was removed for security
+// (GitHub secret scanning disabled that key on 2026-10-19), so the previous
+// "extract from send.js" regex can no longer find anything.
+//
+//   Run:  SERVICE_ACCOUNT='{"project_id":…}' node test/smoke.mjs
+//   (or)  SERVICE_ACCOUNT="$(cat service-account.json)" node test/smoke.mjs
+const saRaw = process.env.SERVICE_ACCOUNT;
+if (!saRaw) {
+  console.error(
+    'SKIP: SERVICE_ACCOUNT env var is not set.\n' +
+    'The smoke test exercises the REAL OAuth + Firestore round-trip, so it ' +
+    'needs the service-account JSON (the same secret the Worker deploys ' +
+    'with — repo Settings -> Secrets and variables -> Actions -> ' +
+    'SERVICE_ACCOUNT).\n\n' +
+    '  SERVICE_ACCOUNT="$(cat service-account.json)" node test/smoke.mjs\n'
+  );
+  process.exit(0);
+}
+let sa;
+try {
+  sa = JSON.parse(saRaw);
+} catch (e) {
+  console.error('FAIL: SERVICE_ACCOUNT is set but is not valid JSON: ' + e.message);
   process.exit(1);
 }
-const sa = JSON.parse(m[1]);
 if (!sa.project_id || !sa.client_email || !sa.private_key.includes('PRIVATE KEY')) {
-  console.error('FAIL: extracted service account is incomplete');
+  console.error('FAIL: SERVICE_ACCOUNT is incomplete (needs project_id, client_email, private_key)');
   process.exit(1);
 }
 console.log(`service account: ${sa.client_email} (project ${sa.project_id})`);

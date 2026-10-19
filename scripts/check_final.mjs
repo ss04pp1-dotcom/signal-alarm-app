@@ -30,7 +30,6 @@
  *
  * Usage:  node scripts/check_final.mjs [deviceId]
  */
-import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import net from 'node:net';
@@ -74,11 +73,24 @@ console.log(`worker : ${WORKER_BASE}`);
 console.log(`vercel : ${VERCEL_SEND}`);
 console.log(`device : ${TARGET_DEVICE}\n`);
 
-// --- 0. Service account (same source the Worker deploys from) ---
-const sendJs = readFileSync(join(ROOT, 'vercel-backend', 'api', 'send.js'), 'utf8');
-const m = sendJs.match(/const serviceAccount = (\{[\s\S]*?\n\});/);
-if (!m) { console.error('FATAL: service account not found in send.js'); process.exit(1); }
-const sa = JSON.parse(m[1]);
+// --- 0. Service account: the SAME SERVICE_ACCOUNT secret the Worker runs
+// with (env var / GitHub secret / `wrangler secret`). The old inline copy in
+// vercel-backend/api/send.js was removed for security (GitHub secret scanning
+// disabled that key on 2026-10-19), so the previous "extract from send.js"
+// regex can no longer find anything.
+//
+//   Run:  SERVICE_ACCOUNT="$(cat service-account.json)" node scripts/check_final.mjs
+const saRaw = process.env.SERVICE_ACCOUNT;
+if (!saRaw) {
+  console.error(
+    'FATAL: SERVICE_ACCOUNT env var is not set.\n' +
+    'This final verification needs the service-account JSON (repo Settings ' +
+    '-> Secrets and variables -> Actions -> SERVICE_ACCOUNT).\n\n' +
+    '  SERVICE_ACCOUNT="$(cat service-account.json)" node scripts/check_final.mjs\n'
+  );
+  process.exit(1);
+}
+const sa = JSON.parse(saRaw);
 
 // ================= A. Worker — error contract =================
 console.log('== A. Cloudflare Worker — /api/send error contract ==');

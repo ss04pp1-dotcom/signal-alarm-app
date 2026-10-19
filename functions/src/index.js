@@ -57,12 +57,20 @@ exports.onSignalCreated = onDocumentCreated(
     }
 
     const device = deviceSnap.data();
-    if (false) {
-      // Security rules should already prevent this, but we double-check.
-      console.warn(`signal ${signalId} sender ${senderUid} does not own device ${targetDeviceId}`);
-      await snap.ref.update({ status: "rejected", reason: "not_owner" });
-      return;
-    }
+
+    // NOTE ON OWNERSHIP (why there is no server-side owner check here):
+    // This app authenticates EVERY device (owner and kid alike) with its own
+    // ANONYMOUS Firebase auth uid, and a device doc's ownerUid is set at
+    // registration to THAT phone's own uid. The sender's uid therefore
+    // legitimately DIFFERS from the target device's ownerUid on every valid
+    // signal, so a strict `device.ownerUid === senderUid` gate here would
+    // reject 100% of legitimate traffic. Access control for this project is
+    // enforced by the Firestore security rules (any signed-in client may
+    // write signals — see firestore-rules/firestore.rules); this function
+    // only translates a signal document into an FCM push, which the rules
+    // have already authorized. If the app ever moves to a real shared
+    // account model, restore the check as:
+    //   if (device.ownerUid && device.ownerUid !== senderUid) { ...reject... }
 
     const fcmToken = device.fcmToken;
     if (!fcmToken) {

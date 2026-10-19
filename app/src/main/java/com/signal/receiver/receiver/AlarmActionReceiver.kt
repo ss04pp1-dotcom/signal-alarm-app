@@ -10,6 +10,20 @@ import com.signal.receiver.alarm.AlarmService
 import com.signal.receiver.util.Constants
 
 /**
+ * Payload keys forwarded verbatim to [AlarmService] when a scheduled alarm
+ * (the SNOOZE re-fire) comes back through this receiver — without them the
+ * snoozed alarm rang with the generic "ALARM" title and an empty message
+ * instead of the original signal text.
+ */
+private val PAYLOAD_EXTRAS = listOf(
+    Constants.EXTRA_TITLE,
+    Constants.EXTRA_MESSAGE,
+    Constants.EXTRA_SIGNAL_TYPE,
+    Constants.EXTRA_SENDER,
+    Constants.EXTRA_TIMESTAMP,
+)
+
+/**
  * Receives STOP / SNOOZE actions from notification buttons (and from the
  * full-screen AlarmActivity). Forwards them to AlarmService.
  *
@@ -21,14 +35,30 @@ class AlarmActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
         when (action) {
+            // v1.17.1 SNOOZE FIX: ACTION_START_ALARM is the SNOOZE re-fire
+            // (scheduled by AlarmService.snoozeAlarm via AlarmManager). It was
+            // missing from this when() — the scheduled broadcast arrived, fell
+            // through every branch, and was silently dropped, so a snoozed
+            // alarm NEVER rang again. Forward it (with its full payload) to
+            // the service exactly like the STOP/SNOOZE button presses.
+            Constants.ACTION_START_ALARM,
             Constants.ACTION_STOP_ALARM,
-            Constants.ACTION_SNOOZE_ALARM -> forwardToService(context, action)
+            Constants.ACTION_SNOOZE_ALARM -> forwardToService(context, action, intent)
             Constants.ACTION_TEST_ALARM -> startTest(context)
         }
     }
 
-    private fun forwardToService(context: Context, action: String) {
-        val svc = Intent(context, AlarmService::class.java).apply { this.action = action }
+    private fun forwardToService(context: Context, action: String, source: Intent) {
+        val svc = Intent(context, AlarmService::class.java).apply {
+            this.action = action
+            // Carry the full alarm payload through (snooze re-fire keeps its
+            // original title / message / type instead of ringing generic).
+            PAYLOAD_EXTRAS.forEach { key ->
+                source.getStringExtra(key)?.let { putExtra(key, it) }
+            }
+            val ts = source.getLongExtra(Constants.EXTRA_TIMESTAMP, -1L)
+            if (ts > 0) putExtra(Constants.EXTRA_TIMESTAMP, ts)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             ContextCompat.startForegroundService(context, svc)
         } else {
@@ -56,15 +86,28 @@ class AlarmActionReceiver : BroadcastReceiver() {
     }
 
     companion object {
-        /** Build a PendingIntent that, when triggered, fires this receiver with the given action. */
+        /**
+         * Build a PendingIntent that, when triggered, fires this receiver with
+         * the given action. The optional [title] / [message] / [signalType] /
+         * [timestamp] payload is carried along so a SNOOZE re-fire reproduces
+         * the original alarm, not a generic one.
+         */
         fun pendingIntent(
             context: Context,
             action: String,
             signalId: String = "",
+            title: String? = null,
+            message: String? = null,
+            signalType: String? = null,
+            timestamp: Long = -1L,
         ): PendingIntent {
             val intent = Intent(context, AlarmActionReceiver::class.java).apply {
                 this.action = action
                 putExtra(Constants.EXTRA_SIGNAL_ID, signalId)
+                title?.let { putExtra(Constants.EXTRA_TITLE, it) }
+                message?.let { putExtra(Constants.EXTRA_MESSAGE, it) }
+                signalType?.let { putExtra(Constants.EXTRA_SIGNAL_TYPE, it) }
+                if (timestamp > 0) putExtra(Constants.EXTRA_TIMESTAMP, timestamp)
             }
             return PendingIntent.getBroadcast(
                 context,

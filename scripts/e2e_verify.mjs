@@ -18,7 +18,6 @@
  * Default deviceId: dev_e7b4fc8c5edef4d6
  */
 
-import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -35,11 +34,25 @@ function check(name, cond, detail = '') {
   else { fail++; console.log(`  FAIL  ${name}  ${detail}`); }
 }
 
-// --- 0. Extract the service account (same source the Worker deploys from) ---
-const sendJs = readFileSync(join(ROOT, 'vercel-backend', 'api', 'send.js'), 'utf8');
-const m = sendJs.match(/const serviceAccount = (\{[\s\S]*?\n\});/);
-if (!m) { console.error('FAIL: service account not found in send.js'); process.exit(1); }
-const sa = JSON.parse(m[1]);
+// --- 0. Service account: the SAME SERVICE_ACCOUNT secret the Worker runs
+// with (env var / GitHub secret / `wrangler secret`). The old inline copy in
+// vercel-backend/api/send.js was removed for security (GitHub secret scanning
+// disabled that key on 2026-10-19), so the previous "extract from send.js"
+// regex can no longer find anything.
+//
+//   Run:  SERVICE_ACCOUNT="$(cat service-account.json)" node scripts/e2e_verify.mjs <targetDeviceId>
+const saRaw = process.env.SERVICE_ACCOUNT;
+if (!saRaw) {
+  console.error(
+    'FAIL: SERVICE_ACCOUNT env var is not set.\n' +
+    'This end-to-end check pushes through the REAL Firebase project, so it ' +
+    'needs the service-account JSON (repo Settings -> Secrets and variables ' +
+    '-> Actions -> SERVICE_ACCOUNT).\n\n' +
+    '  SERVICE_ACCOUNT="$(cat service-account.json)" node scripts/e2e_verify.mjs\n'
+  );
+  process.exit(1);
+}
+const sa = JSON.parse(saRaw);
 console.log(`service account : ${sa.client_email}`);
 console.log(`project         : ${sa.project_id}`);
 console.log(`target device   : ${TARGET_DEVICE}`);

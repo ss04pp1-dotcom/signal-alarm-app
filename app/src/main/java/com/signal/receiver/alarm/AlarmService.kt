@@ -163,9 +163,17 @@ class AlarmService : LifecycleService() {
         audio.stop()
         vibration.stop()
         // Schedule a re-fire in SNOOZE_DURATION_MS via exact alarm (allowed: alarm permission).
+        // The FULL signal payload rides along so the re-fired alarm keeps its
+        // original title / message / type — a snoozed alarm used to ring with
+        // the generic "ALARM" title and an empty message.
+        val sig = currentSignal
         val pending = AlarmActionReceiver.pendingIntent(
             this, Constants.ACTION_START_ALARM,
-            signalId = currentSignal?.signalId ?: ""
+            signalId = sig?.signalId ?: "",
+            title = sig?.title,
+            message = sig?.message,
+            signalType = sig?.type?.name,
+            timestamp = sig?.createdAt ?: System.currentTimeMillis(),
         )
         val am = getSystemService<android.app.AlarmManager>()!!
         val triggerAt = System.currentTimeMillis() + Constants.SNOOZE_DURATION_MS

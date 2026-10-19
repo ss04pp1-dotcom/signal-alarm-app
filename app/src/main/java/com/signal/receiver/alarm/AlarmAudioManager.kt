@@ -133,7 +133,9 @@ class AlarmAudioManager(
             RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_ALARM)
         }.getOrNull()
         if (sys != null) return sys
-        // Bundled fallback. If the user didn't drop alarm_fallback.ogg, this is null.
+        // Bundled fallback: a real 2 s looping emergency beep shipped as
+        // res/raw/alarm_fallback.wav ( MediaPlayer-safe PCM WAV ). The lookup
+        // is reflective so the file can be swapped for any same-named clip.
         return runCatching {
             val id = R.raw::class.java.getDeclaredField("alarm_fallback").getInt(null)
             Uri.parse("android.resource://${context.packageName}/$id")

@@ -93,7 +93,10 @@ Tap **STOP ALARM** to silence it.
 
 If you don't hear sound:
 - Check the device's alarm volume (Settings → Sound → Alarms).
-- Drop a real `alarm_fallback.ogg` into `app/src/main/res/raw/` and rebuild.
+- The app ships a real bundled fallback tone (`app/src/main/res/raw/alarm_fallback.wav`,
+  a 2 s looping emergency beep). To customize it, replace that file with any
+  short loud clip of the same name + a MediaPlayer-supported extension
+  (`.wav`/`.ogg`/`.mp3`) and rebuild.
 
 ## 7. Next steps
 
