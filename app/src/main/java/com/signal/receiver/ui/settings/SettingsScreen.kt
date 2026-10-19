@@ -37,6 +37,7 @@ import androidx.lifecycle.LifecycleEventObserver
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -298,7 +299,7 @@ private fun AccountSection() {
     val scope = rememberCoroutineScope()
     val settings by app.settingsStore.data
         .collectAsState(
-            initialValue = com.signal.receiver.storage.AppSettings(
+            initial = com.signal.receiver.storage.AppSettings(
                 deviceId = "", deviceName = "", fcmToken = "", fcmRegistered = false,
                 fcmError = "", ownerUid = null, alarmSoundUri = "", alarmVolume = 70,
                 vibrationEnabled = true, fullscreenMessageEnabled = true,

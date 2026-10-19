@@ -321,19 +321,17 @@ jobs:
           echo "project id: $PID"
 
       - name: Substitute the owner email into the rules (S1)
+        if: ${{ github.event.inputs.deploy_rules == 'true' }}
         env:
           OWNER_EMAIL: ${{ secrets.OWNER_EMAIL }}
         run: |
           if [ -z "$OWNER_EMAIL" ]; then
-            echo "::error::OWNER_EMAIL secret not set. The locked rules authorize exactly ONE account email — deploy cannot proceed without it. Set the secret to the shared account's email, then re-run."
+            echo "::error::OWNER_EMAIL secret not set. The locked rules authorize exactly ONE account email — deploy cannot proceed without it. Set the secret to the shared account's email, then re-run with deploy_rules=true."
             exit 1
           fi
           sed "s/__OWNER_EMAIL__/$OWNER_EMAIL/g" firestore-rules/firestore.rules > /tmp/rules.deploy
           if grep -q '__OWNER_EMAIL__' /tmp/rules.deploy; then
             echo "::error::Placeholder substitution failed."; exit 1
-          fi
-          if grep -q "__OWNER_EMAIL__" firestore-rules/firestore.rules; then
-            echo "::error::firestore-rules/firestore.rules still contains the raw placeholder in the repo — refusing to deploy open rules."; exit 1
           fi
           cp /tmp/rules.deploy firestore-rules/firestore.rules
           echo "rules prepared for owner: $OWNER_EMAIL"
