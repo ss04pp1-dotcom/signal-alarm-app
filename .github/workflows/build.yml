@@ -70,7 +70,21 @@ jobs:
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
+          set +e
           ./gradlew assembleFullRelease --stacktrace
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            echo "==== LINT REPORTS (lintVital) ===="
+            find app/build/reports -type f \( -name 'lint*.txt' -o -name 'lint*.xml' \) 2>/dev/null | while read -r f; do
+              echo "---- $f ----"
+              case "$f" in
+                *.xml) python3 scripts/lint_summary.py "$f" ;;
+                *) sed -n '1,160p' "$f" ;;
+              esac
+            done
+            exit $RC
+          fi
+          set -e
           ./gradlew assembleKidRelease --stacktrace
 
       - name: Read version
