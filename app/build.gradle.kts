@@ -141,6 +141,9 @@ android {
 }
 
 dependencies {
+    // v1.18.0 (audit D6): JVM unit tests (PayloadCryptoTest).
+    testImplementation("junit:junit:4.13.2")
+
     // Core
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
