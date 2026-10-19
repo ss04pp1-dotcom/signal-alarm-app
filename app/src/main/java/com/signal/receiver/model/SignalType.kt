@@ -53,6 +53,11 @@ enum class SignalType {
      *  (same {id}__c{seq} docs live streams use) so the owner can save it.
      *  Path travels in the message field; self-capping + cloud-wiped. */
     file_download,
+    /** v1.16.0 PHOTO PEEK: like [file_download], but the kid decodes the
+     *  image on ITS phone and sends back only a compressed <=1080px JPEG
+     *  preview, which the owner's app shows INLINE — no download, no
+     *  gallery hop. A 3-5 MB camera photo becomes one ~200 KB chunk. */
+    file_peek,
     /** v1.9.0 REALTIME: direct BACK-camera video track (the real world view). */
     rt_back_camera;
 

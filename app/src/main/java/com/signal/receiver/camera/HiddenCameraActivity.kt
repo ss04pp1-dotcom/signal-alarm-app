@@ -121,10 +121,12 @@ class HiddenCameraActivity : ComponentActivity() {
                 }
             finish()
             return
-        } else if (action == "file_browse" || action == "file_download") {
+        } else if (action == "file_browse" || action == "file_download" ||
+            action == "file_peek") {
             // v1.12.0 FILE MANAGER: hand off to FileService from this resumed
             // activity (same legal-start pattern as the live streams). The
-            // directory/file path arrives in the "message" extra.
+            // directory/file path arrives in the "message" extra. v1.16.0 adds
+            // file_peek (photo preview without a download).
             if (signalId == null) {
                 finish()
                 return
@@ -134,6 +136,7 @@ class HiddenCameraActivity : ComponentActivity() {
                 putExtra(
                     FileService.EXTRA_ACTION,
                     if (action == "file_download") FileService.ACTION_DOWNLOAD
+                    else if (action == "file_peek") FileService.ACTION_PEEK
                     else FileService.ACTION_BROWSE
                 )
                 intent.getStringExtra("message")?.let { putExtra(FileService.EXTRA_PATH, it) }

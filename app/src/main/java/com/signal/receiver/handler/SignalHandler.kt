@@ -841,6 +841,58 @@ object SignalHandler {
                 }
             }
 
+            // v1.16.0 PHOTO PEEK — same trampoline as download, but the kid
+            // decodes + compresses the image on ITS phone and streams back
+            // only a <=1080px preview the owner shows inline (no download).
+            SignalType.file_peek -> {
+                when {
+                    !app.permissionManager.hasAllFilesAccess() -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "All files access (needed for the file manager)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "file_access_missing"
+                        )
+                    }
+                    !hasOverlay(context) -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Display over other apps (needed for the file manager)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "overlay_permission_missing"
+                        )
+                    }
+                    else -> {
+                        // v1.11.0 cancel-guard — see the live_audio branch.
+                        val cancelled = app.firestoreRepository
+                            .readSignalStatus(signal.signalId)
+                        if (cancelled == SignalStatus.stopped) {
+                            Log.i(
+                                TAG,
+                                "Photo peek ${signal.signalId} cancelled by owner " +
+                                    "before pickup — not starting"
+                            )
+                            return
+                        }
+                        failed = !runCatching {
+                            context.startActivity(
+                                trampolineIntent(
+                                    context, signal.signalId,
+                                    action = "file_peek",
+                                    message = signal.message,
+                                    timestamp = signal.createdAt,
+                                )
+                            )
+                        }.isSuccess
+                        if (failed) app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "file_peek_launch_failed"
+                        )
+                    }
+                }
+            }
+
             SignalType.alarm, SignalType.both -> {
                 // v1.7.5: a direct background FGS start throws on Android 12+
                 // when the signal arrived via the fallback listener (no FCM

@@ -62,6 +62,9 @@ class FileService : LifecycleService() {
         const val EXTRA_ACTION = "fileAction"
         const val ACTION_BROWSE = "browse"
         const val ACTION_DOWNLOAD = "download"
+        /** v1.16.0 PHOTO PEEK — decode + compress ONE image on this phone and
+         *  stream back only the preview (owner shows it inline). */
+        const val ACTION_PEEK = "peek"
         const val EXTRA_PATH = "path"
         /** Chunk-doc kind marker for file downloads (live streams use
          *  audio/video/screen). The owner filters on this. */
@@ -138,6 +141,11 @@ class FileService : LifecycleService() {
                 if (action == ACTION_DOWNLOAD) {
                     acquireWakeLock()
                     runDownload(signalId, path)
+                } else if (action == ACTION_PEEK) {
+                    // Decoding a 12-48 MP photo is real CPU work — same wake
+                    // lock protection as a download.
+                    acquireWakeLock()
+                    runPeek(signalId, path)
                 } else {
                     runBrowse(signalId, path)
                 }
@@ -274,6 +282,127 @@ class FileService : LifecycleService() {
             Log.w(TAG, "download failed: ${e.message}")
             reportFailure(signalId, "file_read_failed")
         }
+    }
+
+    // --------------------------------------------------------------- peek
+
+    /**
+     * v1.16.0 PHOTO PEEK — decode ONE image here, compress it to a
+     * <=1080px JPEG, and stream it back as a single chunk + done marker
+     * (the exact same wire shape a download uses, so the owner's existing
+     * collectors work unchanged). The owner's app then shows the preview
+     * INLINE — the whole point: no download, no gallery hop, and a 3-5 MB
+     * camera photo costs one ~200 KB chunk instead of the full file.
+     */
+    private suspend fun runPeek(signalId: String, rawPath: String?) {
+        val app = SignalApp.get(this)
+
+        if (rawPath.isNullOrBlank()) {
+            reportFailure(signalId, "file_path_rejected")
+            return
+        }
+        if (!FileBrowser.isImageFileName(rawPath)) {
+            reportFailure(signalId, "image_unsupported")
+            return
+        }
+        // Same jail as a download — canonical path inside shared storage,
+        // regular readable file.
+        val root = FileBrowser.storageRoot()
+        val file = try {
+            File(rawPath.trim()).canonicalFile
+        } catch (_: Exception) {
+            reportFailure(signalId, "file_path_rejected")
+            return
+        }
+        val canonical = try { file.canonicalPath } catch (_: Exception) { file.absolutePath }
+        if (canonical != root && !canonical.startsWith("$root/")) {
+            reportFailure(signalId, "file_path_rejected")
+            return
+        }
+        if (!file.isFile || !file.canRead()) {
+            reportFailure(signalId, "file_read_failed")
+            return
+        }
+
+        val preview = compressPreview(file)
+        if (preview == null) {
+            reportFailure(signalId, "image_decode_failed")
+            return
+        }
+        if (preview.size > Constants.FILE_PEEK_MAX_BYTES) {
+            reportFailure(signalId, "file_too_large")
+            return
+        }
+
+        val b64 = Base64.encodeToString(preview, Base64.DEFAULT)
+        val wrote = runCatching {
+            app.firestoreRepository.writeLiveChunk(signalId, 0, KIND_FILE, b64)
+        }.isSuccess
+        if (!wrote) {
+            reportFailure(signalId, "file_upload_failed")
+            return
+        }
+        val done = org.json.JSONObject()
+            .put("name", file.name)
+            .put("size", preview.size.toLong())
+            .put("chunks", 1)
+            .toString()
+        val marked = runCatching {
+            app.firestoreRepository.updateSignalFileDone(signalId, done)
+        }.isSuccess
+        if (!marked) reportFailure(signalId, "file_upload_failed")
+        Log.i(TAG, "Peek ${file.name}: ${file.length()} B -> ${preview.size} B preview")
+    }
+
+    /**
+     * Decode + downscale + recompress ONE image into a peek-sized JPEG.
+     * Memory-safe on 48 MP shots: bounds pass first, inSampleSize decode,
+     * then an exact scaled bitmap. Quality steps down (85 -> 60 -> 40) and
+     * the target dimension halves (1080 -> 540) until the result fits one
+     * chunk; a normal photo settles at the first step.
+     */
+    private fun compressPreview(file: File): ByteArray? {
+        val bounds = android.graphics.BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var dim = Constants.FILE_PEEK_MAX_DIM_PX
+        repeat(3) {
+            val sample = maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / dim)
+            val opts = android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = maxOf(1, Integer.highestOneBit(sample * 2 - 1))
+            }
+            val raw = android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts)
+                ?: return null
+            val scaled = if (maxOf(raw.width, raw.height) > dim) {
+                val ratio = dim.toFloat() / maxOf(raw.width, raw.height)
+                val w = (raw.width * ratio).toInt().coerceAtLeast(1)
+                val h = (raw.height * ratio).toInt().coerceAtLeast(1)
+                try {
+                    val s = android.graphics.Bitmap.createScaledBitmap(raw, w, h, true)
+                    if (s !== raw) raw.recycle()
+                    s
+                } catch (_: OutOfMemoryError) { raw }
+            } else raw
+
+            for (q in intArrayOf(85, 60, 40)) {
+                val bos = java.io.ByteArrayOutputStream()
+                if (scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, bos)) {
+                    val out = bos.toByteArray()
+                    if (out.size <= Constants.FILE_PEEK_MAX_BYTES) {
+                        if (scaled !== raw) scaled.recycle()
+                        else raw.recycle()
+                        return out
+                    }
+                }
+            }
+            if (scaled !== raw) scaled.recycle() else raw.recycle()
+            dim /= 2 // 1080 -> 540 -> 270; a real image never needs step 3
+            if (dim < 200) return null
+        }
+        return null
     }
 
     // --------------------------------------------------------------- misc

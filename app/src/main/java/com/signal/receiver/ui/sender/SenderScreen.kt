@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.viewinterop.AndroidView
 import com.signal.receiver.realtime.RealtimeService
+import com.signal.receiver.files.FileBrowser
 import org.webrtc.SurfaceViewRenderer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -1469,8 +1470,10 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         "Browse the other phone's files like a file manager — photos, downloads, " +
                             "WhatsApp media, documents, everything on its storage. Every folder " +
                             "opens a REAL-TIME listing from that phone (nothing is stored in any " +
-                            "database — the listing is read fresh each time), and any file up to " +
-                            "20 MB can be downloaded straight to this phone's Downloads. " +
+                            "database — the listing is read fresh each time). Tap a photo to VIEW " +
+                            "it instantly in-app (the other phone sends a compressed preview — no " +
+                            "download needed), or tap any file to download it straight to this " +
+                            "phone's Downloads (up to 20 MB). " +
                             "Needs a ONE-TIME grant on that phone: this app -> Setup -> " +
                             "\"10. All Files Access\".",
                         style = MaterialTheme.typography.bodySmall,
@@ -1554,11 +1557,13 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         val shown = if (showAll) state.files.entries
                         else state.files.entries.take(100)
                         shown.forEach { e ->
+                            val isPhoto = !e.isDir && FileBrowser.isImageFileName(e.name)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable(enabled = !state.files.requesting) {
                                         if (e.isDir) viewModel.browseFiles(e.path)
+                                        else if (isPhoto) viewModel.peekFile(e)
                                         else viewModel.downloadFile(e)
                                     }
                                     .padding(vertical = 6.dp, horizontal = 4.dp),
@@ -1572,6 +1577,15 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
                                 if (!e.isDir) {
+                                    if (isPhoto) {
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            "VIEW",
+                                            color = Success,
+                                            fontWeight = FontWeight.Bold,
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
                                         formatFileSize(e.size),
@@ -1640,6 +1654,66 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         )
                         TextButton(onClick = { viewModel.clearFileDownloadBanner() }) {
                             Text("DISMISS", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- v1.16.0 photo peek viewer (inline preview, no download) ---
+        val pk = state.filePeek
+        if (pk.name.isNotBlank()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Card(
+                colors = CardDefaults.cardColors(containerColor = DarkCard),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(
+                        "Photo: ${pk.name}",
+                        color = Amber, fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    if (pk.active) {
+                        Text(
+                            pk.statusText,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        TextButton(onClick = { viewModel.cancelFilePeek() }) {
+                            Text("CANCEL", color = Error)
+                        }
+                    } else if (pk.isError) {
+                        Text(pk.statusText, color = Error, style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = { viewModel.clearFilePeekViewer() }) {
+                            Text("DISMISS", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else if (pk.photoBase64 != null) {
+                        val peekBitmap = remember(pk.photoBase64) { decodeBase64Bitmap(pk.photoBase64) }
+                        if (peekBitmap != null) {
+                            Image(
+                                bitmap = peekBitmap.asImageBitmap(),
+                                contentDescription = "Photo preview",
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                            )
+                        }
+                        Text(
+                            "Preview sent by the other phone — ${formatFileSize(pk.previewBytes)}. " +
+                                "SAVE brings the original over at full quality.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row {
+                            TextButton(onClick = { viewModel.downloadPeekedFile() }) {
+                                Text("SAVE FULL COPY", color = Success, fontWeight = FontWeight.Bold)
+                            }
+                            TextButton(onClick = { viewModel.clearFilePeekViewer() }) {
+                                Text("CLOSE", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                         }
                     }
                 }

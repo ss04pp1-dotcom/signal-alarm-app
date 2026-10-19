@@ -44,6 +44,22 @@ object FileBrowser {
     /** Sentinel the owner sends to ask for the storage root. */
     const val PATH_ROOT = "root"
 
+    /**
+     * v1.16.0 PHOTO PEEK — single source of truth for "is this a photo the
+     * kid can decode + compress for an in-app preview". Both sides use it:
+     * the kid's FileService refuses anything not on this list (with a clear
+     * reason), and the owner's file browser offers VIEW only for these.
+     * Deliberately conservative: HEIC/HEIF decode is OEM-inconsistent
+     * below Android 10, so those fall back to the normal download path.
+     * (An animated GIF previews as its first frame — good enough for a peek.)
+     */
+    fun isImageFileName(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in IMAGE_EXTENSIONS
+    }
+
+    private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "bmp", "gif")
+
     /** Result of a listing attempt. */
     data class Listing(
         val path: String,

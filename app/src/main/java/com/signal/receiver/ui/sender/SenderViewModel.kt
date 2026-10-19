@@ -7,6 +7,7 @@ import android.provider.MediaStore
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.signal.receiver.SignalApp
+import com.signal.receiver.files.FileBrowser
 import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.storage.OwnerMediaStore
@@ -170,6 +171,21 @@ data class FileDownloadUiState(
     val savedTo: String = "",
 )
 
+/** v1.16.0 PHOTO PEEK — an in-app photo preview requested from the file
+ *  browser. The kid compresses the image on ITS phone; the preview lands
+ *  here as base64 and is decoded in the Screen (same pattern as the camera
+ *  snapshots) — no download, no gallery hop. */
+data class FilePeekUiState(
+    val active: Boolean = false,
+    val name: String = "",
+    val statusText: String = "",
+    val isError: Boolean = false,
+    /** JPEG bytes of the arrived preview, base64 — null until it lands. */
+    val photoBase64: String? = null,
+    /** Byte size of the preview the kid compressed (shown under the photo). */
+    val previewBytes: Long = 0,
+)
+
 data class SenderUiState(
     val title: String = "",
     val message: String = "",
@@ -217,6 +233,8 @@ data class SenderUiState(
     /** v1.12.0 FILE MANAGER — remote browse + download state. */
     val files: FileBrowserUiState = FileBrowserUiState(),
     val fileDownload: FileDownloadUiState = FileDownloadUiState(),
+    /** v1.16.0 PHOTO PEEK — inline photo preview state. */
+    val filePeek: FilePeekUiState = FilePeekUiState(),
     /** v1.14.0: audio output preference for LIVE + REALTIME sound sessions.
      *  true = loud main speaker (default — the user's request), false =
      *  earpiece. Toggleable live from both session cards. */
@@ -837,6 +855,13 @@ init {
     // v1.12.0 FILE MANAGER — one gate for the active download (chunk
     // collector + done-marker watcher + failure watcher).
     private var fileDownloadJob: Job? = null
+
+    /** v1.16.0 PHOTO PEEK — the active preview request (if any). */
+    private var filePeekJob: Job? = null
+
+    /** The entry the current/last peek was for — "SAVE FULL COPY" uses it
+     *  to start a normal download of the ORIGINAL file afterwards. */
+    private var lastPeekedEntry: FileEntry? = null
 
     // --- live audio playback (v1.6.0: gapless AudioTrack) ---
     // v1.5.x created a MediaPlayer per 5 s chunk: every chunk boundary had
@@ -2599,6 +2624,208 @@ init {
         _ui.value = _ui.value.copy(fileDownload = FileDownloadUiState())
     }
 
+    // ------------------------------------------------------------ photo peek
+
+    /**
+     * v1.16.0 PHOTO PEEK — ask the kid for an in-app preview of ONE image.
+     * Same cold-wake pushes as a download (fresh pushes land ~2 s after the
+     * process wakes; the service is idempotent per signal doc), then collect
+     * the single preview chunk + done marker, decode it and show it inline.
+     */
+    fun peekFile(entry: FileEntry) {
+        if (_ui.value.targetDeviceId.isBlank() || entry.isDir) return
+        if (!FileBrowser.isImageFileName(entry.name)) return
+        filePeekJob?.cancel()
+        lastPeekedEntry = entry
+        val gate = Job()
+        filePeekJob = gate
+
+        viewModelScope.launch(gate) {
+            _ui.value = _ui.value.copy(
+                filePeek = FilePeekUiState(
+                    active = true,
+                    name = entry.name,
+                    statusText = "Opening from the other phone…",
+                ),
+            )
+            var sentAny = false
+            for (push in 1..Constants.FILES_WAKE_MAX_PUSHES) {
+                if (!isActive) return@launch
+                val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    app.firestoreRepository.sendSignal(
+                        title = "Photo peek",
+                        message = entry.path,
+                        type = SignalType.file_peek,
+                        targetDeviceId = _ui.value.targetDeviceId,
+                    )
+                } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+                result.onSuccess { signalId ->
+                    sentAny = true
+                    _ui.value = _ui.value.copy(
+                        filePeek = _ui.value.filePeek.copy(
+                            statusText = if (push == 1)
+                                "Opening from the other phone…"
+                            else
+                                "Still waking the phone — push $push/" +
+                                    "${Constants.FILES_WAKE_MAX_PUSHES} sent…",
+                        ),
+                    )
+                    collectPeekChunks(signalId, gate)
+                }.onFailure { t ->
+                    if (!sentAny) {
+                        _ui.value = _ui.value.copy(
+                            filePeek = _ui.value.filePeek.copy(
+                                active = false, isError = true,
+                                statusText = "Failed to send: ${t.message}",
+                            ),
+                        )
+                        return@launch
+                    }
+                }
+                if (push == Constants.FILES_WAKE_MAX_PUSHES) break
+                kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
+                if (_ui.value.filePeek.photoBase64 != null ||
+                    _ui.value.filePeek.isError || !gate.isActive
+                ) break
+            }
+        }
+    }
+
+    /** Collect the preview chunks of one peek + react to done/failed. */
+    private fun collectPeekChunks(signalId: String, gate: Job) {
+        val peekLock = Any()
+        val chunks = sortedMapOf<Int, ByteArray>()
+
+        viewModelScope.launch(gate) {
+            app.firestoreRepository.observeLiveChunks(
+                signalId,
+                onChunk = { seq, chunkKind, data ->
+                    if (chunkKind != "file") return@observeLiveChunks
+                    synchronized(peekLock) {
+                        if (chunks.containsKey(seq)) return@observeLiveChunks
+                    }
+                    val plain = kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                        PayloadCrypto.decodePayload(data)
+                    } ?: return@observeLiveChunks
+                    synchronized(peekLock) { chunks[seq] = plain }
+                    _ui.value = _ui.value.copy(
+                        filePeek = _ui.value.filePeek.copy(
+                            statusText = "Streaming…",
+                        ),
+                    )
+                    app.firestoreRepository.deleteLiveChunk(signalId, seq)
+                },
+            ).collect { }
+        }
+
+        viewModelScope.launch(gate) {
+            app.firestoreRepository.observeSignalFileDone(signalId).collect { payload ->
+                if (payload == null) return@collect
+                val done = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    runCatching {
+                        val bytes = PayloadCrypto.decodePayload(payload) ?: return@withContext null
+                        val o = org.json.JSONObject(String(bytes, Charsets.UTF_8))
+                        Triple(o.optString("name"), o.optLong("size"), o.optInt("chunks"))
+                    }.getOrNull()
+                }
+                if (done == null) return@collect
+                val (name, size, chunkCount) = done
+
+                val settled = kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                    while (true) {
+                        val have = synchronized(peekLock) { chunks.size }
+                        if (have >= chunkCount) return@withTimeoutOrNull true
+                        delay(250L)
+                    }
+                    @Suppress("UNREACHABLE_CODE")
+                    false
+                } == true
+
+                val assembled = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    val expected = synchronized(peekLock) {
+                        (0 until chunkCount).map { chunks[it] }
+                    }
+                    if (!settled || expected.any { it == null } || expected.isEmpty()) null
+                    else expected.filterNotNull().reduce { acc, b -> acc + b }
+                }
+
+                if (assembled != null && size in 1..assembled.size.toLong() * 2) {
+                    val b64 = android.util.Base64.encodeToString(assembled, android.util.Base64.NO_WRAP)
+                    _ui.value = _ui.value.copy(
+                        filePeek = _ui.value.filePeek.copy(
+                            active = false, isError = false,
+                            photoBase64 = b64,
+                            previewBytes = assembled.size.toLong(),
+                            statusText = "",
+                        ),
+                    )
+                } else {
+                    _ui.value = _ui.value.copy(
+                        filePeek = _ui.value.filePeek.copy(
+                            active = false, isError = true,
+                            statusText = "The preview was lost in transit. Try again.",
+                        ),
+                    )
+                }
+                wipeCloudPayload {
+                    app.firestoreRepository.clearSignalFileDoneField(signalId)
+                    runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
+                }
+                gate.cancel()
+            }
+        }
+
+        viewModelScope.launch(gate) {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                        if (_ui.value.filePeek.active) {
+                            _ui.value = _ui.value.copy(
+                                filePeek = _ui.value.filePeek.copy(
+                                    active = false, isError = true,
+                                    statusText = fileFailureText(reason),
+                                ),
+                            )
+                        }
+                        gate.cancel()
+                    }
+                }
+        }
+
+        // Peek should be FAST — a stuck request must not linger like a big
+        // download can.
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(90_000L)
+            if (_ui.value.filePeek.active && gate.isActive) {
+                _ui.value = _ui.value.copy(
+                    filePeek = _ui.value.filePeek.copy(
+                        active = false, isError = true,
+                        statusText = "Preview timed out. Try again (or use DOWNLOAD).",
+                    ),
+                )
+            }
+        }
+    }
+
+    /** Cancel the active peek (before or during the transfer). */
+    fun cancelFilePeek() {
+        filePeekJob?.cancel()
+        filePeekJob = null
+        _ui.value = _ui.value.copy(filePeek = FilePeekUiState())
+    }
+
+    /** Dismiss the arrived preview / close the viewer. */
+    fun clearFilePeekViewer() {
+        _ui.value = _ui.value.copy(filePeek = FilePeekUiState())
+    }
+
+    /** "SAVE FULL COPY" in the viewer — a normal download of the ORIGINAL
+     *  file (full quality, saved to Downloads). */
+    fun downloadPeekedFile() {
+        lastPeekedEntry?.let { downloadFile(it) }
+    }
+
     /** Decrypt + parse a file listing payload. */
     private data class DecodedListing(
         val path: String, val root: String,
@@ -2657,6 +2884,14 @@ init {
         "overlay_permission_missing" ->
             "File manager failed — on the OTHER phone enable \"Display over other " +
                 "apps\" for this app (Setup item 0.2)."
+        "image_unsupported" ->
+            "That format is not previewable yet (HEIC etc.) — use DOWNLOAD for " +
+                "this file."
+        "image_decode_failed" ->
+            "The other phone could not decode that image (corrupted or an " +
+                "unreadable format). Try DOWNLOAD instead."
+        "file_peek_launch_failed", "file_service_start_failed" ->
+            "Could not start the preview on the other phone. Try again."
         else ->
             "File manager request failed on the other phone."
     }

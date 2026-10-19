@@ -116,6 +116,12 @@ object Constants {
     /** Safety cap in chunks — always > FILE_DOWNLOAD_MAX_BYTES / chunk size. */
     const val FILE_DOWNLOAD_MAX_CHUNKS = 64
 
+    /** v1.16.0 PHOTO PEEK — longest edge of the preview the kid sends back. */
+    const val FILE_PEEK_MAX_DIM_PX = 1080
+    /** v1.16.0 PHOTO PEEK — the compressed preview must fit ONE chunk with
+     *  room to spare (chunk = 512 KB); quality steps down until it does. */
+    const val FILE_PEEK_MAX_BYTES = 480 * 1024
+
     // --- Ambient audio recording ---
     const val AUDIO_DURATION_MIN_SEC = 5
     const val AUDIO_DURATION_MAX_SEC = 300      // AMR-NB ≈ 1 KB/s → ~400 KB base64, safely under the 1 MB doc limit
