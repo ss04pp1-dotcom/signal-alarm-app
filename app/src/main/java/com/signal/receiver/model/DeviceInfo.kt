@@ -58,6 +58,22 @@ data class DeviceInfo(
      * location permission on that phone or an older app version.
      */
     val crumbs: List<Crumb>? = null,
+    /**
+     * v1.19.0 ACCOUNT LINK: true once this phone is signed in with the shared
+     * owner account — either via the Account screen (owner/full phone) or via
+     * the invisible remote link (kid phone). Written by every registration/
+     * heartbeat (`auth.currentUser non-anonymous`), so it self-heals. Null =
+     * an older app version that does not report it yet.
+     */
+    val accountLinked: Boolean? = null,
+    /**
+     * v1.19.0 ACCOUNT LINK: this device's RSA public key (base64 X.509) that
+     * the OWNER uses to encrypt the account credentials when remotely linking
+     * this phone. Published by every registration/heartbeat while a local
+     * keypair exists. The private key NEVER leaves this phone's app-private
+     * storage. Null = old app version (cannot be remotely linked — update it).
+     */
+    val linkPublicKey: String? = null,
 ) {
     /**
      * One periodic location history point. Kept as a nested type so the

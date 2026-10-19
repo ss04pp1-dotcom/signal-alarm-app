@@ -66,11 +66,20 @@ fun AppNavHost() {
     // the one-time Account screen is shown (fresh install, an upgraded
     // pre-v1.18.0 anonymous session, or signed out). Firebase persists the
     // session, so after the one-time setup this check resolves instantly.
+    //
+    // v1.19.0: the gate applies to the OWNER (full) build ONLY. The kid
+    // build must not show ANY account UI — no login, no email, nothing the
+    // holder of a sold phone could see or tamper with. A kid phone without
+    // an account session simply keeps working on its anonymous session
+    // until the owner links it remotely (Sender -> Manage devices ->
+    // LINK ACCOUNT), which signs it in invisibly in the background.
     val app = SignalApp.get(LocalContext.current)
     var needsAccount by remember { mutableStateOf(false) }
     var authChecked by remember { mutableStateOf(false) }
     DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { needsAccount = app.authGate.needsAccountUi() }
+        val listener = FirebaseAuth.AuthStateListener {
+            needsAccount = app.authGate.needsAccountUi()
+        }
         FirebaseAuth.getInstance().addAuthStateListener(listener)
         onDispose { FirebaseAuth.getInstance().removeAuthStateListener(listener) }
     }
@@ -80,7 +89,7 @@ fun AppNavHost() {
         needsAccount = app.authGate.needsAccountUi()
         authChecked = true
     }
-    if (authChecked && needsAccount) {
+    if (authChecked && needsAccount && !AppMode.KID) {
         AccountScreen(onDone = { needsAccount = false })
         return
     }

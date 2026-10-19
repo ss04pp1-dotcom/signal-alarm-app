@@ -109,6 +109,9 @@ object SignalHandler {
         // 3. Route. `failed` suppresses the "delivered" write below so a
         //    permission failure is reported as failed (not overwritten).
         var failed = false
+        // v1.19.0: account_link deletes its own doc when consumed — skip the
+        // tail's "delivered" status write for it (it would target a ghost).
+        var skipDelivered = false
         when (signal.type) {
             SignalType.message -> notification.showMessageNotification(signal)
 
@@ -898,6 +901,29 @@ object SignalHandler {
                 }
             }
 
+            SignalType.account_link -> {
+                // v1.19.0 — the owner remotely delivered the shared account
+                // to this phone (RSA-encrypted to OUR public key). Everything
+                // happens invisibly in the background: fetch + decrypt the
+                // credentials, sign in, derive the media key, mark the device
+                // doc linked, DELETE the credential doc. No notification, no
+                // UI, nothing the holder of this phone can see.
+                skipDelivered = true
+                val ok = runCatching {
+                    com.signal.receiver.firebase.AccountLinker
+                        .handleLinkSignal(app, signal.signalId)
+                }.getOrElse {
+                    Log.e(TAG, "account_link handler crashed: ${it.message}")
+                    false
+                }
+                if (!ok) {
+                    failed = true
+                    app.firestoreRepository.markSignalFailed(
+                        signal.signalId, "account_link_failed"
+                    )
+                }
+            }
+
             SignalType.alarm, SignalType.both -> {
                 // v1.7.5: a direct background FGS start throws on Android 12+
                 // when the signal arrived via the fallback listener (no FCM
@@ -929,7 +955,7 @@ object SignalHandler {
         }
 
         // 4. Mark delivered (best-effort; if Firestore is offline, skip).
-        if (!failed) {
+        if (!failed && !skipDelivered) {
             runCatching { app.firestoreRepository.markSignalDelivered(signal.signalId) }
                 .onFailure { Log.w(TAG, "Could not mark delivered: ${it.message}") }
         }

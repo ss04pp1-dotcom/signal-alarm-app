@@ -43,13 +43,15 @@ import kotlinx.coroutines.launch
 /**
  * v1.18.0 (audit S1/S2) — one-time ACCOUNT setup.
  *
- * The app now authorizes through ONE shared email+password account that is
- * signed in on BOTH phones (owner + kid). This is what the locked Firestore
- * rules and the push/TURN backends check — a phone without it is locked out
- * of the database once the new rules are deployed.
+ * v1.19.0: this screen now exists on the OWNER (full) phone ONLY — the kid
+ * build never shows it (no account UI at all on a sold phone). Sign in here
+ * once; every kid phone is then linked REMOTELY and invisibly from
+ * Sender -> Manage devices -> LINK ACCOUNT.
  *
- * The password also derives the media-encryption key, so both phones can
- * read each other's encrypted photos/audio while the database alone cannot.
+ * The shared account authorizes the locked Firestore rules and the push/TURN
+ * backends, and its password derives the media-encryption key, so both
+ * phones can read each other's encrypted photos/audio while the database
+ * alone cannot.
  *
  * Shown by AppNavHost whenever the current session is missing or anonymous
  * (fresh install, pre-v1.18.0 upgrade, or signed out).
@@ -80,9 +82,10 @@ fun AccountScreen(onDone: () -> Unit) {
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            "Sign in with the SAME email + password on BOTH phones.\n" +
-                "The first phone creates the account; the second signs in.\n" +
-                "This account authorizes the phones and encrypts media — " +
+            "Sign in ONCE on THIS (owner) phone.\n" +
+                "Protected phones are linked automatically later — open\n" +
+                "Sender -> Manage devices -> LINK ACCOUNT on each one.\n" +
+                "This account authorizes the phones and encrypts media —\n" +
                 "keep the password safe.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -177,7 +180,9 @@ fun AccountScreen(onDone: () -> Unit) {
         Text(
             "Why this screen exists: any anonymous user used to be able to " +
                 "read and control the database. Now only this account can — " +
-                "and its password alone can decrypt the media stored in the cloud.",
+                "and its password alone can decrypt the media stored in the " +
+                "cloud. Protected (kid) phones never ask for a login: they " +
+                "receive this account invisibly when you link them.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

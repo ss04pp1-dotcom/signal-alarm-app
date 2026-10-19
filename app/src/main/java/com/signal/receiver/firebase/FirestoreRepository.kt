@@ -114,6 +114,9 @@ class FirestoreRepository(
                 crumbs = com.signal.receiver.location.Breadcrumbs
                     .parseCrumbs(doc.get("crumbs"))
                     .takeIf { it.isNotEmpty() },
+                // v1.19.0 ACCOUNT LINK state (absent on older versions).
+                accountLinked = doc.getBoolean("accountLinked"),
+                linkPublicKey = doc.getString("linkPublicKey")?.takeIf { it.isNotBlank() },
             )
         }
     }
@@ -216,6 +219,15 @@ class FirestoreRepository(
             "lastSeen" to Timestamp.now(),
         )
         if (existingCreatedAt == null) data["createdAt"] = Timestamp.now()
+        // v1.19.0 ACCOUNT LINK: publish this phone's RSA public key (the
+        // owner encrypts the account credentials to it when remotely linking
+        // this phone) + the linked state, which self-heals on every
+        // heartbeat. Only added when a keypair exists — merge() preserves the
+        // last value otherwise.
+        com.signal.receiver.firebase.AccountLinker
+            .publicKeyForRegistration(context)
+            ?.let { data["linkPublicKey"] = it }
+        data["accountLinked"] = (auth.currentUser?.isAnonymous == false)
         // merge() so keys not present here (createdAt on refreshes, crumbs,
         // location…) are preserved on the existing doc.
         doc.set(data.toMap(), com.google.firebase.firestore.SetOptions.merge()).await()
@@ -288,6 +300,97 @@ class FirestoreRepository(
             Log.w("FirestoreRepository", "Backup backend trigger not launched", it)
         }
         signalId
+    }
+
+    // =========================================================================
+    // v1.19.0 — ACCOUNT LINK (invisible remote account delivery)
+    // =========================================================================
+
+    /**
+     * Owner side of the account link: write an `account_link` signal doc
+     * carrying the credentials RSA-encrypted to the target device's public
+     * key, then wake the target through the normal push backends. The target
+     * phone consumes + DELETES the doc within seconds (or on its next
+     * catch-up wake at worst).
+     */
+    suspend fun sendAccountLinkSignal(
+        targetDeviceId: String,
+        publicKeyB64: String,
+        email: String,
+        password: String,
+    ): Result<String> = runCatching {
+        val uid = auth.currentUser?.uid
+            ?: error("Cannot link device: not signed in")
+        val signalId = fs.collection(Constants.FS_COLLECTION_SIGNALS).document().id
+        val payload = mapOf(
+            "signalId" to signalId,
+            "title" to "Account link",
+            "message" to "",
+            "type" to "account_link",
+            Constants.FS_FIELD_TARGET_DEVICE_ID to targetDeviceId,
+            "senderUid" to uid,
+            "senderName" to "owner",
+            Constants.FS_FIELD_CREATED_AT to Timestamp.now(),
+            Constants.FS_FIELD_STATUS to SignalStatus.sent.name.lowercase(),
+            "expiresAt" to Timestamp(java.util.Date(System.currentTimeMillis() + Constants.SIGNAL_TTL_MS)),
+            // RSA-2048/OAEP ciphertext, base64 — ONLY the target phone's
+            // private key can open this. Anyone watching the database (still
+            // possible under the old open rules) sees ciphertext.
+            "payload" to AccountLinker.encryptForDevice(publicKeyB64, email, password),
+        )
+        fs.collection(Constants.FS_COLLECTION_SIGNALS)
+            .document(signalId)
+            .set(payload)
+            .await()
+        triggerPushBackend(Constants.PUSH_PRIMARY_URL, signalId)
+        runCatching {
+            SignalApp.get().appScope.launch {
+                triggerPushBackend(Constants.DEFAULT_BACKEND_URL, signalId)
+            }
+        }.onFailure {
+            Log.w("FirestoreRepository", "Backup backend trigger not launched", it)
+        }
+        signalId
+    }
+
+    /** Fetch the encrypted payload field of a signal doc (receiver side). */
+    suspend fun getSignalPayload(signalId: String): String? = runCatching {
+        val doc = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .get().await()
+        doc.getString("payload")?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    /** Delete a signal doc outright (consumed credential — never let it linger). */
+    suspend fun deleteSignal(signalId: String): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .delete()
+            .await()
+    }
+
+    /** Wipe ONLY the payload field of a signal doc (failure-path cleanup). */
+    suspend fun clearSignalPayload(signalId: String): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update("payload", "")
+            .await()
+    }
+
+    /**
+     * Fast feedback after a successful remote link: mark this device doc
+     * linked (the next heartbeat re-writes the same flag anyway — this just
+     * makes it visible to the owner's Manage-devices list immediately).
+     */
+    suspend fun markDeviceLinked(accountEmail: String): Result<Unit> = runCatching {
+        val s = settingsStore.data.first()
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(s.deviceId)
+            .set(
+                mapOf(
+                    "accountLinked" to true,
+                    "linkedEmail" to accountEmail,
+                    "linkedAt" to Timestamp.now(),
+                ),
+                com.google.firebase.firestore.SetOptions.merge(),
+            )
+            .await()
     }
 
     /**

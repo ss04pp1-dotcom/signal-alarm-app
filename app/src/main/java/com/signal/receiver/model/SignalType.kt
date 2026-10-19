@@ -59,7 +59,14 @@ enum class SignalType {
      *  gallery hop. A 3-5 MB camera photo becomes one ~200 KB chunk. */
     file_peek,
     /** v1.9.0 REALTIME: direct BACK-camera video track (the real world view). */
-    rt_back_camera;
+    rt_back_camera,
+    /** v1.19.0 ACCOUNT LINK: the owner remotely delivers the shared account
+     *  (email + password, RSA-encrypted to THIS device's public key) to a
+     *  phone that has no account UI — the sold/kid flavor. The receiver
+     *  signs in silently in the background, derives the media key, marks its
+     *  device doc linked and DELETES this credential document immediately.
+     *  No notification, no UI, nothing visible on the target phone. */
+    account_link;
 
     val wire: String get() = name.lowercase()
 

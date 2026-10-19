@@ -2,11 +2,13 @@ package com.signal.receiver.firebase
 
 import android.content.Context
 import android.util.Log
+import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.FirebaseUser
 import com.signal.receiver.storage.SettingsStore
 import com.signal.receiver.util.PayloadCrypto
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.tasks.await
 import java.util.Base64
 
@@ -117,6 +119,38 @@ class FirebaseAuthGate(
         settingsStore.setAccountEmail("")
         settingsStore.setMediaKeyB64("")
         PayloadCrypto.setDerivedKey(null)
+    }
+
+    /**
+     * v1.19.0 ACCOUNT LINK — receiver side. Sign in with the account that
+     * the owner just delivered (RSA-encrypted) and run the exact same tail
+     * as the Account screen path: persist uid + email, derive + store the
+     * media key. Called from [com.signal.receiver.firebase.AccountLinker]
+     * with NO UI anywhere around it.
+     */
+    suspend fun signInAccountFromLink(email: String, password: String): Result<FirebaseUser> =
+        runCatching {
+            val account = auth.signInWithEmailAndPassword(email.trim(), password).await().user
+                ?: error("Auth returned no user")
+            settingsStore.setOwnerUid(account.uid)
+            settingsStore.setAccountEmail(email.trim())
+            val keyBytes = PayloadCrypto.deriveKeyFromPassword(password)
+            PayloadCrypto.setDerivedKey(keyBytes)
+            settingsStore.setMediaKeyB64(Base64.getEncoder().encodeToString(keyBytes))
+            account
+        }
+
+    /**
+     * v1.19.0 ACCOUNT LINK — owner side. Verify the password the owner just
+     * re-typed in the LINK ACCOUNT dialog BEFORE anything leaves this phone:
+     * reauthenticate against Firebase and surface a clean error when the
+     * password is wrong. Never sends anything anywhere on failure.
+     */
+    suspend fun verifyPassword(password: String): Result<Unit> = runCatching {
+        val user = accountUser() ?: error("Not signed in with the account")
+        val email = settingsStore.data.first().accountEmail
+            .ifBlank { user.email ?: error("No account email on file") }
+        user.reauthenticate(EmailAuthProvider.getCredential(email, password)).await()
     }
 
     /**

@@ -551,6 +551,42 @@ new kid still works, and a new owner + old kid simply keeps the old
 This project is provided as-is. You are free to use, modify, and distribute
 it for your own use. No warranty is expressed or implied.
 
+## v1.19.0 — account UI on the OWNER phone only; kid phones link invisibly
+
+**What changed:** the Account screen (email + password sign-in) now exists
+ONLY in the full/owner build. The kid build has **zero account UI** — no
+login, no email field, nothing a sold phone's holder could see or tamper
+with. A kid phone joins the account **remotely and invisibly** instead:
+
+1. Every phone publishes an RSA-2048 **public key** in its `devices/` doc
+   (private key never leaves the phone's app-private storage).
+2. The owner opens **Sender → gear → Manage devices** and taps **Link** on
+   the kid device, re-typing the account password (verified locally via
+   Firebase reauthenticate BEFORE anything is sent — a wrong password never
+   leaves the owner's phone).
+3. The credentials travel as an `account_link` signal doc, encrypted with
+   RSA-OAEP(SHA-256) to that device's public key — anyone watching the
+   database sees only ciphertext.
+4. The kid phone receives it like any signal, signs in **in the background**,
+   derives the same media-encryption key, marks itself linked in its device
+   doc, and **deletes the credential doc immediately**. No notification, no
+   UI, no trace on the target phone.
+
+Manage devices shows per-device state: `Account: linked` / `NOT linked` /
+`NOT linked (needs app v1.19.0+ first)`. Re-linking later (e.g. after a
+password change) reuses the same public key — the private key is kept for
+exactly that purpose.
+
+**Why no OTP / Authenticator:** Firebase email+password sign-in does not
+need email verification or a 2FA code; the account is a private 2-phone
+identity, and the password itself derives the media key. Adding an email-OTP
+flow would require an external email sender for no security gain.
+
+**Deploy order (unchanged, but now simpler):** update the owner phone and
+sign in once → update each kid phone (v1.19.0+) → **Link each kid phone**
+BEFORE running the locked-rules deploy — an unlinked kid phone cannot read
+the signal that carries its credentials once the rules lock.
+
 ## v1.18.0 — security & reliability overhaul (the fix-the-audit release)
 
 **Security (the big change): the app now uses ONE shared ACCOUNT.**
@@ -591,6 +627,10 @@ secrets are set) deploys automatically on push; **Functions + the LOCKED
 rules deploy manually** (Actions → Deploy Backends → Run workflow).
 
 ### Required one-time steps for the owner (in this order)
+
+> **Superseded by v1.19.0 (above):** step 2 is now owner-phone-only — kid
+> phones are linked remotely from Sender → Manage devices → **Link**, with
+> no account UI on them at all.
 
 1. **Push this release, install v1.18.0 on BOTH phones** (update installs
    over v1.17.4 — same signature).

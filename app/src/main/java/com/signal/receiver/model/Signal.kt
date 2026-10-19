@@ -36,6 +36,7 @@ data class Signal(
         SignalType.alarm -> "Alarm"
         SignalType.both -> "Message + Alarm"
         SignalType.stop -> "Stop"
+        SignalType.account_link -> "Account link"
         else -> type.name
     }
 }

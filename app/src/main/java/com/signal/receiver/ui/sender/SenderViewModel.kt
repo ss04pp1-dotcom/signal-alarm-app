@@ -219,6 +219,10 @@ data class SenderUiState(
     val sending: Boolean = false,
     val resultText: String = "",
     val isError: Boolean = false,
+    /** v1.19.0 ACCOUNT LINK: state of the Manage-devices LINK ACCOUNT flow. */
+    val linkBusy: Boolean = false,
+    val linkMessage: String? = null,
+    val linkError: Boolean = false,
     val isTakingSnapshot: Boolean = false,
     val frontImageBase64: String? = null,
     val backImageBase64: String? = null,
@@ -354,6 +358,77 @@ init {
             }
             loadDevices(quiet = true)
         }
+    }
+
+    /**
+     * v1.19.0 ACCOUNT LINK — owner side. Deliver the shared account to a
+     * kid/protected phone invisibly: verify the re-typed password locally
+     * FIRST (reauthenticate — nothing leaves this phone when it is wrong),
+     * then write an `account_link` signal doc with the credentials
+     * RSA-encrypted to that device's published public key. The target signs
+     * itself in within seconds (or on its next wake) and deletes the doc.
+     */
+    fun linkAccount(device: DeviceInfo, password: String) {
+        if (_ui.value.linkBusy) return
+        val publicKey = device.linkPublicKey
+        if (publicKey.isNullOrBlank()) {
+            _ui.value = _ui.value.copy(
+                linkMessage = "That phone is not linkable yet — update its app " +
+                    "to v1.19.0+ and wait for its next heartbeat (~15 min).",
+                linkError = true,
+            )
+            return
+        }
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(linkBusy = true, linkMessage = null, linkError = false)
+            // 1. Local password verification — NEVER send a wrong password.
+            val verified = app.authGate.verifyPassword(password)
+            if (verified.isFailure) {
+                _ui.value = _ui.value.copy(
+                    linkBusy = false,
+                    linkMessage = "Wrong password — nothing was sent. (" +
+                        (verified.exceptionOrNull()?.message ?: "check and try again") + ")",
+                    linkError = true,
+                )
+                return@launch
+            }
+            // 2. Read this phone's account email (the one being delivered).
+            val email = app.settingsStore.data.first().accountEmail
+            if (email.isBlank()) {
+                _ui.value = _ui.value.copy(
+                    linkBusy = false,
+                    linkMessage = "This phone has no account email on file — " +
+                        "sign in again on the Account screen first.",
+                    linkError = true,
+                )
+                return@launch
+            }
+            // 3. Send the RSA-encrypted credentials to the target device.
+            val result = app.firestoreRepository
+                .sendAccountLinkSignal(device.deviceId, publicKey, email, password)
+            _ui.value = if (result.isSuccess) {
+                _ui.value.copy(
+                    linkBusy = false,
+                    linkMessage = "Account sent to '${device.deviceName}'. The phone " +
+                        "signs in by itself — no action needed on it. It shows " +
+                        "as linked within seconds (or after its next wake).",
+                    linkError = false,
+                )
+            } else {
+                _ui.value.copy(
+                    linkBusy = false,
+                    linkMessage = "Could not send: " +
+                        (result.exceptionOrNull()?.message ?: "network error"),
+                    linkError = true,
+                )
+            }
+            loadDevices(quiet = true)
+        }
+    }
+
+    /** Clear the LINK ACCOUNT result card. */
+    fun dismissLinkMessage() {
+        _ui.value = _ui.value.copy(linkMessage = null)
     }
 
     /**

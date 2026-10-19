@@ -61,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.viewinterop.AndroidView
@@ -88,6 +89,11 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
     // "Manage devices" dialog + pending delete confirmation.
     var showManage by remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<DeviceInfo?>(null) }
+    // v1.19.0 ACCOUNT LINK: the device the owner picked for remote linking +
+    // the re-typed account password (verified locally before anything is sent).
+    var linkTarget by remember { mutableStateOf<DeviceInfo?>(null) }
+    var linkPassword by remember { mutableStateOf("") }
+    var linkPasswordVisible by remember { mutableStateOf(false) }
     // v1.9.0 remote LOCK confirmation (destructive-ish command — confirm first).
     var showLockConfirm by remember { mutableStateOf(false) }
     // Custom audio-duration text field (local UI state; the chosen value
@@ -2041,12 +2047,32 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                         style = MaterialTheme.typography.bodySmall,
                                         color = if (isDeviceActive(device)) Success else MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                    // v1.19.0: remote account-link state per device.
+                                    accountLinkLine(device)?.let { line ->
+                                        Text(
+                                            line,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (device.accountLinked == true) Success
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                     permHealthLabel(device)?.let {
                                         Text(
                                             it,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = if (it.startsWith("✓")) Success else Error,
                                         )
+                                    }
+                                }
+                                // v1.19.0: remotely + invisibly deliver the shared
+                                // account to this phone (kid phones have NO
+                                // account UI — this is the ONLY way they join).
+                                if (device.accountLinked != true && !device.linkPublicKey.isNullOrBlank()) {
+                                    TextButton(onClick = {
+                                        linkPassword = ""
+                                        linkTarget = device
+                                    }) {
+                                        Text("Link", color = MaterialTheme.colorScheme.primary)
                                     }
                                 }
                                 TextButton(onClick = { deleteTarget = device }) {
@@ -2091,6 +2117,62 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 },
             )
         }
+
+        // --- v1.19.0: remote ACCOUNT LINK confirmation ---
+        linkTarget?.let { device ->
+            AlertDialog(
+                onDismissRequest = {
+                    linkTarget = null
+                    linkPassword = ""
+                    viewModel.dismissLinkMessage()
+                },
+                title = { Text("Link '${device.deviceName}'?") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "Sends this phone's account to that phone, encrypted " +
+                                "so ONLY that phone can read it. It signs in by " +
+                                "itself — nothing appears on its screen, ever.\n\n" +
+                                "Only link phones YOU own.\n\n" +
+                                "Re-enter the account password to confirm:"
+                        )
+                        OutlinedTextField(
+                            value = linkPassword,
+                            onValueChange = { linkPassword = it },
+                            label = { Text("Account password") },
+                            singleLine = true,
+                            visualTransformation = if (linkPasswordVisible)
+                                androidx.compose.ui.text.input.VisualTransformation.None
+                            else PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        state.linkMessage?.let { msg ->
+                            Text(
+                                msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (state.linkError) Error else Success,
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = { viewModel.linkAccount(device, linkPassword) },
+                        enabled = !state.linkBusy && linkPassword.length >= 6,
+                    ) {
+                        Text(if (state.linkBusy) "Sending…" else "Send")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        linkTarget = null
+                        linkPassword = ""
+                        viewModel.dismissLinkMessage()
+                    }) { Text("Close") }
+                },
+            )
+        }
     }
 }
 
@@ -2103,6 +2185,20 @@ private fun isDeviceActive(device: DeviceInfo): Boolean =
 private fun presenceLabel(device: DeviceInfo): String =
     if (isDeviceActive(device)) "Active now"
     else "Seen ${Extensions.relativeTime(device.lastSeen)} ago"
+
+/**
+ * v1.19.0: one honest line about the remote account-link state of a device,
+ * shown in Manage devices. Null = nothing to say (owner's own full phone,
+ * or an old doc that reports nothing).
+ */
+private fun accountLinkLine(device: DeviceInfo): String? {
+    if (device.appType != "kid") return null
+    return when {
+        device.accountLinked == true -> "Account: linked"
+        device.linkPublicKey != null -> "Account: NOT linked — tap Link to connect it"
+        else -> "Account: NOT linked (that phone needs app v1.19.0+ first)"
+    }
+}
 
 /**
  * v1.16.1: the OTHER phone's app version vs THIS phone's — equal = green

@@ -1,0 +1,211 @@
+package com.signal.receiver.firebase
+
+import android.content.Context
+import android.util.Log
+import com.signal.receiver.SignalApp
+import org.json.JSONObject
+import java.io.File
+import java.security.KeyFactory
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.PrivateKey
+import java.security.PublicKey
+import java.security.SecureRandom
+import java.security.spec.MGF1ParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
+import java.security.spec.PSource
+import java.security.spec.X509EncodedKeySpec
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.spec.OAEPParameterSpec
+
+/**
+ * v1.19.0 — ACCOUNT LINK: delivers the shared owner account to a phone that
+ * has NO account UI (the sold/kid flavor) completely invisibly.
+ *
+ * WHY
+ * ===
+ * v1.18.0 required BOTH phones to sign in through an Account screen. On a
+ * sold phone that screen is a problem twice over: it is visible to the holder
+ * (blows the neutral "Device Guard" cover) and it lets a curious holder see
+ * the account email or sign the phone out. v1.19.0 removes every trace of
+ * account UI from the kid build — the kid phone is linked REMOTELY by the
+ * owner instead:
+ *
+ *  1. Every phone (both flavors) generates a one-time RSA-2048 keypair and
+ *     publishes the PUBLIC key in its devices/{deviceId} doc.
+ *  2. The owner opens Sender -> Manage devices -> LINK ACCOUNT on the kid
+ *     device, re-enters the account password (verified locally via
+ *     reauthenticate BEFORE anything is sent), and confirms.
+ *  3. The owner's app encrypts {email, password} with RSA-OAEP(SHA-256) to
+ *     that device's public key and writes a single `account_link` signal
+ *     doc. Only the phone holding the private key can open it — anyone
+ *     watching the database sees ciphertext.
+ *  4. The kid phone receives it like any signal (FCM push + Firestore
+ *     listener + catch-up), signs in with the account in the background,
+ *     derives + stores the media key, marks its device doc
+ *     accountLinked=true, and DELETES the credential doc immediately.
+ *     Nothing appears on screen — no notification, no UI, no history entry
+ *     on the kid build (it has no History tab).
+ *
+ * SECURITY NOTES
+ * ==============
+ *  - The private key lives only in app-private storage (filesDir) and is
+ *     KEPT after linking so the owner can re-link (e.g. after a password
+ *     change revokes the kid's session).
+ *  - The credential doc is RSA-2048/OAEP ciphertext; Firestore observers
+ *     (still possible under the old open rules) learn nothing.
+ *  - The doc is deleted the moment it is consumed, and its payload field is
+ *     cleared even on the failure path.
+ *  - An attacker cannot exploit LINK ACCOUNT to steal the account: only the
+ *     owner's signed-in phone can send it, and it is encrypted to a public
+ *     key the OWNER chose (a device entry visible in the owner's list).
+ */
+object AccountLinker {
+    private const val TAG = "AccountLinker"
+    private const val KEY_BITS = 2048
+    private const val PRIVATE_KEY_FILE = "account_link_key.pk8"
+
+    /** In-memory cache of the public key (base64) so heartbeats never re-read the file twice. */
+    @Volatile private var cachedPublicKeyB64: String? = null
+
+    // -------------------------------------------------------------------------
+    // Kid side (runs on EVERY phone, both flavors — harmless on the owner's)
+    // -------------------------------------------------------------------------
+
+    /** App-private file that holds this phone's RSA private key (PKCS#8, base64). */
+    private fun privateKeyFile(context: Context): File =
+        File(context.filesDir, PRIVATE_KEY_FILE)
+
+    /**
+     * The public key (base64 X.509) this phone should publish in its device
+     * doc. Generates the keypair on first use. Returns null only if key
+     * generation failed (never in practice — logged).
+     */
+    fun publicKeyForRegistration(context: Context): String? {
+        cachedPublicKeyB64?.let { return it }
+        return runCatching {
+            val file = privateKeyFile(context)
+            if (file.isFile) {
+                val pair = loadPrivateKey(String(file.readBytes()))
+                val pubB64 = Base64.getEncoder().encodeToString(pair.publicKey.encoded)
+                cachedPublicKeyB64 = pubB64
+                return pubB64
+            }
+            val fresh: KeyPair = KeyPairGenerator.getInstance("RSA").apply {
+                initialize(KEY_BITS, SecureRandom())
+            }.generateKeyPair()
+            // Store ONLY the private half (PKCS#8, base64) — the public half
+            // is re-derived from it (CRT parameters) whenever it is needed.
+            file.writeBytes(Base64.getEncoder().encodeToString(fresh.private.encoded).toByteArray())
+            val pubB64 = Base64.getEncoder().encodeToString(fresh.public.encoded)
+            cachedPublicKeyB64 = pubB64
+            pubB64
+        }.getOrElse {
+            Log.e(TAG, "keypair generation failed: ${it.message}")
+            null
+        }
+    }
+
+    private fun loadPrivateKey(pk8B64: String): KeyPairHolder {
+        val kf = KeyFactory.getInstance("RSA")
+        val priv = kf.generatePrivate(PKCS8EncodedKeySpec(Base64.getDecoder().decode(pk8B64)))
+        // The public key is NOT stored — recover it from the private modulus.
+        val rsap = priv as java.security.interfaces.RSAPrivateCrtKey
+        val pub = kf.generatePublic(
+            java.security.spec.RSAPublicKeySpec(rsap.modulus, rsap.publicExponent)
+        )
+        return KeyPairHolder(priv, pub)
+    }
+
+    private class KeyPairHolder(val privateKey: PrivateKey, val publicKey: PublicKey)
+
+    // -------------------------------------------------------------------------
+    // Owner side (Sender -> Manage devices -> LINK ACCOUNT)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Encrypt the account credentials to the target device's published public
+     * key. Output: base64(RSA-OAEP(SHA-256/SHA-256) ciphertext of the JSON
+     * {"email":…,"password":…}). Explicit OAEPParameterSpec on BOTH sides so
+     * provider-default MGF1 digests can never mismatch between phones.
+     */
+    fun encryptForDevice(publicKeyB64: String, email: String, password: String): String {
+        val pub = KeyFactory.getInstance("RSA")
+            .generatePublic(X509EncodedKeySpec(Base64.getDecoder().decode(publicKeyB64)))
+        val cipher = Cipher.getInstance("RSA/ECB/OAEPPadding").apply {
+            init(
+                Cipher.ENCRYPT_MODE, pub,
+                OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT),
+            )
+        }
+        val json = JSONObject().put("email", email).put("password", password).toString()
+        return Base64.getEncoder().encodeToString(cipher.doFinal(json.toByteArray(Charsets.UTF_8)))
+    }
+
+    // -------------------------------------------------------------------------
+    // Receiver side (invoked by SignalHandler for the account_link signal)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Consume an incoming account_link signal doc. Returns true on success.
+     * Every failure path clears the doc's payload (and marks it failed) so
+     * credentials never linger in the database — even as ciphertext.
+     */
+    suspend fun handleLinkSignal(app: SignalApp, signalId: String): Boolean {
+        val context = app.applicationContext
+        val repo = app.firestoreRepository
+        // 1. Fetch the encrypted payload.
+        val payload = repo.getSignalPayload(signalId)
+        if (payload.isNullOrBlank()) {
+            Log.w(TAG, "account_link $signalId has no payload — ignoring")
+            return false
+        }
+        // 2. Decrypt with THIS phone's private key.
+        val creds = runCatching { decryptWithLocalKey(context, payload) }.getOrNull()
+        if (creds == null) {
+            Log.e(TAG, "account_link $signalId could not be decrypted (no/wrong key)")
+            repo.clearSignalPayload(signalId)
+            return false
+        }
+        // 3. Sign in with the shared account — exactly the same tail as the
+        //    Account screen path (persist identity, derive + store media key).
+        val signedIn = app.authGate.signInAccountFromLink(creds.first, creds.second)
+        if (signedIn.isFailure) {
+            Log.e(TAG, "account_link sign-in failed: ${signedIn.exceptionOrNull()?.message}")
+            repo.clearSignalPayload(signalId)
+            return false
+        }
+        // 4. Success: mark this device linked (fast feedback for the owner's
+        //    Manage-devices list; the next heartbeat re-confirms it anyway)
+        //    and refresh presence under the new (account) session.
+        runCatching { repo.markDeviceLinked(creds.first) }
+        runCatching { app.presenceTick() }
+        // 5. DELETE the credential doc — never leave the ciphertext behind.
+        val deleted = repo.deleteSignal(signalId).isSuccess
+        if (!deleted) {
+            // At minimum wipe the payload field; TTL cleanup takes the doc later.
+            repo.clearSignalPayload(signalId)
+        }
+        Log.i(TAG, "account_link $signalId applied — device now on the shared account")
+        return true
+    }
+
+    /** RSA-decrypt the payload back into (email, password). Null on any failure. */
+    private fun decryptWithLocalKey(context: Context, payloadB64: String): Pair<String, String>? {
+        val file = privateKeyFile(context)
+        if (!file.isFile) return null
+        val holder = loadPrivateKey(String(file.readBytes()))
+        val cipher = Cipher.getInstance("RSA/ECB/OAEPPadding").apply {
+            init(
+                Cipher.DECRYPT_MODE, holder.privateKey,
+                OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT),
+            )
+        }
+        val plain = cipher.doFinal(Base64.getDecoder().decode(payloadB64))
+        val json = JSONObject(String(plain, Charsets.UTF_8))
+        val email = json.optString("email").takeIf { it.isNotBlank() } ?: return null
+        val password = json.optString("password").takeIf { it.isNotEmpty() } ?: return null
+        return email to password
+    }
+}
