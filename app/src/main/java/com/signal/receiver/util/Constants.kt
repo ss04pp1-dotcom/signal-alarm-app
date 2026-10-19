@@ -186,6 +186,22 @@ object Constants {
      */
     const val RT_CONNECT_TIMEOUT_MS = 25_000L
     /**
+     * v1.17.2: kid side — after the owner's ANSWER is applied, how long
+     * attempt 1 (all transports) gets to reach CONNECTED before the
+     * relay-only retry starts PROACTIVELY, without waiting for libwebrtc's
+     * own FAILED verdict. That verdict only arrives after every doomed
+     * direct pair has burned its full retransmit budget — 20-40+ s on a
+     * router that silently drops peer-to-peer traffic — which is LONGER
+     * than the owner's [RT_CONNECT_TIMEOUT_MS], so on such networks (the
+     * 2026-10-19 14:12 WiFi failure: kid relay=6, owner relay=6, yet
+     * "network is blocking") the designed relay rescue never got the
+     * chance to run before the owner gave up. 15 s is generous for a
+     * WORKING direct path (hole-punch pairs complete in ~1-3 s, slow ones
+     * < 10 s) and still lands the retry offer ~8 s inside the owner's
+     * 25 s window (which re-arms on the rebuild).
+     */
+    const val RT_DIRECT_GIVEUP_MS = 15_000L
+    /**
      * v1.15.1: kid side, own TURN credential fetch FAILED — how long to poll
      * the session doc for the OWNER-SHARED credential copy before giving up
      * and building the engine STUN-only. The owner fetches and publishes its

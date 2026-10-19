@@ -350,7 +350,46 @@ class RealtimeService : LifecycleService() {
         // candidates) and publish a fresh offer to the SAME session doc —
         // the owner sees offerSdp change and rebuilds its side too. One
         // retry per session; a second failure writes the honest `failed`.
-        var relayRetried = false
+        //
+        // v1.17.2: the retry can now be started from TWO places — the
+        // engine's own FAILED callback (fast path) and the PROACTIVE
+        // 15 s watchdog E below (the 2026-10-14:12-class networks where
+        // libwebrtc takes 20-40+ s to admit direct is dead, longer than
+        // the owner's 25 s connect deadline — the rescue never ran).
+        // The claim is therefore an AtomicBoolean: whichever path wins,
+        // the other must silently stand down, and a STALE attempt-1
+        // FAILED arriving after the proactive retry started must NOT be
+        // mistaken for "attempt 2 died" (the captured forceRelay flag
+        // discriminates the two engines).
+        val relayRetried = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /** v1.17.2: elapsedRealtime of the FIRST applied answer — the
+         *  proactive watchdog's 15 s clock starts HERE, not at engine
+         *  start: ICE cannot even run before the answer exists, and
+         *  counting from the offer would eat Firestore delivery time
+         *  out of the direct path's fair chance. */
+        val answerAppliedAt = java.util.concurrent.atomic.AtomicLong(0L)
+
+        /** v1.17.2: attempt 1 reached CONNECTED — the proactive watchdog
+         *  must never fire after that (a direct path that needed 14.9 s
+         *  is still a working direct path). */
+        val everConnected = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /** v1.17.2: re-resolve the TURN server list right now — the
+         *  owner's shared credentials may have landed on the doc AFTER
+         *  attempt 1 started gathering (same v1.15.1 semantics as the
+         *  old inline retry decision). */
+        fun relayServersNow(): List<org.webrtc.PeerConnection.IceServer> =
+            (ownTurnJson ?: ownerIceJson.get())
+                ?.let { RealtimeEngine.parseIceServersJson(it) }
+                .orEmpty()
+
+        /** v1.17.2: relay is possible with the CURRENT server list. */
+        fun canRelayNow(servers: List<org.webrtc.PeerConnection.IceServer>): Boolean =
+            servers.any { s -> s.urls.any { it.startsWith("turn") } }
+
+        /** v1.17.2: atomically claim the ONE relay retry this session has. */
+        fun claimRelayRetry(): Boolean = relayRetried.compareAndSet(false, true)
 
         fun buildEngine(
             forceRelay: Boolean,
@@ -369,65 +408,68 @@ class RealtimeService : LifecycleService() {
 
                     override fun onStateChanged(state: String) {
                         when (state) {
-                            "connected" -> eScope.launch {
-                                RealtimeSignaling.setStatus(sessionId, "live")
+                            "connected" -> {
+                                // v1.17.2: stand down the proactive relay
+                                // watchdog — a pair made it through.
+                                everConnected.set(true)
+                                eScope.launch {
+                                    RealtimeSignaling.setStatus(sessionId, "live")
+                                }
                             }
                             "failed" -> {
                                 val dead = currentEngine.get()
-                                // v1.15.1: re-resolve credentials at the
-                                // retry decision — the owner's shared copy may
-                                // have landed on the doc AFTER attempt 1
-                                // started gathering (own fetch failed AND the
-                                // initial share-poll window expired empty).
-                                val retryJson = ownTurnJson ?: ownerIceJson.get()
-                                // v1.15.2: can-relay comes from the PARSED list
-                                // (same reason as relayCapable above).
-                                val retryServers = retryJson
-                                    ?.let { RealtimeEngine.parseIceServersJson(it) }
-                                    .orEmpty()
-                                val canRelayNow =
-                                    retryServers.any { s -> s.urls.any { it.startsWith("turn") } }
-                                if (!relayRetried && canRelayNow && dead != null) {
-                                    relayRetried = true
-                                    Log.i(
-                                        TAG,
-                                        "direct ICE failed — automatic relay-only retry " +
-                                            "(turn.cloudflare.com)"
-                                    )
-                                    // v1.15.0: snapshot BOTH sides' candidate
-                                    // counts at the moment attempt 1 died —
-                                    // relay=0 on a side = that side could not
-                                    // allocate a TURN relay from its network.
-                                    diag(
-                                        "attempt 1 (all transports) dead — kid " +
-                                            (dead.ownCandidateCounts()) +
-                                            "; owner " +
-                                            RealtimeEngine.countCandidates(ownerCandidatesSeen)
-                                    )
-                                    runCatching { dead.stop() }
-                                    diag("attempt 2 started: relay-only engine (turn.cloudflare.com candidates only)")
-                                    if (ownTurnJson == null) {
-                                        // v1.15.2: this retry runs on the owner's
-                                        // shared credentials — seed the cache so
-                                        // the NEXT session starts at full speed.
-                                        TurnCredentials.seedFromShared(applicationContext, retryJson)
+                                val retryServers = relayServersNow()
+                                when {
+                                    // v1.17.2 fast path: attempt 1 died and relay
+                                    // is possible — claim + start the relay-only
+                                    // retry NOW (ICE itself told us direct is
+                                    // dead; no reason to wait for watchdog E).
+                                    !relayRetried.get() && dead != null &&
+                                        canRelayNow(retryServers) && claimRelayRetry() -> {
+                                        Log.i(
+                                            TAG,
+                                            "direct ICE failed — automatic relay-only retry " +
+                                                "(turn.cloudflare.com)"
+                                        )
+                                        // v1.15.0: snapshot BOTH sides' candidate
+                                        // counts at the moment attempt 1 died —
+                                        // relay=0 on a side = that side could not
+                                        // allocate a TURN relay from its network.
+                                        diag(
+                                            "attempt 1 (all transports) dead — kid " +
+                                                (dead.ownCandidateCounts()) +
+                                                "; owner " +
+                                                RealtimeEngine.countCandidates(ownerCandidatesSeen)
+                                        )
+                                        runCatching { dead.stop() }
+                                        diag("attempt 2 started: relay-only engine (turn.cloudflare.com candidates only)")
+                                        if (ownTurnJson == null) {
+                                            // v1.15.2: this retry runs on the owner's
+                                            // shared credentials — seed the cache so
+                                            // the NEXT session starts at full speed.
+                                            // (ownTurnJson is null in here by the
+                                            // check, so the source is ownerIceJson.)
+                                            TurnCredentials.seedFromShared(applicationContext, ownerIceJson.get())
+                                        }
+                                        currentEngine.set(
+                                            buildEngine(true, retryServers).also { it.start() }
+                                        )
                                     }
-                                    currentEngine.set(
-                                        buildEngine(true, retryServers).also { it.start() }
-                                    )
-                                } else {
-                                    // v1.15.0: the final failure now carries
-                                    // its full story in the doc — which side
-                                    // had how many relay candidates, and a
-                                    // plain-language verdict when a side had
-                                    // none (TURN allocation blocked there).
-                                    val second = currentEngine.get()
-                                    val kidCounts = second?.ownCandidateCounts()
-                                        ?: "(engine gone)"
-                                    val ownerCounts =
-                                        RealtimeEngine.countCandidates(ownerCandidatesSeen)
-                                    val verdict = buildString {
-                                        if (relayRetried) {
+                                    // v1.17.2: THIS engine is the relay-only retry
+                                    // (forceRelay) and it died — the honest end.
+                                    // The old code detected this via
+                                    // relayRetried=true; that is no longer enough:
+                                    // a LATE attempt-1 FAILED can arrive after the
+                                    // proactive watchdog already replaced it, and
+                                    // that stale event must NOT fail the session
+                                    // while attempt 2 is mid-handshake.
+                                    forceRelay -> {
+                                        val second = currentEngine.get()
+                                        val kidCounts = second?.ownCandidateCounts()
+                                            ?: "(engine gone)"
+                                        val ownerCounts =
+                                            RealtimeEngine.countCandidates(ownerCandidatesSeen)
+                                        val verdict = buildString {
                                             append("attempt 2 (relay-only) dead — kid ")
                                             append(kidCounts)
                                             append("; owner ").append(ownerCounts)
@@ -442,17 +484,33 @@ class RealtimeService : LifecycleService() {
                                                         "candidates (TURN unreachable from it)"
                                                 )
                                             }
-                                        } else if (!relayCapable && ownerIceJson.get() == null) {
-                                            append(
+                                        }
+                                        diag(verdict)
+                                        eScope.launch {
+                                            RealtimeSignaling.setStatus(sessionId, "failed")
+                                        }
+                                    }
+                                    // v1.17.2: a stale attempt-1 FAILED arriving
+                                    // AFTER the proactive retry started (its
+                                    // engine.stop() triggered this callback) —
+                                    // attempt 2 is mid-flight; do nothing.
+                                    relayRetried.get() -> Log.i(
+                                        TAG,
+                                        "stale attempt-1 FAILED after relay retry started — ignored"
+                                    )
+                                    // attempt 1 died and NO relay is possible —
+                                    // the honest end (unchanged v1.15.x behavior).
+                                    else -> {
+                                        if (!relayCapable && ownerIceJson.get() == null) {
+                                            diag(
                                                 "no retry possible — relay credentials " +
                                                     "were never available on the kid phone " +
                                                     "(own fetch failed, owner shared none)"
                                             )
                                         }
-                                    }
-                                    if (verdict.isNotBlank()) diag(verdict)
-                                    eScope.launch {
-                                        RealtimeSignaling.setStatus(sessionId, "failed")
+                                        eScope.launch {
+                                            RealtimeSignaling.setStatus(sessionId, "failed")
+                                        }
                                     }
                                 }
                             }
@@ -521,6 +579,10 @@ class RealtimeService : LifecycleService() {
                         lastAppliedAnswer.get() != answer
                     ) {
                         lastAppliedAnswer.set(answer)
+                        // v1.17.2: timestamp the FIRST applied answer — the
+                        // proactive relay watchdog (E below) counts its 15 s
+                        // direct-path budget from this moment.
+                        answerAppliedAt.compareAndSet(0L, SystemClock.elapsedRealtime())
                         engNow.onRemoteAnswer(answer)
                     }
                     session.ownerCandidates.forEach { c ->
@@ -564,6 +626,55 @@ class RealtimeService : LifecycleService() {
                     }
                     this@coroutineScope.cancel("no answer from owner")
                 }
+            }
+
+            // E) v1.17.2 PROACTIVE RELAY RETRY. The 2026-10-19 14:12 failure
+            //    (owner 4G, kid WiFi — "network is blocking" while kid
+            //    relay=6 AND owner relay=6): attempt 1 had healthy TURN
+            //    allocations on BOTH sides, but every direct pair was
+            //    silently dropped by the kid's router, and libwebrtc only
+            //    declares ICE FAILED after every doomed direct pair has
+            //    burned its full retransmit budget — 20-40+ s, LONGER than
+            //    the owner's 25 s connect deadline. The relay-only retry
+            //    (built for exactly this case) never got the chance: the
+            //    owner wrote status=failed first and tore the session down
+            //    while attempt 1 was still "checking" (proof in the failure
+            //    diag: kidDiag stuck at the initial "turn: available" line,
+            //    relay count stayed 6 — attempt-2 candidates never existed).
+            //    Fix: stop WAITING for the FAILED verdict. 15 s after the
+            //    answer is applied with no connection and relay possible,
+            //    start attempt 2 NOW: the retry offer reaches the owner at
+            //    ~16-17 s — inside its 25 s window, which re-arms on the
+            //    rebuild — and relay-only ICE connects in ~1-3 s with the
+            //    credentials already cached.
+            launch {
+                while (isActive && answerAppliedAt.get() == 0L) delay(500)
+                delay(Constants.RT_DIRECT_GIVEUP_MS)
+                if (!isActive || everConnected.get() || relayRetried.get()) return@launch
+                val servers = relayServersNow()
+                if (!canRelayNow(servers) || !claimRelayRetry()) return@launch
+                // Connected during the claim instant — leave the working
+                // direct session alone (the spent claim only affects this
+                // session, which is already live).
+                if (everConnected.get()) return@launch
+                val dead = currentEngine.get()
+                Log.i(
+                    TAG,
+                    "no connection " + (Constants.RT_DIRECT_GIVEUP_MS / 1000) +
+                        " s after answer — proactive relay-only retry"
+                )
+                diag(
+                    "attempt 1 still not connected " +
+                        (Constants.RT_DIRECT_GIVEUP_MS / 1000) +
+                        " s after the answer — the direct path is being blocked; " +
+                        "starting the relay-only retry early"
+                )
+                if (dead != null) runCatching { dead.stop() }
+                diag("attempt 2 started: relay-only engine (turn.cloudflare.com candidates only)")
+                if (ownTurnJson == null) {
+                    TurnCredentials.seedFromShared(applicationContext, ownerIceJson.get())
+                }
+                currentEngine.set(buildEngine(true, servers).also { it.start() })
             }
 
             // D) Hard safety cap — nothing streams forever.

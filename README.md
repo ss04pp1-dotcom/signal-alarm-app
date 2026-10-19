@@ -496,6 +496,56 @@ harmless (unknown signal types are ignored). `scripts/check_v1120.py`
 (50 symbol + manifest + version checks) and `scripts/scan_kotlin.py`
 (state-machine brace scanner) — ALL PASS.
 
+## v1.17.2 — proactive relay retry (the "WiFi check fails, mobile data works" fix)
+
+The 2026-10-19 14:12 failure (owner on 4G, kid on WiFi) exposed a timing
+hole in the v1.14.0 relay rescue. The failure diag told the whole story:
+kid `relay=6`, owner `relay=6` — both phones had healthy Cloudflare TURN
+allocations — yet the check failed with "the network is blocking the
+connection", and the kid's diag was still stuck at the initial
+`turn: available (relay possible)` line: **the automatic relay-only retry
+never ran**.
+
+Why: on a router that silently drops peer-to-peer traffic, every direct
+candidate pair only dies after burning its full retransmit budget, so
+libwebrtc needs 20-40+ s to declare ICE FAILED — longer than the owner's
+25 s connect deadline (`RT_CONNECT_TIMEOUT_MS`). The owner wrote
+`status=failed` and tore the session down while attempt 1 was still
+"checking"; the relay-only retry (built for exactly this network) never
+got the chance to start. On mobile data the direct path connects in
+~1-3 s, so the rescue is never needed there — which is exactly why the
+same check succeeded from data at the same minute.
+
+The fix (kid side only, `RealtimeService`):
+
+1. **Proactive relay retry watchdog.** 15 s after the owner's answer is
+   applied (`RT_DIRECT_GIVEUP_MS`), if the session is still not
+   connected and relay is possible, start the relay-only engine NOW —
+   no longer waiting for the slow FAILED verdict. The retry offer
+   reaches the owner at ~16-17 s, inside its 25 s window (the deadline
+   re-arms on the rebuild), and relay-only ICE connects in ~1-3 s with
+   credentials already cached.
+2. **Thread-safe retry claim.** The retry can now be triggered from two
+   places (the engine's FAILED callback — the fast path — and the
+   watchdog), so the one-shot claim is an `AtomicBoolean`; whichever
+   path wins, the other silently stands down.
+3. **Honest failure discrimination.** A stale attempt-1 FAILED arriving
+   after the proactive retry started (its own `engine.stop()` triggers
+   it) is ignored instead of being mistaken for "attempt 2 died" — the
+   engine's captured `forceRelay` flag now discriminates the two
+   engines. The real attempt-2 failure keeps its full
+   which-side-had-relay=0 verdict.
+4. **Happy path untouched.** `everConnected` stands the watchdog down
+   the moment any pair connects; a working direct path that needed 14.9 s
+   is still a working direct path. Direct connects in ~1-3 s on friendly
+   NATs, so mobile-data checks behave exactly as before.
+
+Compatibility: identical install over v1.17.1 (version 43 / 1.17.2); no
+Firestore rules, backend or signaling changes — the owner side already
+handles a second offer (the v1.14.0 rebuild path), so an old owner +
+new kid still works, and a new owner + old kid simply keeps the old
+25 s behavior.
+
 ## License
 
 This project is provided as-is. You are free to use, modify, and distribute
