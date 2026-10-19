@@ -598,19 +598,45 @@ init {
             }
         }
         viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
-                if (status == SignalStatus.failed || status == SignalStatus.expired) {
-                    if (_ui.value.isTakingSnapshot) {
-                        _ui.value = _ui.value.copy(
-                            isTakingSnapshot = false,
-                            isError = true,
-                            resultText = "Snapshot failed on the receiver — check its camera permission / Display over other apps.",
-                        )
+            // v1.17.4: read the doc's failReason too (v1.6.1 did this for
+            // screenshots/audio but photos kept one generic guess) — the kid
+            // has written precise reasons for a while (camera_busy,
+            // camera_permission_missing, camera_capture_failed ...).
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                        if (_ui.value.isTakingSnapshot) {
+                            _ui.value = _ui.value.copy(
+                                isTakingSnapshot = false,
+                                isError = true,
+                                resultText = photoFailureText(reason),
+                            )
+                        }
+                        gate.cancel()
                     }
-                    gate.cancel()
                 }
-            }
         }
+    }
+
+    /** v1.17.4: reason-mapped photo failure text — the photo path was the
+     *  last capture feature still showing one generic guess ("check its
+     *  camera permission / Display over other apps") for EVERY failure,
+     *  including "camera busy" which the kid has reported precisely since
+     *  v1.3.x. Mirrors screenshotFailureText()/audioFailureText(). */
+    private fun photoFailureText(reason: String?): String = when (reason) {
+        "camera_permission_missing" ->
+            "Photos failed — the receiver phone's camera permission is turned off."
+        "camera_busy" ->
+            "Photos failed — another app was using the receiver phone's camera " +
+                "at that moment (video call / camera app). Try again."
+        "camera_capture_failed" ->
+            "Photos failed — the camera did not deliver a frame on the receiver " +
+                "phone. Try again."
+        "overlay_permission_missing" ->
+            "Photos failed — enable 'Display over other apps' for the app on the " +
+                "receiver phone."
+        else ->
+            "Snapshot failed on the receiver — check its camera permission / Display over other apps."
     }
 
     /** Send the remote SCREENSHOT command and watch for the result. */
@@ -1014,11 +1040,18 @@ init {
     private fun endLiveStreamLocally(keepResultText: Boolean) {
         liveWakeJob?.cancel()
         liveWakeJob = null
+        // v1.17.4 (audit): snapshot the wake ids BEFORE cancelLiveJobs() —
+        // cancelLiveJobs() clears liveWakeIds, so the old order (cancel
+        // first, toList second) always produced an EMPTY list and the
+        // owner-side leftover-chunk sweep below was DEAD CODE since it was
+        // written. The kid's own +60 s sweep covered the gap, but whenever
+        // the kid process died first (or its sweep failed) orphaned chunk
+        // docs stayed in Firestore forever.
+        val sids = liveWakeIds.toList()
         cancelLiveJobs()
         // Sweep any leftover chunk docs of EVERY wake signal of this session
         // (the receiver may still write a few for a moment after STOP —
         // chunks are encrypted, so leftovers are inert).
-        val sids = liveWakeIds.toList()
         if (sids.isNotEmpty()) {
             viewModelScope.launch {
                 sids.forEach { sid ->

@@ -380,6 +380,22 @@ export default {
         // v1.10.1 catch-up can still deliver — mirrors send.js /
         // functions/src/index.js. Never write "failed" here.
         console.error('FCM send failed:', fcmRes.status, errText.slice(0, 300));
+        // v1.17.4: a permanently DEAD token (FCM v1 error reason
+        // "UNREGISTERED") failed every push forever while the device doc
+        // kept advertising it. Clear the stored token (empty string = the
+        // no-token path above) — the phone's next heartbeat registers a
+        // FRESH one. Transient errors (quota, 5xx) leave the token alone.
+        if (/UNREGISTERED/i.test(errText) ||
+            (/INVALID_ARGUMENT/i.test(errText) && /token/i.test(errText))) {
+          try {
+            await fsPatchFields(pid, token, 'devices/' + encodeURIComponent(targetDeviceId), {
+              fcmToken: { stringValue: '' },
+            });
+            console.warn('Cleared dead FCM token for device', targetDeviceId);
+          } catch (e) {
+            console.warn('token clear failed:', e && e.message);
+          }
+        }
         return json({ error: extractFcmError(errText) || 'fcm_send_failed: ' + fcmRes.status }, 500);
       }
 

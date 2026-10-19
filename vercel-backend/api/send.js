@@ -80,10 +80,27 @@ export default async function handler(req, res) {
       },
     };
 
-    await messaging.send(message);
-    await snap.ref.update({ status: 'delivered', deliveredAt: new Date() });
-
-    return res.status(200).json({ success: true });
+    try {
+      await messaging.send(message);
+      await snap.ref.update({ status: 'delivered', deliveredAt: new Date() });
+      return res.status(200).json({ success: true });
+    } catch (sendError) {
+      // v1.17.4: a permanently DEAD token (app uninstalled / data cleared /
+      // token rotated) used to fail every push forever while the device doc
+      // kept advertising it — the sender could not tell "phone offline"
+      // from "token dead". Clearing the stored token flips future sends to
+      // the no-token path (202 deferred -> catch-up), and the phone's next
+      // heartbeat re-registers a FRESH token — self-healing. Push-channel
+      // hiccups (quota, 5xx) leave the token alone.
+      const code = String(sendError && sendError.code || sendError && sendError.message || '');
+      if (code.includes('registration-token-not-registered') ||
+          code.includes('invalid-registration-token') ||
+          code.includes('messaging/invalid-registration-token')) {
+        await deviceSnap.ref.update({ fcmToken: '' }).catch(() => {});
+        console.warn('Cleared dead FCM token for device', targetDeviceId);
+      }
+      throw sendError;
+    }
   } catch (error) {
     console.error('Error:', error);
     return res.status(500).json({ error: error.message });

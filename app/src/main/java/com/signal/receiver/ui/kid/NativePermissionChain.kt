@@ -11,6 +11,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -21,6 +22,7 @@ import com.signal.receiver.permission.PermissionManager
 import com.signal.receiver.ui.home.HomeViewModel
 import com.signal.receiver.util.AppMode
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 // ---------------------------------------------------------------------------
 // v1.10.6 NATIVE PERMISSION CHAIN (kid build)
@@ -207,6 +209,9 @@ fun NativePermissionChain(
         cursor += 1
     }
 
+    // v1.17.4: scope for the delayed re-check below (MIUI/ColorOS grace).
+    val chainScope = rememberCoroutineScope()
+
     // --- Start trigger: fires once the real permission state has loaded and
     //     a critical permission is still missing. Never re-fires for this
     //     composition once started; [NativeChainSession] survives
@@ -261,6 +266,12 @@ fun NativePermissionChain(
     // --- Return detection for Settings pages / system dialogs: granted ->
     //     next step; returned WITHOUT granting -> halt quietly for this
     //     session (no trap, no loop of Settings pages).
+    //     v1.17.4 (audit): some ROMs (MIUI, ColorOS) resume the activity a
+    //     BEAT before the grant commit becomes visible to PackageManager —
+    //     the single immediate check then saw "not granted" and halted the
+    //     whole chain for the session even though the user HAD granted it.
+    //     A 400 ms delayed re-check now catches that; only a REAL miss
+    //     (still ungranted after the beat) halts the chain.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -270,8 +281,18 @@ fun NativePermissionChain(
                 val step = steps.getOrNull(cursor)
                 if (step != null && step.check(pm)) {
                     cursor += 1
-                } else {
-                    NativeChainSession.haltedThisSession = true
+                } else if (step != null) {
+                    chainScope.launch {
+                        delay(400)
+                        if (!step.check(pm)) {
+                            NativeChainSession.haltedThisSession = true
+                        } else {
+                            // The grant just was not visible yet — continue
+                            // the chain exactly as an instant success would.
+                            viewModel.refresh()
+                            cursor += 1
+                        }
+                    }
                 }
             }
         }

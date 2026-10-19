@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Boot + package-replaced receiver.
@@ -49,14 +50,23 @@ class BootReceiver : BroadcastReceiver() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope.launch {
             try {
-                val app = SignalApp.get(context)
-                runCatching { app.authGate.silentSignIn() }
-                runCatching { app.fcmRegistrar.ensureRegistered(force = true) }
-                // Re-arm the exact-alarm heartbeat (alarms are lost on reboot)
-                // and refresh presence right away — a reboot proves the phone
-                // is alive and online.
-                com.signal.receiver.receiver.HeartbeatScheduler.scheduleNext(context)
-                runCatching { app.firestoreRepository.heartbeat() }
+                // v1.17.4: goAsync() gives the receiver ~10 s before the
+                // system declares the broadcast overdue — a slow boot-time
+                // network (auth + token registration + heartbeat) could
+                // blow past that window. The timeout bounds the whole
+                // block; whatever did not finish keeps its runCatching
+                // semantics and simply retries on the next heartbeats
+                // (WorkManager + the exact-alarm scheduler both self-heal).
+                withTimeoutOrNull(8_000L) {
+                    val app = SignalApp.get(context)
+                    runCatching { app.authGate.silentSignIn() }
+                    runCatching { app.fcmRegistrar.ensureRegistered(force = true) }
+                    // Re-arm the exact-alarm heartbeat (alarms are lost on
+                    // reboot) and refresh presence right away — a reboot
+                    // proves the phone is alive and online.
+                    com.signal.receiver.receiver.HeartbeatScheduler.scheduleNext(context)
+                    runCatching { app.firestoreRepository.heartbeat() }
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "Boot re-registration failed: ${t.message}")
             } finally {

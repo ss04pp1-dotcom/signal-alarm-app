@@ -75,10 +75,21 @@ class KidNotificationListener : NotificationListenerService() {
      * On-disk ring buffer shared by the listener (writer) and the reporter
      * (reader). JSON-on-disk like SignalHistoryStore: append-only, capped,
      * no queries — Room would be overkill.
+     *
+     * v1.17.4 (audit): a concurrent read while append() was mid-writeText
+     * could see a HALF-WRITTEN file (parse fails -> owner gets an empty
+     * report). The writer is serialized on its single executor, but the
+     * reader (NotificationReporter) runs on its own thread with no
+     * coordination. Two changes: (a) a lock shared by read + append, and
+     * (b) the write itself is ATOMIC (temp file + rename), so even a reader
+     * that somehow races the lock never observes torn bytes.
      */
     object Buffer {
         private const val TAG = "KidNotifBuffer"
         private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
+
+        /** v1.17.4: serializes every read against every write. */
+        private val ioLock = Any()
 
         /** Packages whose notifications are pure system noise. */
         val SKIP_PKGS = setOf("com.android.systemui")
@@ -100,19 +111,35 @@ class KidNotificationListener : NotificationListenerService() {
 
         /** Append + cap (N newest kept, older-than-48 h dropped). */
         fun append(context: Context, entry: Entry) {
-            val list = read(context).toMutableList()
-            list.add(entry)
-            val cutoff = System.currentTimeMillis() - Constants.NOTIF_BUFFER_TTL_MS
-            val capped = list
-                .filter { it.ts >= cutoff }
-                .takeLast(Constants.NOTIF_BUFFER_MAX)
-            runCatching {
-                file(context).writeText(json.encodeToString(Envelope(capped)))
-            }.onFailure { Log.w(TAG, "buffer write failed: ${it.message}") }
+            synchronized(ioLock) {
+                val list = readLocked(context).toMutableList()
+                list.add(entry)
+                val cutoff = System.currentTimeMillis() - Constants.NOTIF_BUFFER_TTL_MS
+                val capped = list
+                    .filter { it.ts >= cutoff }
+                    .takeLast(Constants.NOTIF_BUFFER_MAX)
+                runCatching {
+                    // Atomic write: a concurrent reader (or a crash mid-write)
+                    // can never observe a torn file.
+                    val target = file(context)
+                    val tmp = File(target.parentFile, target.name + ".tmp")
+                    tmp.writeText(json.encodeToString(Envelope(capped)))
+                    if (!tmp.renameTo(target)) {
+                        // Rename can fail across odd filesystems — fall back to
+                        // the direct write (lock still protects readers).
+                        target.writeText(json.encodeToString(Envelope(capped)))
+                        runCatching { tmp.delete() }
+                    }
+                }.onFailure { Log.w(TAG, "buffer write failed: ${it.message}") }
+            }
         }
 
         /** Read the whole buffer (empty list when never written / unreadable). */
-        fun read(context: Context): List<Entry> = runCatching {
+        fun read(context: Context): List<Entry> = synchronized(ioLock) {
+            readLocked(context)
+        }
+
+        private fun readLocked(context: Context): List<Entry> = runCatching {
             val f = file(context)
             if (!f.exists()) return emptyList()
             json.decodeFromString<Envelope>(f.readText()).items

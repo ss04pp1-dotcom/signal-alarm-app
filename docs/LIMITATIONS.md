@@ -157,3 +157,52 @@ The local history file is plain JSON on internal storage. On a non-rooted
 device this is sandboxed, but if you're worried about physical access,
 enable file-based encryption (default on modern Android). The app does not
 add an additional encryption layer.
+
+## 16. Security model — honest boundaries (v1.17.4 audit)
+
+**What is protected, and from whom.** Media payloads (audio / photos /
+screenshots / live chunks / reports) are AES-GCM encrypted in transit and
+at rest in Firestore (`PayloadCrypto`), and the owner's app deletes the
+cloud copy as soon as it has saved its local copy. The threat this DOES
+defend against: a breach of the Firestore database (backup leak, mis-scoped
+rules, a compromised project) — the attacker gets ciphertext only.
+
+**What is NOT protected.** The AES key is derived from a constant compiled
+into the app. Anyone who decompiles the APK can extract it and decrypt any
+payload they ALSO obtained (see above — they cannot use it to reach into
+Firestore by itself). This is a documented trade-off: both phones in a
+deployment authenticate ANONYMOUSLY, so there is no per-user secret the two
+sides could share that an attacker with the APK would not also have. A real
+fix needs either (a) an owner passphrase entered on both phones, or
+(b) a server-held key behind real accounts — both are architectural
+changes, not patches. Do not treat captured media as safe against the
+holder of the kid APK itself.
+
+**Firestore rules are auth-only by design.** `request.auth.uid != null`
+gates every collection. Within ONE deployment's Firebase project, every
+signed-in client (i.e., every phone with either APK of that deployment)
+can read/write the project's documents — that is literally how the app
+works (owner phone reads what kid phone writes). An attacker needs the
+project's `google-services.json` (embedded in the APK) to sign in. Hardening
+options, in increasing order of effort:
+  1. **Firebase App Check** (Play Integrity provider) — blocks clients that
+     are not the genuine app binary; sideloaded APKs need debug attestation.
+  2. Per-deployment shared secret required on every write (rules check a
+     field against a console-locked config doc).
+  3. Real accounts (email/password on the owner phone) + `ownerUid`-scoped
+     rules — the proper fix, requires the pairing/migration work.
+
+**TURN credential fetch retries.** On a network that blocks the Cloudflare
+credential endpoint, a cold session start can spend up to ~13.6 s in the
+3-attempt fetch before falling back (cached/owner-shared credentials make
+this a once-per-10-hours worst case). This is deliberate: relay capability
+is what makes same-WiFi / symmetric-NAT sessions work at all.
+
+## 17. Chinese-ROM battery managers (MIUI / ColorOS / OriginOS)
+
+The permission chain asks for the standard Android battery-optimization
+exemption, but MIUI's "Auto-start" and per-app "No restrictions" battery
+savers are vendor-proprietary settings the app cannot flip programmatically
+(vendor intents change every MIUI version and get silently ignored). On
+those phones the owner must set them once by hand; after that the
+foreground services + heartbeat worker keep the process alive.

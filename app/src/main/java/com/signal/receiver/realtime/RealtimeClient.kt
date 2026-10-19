@@ -238,15 +238,19 @@ class RealtimeClient(private val context: Context) {
                     createPcAndAnswer(sessionId, offer, forceRelay = isRetry)
                 }
                 // Trickled kid candidates (applied whenever they arrive).
+                // v1.17.4 (audit): only CONSUME a candidate when a pc
+                // exists to take it — during the rebuild window (old pc
+                // disposed, new one still building on the executor) the
+                // old code marked it applied and dropped it forever; the
+                // appliedCandidates.clear() above plus this guard lets the
+                // next snapshot re-deliver it to the new pc.
                 session.kidCandidates.forEach { c ->
-                    if (appliedCandidates.add(c)) {
-                        val p = pc
-                        if (p != null) {
-                            executor.execute {
-                                runCatching {
-                                    RealtimeEngine.stringToCandidate(c)
-                                        ?.let { p.addIceCandidate(it) }
-                                }
+                    val p = pc
+                    if (p != null && appliedCandidates.add(c)) {
+                        executor.execute {
+                            runCatching {
+                                RealtimeEngine.stringToCandidate(c)
+                                    ?.let { p.addIceCandidate(it) }
                             }
                         }
                     }
@@ -297,6 +301,17 @@ class RealtimeClient(private val context: Context) {
                 // v1.15.0: counts are per-pc — a rebuild resets them so a
                 // failure diag describes the pc that actually died.
                 ownCandidates.clear()
+                // v1.17.4 (audit): appliedCandidates too — the kid's relay
+                // retry offer arrives on the SAME session doc, and every kid
+                // candidate string we consumed for attempt 1 must become
+                // eligible again for the NEW pc: the next snapshot
+                // re-delivers the doc's whole candidate array, and without
+                // this clear the fresh relay candidates that arrived while
+                // pc == null (mid-rebuild window) stay consumed-but-never-
+                // applied — exactly the pairs the retry needs. Old attempt-1
+                // candidates re-applied to a relay-only pc simply cannot
+                // pair (harmless).
+                appliedCandidates.clear()
 
                 if (factory == null) {
                     PeerConnectionFactory.initialize(

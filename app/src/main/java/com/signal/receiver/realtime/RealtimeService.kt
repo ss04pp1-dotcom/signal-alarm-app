@@ -754,6 +754,14 @@ class RealtimeService : LifecycleService() {
             // v1.14.0: stop the LATEST engine of THIS session (engine2 if
             // the relay retry swapped it in).
             runCatching { currentEngine.get()?.stop() }
+            // v1.17.4: the session doc's job is done — delete it instead of
+            // leaving SDP + candidate arrays + diag text in /rt_sessions
+            // forever (they are dead weight nobody reads again, and they
+            // accumulated one doc per realtime session since v1.7.0). The
+            // owner's observer treats a vanished doc as a no-op; a deletion
+            // failure is only logged (a leftover doc is harmless).
+            runCatching { RealtimeSignaling.deleteSession(sessionId) }
+                .onFailure { Log.w(TAG, "session doc cleanup failed: ${it.message}") }
         }
     }
 

@@ -110,6 +110,17 @@ object RealtimeSignaling {
         doc(sessionId).get().await().getString("ownerIce")
     }.getOrNull()
 
+    /**
+     * v1.17.4: delete a finished session doc. Every realtime session left
+     * a doc in /rt_sessions FOREVER (offer/answer SDP, candidate arrays,
+     * diag text) — pure dead weight that never gets read again. The owner's
+     * observer treats a vanished doc as a no-op (snapshot == null branch),
+     * so deleting at session end is invisible to a live listener.
+     */
+    suspend fun deleteSession(sessionId: String): Result<Unit> = runCatching {
+        doc(sessionId).delete().await()
+    }
+
     /** Live session view. Emits the CURRENT doc immediately, then on change. */
     @OptIn(ExperimentalCoroutinesApi::class)
     fun observe(sessionId: String): Flow<RtSession?> = callbackFlow {

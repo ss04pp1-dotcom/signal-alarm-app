@@ -113,6 +113,22 @@ exports.onSignalCreated = onDocumentCreated(
       // case) — a "failed" status here would make the catch-up skip the
       // signal forever while the kid phone is alive but process-dead.
       console.error(`FCM send failed for signal ${signalId}:`, err.message);
+
+      // v1.17.4: a permanently DEAD token (uninstalled / data cleared /
+      // rotated) failed every push forever while the device doc kept
+      // advertising it. Clearing it flips future sends to the no-token
+      // path (left for catch-up) and the phone's next heartbeat
+      // re-registers a fresh token. Transient FCM errors leave it alone.
+      const code = String((err && err.code) || "");
+      if (
+        code.includes("messaging/registration-token-not-registered") ||
+        code.includes("messaging/invalid-registration-token")
+      ) {
+        await deviceSnap.ref
+          .update({ fcmToken: "" })
+          .catch((e) => console.warn("token clear failed:", e.message));
+        console.warn(`Cleared dead FCM token for device ${targetDeviceId}`);
+      }
     }
   }
 );

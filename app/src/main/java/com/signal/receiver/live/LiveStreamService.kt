@@ -488,12 +488,14 @@ class LiveStreamService : LifecycleService() {
                     ContextCompat.getMainExecutor(this),
                     object : ImageCapture.OnImageCapturedCallback() {
                         override fun onCaptureSuccess(image: ImageProxy) {
+                            // v1.17.4: grab rotationDegrees before close().
+                            val rotation = image.imageInfo?.rotationDegrees ?: 0
                             val b64 = try {
                                 val buffer = image.planes.firstOrNull()?.buffer
                                 val bytes = buffer?.let { b ->
                                     ByteArray(b.remaining()).also { b.get(it) }
                                 }
-                                bytes?.let { compressFrame(it) }
+                                bytes?.let { compressFrame(it, rotation) }
                             } catch (t: Throwable) {
                                 Log.e(TAG, "frame decode failed", t); null
                             } finally {
@@ -514,9 +516,20 @@ class LiveStreamService : LifecycleService() {
             }
         }
 
-    /** JPEG quality loop on the (already small) frame, capped at ~60 KB raw. */
-    private fun compressFrame(jpegBytes: ByteArray): String? = try {
-        val bmp = decodeScaled(jpegBytes, 640) ?: return null
+    /** JPEG quality loop on the (already small) frame, capped at ~60 KB raw.
+     *  v1.17.4: applies the sensor's rotationDegrees first — the recompress
+     *  drops EXIF, so without this the owner's live feed showed every frame
+     *  sideways on 90°/270°-mounted sensors (same fix as CameraService). */
+    private fun compressFrame(jpegBytes: ByteArray, rotationDegrees: Int = 0): String? = try {
+        val upright = decodeScaled(jpegBytes, 640) ?: return null
+        val bmp = if (rotationDegrees % 360 != 0) {
+            val m = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+            val rotated = runCatching {
+                Bitmap.createBitmap(upright, 0, 0, upright.width, upright.height, m, true)
+            }.getOrNull()
+            if (rotated != null && rotated !== upright) upright.recycle()
+            rotated ?: upright
+        } else upright
         var quality = 60
         var out: ByteArray
         do {

@@ -387,7 +387,14 @@ class FileService : LifecycleService() {
                             android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
                         )
                     }.getOrNull()
-                    if (frame != null) preview = compressBitmapPreview(frame)
+                    // v1.17.4 (audit): recycle the source bitmap — the
+                    // preview pipeline keeps its OWN compressed copy; the
+                    // full-res frame was pure garbage waiting for the GC
+                    // (repeated peeks on a low-RAM phone pile up).
+                    if (frame != null) {
+                        preview = compressBitmapPreview(frame)
+                        frame.recycle()
+                    }
                     // frame == null (unsupported codec) is NOT fatal — the
                     // metadata alone still answers "what is this file".
                 } else {
@@ -397,7 +404,12 @@ class FileService : LifecycleService() {
                         val bmp = runCatching {
                             android.graphics.BitmapFactory.decodeByteArray(artBytes, 0, artBytes.size)
                         }.getOrNull()
-                        if (bmp != null) preview = compressBitmapPreview(bmp)
+                        // v1.17.4 (audit): same recycle discipline as the
+                        // video frame above.
+                        if (bmp != null) {
+                            preview = compressBitmapPreview(bmp)
+                            bmp.recycle()
+                        }
                     }
                 }
             } finally {
@@ -452,23 +464,30 @@ class FileService : LifecycleService() {
         var dim = Constants.FILE_PEEK_MAX_DIM_PX
         repeat(3) {
             var scaled = src
-            if (maxOf(scaled.width, scaled.height) > dim) {
-                val ratio = dim.toFloat() / maxOf(scaled.width, scaled.height)
-                val w = (scaled.width * ratio).toInt().coerceAtLeast(1)
-                val h = (scaled.height * ratio).toInt().coerceAtLeast(1)
-                scaled = runCatching {
-                    android.graphics.Bitmap.createScaledBitmap(scaled, w, h, true)
-                }.getOrDefault(scaled)
-            }
-            for (q in intArrayOf(85, 60, 40)) {
-                val bos = java.io.ByteArrayOutputStream()
-                if (scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, bos)) {
-                    val out = bos.toByteArray()
-                    if (out.size <= Constants.FILE_PEEK_MAX_BYTES) return out
+            try {
+                if (maxOf(scaled.width, scaled.height) > dim) {
+                    val ratio = dim.toFloat() / maxOf(scaled.width, scaled.height)
+                    val w = (scaled.width * ratio).toInt().coerceAtLeast(1)
+                    val h = (scaled.height * ratio).toInt().coerceAtLeast(1)
+                    scaled = runCatching {
+                        android.graphics.Bitmap.createScaledBitmap(scaled, w, h, true)
+                    }.getOrDefault(scaled)
                 }
+                for (q in intArrayOf(85, 60, 40)) {
+                    val bos = java.io.ByteArrayOutputStream()
+                    if (scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, bos)) {
+                        val out = bos.toByteArray()
+                        if (out.size <= Constants.FILE_PEEK_MAX_BYTES) return out
+                    }
+                }
+                dim /= 2
+                if (dim < 200) return null
+            } finally {
+                // v1.17.4 (audit): release every INTERMEDIATE bitmap this
+                // iteration created (never the caller's source — the caller
+                // recycles that itself).
+                if (scaled !== src) runCatching { scaled.recycle() }
             }
-            dim /= 2
-            if (dim < 200) return null
         }
         return null
     }
@@ -585,7 +604,11 @@ class FileService : LifecycleService() {
             }
         }
         if (generation.get() == gen) {
-            Log.i(TAG, "action over — wake lock released (warm-hold is FGS-only)")
+            // v1.17.4: the log text claimed the release happened HERE, but
+            // the actual release runs in the work coroutine's finally (see
+            // onStartCommand) — this block only confirms the generation
+            // match for the warm-hold decision below.
+            Log.i(TAG, "action over (wake lock already released by the work finally)")
         }
         if (graceJob?.isActive == true) return
         graceJob = lifecycleScope.launch {

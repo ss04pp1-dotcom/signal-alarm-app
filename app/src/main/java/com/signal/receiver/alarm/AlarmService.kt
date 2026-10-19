@@ -206,9 +206,11 @@ class AlarmService : LifecycleService() {
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
         val pm = getSystemService<PowerManager>() ?: return
+        // v1.17.4: dropped the ON_AFTER_RELEASE flag — it only means anything
+        // for screen-brightening wake lock levels (FULL/SCREEN_*), and with
+        // PARTIAL_WAKE_LOCK it is dead weight (harmless, but confusing).
         wakeLock = pm.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK or
-                PowerManager.ON_AFTER_RELEASE,
+            PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::AlarmService",
         ).apply { acquire(60_000L * 10) /* 10 minutes cap */ }
     }

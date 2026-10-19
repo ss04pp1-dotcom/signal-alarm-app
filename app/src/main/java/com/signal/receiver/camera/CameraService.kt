@@ -232,12 +232,15 @@ class CameraService : LifecycleService() {
                 object : ImageCapture.OnImageCapturedCallback() {
                     override fun onCaptureSuccess(image: ImageProxy) {
                         // A failed shot just yields null — never a crash.
+                        // v1.17.4: imageInfo.rotationDegrees is captured
+                        // BEFORE close() — reading it after close() throws.
+                        val rotation = image.imageInfo?.rotationDegrees ?: 0
                         val b64 = try {
                             val buffer = image.planes.firstOrNull()?.buffer
                             val bytes = buffer?.let { b ->
                                 ByteArray(b.remaining()).also { b.get(it) }
                             }
-                            bytes?.let { compressToBase64(it) }
+                            bytes?.let { compressToBase64(it, rotation) }
                         } catch (t: Throwable) {
                             Log.e(TAG, "Frame decode failed", t)
                             null
@@ -260,13 +263,29 @@ class CameraService : LifecycleService() {
     }
 
     /**
-     * Decode + downscale to max 1280px, then JPEG-encode with a quality loop
+     * Decode + downscale to max 1280px, rotate by the sensor's rotationDegrees
+     * (v1.17.4: BitmapFactory ignores EXIF/rotation metadata, and the
+     * recompress below DROPS it — on sensors mounted 90/270° every photo
+     * arrived sideways at the owner), then JPEG-encode with a quality loop
      * that keeps the RAW output under ~260 KB (≈350 KB after Base64), so two
      * photos + the status field always fit inside Firestore's 1 MiB doc limit.
      */
-    private fun compressToBase64(jpegBytes: ByteArray): String? {
+    private fun compressToBase64(jpegBytes: ByteArray, rotationDegrees: Int = 0): String? {
         return try {
-            val bmp = decodeScaled(jpegBytes, MAX_DIM_PX) ?: return null
+            val upright = decodeScaled(jpegBytes, MAX_DIM_PX) ?: return null
+            val bmp = if (rotationDegrees % 360 != 0) {
+                // Apply the capture-time rotation the sensor reported; the
+                // recompressed JPEG below has no EXIF, so this is the only
+                // place orientation can survive.
+                val m = android.graphics.Matrix().apply {
+                    postRotate(rotationDegrees.toFloat())
+                }
+                val rotated = runCatching {
+                    android.graphics.Bitmap.createBitmap(upright, 0, 0, upright.width, upright.height, m, true)
+                }.getOrNull()
+                if (rotated != null && rotated !== upright) upright.recycle()
+                rotated ?: upright
+            } else upright
             var quality = 65
             var out: ByteArray
             do {

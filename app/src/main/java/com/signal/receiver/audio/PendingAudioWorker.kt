@@ -58,11 +58,19 @@ class PendingAudioWorker(
                 // signal doc in Firestore. If ours is already deleted
                 // (NOT_FOUND), this audio is no longer wanted anywhere —
                 // drop the queue entry instead of retrying forever.
-                val notFound = (result.exceptionOrNull() as? FirebaseFirestoreException)
-                    ?.code == FirebaseFirestoreException.Code.NOT_FOUND
-                if (notFound) {
+                // v1.17.4: PERMISSION_DENIED is terminal too — if the
+                // deployed rules stop allowing the write, retrying every
+                // backoff cycle forever just burns battery and the queue
+                // file stays on disk indefinitely (the audit's "jam").
+                val fe = result.exceptionOrNull() as? FirebaseFirestoreException
+                val terminal = fe?.code == FirebaseFirestoreException.Code.NOT_FOUND ||
+                    fe?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                if (terminal) {
                     runCatching { f.delete() }
-                    Log.w(TAG, "Signal doc gone (superseded by a newer recording) — dropping queued audio for $signalId")
+                    Log.w(
+                        TAG,
+                        "Signal doc ${if (fe?.code == FirebaseFirestoreException.Code.NOT_FOUND) "gone (superseded)" else "rejects the write (permission)"} — dropping queued audio for $signalId"
+                    )
                 } else {
                     remaining++
                 }
