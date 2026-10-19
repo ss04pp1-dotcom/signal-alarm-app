@@ -132,8 +132,11 @@ object SignalHandler {
                 // creation time so LiveStreamService can ignore a STALE stop
                 // (created before a newer stream started, delivered late by
                 // a frozen phone) instead of killing the newer stream.
+                // v1.18.0 (audit R2): RealtimeService now gets the SAME
+                // guard — a late stale stop used to terminate a NEWER
+                // realtime session.
                 runCatching { LiveStreamService.stopIfRunning(signal.createdAt) }
-                runCatching { RealtimeService.stopIfRunning() }
+                runCatching { RealtimeService.stopIfRunning(signal.createdAt) }
                 // v1.12.0: STOP also aborts a running file download (the
                 // owner's stop always means "stop what you're doing").
                 runCatching { FileService.stopIfRunning(signal.createdAt) }
@@ -553,6 +556,7 @@ object SignalHandler {
                                 trampolineIntent(
                                     context, signal.signalId, action = "start_rt",
                                     rtSession = sessionId, rtKind = kind,
+                                    timestamp = signal.createdAt,
                                 )
                             )
                         }.isSuccess
@@ -566,7 +570,7 @@ object SignalHandler {
                         // overlay trampoline (resumed activity => legal start)
                         // recovers it — the same path audio/camera sessions use.
                         val direct = runCatching {
-                            RealtimeService.start(context, sessionId, kind)
+                            RealtimeService.start(context, sessionId, kind, signal.createdAt)
                         }
                         failed = if (direct.isSuccess) {
                             false
@@ -576,6 +580,7 @@ object SignalHandler {
                                     trampolineIntent(
                                         context, signal.signalId, action = "start_rt",
                                         rtSession = sessionId, rtKind = kind,
+                                        timestamp = signal.createdAt,
                                     )
                                 )
                             }.isSuccess

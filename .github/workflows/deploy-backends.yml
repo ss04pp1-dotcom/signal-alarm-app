@@ -1,0 +1,373 @@
+name: Deploy Backends (v1.18.0)
+
+# =============================================================================
+# ONE workflow for ALL backend services (audit B1..B7):
+#
+#   deploy-worker    Cloudflare Worker  — AUTO on push touching cloudflare-backend/
+#   deploy-vercel    Vercel function    — AUTO on push touching vercel-backend/
+#   rules-tests      Firestore rules unit tests (emulator) — on rules change + manual
+#   deploy-firebase  Functions + Rules — MANUAL ONLY (workflow_dispatch)
+#
+# Why manual for Firebase: deploying the LOCKED rules is a production security
+# change. The order that MUST be followed (documented in the release notes):
+#   1. Update BOTH phones to the app version with account sign-in and finish
+#      the Account setup on each (same email + password on both).
+#   2. Set the OWNER_EMAIL secret to that exact email.
+#   3. Run this workflow with deploy_rules=true.
+# Deploying the rules before the phones can sign in locks them out of their
+# own database until they complete setup — which is why it can never be on
+# a push trigger.
+#
+# Secrets used (Settings -> Secrets and variables -> Actions):
+#   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, SERVICE_ACCOUNT, TURN_KEY_ID,
+#   CF_TURN_TOKEN           (existing, used by the Worker job)
+#   OWNER_EMAIL              (optional until rules deploy: the shared account email)
+#   VERCEL_TOKEN, VERCEL_ORG_ID, VERCEL_PROJECT_ID  (Vercel job; skipped with a
+#                             visible warning while unset)
+#   RELEASE_* are NOT used here (they belong to build.yml).
+#
+# B4 (duplicate deployments): Vercel's GitHub git-integration, if enabled in the
+# dashboard, ALSO auto-deploys on push. That is a dashboard toggle this CI
+# cannot see or change — disable it (Vercel -> Project -> Settings -> Git ->
+# Production branch auto-deploy OFF) so THIS workflow stays the single path.
+# =============================================================================
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - 'cloudflare-backend/**'
+      - 'vercel-backend/**'
+      - 'functions/**'
+      - 'firestore-rules/**'
+      - '.github/workflows/deploy-backends.yml'
+  workflow_dispatch:
+    inputs:
+      deploy_functions:
+        description: 'Deploy Firebase Functions (also REMOVES the live onSignalCreated duplicate sender)'
+        type: boolean
+        default: true
+      deploy_rules:
+        description: 'Deploy the LOCKED Firestore rules — ONLY after BOTH phones are updated + signed in'
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-backends
+  cancel-in-progress: false
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      cloudflare: ${{ steps.filter.outputs.cloudflare }}
+      vercel: ${{ steps.filter.outputs.vercel }}
+      rules: ${{ steps.filter.outputs.rules }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            cloudflare:
+              - 'cloudflare-backend/**'
+            vercel:
+              - 'vercel-backend/**'
+            rules:
+              - 'firestore-rules/**'
+
+  # ---------------------------------------------------------------------------
+  # Firestore rules unit tests (audit D6 + Phase 7) — authorized AND
+  # unauthorized identities verified against the emulator.
+  # ---------------------------------------------------------------------------
+  rules-tests:
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.rules == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - uses: actions/setup-java@v4
+        with: { distribution: 'temurin', java-version: '17' }
+      - name: Run rules unit tests (Firestore emulator)
+        working-directory: firestore-rules/tests
+        run: |
+          npm ci
+          npm i -g firebase-tools@13
+          npm test
+      - name: Summary
+        run: |
+          echo "### Firestore rules tests" >> "$GITHUB_STEP_SUMMARY"
+          echo "PASS — owner granted, attacker/anonymous/unauthenticated denied (commit ${GITHUB_SHA::7})" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Cloudflare Worker — push + TURN backend
+  # ---------------------------------------------------------------------------
+  deploy-worker:
+    needs: changes
+    if: needs.changes.outputs.cloudflare == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check required secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SERVICE_ACCOUNT: ${{ secrets.SERVICE_ACCOUNT }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Missing GitHub secrets CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID."; exit 1
+          fi
+          if [ -z "$SERVICE_ACCOUNT" ]; then
+            echo "::error::SERVICE_ACCOUNT secret not set (the full service-account JSON on one line)."; exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+
+      - name: Deploy Worker
+        working-directory: cloudflare-backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npm install
+          npx wrangler deploy | tee /tmp/deploy.log
+          URL="$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' /tmp/deploy.log | head -1 || true)"
+          if [ -n "$URL" ]; then
+            echo "WORKER_URL=$URL" >> "$GITHUB_ENV"
+          fi
+
+      - name: Bind SERVICE_ACCOUNT secret
+        working-directory: cloudflare-backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SERVICE_ACCOUNT: ${{ secrets.SERVICE_ACCOUNT }}
+        run: printf '%s' "$SERVICE_ACCOUNT" | npx wrangler secret put SERVICE_ACCOUNT
+
+      - name: Bind OWNER_EMAIL secret (v1.18.0 auth)
+        working-directory: cloudflare-backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          OWNER_EMAIL: ${{ secrets.OWNER_EMAIL }}
+        run: |
+          if [ -z "$OWNER_EMAIL" ]; then
+            echo "::warning::OWNER_EMAIL secret not set — /api/send + /api/turn accept any account of this Firebase project (with warnings) until it is set. Set it to the shared account's email."
+            exit 0
+          fi
+          printf '%s' "$OWNER_EMAIL" | npx wrangler secret put OWNER_EMAIL
+          echo "OWNER_EMAIL bound."
+
+      - name: Set up TURN relay key for /api/turn
+        working-directory: cloudflare-backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MANUAL_TURN_KEY_ID: ${{ secrets.TURN_KEY_ID }}
+          DEDICATED_TURN_TOKEN: ${{ secrets.CF_TURN_TOKEN }}
+        run: |
+          set -u
+          API="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/calls/turn_keys"
+          AUTH="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          TURN_KEY_ID="${MANUAL_TURN_KEY_ID:-}"
+          if [ -n "$TURN_KEY_ID" ]; then
+            echo "Using the manually provided TURN_KEY_ID GitHub secret."
+          else
+            LIST="$(curl -s -H "$AUTH" "$API" || true)"
+            if echo "$LIST" | grep -q '"success":true'; then
+              TURN_KEY_ID="$(echo "$LIST" | grep -oE '"uid":"[a-f0-9]+"' | head -1 | cut -d'"' -f4 || true)"
+            fi
+            if [ -z "$TURN_KEY_ID" ]; then
+              CREATE="$(curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+                -d '{"name":"signal-alarm-push"}' "$API" || true)"
+              if echo "$CREATE" | grep -q '"success":true'; then
+                TURN_KEY_ID="$(echo "$CREATE" | grep -oE '"uid":"[a-f0-9]+"' | head -1 | cut -d'"' -f4 || true)"
+                echo "Created new TURN key: $TURN_KEY_ID"
+              else
+                echo "::warning::Could not list/create a Cloudflare TURN key — /api/turn stays disabled (app falls back to STUN-only)."
+              fi
+            fi
+          fi
+          if [ -n "$TURN_KEY_ID" ]; then
+            MINT_TOKEN="${DEDICATED_TURN_TOKEN:-$CLOUDFLARE_API_TOKEN}"
+            MINT_TOKEN="$(printf '%s' "$MINT_TOKEN" | tr -d '[:space:]')"
+            printf '%s' "$TURN_KEY_ID" | npx wrangler secret put TURN_KEY_ID
+            printf '%s' "$MINT_TOKEN" | npx wrangler secret put CF_API_TOKEN
+            PROBE="$(curl -s -o /tmp/turn-probe.json -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $MINT_TOKEN" -H 'Content-Type: application/json' -d '{"ttl":600}' \
+              "https://rtc.live.cloudflare.com/v1/turn/keys/$TURN_KEY_ID/credentials/generate-ice-servers" || true)"
+            echo "TURN mint probe: HTTP $PROBE"
+            if [ "$PROBE" != "200" ] && [ "$PROBE" != "201" ]; then
+              echo "::warning::TURN mint failed (HTTP $PROBE) — realtime falls back to STUN-only until the TURN secrets are fixed."
+            fi
+          fi
+
+      - name: Smoke-test the deployed Worker (B6)
+        working-directory: cloudflare-backend
+        run: |
+          URL="${WORKER_URL:-}"
+          if [ -z "$URL" ]; then
+            echo "::error::Could not parse the deployed URL — deploy output above."
+            exit 1
+          fi
+          # 1. Method guard (never a side effect).
+          GET_CODE="$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/send" --max-time 30 || true)"
+          echo "GET /api/send -> $GET_CODE (expect 405)"
+          [ "$GET_CODE" = "405" ] || { echo "::error::GET /api/send did not return 405."; exit 1; }
+          # 2. Unknown signalId exercises the full OAuth + Firestore path with
+          #    NO side effects (the doc does not exist; nothing is sent).
+          CODE=""
+          for i in 1 2 3; do
+            CODE="$(curl -s -o /tmp/body.json -w '%{http_code}' -X POST "$URL/api/send" \
+              -H 'Content-Type: application/json' -d '{"signalId":"ci-smoke-probe"}' --max-time 30 || true)"
+            [ "$CODE" = "500" ] || break
+            sleep 5
+          done
+          BODY="$(cat /tmp/body.json 2>/dev/null || true)"
+          echo "POST /api/send (unknown id) -> $CODE $BODY"
+          { [ "$CODE" = "404" ] || [ "$CODE" = "401" ]; } || {
+            echo "::error::POST /api/send returned $CODE — worker or SERVICE_ACCOUNT broken: $BODY"; exit 1;
+          }
+          # 3. TURN endpoint header guard.
+          TCODE="$(curl -s -o /tmp/turn.json -w '%{http_code}' "$URL/api/turn" --max-time 30 || true)"
+          echo "GET /api/turn (no header) -> $TCODE (expect 403)"
+          [ "$TCODE" = "403" ] || echo "::warning::/api/turn no-header probe returned $TCODE"
+          echo "### Cloudflare Worker" >> "$GITHUB_STEP_SUMMARY"
+          echo "Deployed $URL from commit ${GITHUB_SHA::7}; smoke: GET=405, POST(unknown id)=$CODE, TURN no-header=403." >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Vercel — backup push backend
+  # ---------------------------------------------------------------------------
+  deploy-vercel:
+    needs: changes
+    if: needs.changes.outputs.vercel == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - name: Check Vercel secrets
+        id: vcheck
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          if [ -z "$VERCEL_TOKEN" ] || [ -z "$VERCEL_ORG_ID" ] || [ -z "$VERCEL_PROJECT_ID" ]; then
+            echo "::warning::VERCEL_TOKEN / VERCEL_ORG_ID / VERCEL_PROJECT_ID not set — Vercel deploy SKIPPED (the Worker remains the only push backend; fine while it is up). To enable: vercel account -> Settings -> Tokens -> create; then set the three secrets and re-run."
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=0" >> "$GITHUB_OUTPUT"
+      - name: Deploy to Vercel
+        if: steps.vcheck.outputs.skip != '1'
+        working-directory: vercel-backend
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          OWNER_EMAIL: ${{ secrets.OWNER_EMAIL }}
+        run: |
+          if [ -z "$OWNER_EMAIL" ]; then
+            echo "::warning::OWNER_EMAIL not set — the Vercel /api/send accepts any account of this project (with warnings) until set."
+          fi
+          npx vercel@latest pull --yes --environment=production --token "$VERCEL_TOKEN" >/dev/null
+          npx vercel@latest build --prod --token "$VERCEL_TOKEN" >/dev/null
+          npx vercel@latest deploy --prebuilt --prod --token "$VERCEL_TOKEN" | tee /tmp/vercel.log
+          URL="$(grep -oE 'https://[a-z0-9.-]+\.vercel\.app' /tmp/vercel.log | head -1 || true)"
+          echo "VERCEL_URL=$URL" >> "$GITHUB_ENV"
+      - name: Smoke-test the deployment (B6)
+        if: steps.vcheck.outputs.skip != '1'
+        run: |
+          URL="${VERCEL_URL:-https://signal-alarm-app-peach.vercel.app}"
+          CODE="$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/send" --max-time 30 || true)"
+          echo "GET /api/send -> $CODE (expect 405)"
+          [ "$CODE" = "405" ] || { echo "::error::Vercel /api/send did not answer 405 ($CODE)."; exit 1; }
+          echo "### Vercel" >> "$GITHUB_STEP_SUMMARY"
+          echo "Deployed $URL from commit ${GITHUB_SHA::7}; smoke GET=405." >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Firebase — Functions (+ optional LOCKED rules). MANUAL ONLY.
+  # ---------------------------------------------------------------------------
+  deploy-firebase:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [changes, rules-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - uses: actions/setup-java@v4
+        with: { distribution: 'temurin', java-version: '17' }
+
+      - name: Prepare service account + project id
+        env:
+          SERVICE_ACCOUNT: ${{ secrets.SERVICE_ACCOUNT }}
+        run: |
+          printf '%s' "$SERVICE_ACCOUNT" > /tmp/sa.json
+          PID="$(node -e "console.log(require('/tmp/sa.json').project_id)")"
+          if [ -z "$PID" ]; then
+            echo "::error::SERVICE_ACCOUNT secret is not a valid service-account JSON."; exit 1
+          fi
+          echo "PID=$PID" >> "$GITHUB_ENV"
+          echo "project id: $PID"
+
+      - name: Substitute the owner email into the rules (S1)
+        env:
+          OWNER_EMAIL: ${{ secrets.OWNER_EMAIL }}
+        run: |
+          if [ -z "$OWNER_EMAIL" ]; then
+            echo "::error::OWNER_EMAIL secret not set. The locked rules authorize exactly ONE account email — deploy cannot proceed without it. Set the secret to the shared account's email, then re-run."
+            exit 1
+          fi
+          sed "s/__OWNER_EMAIL__/$OWNER_EMAIL/g" firestore-rules/firestore.rules > /tmp/rules.deploy
+          if grep -q '__OWNER_EMAIL__' /tmp/rules.deploy; then
+            echo "::error::Placeholder substitution failed."; exit 1
+          fi
+          if grep -q "__OWNER_EMAIL__" firestore-rules/firestore.rules; then
+            echo "::error::firestore-rules/firestore.rules still contains the raw placeholder in the repo — refusing to deploy open rules."; exit 1
+          fi
+          cp /tmp/rules.deploy firestore-rules/firestore.rules
+          echo "rules prepared for owner: $OWNER_EMAIL"
+
+      - name: Deploy Functions (removes the live onSignalCreated duplicate)
+        if: ${{ github.event.inputs.deploy_functions != 'false' }}
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: /tmp/sa.json
+        run: |
+          npm i -g firebase-tools@13
+          firebase deploy --only functions --project "$PID" --non-interactive | tee /tmp/fn.log
+          if ! grep -qiE 'deployed|updated' /tmp/fn.log; then
+            echo "::error::Functions deploy output did not confirm success — see log above."; exit 1
+          fi
+          echo "functions deployed (scheduledTtlCleanup live; any onSignalCreated removed)"
+
+      - name: Deploy LOCKED Firestore rules
+        if: ${{ github.event.inputs.deploy_rules == 'true' }}
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: /tmp/sa.json
+        run: |
+          npm i -g firebase-tools@13
+          firebase deploy --only firestore:rules --project "$PID" --non-interactive | tee /tmp/rules.log
+          if grep -qiE 'error' /tmp/rules.log; then
+            echo "::error::Rules deploy failed — see log above."; exit 1
+          fi
+          echo "LOCKED rules deployed."
+
+      - name: Summary (B5)
+        run: |
+          {
+            echo "### Firebase"
+            echo "Project: $PID · commit ${GITHUB_SHA::7}"
+            echo "functions: ${{ github.event.inputs.deploy_functions != 'false' && 'deployed' || 'skipped' }}"
+            echo "rules: ${{ github.event.inputs.deploy_rules == 'true' && 'LOCKED rules deployed' || 'skipped (run again with deploy_rules=true after BOTH phones are signed in)' }}"
+            echo "Verification: deploy outputs checked; the scheduled function cannot be probed from outside — watch Console -> Functions -> scheduledTtlCleanup logs after 30 min. Phones must still send/receive after the rules change (that is the live test)."
+          } >> "$GITHUB_STEP_SUMMARY"

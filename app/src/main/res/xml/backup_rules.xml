@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  v1.18.0 (audit A5): hardened to match allowBackup=false in the manifest —
+  nothing from this app may leave the device via adb backup (pre-12) or any
+  path that still consults these rules. Everything is excluded.
+-->
 <full-backup-content>
-    <include domain="sharedpref" path="." />
-    <include domain="file" path="settings/" />
-    <exclude domain="file" path="processed_signals/" />
-    <exclude domain="file" path="history/" />
+    <exclude domain="root" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
 </full-backup-content>

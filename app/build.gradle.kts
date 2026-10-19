@@ -14,8 +14,8 @@ android {
         applicationId = "com.self.signalalarm"
         minSdk = 26          // Android 8.0+ for notification channels + foreground service
         targetSdk = 34       // Android 14 for new foreground service types
-        versionCode = 45
-        versionName = "1.17.4"
+        versionCode = 46
+        versionName = "1.18.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -33,26 +33,41 @@ android {
         }
     }
 
-    // PINNED SIGNING KEY — every build (CI or local) signs with this committed
-    // keystore instead of a machine-generated ~/.android/debug.keystore:
+    // v1.18.0 (audit S7/A1/A3) — SIGNING, the secure way:
     //
-    //   1. A new APK installs OVER the previous one (no signature mismatch,
-    //      so updating never forces an uninstall/reinstall).
-    //   2. Settings.Secure.ANDROID_ID — which Android 8+ scopes per signing
-    //      key — stays identical across reinstalls, so a reinstalled app
-    //      re-registers the SAME Firestore device doc instead of leaving a
-    //      stale duplicate behind (the "2 IDs for one phone" bug).
+    //   • The keystore is NO LONGER COMMITTED. app/signing/pinned.keystore
+    //     (with its passwords hardcoded in this very file) used to live in
+    //     git — anyone with repo access could sign a malicious APK as this
+    //     app. It is removed from the tree; the SAME key material now lives
+    //     only in GitHub Actions Secrets (RELEASE_KEYSTORE_B64 + passwords)
+    //     so the APK signature is UNCHANGED — updates still install over
+    //     v1.17.4, and ANDROID_ID-derived device identity survives.
     //
-    // The file is a debug-grade self-signed key inside a private repo — an
-    // acceptable tradeoff so device identity survives reinstalls.
-    val pinnedKeystore = file("signing/pinned.keystore")
-    if (pinnedKeystore.exists()) {
-        signingConfigs.getByName("debug") {
-            storeFile = pinnedKeystore
-            storePassword = "REDACTED-ROTATED-2026"
-            keyAlias = "signalalarm"
-            keyPassword = "REDACTED-ROTATED-2026"
+    //   • CI (build.yml) decodes the secrets into the transient
+    //     signing/release.keystore + env vars below, builds RELEASE for
+    //     distribution. DEBUG builds keep Gradle's standard debug keystore —
+    //     testing only, never distributed (audit A1/A2).
+    //
+    //   • Local dev: assembleRelease without the file falls back to debug
+    //     signing with a loud warning — it builds, but it must never be
+    //     distributed (a mismatched signature bricks update-installs).
+    val releaseKeystore = file("signing/release.keystore")
+    val releaseStorePass = System.getenv("RELEASE_STORE_PASSWORD")
+    val releaseKeyPass = System.getenv("RELEASE_KEY_PASSWORD")
+    if (releaseKeystore.exists() && !releaseStorePass.isNullOrBlank() && !releaseKeyPass.isNullOrBlank()) {
+        signingConfigs.create("releaseFromSecret") {
+            storeFile = releaseKeystore
+            storePassword = releaseStorePass
+            keyAlias = System.getenv("RELEASE_KEY_ALIAS") ?: "signalalarm"
+            keyPassword = releaseKeyPass
         }
+        println("v1.18.0: release signing configured from signing/release.keystore + env passwords")
+    } else {
+        println(
+            "v1.18.0 WARNING: no release keystore (signing/release.keystore + " +
+                "RELEASE_* env). assembleRelease falls back to DEBUG signing — " +
+                "fine for local tests, MUST NOT be distributed."
+        )
     }
 
     // Two variants of the SAME app (same applicationId, same Firebase project):
@@ -85,8 +100,14 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign with debug for local build only; replace with release keystore in CI.
-            signingConfig = signingConfigs.getByName("debug")
+            // v1.18.0 (A1/A3): release signs with the secret-provided key when
+            // present (CI), else DEBUG signing for local builds only.
+            signingConfig = if (signingConfigs.findByName("releaseFromSecret") != null) {
+                signingConfigs.getByName("releaseFromSecret")
+            } else {
+                println("v1.18.0 WARNING: assembleRelease using DEBUG signing (no secret keystore) — do not distribute.")
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             isMinifyEnabled = false

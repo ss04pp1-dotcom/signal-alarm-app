@@ -1,25 +1,28 @@
 /**
- * signal-alarm-app — Cloudflare Worker push backend (v1.0.0)
+ * signal-alarm-app — Cloudflare Worker push + TURN backend (v1.18.0)
  * ====================================================================
- * Drop-in replacement for vercel-backend/api/send.js — IDENTICAL request
- * and response contract:
+ * Routes:
+ *   POST /api/send   {"signalId": "..."}  — FCM push for a signal doc
+ *   GET  /api/turn   (or /turn)           — short-lived TURN relay credentials
  *
- *   POST {any path, app uses /api/send}
- *   Body: {"signalId": "<signals doc id>"}
- *   200 {"success": true}                      — FCM push sent, status=delivered
- *   202 {"success": false, "deferred": true}   — device has no FCM token yet
- *   400 {"error": "Missing signalId"}
- *   404 {"error": "Signal not found"}          — no such signals doc
- *   404 {"error": "Device not found"}          — no such devices doc (marks expired)
- *   405 {"error": "Method not allowed"}        — non-POST
- *   500 {"error": "<reason>"}                  — FCM/OAuth/Firestore failure
- *                                              (signal status left untouched)
+ * v1.18.0 SECURITY (audit S5 + S6):
+ *   • /api/send and /api/turn now REQUIRE a Firebase ID token
+ *     (`Authorization: Bearer …`) from the shared OWNER account. The token
+ *     is verified server-side against Google's public JWKS (WebCrypto RS256,
+ *     zero npm deps) + issuer/audience/expiry + email match with the
+ *     OWNER_EMAIL secret. Knowing a signalId alone no longer triggers a
+ *     push; a static header no longer mints TURN credentials.
+ *   • GRACE WINDOW (AUTH_GRACE_UNTIL_MS): while set in the future,
+ *     unauthenticated calls are still served with a logged warning so the
+ *     two phones keep working until they update to v1.18.0+. After it, both
+ *     routes fail closed (401/403). Deploy the new phones promptly.
+ *   • In-memory per-isolate rate limiting (audited abuse protection): the
+ *     two real phones cannot come close; a flood gets dropped. KV-backed
+ *     limiting would be stronger but needs a dashboard binding (documented).
  *
  * WHY THIS EXISTS: *.vercel.app is DNS-blocked by several ISPs (incl. several
- * in Bangladesh), so the owner's phone often cannot reach the Vercel trigger
- * and instant push silently falls back to the ~15-min catch-up. *.workers.dev
- * is currently NOT blocked by BD ISPs, Workers have no cold start, and the
- * free tier (100k req/day) dwarfs this app's traffic.
+ * in Bangladesh); *.workers.dev is currently NOT blocked there, Workers have
+ * no cold start, and the free tier (100k req/day) dwarfs this app's traffic.
  *
  * WHY NO firebase-admin: the Admin SDK requires a full Node runtime (gRPC,
  * fs, dns, …) and does NOT run inside Workers' V8 isolates. This Worker talks
@@ -28,7 +31,8 @@
  *
  * Deploy (see ../cloudflare-backend/README.md):
  *   npx wrangler login
- *   npx wrangler secret put SERVICE_ACCOUNT   # paste the whole service-account JSON
+ *   npx wrangler secret put SERVICE_ACCOUNT    # the full service-account JSON
+ *   npx wrangler secret put OWNER_EMAIL         # the shared account's email
  *   npx wrangler deploy
  */
 
@@ -113,6 +117,159 @@ async function getAccessToken(sa) {
 }
 
 // ---------------------------------------------------------------------------
+// v1.18.0 — Firebase ID token verification (audit S5/S6)
+// ---------------------------------------------------------------------------
+// Firebase ID tokens are RS256 JWTs signed with Google's rotating
+// securetoken keys, published as a JWKS:
+//   https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com
+// WebCrypto imports a JWK natively, so verification needs no library.
+
+const AUTH_GRACE_UNTIL_MS = Date.parse('2026-11-02T00:00:00Z');
+// ^ 14 days after the v1.18.0 release. Until then, legacy app versions
+// (no Authorization header) are served with a warning. After that, both
+// routes fail closed. Bump this forward if the phones update late.
+
+let cachedJwks = null;
+let cachedJwksAt = 0; // epoch ms
+const JWKS_CACHE_MS = 60 * 60 * 1000; // 1 h
+
+async function getJwks() {
+  const now = Date.now();
+  if (cachedJwks && now - cachedJwksAt < JWKS_CACHE_MS) return cachedJwks;
+  const res = await fetch(
+    'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com'
+  );
+  if (!res.ok) throw new Error('jwks_fetch_failed: ' + res.status);
+  const set = await res.json();
+  if (!set || !Array.isArray(set.keys) || set.keys.length === 0) {
+    throw new Error('jwks_empty');
+  }
+  cachedJwks = set;
+  cachedJwksAt = now;
+  return set;
+}
+
+function b64UrlDecodeToStr(s) {
+  const b64 = s.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+  const bin = atob(b64 + pad);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+/**
+ * Verify the caller's Firebase ID token.
+ * Returns { ok: true, email } or { ok: false, reason }.
+ * Requires the service account (for the project id used in iss/aud).
+ */
+async function verifyIdToken(request, sa) {
+  const header = request.headers.get('Authorization') || '';
+  if (!header.toLowerCase().startsWith('bearer ')) {
+    return { ok: false, reason: 'missing_token' };
+  }
+  const token = header.slice(7).trim();
+  const parts = token.split('.');
+  if (parts.length !== 3) return { ok: false, reason: 'malformed_token' };
+
+  let h, p;
+  try {
+    h = JSON.parse(b64UrlDecodeToStr(parts[0]));
+    p = JSON.parse(b64UrlDecodeToStr(parts[1]));
+  } catch {
+    return { ok: false, reason: 'malformed_token' };
+  }
+  if (!h || h.alg !== 'RS256' || !h.kid) return { ok: false, reason: 'bad_header' };
+  if (!p || typeof p !== 'object') return { ok: false, reason: 'bad_claims' };
+
+  const pid = sa.project_id;
+  const issOk = p.iss === 'https://securetoken.google.com/' + pid ||
+    p.iss === 'securetoken.google.com/' + pid;
+  if (!issOk) return { ok: false, reason: 'bad_issuer' };
+  if (p.aud !== pid) return { ok: false, reason: 'bad_audience' };
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof p.exp !== 'number' || p.exp < nowSec - 30) {
+    return { ok: false, reason: 'expired' };
+  }
+  if (typeof p.iat !== 'number' || p.iat > nowSec + 300) {
+    return { ok: false, reason: 'bad_iat' };
+  }
+  if (!p.email || typeof p.email !== 'string') {
+    return { ok: false, reason: 'no_email_claim' };
+  }
+
+  const set = await getJwks();
+  const jwk = set.keys.find((k) => k.kid === h.kid);
+  if (!jwk) {
+    // Key rotated since our cache — force one refresh and retry once.
+    cachedJwks = null;
+    const fresh = await getJwks();
+    const jwk2 = fresh.keys.find((k) => k.kid === h.kid);
+    if (!jwk2) return { ok: false, reason: 'unknown_key' };
+    return await finishVerify(jwk2, parts, p);
+  }
+  return await finishVerify(jwk, parts, p);
+}
+
+async function finishVerify(jwk, parts, payload) {
+  const key = await crypto.subtle.importKey(
+    'jwk',
+    jwk,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['verify']
+  );
+  const enc = new TextEncoder();
+  const dataBytes = enc.encode(parts[0] + '.' + parts[1]);
+  const sigBytes = b64UrlToBytes(parts[2]);
+  const valid = await crypto.subtle.verify(
+    'RSASSA-PKCS1-v1_5',
+    key,
+    sigBytes,
+    dataBytes
+  );
+  if (!valid) return { ok: false, reason: 'bad_signature' };
+  return { ok: true, email: payload.email };
+}
+
+function b64UrlToBytes(s) {
+  const b64 = s.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+  const bin = atob(b64 + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// v1.18.0 — in-memory rate limiting (per isolate, best-effort)
+// ---------------------------------------------------------------------------
+
+const rateBuckets = new Map(); // key -> array of epoch-ms timestamps
+
+function allowRequest(key, limit, windowMs) {
+  const now = Date.now();
+  const arr = rateBuckets.get(key) || [];
+  while (arr.length && now - arr[0] > windowMs) arr.shift();
+  if (arr.length >= limit) return false;
+  arr.push(now);
+  rateBuckets.set(key, arr);
+  // Opportunistic cleanup so the map cannot grow forever.
+  if (rateBuckets.size > 500) {
+    for (const [k, v] of rateBuckets) {
+      if (!v.length || now - v[v.length - 1] > windowMs * 4) rateBuckets.delete(k);
+    }
+  }
+  return true;
+}
+
+const SEND_LIMIT = 30;      // per 5 min per identity
+const SEND_WINDOW_MS = 5 * 60 * 1000;
+const TURN_LIMIT = 20;      // per 5 min per identity
+// Unauthenticated (grace-window) callers share ONE bucket, tighter still.
+const ANON_LIMIT = 10;
+
+// ---------------------------------------------------------------------------
 // Firestore REST helpers
 // ---------------------------------------------------------------------------
 
@@ -173,7 +330,7 @@ async function fsPatchFields(projectId, token, path, fields) {
 }
 
 // ---------------------------------------------------------------------------
-// Handler — parity with vercel-backend/api/send.js
+// Handler
 // ---------------------------------------------------------------------------
 
 function json(obj, status) {
@@ -192,50 +349,76 @@ function extractFcmError(text) {
   }
 }
 
+/** Parse env.SERVICE_ACCOUNT once per call (string or object). */
+function serviceAccount(env) {
+  const sa =
+    typeof env.SERVICE_ACCOUNT === 'string'
+      ? safeJsonParse(env.SERVICE_ACCOUNT)
+      : env.SERVICE_ACCOUNT;
+  if (!sa || !sa.project_id || !sa.client_email || !sa.private_key) return null;
+  return sa;
+}
+
+function safeJsonParse(s) {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
-// /api/turn — short-lived Cloudflare Realtime TURN credentials (v1.10.7)
+// /api/turn — short-lived Cloudflare Realtime TURN credentials
 // ---------------------------------------------------------------------------
-// WHY: the app's realtime (WebRTC) sessions between BD networks need a TURN
-// relay — the old free openrelay.metered.ca TURN is dead (its DNS now points
-// at a TEST-NET placeholder), and STUN alone cannot cross the carrier NATs
-// both phones sit behind. Cloudflare's TURN (turn.cloudflare.com, anycast,
-// ports 3478/443/80) is reachable from BD and needs only short-lived
-// credentials minted per session.
-//
-// The Worker mints them with the SAME Cloudflare account that hosts it:
-//   POST https://rtc.live.cloudflare.com/v1/turn/keys/{keyId}/credentials/generate-ice-servers
-//   Bearer CF_API_TOKEN (bound by deploy-worker.yml together with TURN_KEY_ID)
-// Credentials live 12 h; the response is cached in the isolate for 11 h so
-// the Cloudflare API is hit at most ~2x/day.
-//
-// Responses: 200 {iceServers:[…]} · 403 wrong client header ·
-// 503 turn_not_configured (key/token secrets not bound — the app falls back
-// to STUN-only) · 502 mint failed upstream.
 
 let cachedTurnBody = null;
 let cachedTurnExpiresAt = 0; // epoch ms
 const TURN_CRED_TTL_SEC = 43200; // 12 h
-// v1.15.2: 11 h -> 10 h. The isolate cache serves the SAME minted creds
-// for its whole window; with an 11 h window a client fetching near the end
-// received creds with as little as 1 h of life — and the app then cached
-// them for 10 h MORE, using expired creds (relay=0 with "turn: available").
-// 10 h keeps >= 2 h of life in every served credential, and the response
-// now carries expiresAt so honest clients cache by REAL remaining life.
+// 10 h isolate window (>= 2 h of life in every served credential; the
+// response carries expiresAt so honest clients cache by REAL remaining life).
 const TURN_CACHE_MS = 10 * 3600 * 1000;
 
 async function handleTurn(request, env) {
   if (request.method !== 'GET' && request.method !== 'POST') {
     return json({ error: 'Method not allowed' }, 405);
   }
-  // Light shield: only the app's own fetches (random scanners usually skip
-  // custom headers). Not a real secret — the TURN creds themselves are only
-  // usable for relay traffic.
+  // Compat header (v1.10.7-1.17.4 clients). v1.18.0+ clients also send the
+  // Bearer token; that is the real gate — the header alone stops scanners.
   if (request.headers.get('x-turn-client') !== 'signal-alarm') {
     return json({ error: 'forbidden' }, 403);
+  }
+
+  const sa = serviceAccount(env);
+  if (!sa) {
+    return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
   }
   if (!env.TURN_KEY_ID || !env.CF_API_TOKEN) {
     return json({ error: 'turn_not_configured' }, 503);
   }
+
+  // v1.18.0 (audit S5): verify the caller. Old clients without a token are
+  // served during the grace window with a warning; after it, 403.
+  const verdict = await verifyIdToken(request, sa).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  let identity;
+  if (verdict.ok) {
+    if (env.OWNER_EMAIL &&
+        String(verdict.email).toLowerCase() !== String(env.OWNER_EMAIL).toLowerCase()) {
+      return json({ error: 'forbidden: not the owner account' }, 403);
+    }
+    identity = 'id:' + verdict.email;
+  } else if (Date.now() < AUTH_GRACE_UNTIL_MS) {
+    console.warn('turn: unauthenticated caller (' + verdict.reason + ') — grace window, serving anyway');
+    identity = 'anon';
+  } else {
+    return json({ error: 'unauthorized: ' + verdict.reason }, 403);
+  }
+  if (!allowRequest('turn/' + identity, identity === 'anon' ? ANON_LIMIT : TURN_LIMIT, SEND_WINDOW_MS)) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+
   const now = Date.now();
   if (cachedTurnBody && cachedTurnExpiresAt > now) {
     return new Response(cachedTurnBody, {
@@ -274,11 +457,8 @@ async function handleTurn(request, env) {
   if (!data || !Array.isArray(data.iceServers) || data.iceServers.length === 0) {
     return json({ error: 'turn_bad_response' }, 502);
   }
-  // v1.15.2: expiresAt (epoch ms) = the mint timestamp + the credential
-  // TTL. Clients (app v1.15.2+) cache the JSON for min(default, remaining
-  // life - 30 min safety) instead of a blind 10 h, so a credential fetched
-  // near the end of this isolate window is never USED past its real death.
-  // Old clients ignore the unknown field — fully backward compatible.
+  // expiresAt (epoch ms) = the mint timestamp + the credential TTL. Clients
+  // (app v1.15.2+) cache by REAL remaining life — never past its death.
   cachedTurnBody = JSON.stringify({
     iceServers: data.iceServers,
     expiresAt: now + TURN_CRED_TTL_SEC * 1000,
@@ -290,10 +470,12 @@ async function handleTurn(request, env) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// /api/send — FCM push for a signal doc
+// ---------------------------------------------------------------------------
+
 export default {
   async fetch(request, env) {
-    // v1.10.7 route: /api/turn serves short-lived TURN relay credentials
-    // for the app's realtime sessions. Everything else is /api/send.
     const path = new URL(request.url).pathname.toLowerCase();
     if (path === '/api/turn' || path.endsWith('/turn')) {
       return handleTurn(request, env);
@@ -309,17 +491,45 @@ export default {
       return json({ error: 'Missing signalId' }, 400);
     }
     const signalId = body && body.signalId;
-    if (!signalId) return json({ error: 'Missing signalId' }, 400);
+    if (!signalId || typeof signalId !== 'string' || signalId.length > 128) {
+      return json({ error: 'Missing signalId' }, 400);
+    }
+    // Basic shape guard (audit S6: request validation).
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(signalId)) {
+      return json({ error: 'Invalid signalId' }, 400);
+    }
 
-    const sa =
-      typeof env.SERVICE_ACCOUNT === 'string'
-        ? JSON.parse(env.SERVICE_ACCOUNT)
-        : env.SERVICE_ACCOUNT;
-    if (!sa || !sa.project_id || !sa.client_email || !sa.private_key) {
+    const sa = serviceAccount(env);
+    if (!sa) {
       return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
     }
 
     try {
+      // v1.18.0 (audit S6): verify the caller's ID token BEFORE doing any
+      // Firestore work. Knowing a signalId must not be enough.
+      const verdict = await verifyIdToken(request, sa).catch((e) => ({
+        ok: false,
+        reason: 'verify_error: ' + (e && e.message),
+      }));
+      let identity;
+      if (verdict.ok) {
+        if (env.OWNER_EMAIL &&
+            String(verdict.email).toLowerCase() !== String(env.OWNER_EMAIL).toLowerCase()) {
+          return json({ error: 'forbidden: not the owner account' }, 403);
+        }
+        identity = 'id:' + verdict.email;
+      } else if (Date.now() < AUTH_GRACE_UNTIL_MS) {
+        console.warn(
+          'send: unauthenticated caller (' + verdict.reason + ') — grace window, serving anyway'
+        );
+        identity = 'anon';
+      } else {
+        return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+      }
+      if (!allowRequest('send/' + identity, identity === 'anon' ? ANON_LIMIT : SEND_LIMIT, SEND_WINDOW_MS)) {
+        return json({ error: 'rate_limited' }, 429);
+      }
+
       const token = await getAccessToken(sa);
       const pid = sa.project_id;
 
@@ -343,7 +553,7 @@ export default {
         // No token yet (fresh install mid-registration). Do NOT write
         // "failed" — the receiver's v1.10.1 catch-up still delivers this
         // signal on its next wake; a "failed" status would make the
-        // catch-up skip it forever. (Same comment as send.js.)
+        // catch-up skip it forever.
         return json({ success: false, deferred: true }, 202);
       }
 
@@ -357,8 +567,8 @@ export default {
             message: {
               token: fcmToken,
               android: {
-                priority: 'HIGH',      // REST enum name (Admin SDK's 'high' maps to this)
-                ttl: '86400s',         // 24 h, matches the signal TTL (Duration JSON form)
+                priority: 'HIGH',
+                ttl: '86400s', // 24 h, matches the signal TTL (Duration JSON form)
               },
               data: {
                 signalId: String(signalId),
@@ -377,14 +587,12 @@ export default {
         const errText = await fcmRes.text();
         // Push-CHANNEL failure (invalid/rotated token, FCM hiccup) is NOT a
         // kid-side failure. Leave the status "sent" so the receiver's
-        // v1.10.1 catch-up can still deliver — mirrors send.js /
-        // functions/src/index.js. Never write "failed" here.
+        // catch-up can still deliver. Never write "failed" here.
         console.error('FCM send failed:', fcmRes.status, errText.slice(0, 300));
-        // v1.17.4: a permanently DEAD token (FCM v1 error reason
-        // "UNREGISTERED") failed every push forever while the device doc
-        // kept advertising it. Clear the stored token (empty string = the
-        // no-token path above) — the phone's next heartbeat registers a
-        // FRESH one. Transient errors (quota, 5xx) leave the token alone.
+        // A permanently DEAD token (UNREGISTERED) failed every push forever
+        // while the device doc kept advertising it. Clear the stored token —
+        // the phone's next heartbeat registers a FRESH one. Transient errors
+        // (quota, 5xx) leave the token alone.
         if (/UNREGISTERED/i.test(errText) ||
             (/INVALID_ARGUMENT/i.test(errText) && /token/i.test(errText))) {
           try {

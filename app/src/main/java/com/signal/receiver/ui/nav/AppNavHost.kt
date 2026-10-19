@@ -16,10 +16,18 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import com.google.firebase.auth.FirebaseAuth
+import com.signal.receiver.SignalApp
+import com.signal.receiver.ui.account.AccountScreen
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -53,6 +61,30 @@ private data class BottomItem(
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun AppNavHost() {
+    // v1.18.0 (audit S2): the account gate. Everything below renders only
+    // when this phone is signed in with the shared owner account; otherwise
+    // the one-time Account screen is shown (fresh install, an upgraded
+    // pre-v1.18.0 anonymous session, or signed out). Firebase persists the
+    // session, so after the one-time setup this check resolves instantly.
+    val app = SignalApp.get(LocalContext.current)
+    var needsAccount by remember { mutableStateOf(false) }
+    var authChecked by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) {
+        val listener = FirebaseAuth.AuthStateListener { needsAccount = app.authGate.needsAccountUi() }
+        FirebaseAuth.getInstance().addAuthStateListener(listener)
+        onDispose { FirebaseAuth.getInstance().removeAuthStateListener(listener) }
+    }
+    // First evaluation (also covers a listener that never fires because the
+    // user object is cached and unchanged).
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        needsAccount = app.authGate.needsAccountUi()
+        authChecked = true
+    }
+    if (authChecked && needsAccount) {
+        AccountScreen(onDone = { needsAccount = false })
+        return
+    }
+
     val navController: NavHostController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route

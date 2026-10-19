@@ -178,7 +178,18 @@ class FirestoreRepository(
         // registration AND heartbeat (heartbeat re-runs this method).
         val status = com.signal.receiver.util.PhoneStatus.read(context)
         val doc = fs.collection(Constants.FS_COLLECTION_DEVICES).document(device.deviceId)
-        val data = mapOf(
+
+        // v1.18.0 (audit D1): PRESERVE the original createdAt. Every
+        // heartbeat re-runs this method, and the map used to carry
+        // "createdAt: now" — merge() only keeps keys NOT present in the
+        // map, so the original creation timestamp was OVERWRITTEN every
+        // ~15 minutes since v1.4.0. Now: read the existing doc once (cheap,
+        // offline-tolerant); set createdAt ONLY when the doc has none (true
+        // first registration, or the self-healing recreate of a deleted
+        // doc). lastSeen/updatedAt keep refreshing as before.
+        val existing = runCatching { doc.get().await() }.getOrNull()
+        val existingCreatedAt = existing?.takeIf { it.exists() }?.getTimestamp("createdAt")
+        val data = mutableMapOf(
             "deviceId" to device.deviceId,
             "deviceName" to device.deviceName,
             Constants.FS_FIELD_FCM_TOKEN to device.fcmToken,
@@ -201,12 +212,13 @@ class FirestoreRepository(
             "chg" to status.charging,
             "net" to status.net,
             "wifi" to status.wifiSsid,
-            "createdAt" to Timestamp.now(),
             "updatedAt" to Timestamp.now(),
             "lastSeen" to Timestamp.now(),
         )
-        // merge() so the createdAt field is preserved across re-registrations
-        doc.set(data, com.google.firebase.firestore.SetOptions.merge()).await()
+        if (existingCreatedAt == null) data["createdAt"] = Timestamp.now()
+        // merge() so keys not present here (createdAt on refreshes, crumbs,
+        // location…) are preserved on the existing doc.
+        doc.set(data.toMap(), com.google.firebase.firestore.SetOptions.merge()).await()
     }
 
     /**
@@ -297,6 +309,15 @@ class FirestoreRepository(
                 conn.requestMethod = "POST"
                 conn.setRequestProperty("Content-Type", "application/json")
                 conn.doOutput = true
+                // v1.18.0 (audit S6): authenticate the call with this phone's
+                // Firebase ID token — the backends verify it server-side and
+                // (once the grace window ends) reject anything without it.
+                val idToken = runCatching {
+                    auth.currentUser?.getIdToken(false)?.await()?.token
+                }.getOrNull()
+                if (!idToken.isNullOrBlank()) {
+                    conn.setRequestProperty("Authorization", "Bearer $idToken")
+                }
                 val json = JSONObject().apply { put("signalId", signalId) }
                 conn.outputStream.use { os ->
                     os.write(json.toString().toByteArray())

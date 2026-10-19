@@ -50,3 +50,8 @@ functions/.runtimeconfig.json
 
 # Firebase CLI
 .firebase/
+
+# v1.18.0: signing material must NEVER be committed (audit S7).
+# CI materializes signing/release.keystore from GitHub Secrets.
+app/signing/pinned.keystore
+app/signing/release.keystore

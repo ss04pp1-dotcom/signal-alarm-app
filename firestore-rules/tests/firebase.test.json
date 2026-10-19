@@ -1,0 +1,11 @@
+{
+  "firestore": {
+    "rules": "rules.test.rules",
+    "indexes": "../firestore.indexes.json"
+  },
+  "emulators": {
+    "firestore": {
+      "port": 8080
+    }
+  }
+}

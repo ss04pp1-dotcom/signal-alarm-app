@@ -37,6 +37,13 @@ class SettingsStore(private val context: Context) {
         val FCM_REGISTERED = booleanPreferencesKey("fcm_registered")
         val FCM_ERROR = stringPreferencesKey("fcm_error")
         val OWNER_UID = stringPreferencesKey("owner_uid")
+        // v1.18.0: base64 of the PBKDF2-derived media key (audit S4). Stored
+        // ONLY in the app's private DataStore — never in Firestore, never in
+        // the APK. Written at account sign-in; empty until then.
+        val MEDIA_KEY = stringPreferencesKey("media_key_b64")
+        // v1.18.0: the account email this phone is signed in with (shared
+        // owner account on both phones) — shown on the Account screen.
+        val ACCOUNT_EMAIL = stringPreferencesKey("account_email")
         val ALARM_SOUND_URI = stringPreferencesKey("alarm_sound_uri")
         val ALARM_VOLUME = intPreferencesKey("alarm_volume")     // 0-100 (we map to 0-7 stream volume)
         val VIBRATION_ENABLED = booleanPreferencesKey("vibration_enabled")
@@ -54,6 +61,8 @@ class SettingsStore(private val context: Context) {
             fcmRegistered = p[Keys.FCM_REGISTERED] ?: false,
             fcmError = p[Keys.FCM_ERROR] ?: "",
             ownerUid = p[Keys.OWNER_UID],
+            mediaKeyB64 = p[Keys.MEDIA_KEY] ?: "",
+            accountEmail = p[Keys.ACCOUNT_EMAIL] ?: "",
             alarmSoundUri = p[Keys.ALARM_SOUND_URI] ?: "", // "" = system default
             alarmVolume = p[Keys.ALARM_VOLUME].takeIf { it in 0..100 } ?: 70,
             vibrationEnabled = p[Keys.VIBRATION_ENABLED] ?: true,
@@ -74,6 +83,15 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[Keys.FCM_ERROR] = error }
     suspend fun setOwnerUid(uid: String?) = context.dataStore.edit {
         if (uid == null) it.remove(Keys.OWNER_UID) else it[Keys.OWNER_UID] = uid
+    }
+
+    // v1.18.0 (audit S4): the derived media key, persisted app-privately.
+    suspend fun setMediaKeyB64(b64: String) = context.dataStore.edit {
+        if (b64.isBlank()) it.remove(Keys.MEDIA_KEY) else it[Keys.MEDIA_KEY] = b64
+    }
+
+    suspend fun setAccountEmail(email: String) = context.dataStore.edit {
+        if (email.isBlank()) it.remove(Keys.ACCOUNT_EMAIL) else it[Keys.ACCOUNT_EMAIL] = email
     }
     suspend fun setAlarmSoundUri(uri: String) =
         context.dataStore.edit { it[Keys.ALARM_SOUND_URI] = uri }
@@ -108,4 +126,6 @@ data class AppSettings(
     val defaultBehavior: SignalType,
     val onboardingDone: Boolean,
     val lastSignalAt: Long = 0L,
+    val mediaKeyB64: String = "",
+    val accountEmail: String = "",
 )

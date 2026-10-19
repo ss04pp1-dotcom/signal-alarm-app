@@ -43,6 +43,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.launch
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.ui.theme.Amber
 import com.signal.receiver.ui.theme.DarkCard
@@ -87,6 +88,11 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("Settings", style = MaterialTheme.typography.headlineMedium, color = Amber)
+
+        // --- v1.18.0 Account (audit S2) ---------------------------------
+        // The shared owner account that authorizes this phone with the
+        // locked rules + push backends and derives the media-encryption key.
+        AccountSection()
 
         // --- Alarm sound ---
         SettingsCard("Alarm Sound") {
@@ -275,5 +281,52 @@ private fun StatusRow(label: String, granted: Boolean, onOpen: () -> Unit) {
             onClick = onOpen,
             shape = RoundedCornerShape(8.dp),
         ) { Text("Open") }
+    }
+}
+
+/**
+ * v1.18.0 (audit S2): the shared ACCOUNT section. Shows which account this
+ * phone is signed in with (the one that authorizes it against the locked
+ * rules and derives the media-encryption key) and offers sign-out. After
+ * sign-out the app-level auth gate in AppNavHost shows the Account screen
+ * again on the next open.
+ */
+@Composable
+private fun AccountSection() {
+    val context = LocalContext.current
+    val app = remember(context) { com.signal.receiver.SignalApp.get(context) }
+    val scope = rememberCoroutineScope()
+    val settings by app.settingsStore.data
+        .collectAsState(
+            initialValue = com.signal.receiver.storage.AppSettings(
+                deviceId = "", deviceName = "", fcmToken = "", fcmRegistered = false,
+                fcmError = "", ownerUid = null, alarmSoundUri = "", alarmVolume = 70,
+                vibrationEnabled = true, fullscreenMessageEnabled = true,
+                defaultBehavior = SignalType.both, onboardingDone = false,
+            )
+        )
+
+    SettingsCard("Account") {
+        Text(
+            if (settings.accountEmail.isBlank()) "Not signed in"
+            else settings.accountEmail,
+            color = MaterialTheme.colorScheme.onSurface,
+            fontWeight = FontWeight.Bold,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "One shared account signs in on BOTH phones. It authorizes this " +
+                "phone with the database rules and derives the media-encryption key.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = {
+                scope.launch { app.authGate.signOut() }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+        ) { Text("Sign out (requires sign-in on next open)") }
     }
 }

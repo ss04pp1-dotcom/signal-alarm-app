@@ -626,6 +626,35 @@ class RealtimeClient(private val context: Context) {
                     false,
                 )
             )
+            // v1.18.0 (audit R1): the check's own pong timeout. The connection
+            // can be CONNECTED with the data channel open, yet the echo never
+            // comes back (a half-open relay path, a channel that opened but
+            // cannot deliver). Before this, a CHECK session could hang on
+            // "live" until the 10-minute cap with no verdict. 10 s covers the
+            // round-trip on any working path (measured: 40-300 ms typical,
+            // relay worst cases ~2 s) with a wide margin.
+            val sentAt = SystemClock.elapsedRealtime()
+            scope.launch {
+                delay(10_000L)
+                if (stopped || gotRtt) return@launch
+                if (dataChannel?.state() != DataChannel.State.OPEN) return@launch
+                if (pc?.connectionState() != PeerConnection.PeerConnectionState.CONNECTED) return@launch
+                if (SystemClock.elapsedRealtime() - sentAt < 10_000L) return@launch
+                stopped = true
+                listener?.onPhase(
+                    "failed",
+                    "The connection came up but the round-trip echo never " +
+                        "returned — the path is half-open. Try again or use a " +
+                        "different network." + failureDiag()
+                )
+                val sid = sessionId
+                if (sid != null) {
+                    SignalApp.get(context).appScope.launch {
+                        runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                    }
+                }
+                teardown()
+            }
         }
     }
 

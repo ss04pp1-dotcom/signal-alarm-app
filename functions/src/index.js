@@ -1,28 +1,37 @@
 /**
- * Cloud Function: onSignalCreated
- * --------------------------------
- * Triggered when a new document is written to /signals/{signalId}.
+ * signal-alarm-app — Cloud Functions (v1.18.0)
+ * =====================================================
+ * WHAT LIVES HERE NOW: ONE scheduled cleanup job (audit D2).
  *
- * Workflow:
- *   1. Verify the caller was authenticated (security rules already enforced
- *      this on create; we double-check here for defense in depth).
- *   2. Look up the target device's FCM token in /devices/{targetDeviceId}.
- *   3. If the device belongs to the caller, send a high-priority FCM data
- *      message containing the signal payload.
- *   4. Update the signal's status to "delivered" (or "expired" if the token
- *      lookup fails).
+ * WHAT WAS REMOVED and WHY (audit N3 — duplicate notification senders):
+ *   onSignalCreated used to fire an FCM push for every new /signals doc —
+ *   in ADDITION to the push the app itself requests from the Cloudflare
+ *   Worker + Vercel /api/send endpoints (both fire in parallel on every
+ *   signal by design, deduped receiver-side). That made THREE push
+ *   channels for one event. The client-driven /api/send flow (with its
+ *   dead-token clearing + deferred semantics) is the intended one, so the
+ *   trigger function is gone: deploying functions with `firebase deploy
+ *   --only functions` also REMOVES any live onSignalCreated from the
+ *   project — which is exactly how the duplicate-sender issue gets fixed.
+ *
+ *   If you ever want it back, the ownership check to restore with the
+ *   shared-account model is: device.ownerUid === senderUid (both phones
+ *   now share one account uid, so the old "sender uid always differs"
+ *   caveat from the anonymous-auth era no longer applies).
+ *
+ * THE CLEANUP JOB (every 30 minutes):
+ *   - /signals docs older than 26 h (TTL 24 h + slack) — deleted.
+ *   - /rt_sessions docs older than 2 h (a session lives ≤ 10 min; 2 h
+ *     covers every clock skew + the kid's delete-on-end path).
+ *   - Batched (400 per run per collection) so a burst can never blow the
+ *     function's 540 s / memory budget; the next run continues the sweep.
  *
  * Deploy:
  *   firebase deploy --only functions
- *
- * Security:
- *   - This function runs with admin privileges. Security rules are NOT
- *     applied. We must explicitly check ownership before sending.
- *   - The function does NOT log the FCM token.
- *   - The function does NOT log the message body.
+ *   (CI: .github/workflows/deploy-backends.yml, manual-only job.)
  */
 
-const { onDocumentCreated } = require("firebase-functions/v2/firestore");
+const { onSchedule } = require("firebase-functions/v2/scheduler");
 const admin = require("firebase-admin");
 
 // Initialize the Admin SDK only once.
@@ -31,104 +40,75 @@ if (!admin.apps.length) {
 }
 
 const db = admin.firestore();
-const messaging = admin.messaging();
 
-exports.onSignalCreated = onDocumentCreated(
-  { document: "signals/{signalId}", region: "us-central1", memory: "256MiB", timeoutSeconds: 20 },
+const SIGNAL_TTL_MS = 26 * 60 * 60 * 1000; // 24 h doc TTL + 2 h slack
+const RT_SESSION_TTL_MS = 2 * 60 * 60 * 1000; // sessions live ≤ 10 min
+const BATCH_LIMIT = 400;
+
+/**
+ * Delete up to BATCH_LIMIT docs from a collection that are older than
+ * cutoffMs, using the newest-first ordering query. Returns the number
+ * deleted (0 = done for this run).
+ */
+async function sweepCollection(collection, cutoffMs, orderByField) {
+  const cutoff = admin.firestore.Timestamp.fromMillis(cutoffMs);
+  let deleted = 0;
+  // query: orderBy the given timestamp field ascending, where field < cutoff
+  // needs a composite? No — single-field range queries need no composite
+  // index by default when combined ONLY with an orderBy on the same field.
+  const snap = await db
+    .collection(collection)
+    .orderBy(orderByField)
+    .endBefore(cutoff)
+    .limit(BATCH_LIMIT)
+    .get();
+  if (snap.empty) return 0;
+  const batch = db.batch();
+  snap.docs.forEach((d) => batch.delete(d.ref));
+  await batch.commit();
+  deleted = snap.size;
+  return deleted;
+}
+
+exports.scheduledTtlCleanup = onSchedule(
+  {
+    schedule: "every 30 minutes",
+    region: "us-central1",
+    memory: "256MiB",
+    timeoutSeconds: 120,
+  },
   async (event) => {
-    const snap = event.data;
-    if (!snap) return;
-
-    const data = snap.data();
-    const signalId = event.params.signalId;
-    const targetDeviceId = data.targetDeviceId;
-    const senderUid = data.senderUid;
-
-    if (!targetDeviceId || !senderUid) {
-      console.warn(`signal ${signalId} missing targetDeviceId or senderUid`);
-      return;
-    }
-
-    // --- Look up the target device ---
-    const deviceSnap = await db.doc(`devices/${targetDeviceId}`).get();
-    if (!deviceSnap.exists) {
-      await snap.ref.update({ status: "expired", reason: "device_not_found" });
-      return;
-    }
-
-    const device = deviceSnap.data();
-
-    // NOTE ON OWNERSHIP (why there is no server-side owner check here):
-    // This app authenticates EVERY device (owner and kid alike) with its own
-    // ANONYMOUS Firebase auth uid, and a device doc's ownerUid is set at
-    // registration to THAT phone's own uid. The sender's uid therefore
-    // legitimately DIFFERS from the target device's ownerUid on every valid
-    // signal, so a strict `device.ownerUid === senderUid` gate here would
-    // reject 100% of legitimate traffic. Access control for this project is
-    // enforced by the Firestore security rules (any signed-in client may
-    // write signals — see firestore-rules/firestore.rules); this function
-    // only translates a signal document into an FCM push, which the rules
-    // have already authorized. If the app ever moves to a real shared
-    // account model, restore the check as:
-    //   if (device.ownerUid && device.ownerUid !== senderUid) { ...reject... }
-
-    const fcmToken = device.fcmToken;
-    if (!fcmToken) {
-      // No token yet (fresh install mid-registration). Do NOT write
-      // "failed" — the receiver's v1.10.1 catch-up still delivers this
-      // signal on its next wake; a "failed" status would make the catch-up
-      // skip it forever.
-      console.warn(`signal ${signalId}: device has no FCM token yet — leaving for catch-up`);
-      return;
-    }
-
-    // --- Send high-priority FCM data message ---
-    const message = {
-      token: fcmToken,
-      android: {
-        priority: "high",
-        // Default TTL for high priority is 4 weeks; we cap at 24h to match the
-        // signal TTL on the Firestore doc.
-        ttl: 24 * 60 * 60, // seconds (was 1000 days by mistake — Admin SDK ttl unit is SECONDS)
-      },
-      data: {
-        signalId: signalId,
-        type: data.type || "message",
-        title: String(data.title || ""),
-        message: String(data.message || ""),
-        sender: String(data.senderName || data.senderUid || ""),
-        ts: String(data.createdAt?._seconds
-          ? Math.floor(data.createdAt._seconds * 1000)
-          : Date.now()),
-      },
-    };
-
+    const now = Date.now();
+    let signalsDeleted = 0;
+    let sessionsDeleted = 0;
     try {
-      await messaging.send(message);
-      await snap.ref.update({ status: "delivered", deliveredAt: new Date() });
-    } catch (err) {
-      // Push-CHANNEL failure (invalid/rotated token, FCM hiccup) is NOT a
-      // kid-side failure. Leave the status "sent" so the receiver's
-      // v1.10.1 catch-up can still deliver on its next wake (~15 min worst
-      // case) — a "failed" status here would make the catch-up skip the
-      // signal forever while the kid phone is alive but process-dead.
-      console.error(`FCM send failed for signal ${signalId}:`, err.message);
-
-      // v1.17.4: a permanently DEAD token (uninstalled / data cleared /
-      // rotated) failed every push forever while the device doc kept
-      // advertising it. Clearing it flips future sends to the no-token
-      // path (left for catch-up) and the phone's next heartbeat
-      // re-registers a fresh token. Transient FCM errors leave it alone.
-      const code = String((err && err.code) || "");
-      if (
-        code.includes("messaging/registration-token-not-registered") ||
-        code.includes("messaging/invalid-registration-token")
-      ) {
-        await deviceSnap.ref
-          .update({ fcmToken: "" })
-          .catch((e) => console.warn("token clear failed:", e.message));
-        console.warn(`Cleared dead FCM token for device ${targetDeviceId}`);
-      }
+      signalsDeleted = await sweepCollection(
+        "signals",
+        now - SIGNAL_TTL_MS,
+        "createdAt"
+      ).catch((e) => {
+        console.warn("signals sweep failed (createdAt may be missing on old docs):", e.message);
+        // Fallback: expiresAt is set on every signal doc by the app.
+        return sweepCollection("signals", now - SIGNAL_TTL_MS, "expiresAt").catch(() => 0);
+      });
+    } catch (e) {
+      console.error("signals sweep error:", e.message);
     }
+    try {
+      // rt_sessions docs always carry createdAt (serverTimestamp).
+      sessionsDeleted = await sweepCollection(
+        "rt_sessions",
+        now - RT_SESSION_TTL_MS,
+        "createdAt"
+      ).catch(() => 0);
+    } catch (e) {
+      console.error("rt_sessions sweep error:", e.message);
+    }
+    if (signalsDeleted || sessionsDeleted) {
+      console.log(
+        `TTL cleanup: ${signalsDeleted} signal(s), ${sessionsDeleted} rt_session(s) removed`
+      );
+    }
+    return null;
   }
 );

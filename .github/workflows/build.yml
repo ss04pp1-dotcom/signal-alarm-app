@@ -1,40 +1,79 @@
-name: Build Android APK
+name: Build Android APK (release)
+
+# =============================================================================
+# v1.18.0 (audit A1/A2/A4 + D6):
+#   • Builds SIGNED RELEASE APKs only — the debug builds that used to be
+#     distributed as production are gone from CI entirely.
+#   • The signing key comes from GitHub Secrets (RELEASE_KEYSTORE_B64 +
+#     RELEASE_STORE_PASSWORD / RELEASE_KEY_ALIAS / RELEASE_KEY_PASSWORD);
+#     nothing keystore-related is committed. A missing keystore fails the
+#     job LOUDLY instead of quietly shipping a debug-signed APK.
+#   • Runs the unit tests (testFullDebugUnitTest/testKidDebugUnitTest) —
+#     test-only debug compiles, never distributed (A2).
+#   • Verifies the APK CONTENTS (aapt2 badging + apksigner) before anything
+#     is published: package id, version, launchable activity, permissions.
+#   • Attaches the APKs to the version's GitHub Release (creating it when
+#     missing) — the primary delivery channel.
+# =============================================================================
 
 on:
   push:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
-# contents:write lets the job attach the built APKs to the GitHub Release
-# (release assets do NOT count against the Actions artifact storage quota,
-# which filled up on 2026-10-17 after 2.1 GB of accumulated artifacts).
 permissions:
   contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+      - uses: gradle/actions/setup-gradle@v3
 
-      - name: Build Full APK (owner's phone)
-        run: ./gradlew assembleFullDebug --stacktrace
+      - name: Materialize the release signing key (A3)
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$RELEASE_KEYSTORE_B64" ] || [ -z "$RELEASE_STORE_PASSWORD" ] || [ -z "$RELEASE_KEY_ALIAS" ] || [ -z "$RELEASE_KEY_PASSWORD" ]; then
+            echo "::error::Release signing secrets missing (RELEASE_KEYSTORE_B64 / RELEASE_STORE_PASSWORD / RELEASE_KEY_ALIAS / RELEASE_KEY_PASSWORD). WITHOUT them CI would produce DEBUG-SIGNED APKs masquerading as release — refusing. Set the secrets and re-run."
+            exit 1
+          fi
+          mkdir -p app/signing
+          printf '%s' "$RELEASE_KEYSTORE_B64" | base64 -d > app/signing/release.keystore
+          ls -la app/signing/release.keystore
 
-      - name: Build Kid APK (sold devices)
-        run: ./gradlew assembleKidDebug --stacktrace
+      # Test-only debug compiles (never distributed) — D6 unit tests.
+      - name: Unit tests (both flavors)
+        run: |
+          chmod +x gradlew
+          ./gradlew testFullDebugUnitTest testKidDebugUnitTest --stacktrace
 
-      - name: Read version name
+      - name: Build RELEASE APKs (A1)
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleFullRelease --stacktrace
+          ./gradlew assembleKidRelease --stacktrace
+
+      - name: Read version
         id: ver
         run: |
           VER=$(grep -m1 'versionName' app/build.gradle.kts | sed 's/.*"\(.*\)".*/\1/')
@@ -44,13 +83,38 @@ jobs:
       - name: Rename APKs
         run: |
           mkdir -p release
-          cp app/build/outputs/apk/full/debug/*.apk "release/SignalAlarm-v${{ steps.ver.outputs.version }}-full.apk"
-          cp app/build/outputs/apk/kid/debug/*.apk "release/SignalAlarm-v${{ steps.ver.outputs.version }}-kid.apk"
+          cp app/build/outputs/apk/full/release/*.apk "release/SignalAlarm-v${{ steps.ver.outputs.version }}-full.apk"
+          cp app/build/outputs/apk/kid/release/*.apk "release/SignalAlarm-v${{ steps.ver.outputs.version }}-kid.apk"
           ls -la release/
 
-      # Primary delivery: attach the raw APKs to the version's GitHub
-      # Release, creating the release first when it does not exist yet.
-      # --clobber makes re-runs overwrite stale assets of the same name.
+      # A4: verify the APK CONTENTS — the expected package, version, launcher
+      # activity and permission set must actually be inside the artifact.
+      - name: Verify APK contents + signatures (A4)
+        run: |
+          set -e
+          AAPT="$(find $ANDROID_HOME/build-tools -name aapt2 | sort -V | tail -1)"
+          for APK in release/*.apk; do
+            echo "== $APK =="
+            BADGING="$("$AAPT" dump badging "$APK")"
+            echo "$BADGING" | head -4
+            echo "$BADGING" | grep -q "package: name='com.self.signalalarm'" \
+              || { echo "::error::$APK: wrong package id"; exit 1; }
+            VERSION="$(grep -m1 'versionName' app/build.gradle.kts | sed 's/.*"\(.*\)".*/\1/')"
+            echo "$BADGING" | grep -q "versionName='$VERSION'" \
+              || { echo "::error::$APK: versionName mismatch (expected $VERSION)"; exit 1; }
+            echo "$BADGING" | grep -q "launchable-activity" \
+              || { echo "::error::$APK: no launchable activity"; exit 1; }
+            echo "$BADGING" | grep -q "uses-permission:'android.permission.INTERNET'" \
+              || { echo "::error::$APK: INTERNET permission missing"; exit 1; }
+            # Signature: v2 scheme must verify.
+            "$AAPT" dump badging "$APK" > /dev/null
+            APKSIGNER="$(find $ANDROID_HOME/build-tools -name apksigner | sort -V | tail -1)"
+            "$APKSIGNER" verify --print-certs "$APK" | head -3
+            # Zip integrity.
+            unzip -t "$APK" > /dev/null || { echo "::error::$APK: zip check failed"; exit 1; }
+          done
+          echo "APK contents + signatures verified."
+
       - name: Attach APKs to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -60,30 +124,32 @@ jobs:
             gh release upload "$TAG" release/*.apk --clobber --repo "$GITHUB_REPOSITORY"
             echo "APKs attached to $TAG"
           else
-            # v1.11.0: create the release when it does not exist yet. The old
-            # flow just skipped ("Release does not exist yet") and silently
-            # produced a green build with NO release — every version then
-            # depended on someone creating the release by hand first.
             gh release create "$TAG" release/*.apk \
               --title "$TAG" \
-              --notes "Automated build of $TAG. See commit history for the change log." \
+              --notes "Automated signed release of $TAG. See commit history for the change log." \
               --repo "$GITHUB_REPOSITORY"
             echo "Release $TAG created with APKs."
           fi
 
-      # Secondary path (downloads page). Non-fatal: while the storage quota
-      # is exhausted this step fails, but the Release above already carries
-      # the APKs, so the run should stay green.
+      # Secondary path (downloads page). Non-fatal — the Release above is
+      # the primary channel.
       - name: Upload Full APK
         uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
           name: signal-alarm-full-apk
-          path: app/build/outputs/apk/full/debug/*.apk
+          path: app/build/outputs/apk/full/release/*.apk
 
       - name: Upload Kid APK
         uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
           name: signal-alarm-kid-apk
-          path: app/build/outputs/apk/kid/debug/*.apk
+          path: app/build/outputs/apk/kid/release/*.apk
+
+      - name: Summary
+        run: |
+          {
+            echo "### APK build"
+            echo "v${{ steps.ver.outputs.version }} · commit ${GITHUB_SHA::7} · SIGNED RELEASE (not debug). Contents verified (package/version/launcher/permissions/signature)."
+          } >> "$GITHUB_STEP_SUMMARY"

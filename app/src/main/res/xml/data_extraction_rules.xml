@@ -1,18 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  v1.18.0 (audit A5): hardened. The manifest sets allowBackup=false — an
+  adb backup / cloud backup / device transfer must never carry this app's
+  private data (kid location crumbs, the derived media key in DataStore,
+  saved owner media, the notification buffer) off the device. These rules
+  stay as defense-in-depth for any OEM path that still consults them:
+  EVERYTHING private is excluded; nothing is included.
+-->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- Do not back up FCM token or local cache; settings CAN be backed up. -->
         <exclude domain="root" path="." />
-        <include domain="sharedpref" path="." />
-        <include domain="file" path="settings/" />
-        <exclude domain="file" path="processed_signals/" />
-        <exclude domain="file" path="history/" />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
     </cloud-backup>
     <device-transfer>
         <exclude domain="root" path="." />
-        <include domain="sharedpref" path="." />
-        <include domain="file" path="settings/" />
-        <exclude domain="file" path="processed_signals/" />
-        <exclude domain="file" path="history/" />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
     </device-transfer>
 </data-extraction-rules>

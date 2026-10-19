@@ -78,19 +78,27 @@ class RealtimeService : LifecycleService() {
          *  front-camera "who is holding it" view. */
         const val KIND_BACK_CAMERA = "back_camera"
 
-        fun start(context: Context, sessionId: String, kind: String) {
+        fun start(context: Context, sessionId: String, kind: String, createdAtMs: Long = 0L) {
             val intent = Intent(context, RealtimeService::class.java)
                 .putExtra(EXTRA_SESSION, sessionId)
                 .putExtra(EXTRA_KIND, kind)
+                // v1.18.0 (audit R2): the wake signal's creation time rides
+                // along so a LATE stale STOP (created before this session's
+                // signal, delivered minutes later by a frozen phone) can be
+                // ignored — exactly the guard LiveStreamService and
+                // FileService already have.
+                .putExtra("createdAt", createdAtMs)
             ContextCompat.startForegroundService(context, intent)
         }
 
-        /** Live handle so a `stop` signal can end a running realtime session. */
+        /** Live handle so a `stop` signal can end a running realtime session.
+         *  v1.18.0 (audit R2): carries the STOP signal's own creation time —
+         *  a stale stop must not kill a newer session. */
         @Volatile var instance: RealtimeService? = null
             private set
 
-        fun stopIfRunning() {
-            instance?.stopFromRemote()
+        fun stopIfRunning(stopCreatedAtMs: Long = 0L) {
+            instance?.stopFromRemote(stopCreatedAtMs)
         }
     }
 
@@ -105,6 +113,13 @@ class RealtimeService : LifecycleService() {
      *  down a mid-handshake engine and orphan the owner's already-sent
      *  answer). Cleared when the session + warm-hold fully retire. */
     @Volatile private var currentSessionId: String? = null
+
+    /** v1.18.0 (audit R2): when the RUNNING session's own wake signal was
+     *  created. A STOP signal created BEFORE this moment is a stale stop
+     *  from an older interaction — delivered late by a frozen phone — and
+     *  must NOT terminate this newer session (same guard as
+     *  LiveStreamService.streamStartedAtMs). */
+    @Volatile private var sessionStartedAtMs = 0L
 
     /** v1.11.0: post-session warm-hold (see [scheduleWarmHold]). */
     private var graceJob: Job? = null
@@ -206,6 +221,11 @@ class RealtimeService : LifecycleService() {
             return START_NOT_STICKY
         }
         currentSessionId = sessionId
+        // v1.18.0 (audit R2): record this session's wake-signal creation time
+        // for the stale-stop guard (a duplicate wake for the SAME session
+        // carries the same createdAt, so setting it here is idempotent).
+        sessionStartedAtMs = intent.getLongExtra("createdAt", 0L)
+            .takeIf { it > 0 } ?: sessionStartedAtMs
 
         // One realtime session at a time — a new signal replaces the old one.
         sessionJob?.cancel()
@@ -779,7 +799,21 @@ class RealtimeService : LifecycleService() {
         }
 
     /** Remote STOP (the owner's red button / a `stop` signal). */
-    fun stopFromRemote() {
+    fun stopFromRemote(stopCreatedAtMs: Long = 0L) {
+        // v1.18.0 (audit R2): stale-stop guard. A STOP whose signal was
+        // created BEFORE this session's wake signal belongs to an OLDER
+        // interaction — its late delivery (frozen phone, throttled FCM)
+        // must not kill the NEWER session that replaced it.
+        if (stopCreatedAtMs > 0 && sessionStartedAtMs > 0 &&
+            stopCreatedAtMs < sessionStartedAtMs
+        ) {
+            Log.i(
+                TAG,
+                "Ignoring stale realtime stop: created ${sessionStartedAtMs - stopCreatedAtMs} ms " +
+                    "before this session's signal — it targets an older session",
+            )
+            return
+        }
         sessionJob?.cancel()
     }
 
@@ -811,6 +845,7 @@ class RealtimeService : LifecycleService() {
     private fun stopSelfClean() {
         instance = null
         currentSessionId = null
+        sessionStartedAtMs = 0L
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

@@ -86,6 +86,18 @@ class RealtimeEngine(
         private const val TAG = "RealtimeEngine"
 
         /**
+         * v1.18.0 (audit R4): data-channel backpressure ceiling. If the
+         * channel already holds more than this many unread bytes, the
+         * network is slower than the capture cadence — a late frame is
+         * worthless on this unordered/unreliable channel (the newest one
+         * wins), so the frame is DROPPED instead of queued. 256 KB ≈ 4
+         * screen frames (≤ 60 KB each) — small enough that the owner's
+         * display stays within ~1 s of live, large enough to absorb a
+         * short burst.
+         */
+        const val MAX_BUFFERED_BYTES = 256 * 1024
+
+        /**
          * v1.10.7: static ICE list is STUN-only. The old free
          * openrelay.metered.ca TURN entries were REMOVED — that service is
          * dead (DNS -> TEST-NET placeholder) and a dead TURN only wastes
@@ -430,11 +442,24 @@ class RealtimeEngine(
 
     /**
      * Screen mode: send one JPEG frame. Returns false when the channel is
-     * not open yet (the caller simply skips this tick).
+     * not open yet (the caller simply skips this tick) — or, v1.18.0 (audit
+     * R4), when the channel is BACKED UP: more than [MAX_BUFFERED_BYTES]
+     * already queued unsent means the network cannot keep this cadence, and
+     * on an unordered/unreliable channel a queued frame is a wasted frame —
+     * dropping it keeps the stream live instead of ballooning latency until
+     * the channel chokes (the old behavior could buffer megabytes on a slow
+     * link, which surfaced as "the screen froze then jumped").
      */
     fun sendFrame(jpeg: ByteArray): Boolean {
         val dc = dataChannel ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
+        if (dc.bufferedAmount() > MAX_BUFFERED_BYTES) {
+            Log.w(
+                TAG,
+                "data channel backpressure: ${dc.bufferedAmount()} B queued — dropping this frame"
+            )
+            return false
+        }
         return runCatching {
             dc.send(DataChannel.Buffer(ByteBuffer.wrap(jpeg), true))
         }.isSuccess

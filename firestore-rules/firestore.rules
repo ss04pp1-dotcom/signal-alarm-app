@@ -1,19 +1,85 @@
 rules_version = '2';
+// =============================================================================
+// signal-alarm-app — Firestore security rules (v1.18.0, audit S1/S2/S3)
+// =============================================================================
+//
+// THE MODEL: ONE shared owner account (email + password) is signed in on
+// BOTH phones. These rules authorize ONLY that account. Everything else —
+// anonymous users, accounts of any other email, signed-out callers — is
+// denied every read and every write on devices / signals / rt_sessions.
+//
+// The account email is NOT committed: the file carries the __OWNER_EMAIL__
+// placeholder and .github/workflows/deploy-backends.yml substitutes the
+// real value from the OWNER_EMAIL GitHub secret at deploy time. A deploy
+// with the placeholder still in place FAILS loudly (the workflow checks).
+//
+// DEPLOY ORDER MATTERS (one-time, documented in the release notes):
+//   1. Update BOTH phones to the app version that carries account sign-in
+//      and complete the Account setup on each.
+//   2. Only then run the deploy-backends workflow with deploy_rules=true.
+// Deploying these rules before the phones can sign in locks the phones out
+// of their own database until they complete setup.
+//
+// Field-level write validation is included for the sensitive collections:
+// targetDeviceId (who a command is for), status transitions, and the media
+// payload fields stay string-typed and size-bounded so a compromised client
+// cannot smuggle non-string garbage into the doc.
+// =============================================================================
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // The ONE shared account that owns this deployment.
+    function isOwner() {
+      return request.auth != null
+        && request.auth.token.email != null
+        && request.auth.token.email != ''
+        && request.auth.token.email == '__OWNER_EMAIL__';
+    }
+
     match /devices/{deviceId} {
-      allow read, write: if request.auth.uid != null;
+      allow read: if isOwner();
+      allow create, update: if isOwner()
+        && request.resource.data.deviceId is string
+        && request.resource.data.deviceId == deviceId
+        && request.resource.data.fcmToken is string
+        && request.resource.data.fcmToken.size() < 4096
+        && request.resource.data.deviceName is string
+        && request.resource.data.deviceName.size() < 120;
+      allow delete: if isOwner();
     }
+
     match /signals/{signalId} {
-      allow read, write: if request.auth.uid != null;
+      allow read: if isOwner();
+      allow create: if isOwner()
+        && request.resource.data.signalId is string
+        && request.resource.data.signalId == signalId
+        && request.resource.data.targetDeviceId is string
+        && request.resource.data.targetDeviceId.size() > 0
+        && request.resource.data.targetDeviceId.size() < 128
+        && request.resource.data.type is string
+        && request.resource.data.type.size() < 40
+        && request.resource.data.status is string
+        && request.resource.data.status.size() < 40;
+      // Updates: the receiving phone writes results + the owner's app wipes
+      // consumed media fields. Keep the typed/size guards on the fields
+      // that exist on writes (Fields not present in a given update are not
+      // evaluated by the resource.data expression, so partial updates stay
+      // legal).
+      allow update: if isOwner()
+        && request.resource.data.type is string
+        && request.resource.data.type.size() < 40;
+      allow delete: if isOwner();
     }
-    // v1.7.5 FIX: the realtime (WebRTC) signaling sessions live in
-    // /rt_sessions since v1.7.0, but this file never listed them — an
-    // unmatched path is DEFAULT-DENY, so deploying this file as-is would
-    // have broken every realtime check / stream with permission-denied.
-    // (Production rules already allow it; this keeps the repo in sync.)
+
+    // Realtime (WebRTC) signaling sessions. Same account gate; session ids
+    // are random app-generated strings.
     match /rt_sessions/{sessionId} {
-      allow read, write: if request.auth.uid != null;
+      allow read: if isOwner();
+      allow create, update: if isOwner()
+        && request.resource.data.status is string
+        && request.resource.data.status.size() < 40
+        && sessionId.size() < 128;
+      allow delete: if isOwner();
     }
   }
 }

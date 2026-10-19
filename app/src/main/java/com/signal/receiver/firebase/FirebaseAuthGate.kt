@@ -3,24 +3,27 @@ package com.signal.receiver.firebase
 import android.content.Context
 import android.util.Log
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
+import com.google.firebase.auth.FirebaseUser
 import com.signal.receiver.storage.SettingsStore
+import com.signal.receiver.util.PayloadCrypto
 import kotlinx.coroutines.tasks.await
+import java.util.Base64
 
 /**
- * Sender-side authentication gate.
+ * Authentication gate — v1.18.0 (audit S2).
  *
- * Strategy: anonymous auth (simplest, but the user can identify their devices
- * via the deviceId field). If you want stronger sender identity, replace
- * `signInAnonymously()` with `signInWithEmailAndPassword(email, password)`.
+ * The app now uses ONE shared EMAIL/PASSWORD account, signed in on BOTH
+ * phones (owner + kid). This is what the locked-down Firestore rules and the
+ * push backends authorize: a valid ID token whose email matches the owner
+ * account. Anonymous auth is NO LONGER trusted as device authorization — a
+ * phone still on an anonymous session (pre-v1.18.0 install, or signed out)
+ * is "needs account setup" and the UI shows the Account screen.
  *
- * The receiver needs an auth uid so the Cloud Function / Firestore security
- * rules can verify that the sender actually owns the target device. Without
- * an auth uid, Firestore writes from the sender screen would be rejected by
- * the rules (which require request.auth.uid != null).
- *
- * Why this is here and not in the SignalApp scope: the cloud function on the
- * server ALSO enforces auth, so this is "honest client" — but it must exist
- * for the sender screen to write at all.
+ * The account password ALSO derives the media-encryption key (see
+ * [PayloadCrypto.deriveKeyFromPassword]) — both phones use the same
+ * account, so both derive the same key and can read each other's encrypted
+ * media while a database dump alone cannot.
  */
 class FirebaseAuthGate(
     @Suppress("UNUSED_PARAMETER") context: Context,
@@ -28,28 +31,104 @@ class FirebaseAuthGate(
 ) {
     private val auth: FirebaseAuth by lazy { FirebaseAuth.getInstance() }
 
-    /** Try to silently sign in (anonymous). No-op if already signed in. */
+    /**
+     * v1.18.0: the user this phone must be signed in as for the locked
+     * rules / backends to accept its writes: a NON-anonymous (email) user.
+     * Null → the app must show the Account screen before anything else.
+     */
+    fun accountUser(): FirebaseUser? {
+        val u = auth.currentUser ?: return null
+        // An anonymous session (old install upgraded, or created before the
+        // user finished setup) does not count — the rules check the email.
+        return if (!u.isAnonymous) u else null
+    }
+
+    /** True when this phone still needs the one-time account setup / sign-in. */
+    fun needsAccountUi(): Boolean = accountUser() == null
+
+    /**
+     * Best-effort silent sign-in for background paths (heartbeat, FCM wake).
+     * - Already signed in with the account → returns its uid.
+     * - Signed in ANONYMOUSLY (legacy session from an older version) → kept
+     *   working but flagged: background writes still succeed until the locked
+     *   rules go live; the UI banner comes from [needsAccountUi].
+     * - Not signed in at all → tries anonymous so a freshly-opened app can
+     *   still read/write under the OLD (open) rules; the Account screen is
+     *   shown by the UI regardless.
+     */
     suspend fun silentSignIn(): Result<String> = runCatching {
-        if (auth.currentUser != null) return@runCatching auth.currentUser!!.uid
+        auth.currentUser?.let { return@runCatching it.uid }
         val result = auth.signInAnonymously().await()
         val uid = result.user?.uid ?: error("Anonymous auth returned no user")
-        settingsStore.setOwnerUid(uid)
         uid
     }
 
-    /** Sign in with email + password (for users who configured that flow). */
-    suspend fun signInWithEmail(email: String, password: String): Result<String> = runCatching {
-        val result = auth.signInWithEmailAndPassword(email, password).await()
-        val uid = result.user?.uid ?: error("Email auth returned no user")
-        settingsStore.setOwnerUid(uid)
-        uid
+    /**
+     * v1.18.0: the account sign-in used by the Account screen.
+     * Tries sign-in first; if the account does not exist yet (the FIRST
+     * phone set up), creates it. On success: persists uid + email, derives
+     * and stores the media key from the password, and returns the user.
+     *
+     * A dedicated error string is returned for known failures so the UI can
+     * show something actionable instead of a raw exception message.
+     */
+    suspend fun signInOrCreate(
+        email: String,
+        password: String,
+    ): Result<FirebaseUser> = runCatching {
+        val trimmedEmail = email.trim()
+        require(trimmedEmail.contains("@")) { "Enter a valid email address" }
+        require(password.length >= 6) { "Password must be at least 6 characters" }
+
+        val account: FirebaseUser = (try {
+            auth.signInWithEmailAndPassword(trimmedEmail, password).await().user
+        } catch (first: Exception) {
+            // Wrong password vs no-such-account: only create on the latter.
+            val noSuchAccount = first.message?.contains("no user record", ignoreCase = true) == true ||
+                first.message?.contains("user-not-found", ignoreCase = true) == true
+            if (!noSuchAccount) {
+                // Bad password / network / disabled account — surface as-is.
+                throw first
+            }
+            try {
+                auth.createUserWithEmailAndPassword(trimmedEmail, password).await().user
+            } catch (second: Exception) {
+                // Raced: the OTHER phone created it between our two calls.
+                if (second is FirebaseAuthUserCollisionException ||
+                    second.message?.contains("email already in use", ignoreCase = true) == true) {
+                    auth.signInWithEmailAndPassword(trimmedEmail, password).await().user
+                } else throw second
+            }
+        }) ?: error("Auth returned no user")
+        // Persist identity + derive the media key (audit S4). Both phones
+        // use the same account+password, so both end up with the same key.
+        settingsStore.setOwnerUid(account.uid)
+        settingsStore.setAccountEmail(trimmedEmail)
+        val keyBytes = PayloadCrypto.deriveKeyFromPassword(password)
+        PayloadCrypto.setDerivedKey(keyBytes)
+        settingsStore.setMediaKeyB64(Base64.getEncoder().encodeToString(keyBytes))
+        account
     }
 
-    /** Sign out and clear local ownerUid. */
+    /** Sign out and clear local identity + derived media key. */
     suspend fun signOut() {
-        auth.signOut()
+        runCatching { auth.signOut() }
         settingsStore.setOwnerUid(null)
+        settingsStore.setAccountEmail("")
+        settingsStore.setMediaKeyB64("")
+        PayloadCrypto.setDerivedKey(null)
     }
+
+    /**
+     * v1.18.0 (audit S6): a current Firebase ID token for this phone's
+     * signed-in account, or null when not properly signed in. Sent as
+     * `Authorization: Bearer …` to the push/TURN backends, which verify it
+     * server-side.
+     */
+    suspend fun currentIdToken(forceRefresh: Boolean = false): String? = runCatching {
+        val user = accountUser() ?: return@runCatching null
+        user.getIdToken(forceRefresh).await()?.token
+    }.getOrNull()
 
     fun currentUserUid(): String? = auth.currentUser?.uid
 

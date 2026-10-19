@@ -163,7 +163,14 @@ class HiddenCameraActivity : ComponentActivity() {
                 finish()
                 return
             }
-            runCatching { RealtimeService.start(this, sessionId, kind) }
+            runCatching {
+                // v1.18.0 (audit R2): forward the wake signal's creation time
+                // for the stale-stop guard (same extra name LiveStream uses).
+                RealtimeService.start(
+                    this, sessionId, kind,
+                    intent.getLongExtra("timestamp", 0L),
+                )
+            }
                 .onFailure {
                     Log.e(TAG, "Could not start RealtimeService", it)
                     // The session doc stays pending — the owner's 45 s

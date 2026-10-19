@@ -550,3 +550,62 @@ new kid still works, and a new owner + old kid simply keeps the old
 
 This project is provided as-is. You are free to use, modify, and distribute
 it for your own use. No warranty is expressed or implied.
+
+## v1.18.0 — security & reliability overhaul (the fix-the-audit release)
+
+**Security (the big change): the app now uses ONE shared ACCOUNT.**
+
+- Both phones (owner **and** kid) sign in with the SAME email + password
+  (Firebase Email/Password auth). The first phone creates the account, the
+  second signs in. The app shows an **Account setup** screen until this is
+  done — it is the one-time setup step after updating.
+- **Firestore rules** now authorize ONLY that account (deployed with the
+  owner's email substituted from the `OWNER_EMAIL` secret). Anonymous users
+  and every other account are denied every read/write. This closes the
+  "any anonymous user can read/control everything" hole.
+- **Media encryption** key is no longer a fixed string inside the APK: it is
+  derived from the account password (PBKDF2, 120k iterations) on both phones
+  and stored only in app-private storage. Old `enc1:` media still decodes.
+- **/api/send and /api/turn** (Cloudflare + Vercel) now require the phone's
+  Firebase ID token, verified server-side against Google's public keys.
+  Knowing a signalId or a static header is no longer enough. A 14-day grace
+  window keeps old app versions working while both phones update.
+- **FCM**: a failed token fetch no longer permanently latches a dead
+  placeholder; the device doc never receives a `direct_…` fake token.
+- **Keystore out of git**: the signing key moved to GitHub Secrets
+  (`RELEASE_KEYSTORE_B64` + passwords). Same key material → updates still
+  install over v1.17.4, no uninstall needed.
+
+**Reliability:**
+- Realtime STOP signals are now staleness-guarded (an old session's late
+  stop can no longer kill a newer session — same guard live streams have).
+- Data-channel backpressure: screen frames are dropped (not queued) when
+  the link is slower than the capture cadence — the stream stays live.
+- The CHECK session now fails honestly if the ping echo never returns
+  (was: hang until the 10-minute cap).
+- Device heartbeats no longer overwrite the original `createdAt`.
+
+**Backend deployment:** one workflow now handles everything —
+`.github/workflows/deploy-backends.yml`. The Worker (and Vercel, once its
+secrets are set) deploys automatically on push; **Functions + the LOCKED
+rules deploy manually** (Actions → Deploy Backends → Run workflow).
+
+### Required one-time steps for the owner (in this order)
+
+1. **Push this release, install v1.18.0 on BOTH phones** (update installs
+   over v1.17.4 — same signature).
+2. On each phone: open the app → **Account setup** → enter the SAME email +
+   password (first phone creates the account).
+3. Set the `OWNER_EMAIL` GitHub secret to that exact email
+   (Settings → Secrets and variables → Actions).
+4. Enable **Email/Password** in Firebase Console → Authentication →
+   Sign-in method (if it is not already on).
+5. Run **Deploy Backends** (Actions tab) with `deploy_functions=true`,
+   `deploy_rules=true`. This also removes the legacy `onSignalCreated`
+   function — the duplicate-notification sender.
+6. Optional: set `VERCEL_TOKEN` / `VERCEL_ORG_ID` / `VERCEL_PROJECT_ID`
+   secrets to re-enable the Vercel backup push backend.
+
+If the phones have NOT been updated + signed in yet, deploy functions but
+leave `deploy_rules=false` — the locked rules would lock the phones out of
+their own database until they complete account setup.

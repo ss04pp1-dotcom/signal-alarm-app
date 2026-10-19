@@ -2,9 +2,11 @@ package com.signal.receiver.realtime
 
 import android.content.Context
 import android.util.Log
+import com.google.firebase.auth.FirebaseAuth
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -181,12 +183,24 @@ object TurnCredentials {
 
     // ---------------------------------------------------------------- fetch
 
-    private fun fetchFresh(): String? = runCatching {
+    private suspend fun fetchFresh(): String? = runCatching {
         val conn = URL(Constants.PUSH_TURN_URL).openConnection() as HttpURLConnection
         try {
             conn.connectTimeout = 4_000
             conn.readTimeout = 4_000
             conn.setRequestProperty("X-Turn-Client", "signal-alarm")
+            // v1.18.0 (audit S5): authenticate the credential request with
+            // this phone's Firebase ID token. The Worker verifies it and (once
+            // the grace window ends) refuses to mint TURN credentials for
+            // unauthenticated callers. Old-app compat header stays — the
+            // Worker treats the bearer token as the real gate.
+            val idToken = runCatching {
+                FirebaseAuth.getInstance().currentUser
+                    ?.getIdToken(false)?.await()?.token
+            }.getOrNull()
+            if (!idToken.isNullOrBlank()) {
+                conn.setRequestProperty("Authorization", "Bearer $idToken")
+            }
             val code = conn.responseCode
             if (code != 200) {
                 Log.i(TAG, "/api/turn responded $code — not using TURN this session")

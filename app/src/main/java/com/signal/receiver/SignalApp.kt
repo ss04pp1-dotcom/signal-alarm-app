@@ -106,6 +106,24 @@ class SignalApp : Application(), Configuration.Provider {
             }
         }
 
+        // v1.18.0 (audit S4): restore the PBKDF2-derived media key from the
+        // app-private DataStore so PayloadCrypto can encrypt/decrypt with the
+        // "enc2:" generation from the first process second. Written at account
+        // sign-in (FirebaseAuthGate.signInOrCreate); absent until then, in
+        // which case the legacy "enc1:" generation keeps working.
+        appScope.launch {
+            try {
+                val s = settingsStore.data.first()
+                if (s.mediaKeyB64.isNotBlank()) {
+                    val bytes = java.util.Base64.getDecoder().decode(s.mediaKeyB64)
+                    com.signal.receiver.util.PayloadCrypto.setDerivedKey(bytes)
+                    Log.i(TAG, "media key restored (${bytes.size * 8} bits)")
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Media key restore failed: ${t.message}")
+            }
+        }
+
         // v1.7.3 — SECOND delivery path: while this process is alive, a direct
         // Firestore listener receives signals addressed to this device even
         // when the OEM ROM blocks or heavily throttles FCM (vivo / Honor treat
@@ -153,8 +171,16 @@ class SignalApp : Application(), Configuration.Provider {
      * phone within one heartbeat cycle (~15 min) at the latest.
      */
     suspend fun presenceTick() {
+        // v1.18.0: a phone with no account session (or an anonymous legacy
+        // session) is shown the Account screen by the UI gate. Background
+        // paths keep trying silently — everything below is already
+        // failure-tolerant, and while the OLD (open) rules are still live an
+        // anonymous session keeps working exactly as before.
         runCatching { authGate.silentSignIn() }
             .onFailure { Log.w(TAG, "silentSignIn deferred: ${it.message}") }
+        if (authGate.needsAccountUi()) {
+            Log.i(TAG, "presenceTick: account setup still pending on this phone")
+        }
         val s = settingsStore.data.first()
         if (s.deviceId.isBlank() || !s.fcmRegistered) {
             runCatching { fcmRegistrar.ensureRegistered() }

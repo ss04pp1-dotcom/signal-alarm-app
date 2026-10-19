@@ -35,12 +35,21 @@ class FcmTokenRegistrar(
     private val tag = "FcmTokenRegistrar"
     private val fcm: FirebaseMessaging by lazy { FirebaseMessaging.getInstance() }
 
-    @Volatile
-    private var fcmRegistrationAttempted = false
-
     /**
      * Make sure we have a locally-cached token, persisted, and published to
      * Firestore. Safe to call repeatedly.
+     *
+     * v1.18.0 (audit N1) — the "direct_" placeholder rules:
+     *   - It is kept ONLY inside the local settings (marks "real token
+     *     still missing — retry every pass").
+     *   - It is NEVER published to the device doc anymore: the doc gets an
+     *     EMPTY fcmToken instead, which both push backends already treat as
+     *     "deferred" (202, left for catch-up). The old behavior published the
+     *     dead placeholder FOREVER, and every heartbeat re-published it right
+     *     after the backends cleared it.
+     *   - A failed real fetch no longer sets a PERMANENT latch: the next
+     *     presenceTick (~15 min) retries, so a phone that missed Google at
+     *     install time recovers by itself.
      *
      * @param force if true, bypass the local cache and re-fetch (used after boot).
      */
@@ -76,7 +85,9 @@ class FcmTokenRegistrar(
                 false
             }
 
-            if (fcmReachable && !fcmRegistrationAttempted) {
+            if (fcmReachable) {
+                // v1.18.0 (N1): no permanent latch — one failure just means
+                // "try again on the next pass" (presenceTick every ~15 min).
                 try {
                     val t = fcm.token.await()
                     if (!t.isNullOrBlank()) {
@@ -84,14 +95,15 @@ class FcmTokenRegistrar(
                         token = t
                     }
                 } catch (e: Exception) {
-                    fcmRegistrationAttempted = true
-                    Log.w(tag, "FCM token unavailable (${e.message}). Using Firestore direct channel.")
+                    Log.w(tag, "FCM token fetch failed this pass (${e.message}) — retrying next heartbeat.")
                     if (token.isBlank()) {
                         token = "direct_${deviceId}"
                         settingsStore.setFcmToken(token)
                     }
                 }
             } else {
+                // Not reachable RIGHT NOW (or emulator): keep the internal
+                // placeholder marker and retry next pass.
                 if (token.isBlank()) {
                     token = "direct_${deviceId}"
                     settingsStore.setFcmToken(token)
@@ -106,10 +118,16 @@ class FcmTokenRegistrar(
         //    token while the phone believes itself fully registered.
         val tokenChanged = token != settings.fcmToken
         if (!settings.fcmRegistered || force || tokenChanged) {
+            // v1.18.0 (N1): publish the SAFE value — a "direct_…" placeholder
+            // is dead by definition (it was never issued by Google); writing
+            // it to the doc made every push fail against it and the
+            // dead-token-clearing backends fight the heartbeat in a loop.
+            // An empty fcmToken is the designed "no token yet" state.
+            val publishToken = if (token.startsWith("direct_")) "" else token
             val device = DeviceInfo(
                 deviceId = deviceId,
                 deviceName = settings.deviceName,
-                fcmToken = token,
+                fcmToken = publishToken,
                 ownerUid = settings.ownerUid,
             )
             firestoreRepository.registerDevice(device).fold(
