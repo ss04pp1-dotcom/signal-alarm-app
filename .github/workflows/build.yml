@@ -116,8 +116,12 @@ jobs:
             echo "$BADGING" | grep -q "package: name='com.self.signalalarm'" \
               || { echo "::error::$APK: wrong package id"; exit 1; }
             VERSION="$(grep -m1 'versionName' app/build.gradle.kts | sed 's/.*"\(.*\)".*/\1/')"
-            echo "$BADGING" | grep -q "versionName='$VERSION'" \
-              || { echo "::error::$APK: versionName mismatch (expected $VERSION)"; exit 1; }
+            # The kid flavor appends -kid (versionNameSuffix) — expect exactly
+            # the right versionName per APK.
+            EXPECTED="$VERSION"
+            case "$APK" in *-kid.apk) EXPECTED="$VERSION-kid" ;; esac
+            echo "$BADGING" | grep -q "versionName='$EXPECTED'" \
+              || { echo "::error::$APK: versionName mismatch (expected $EXPECTED)"; exit 1; }
             echo "$BADGING" | grep -q "launchable-activity" \
               || { echo "::error::$APK: no launchable activity"; exit 1; }
             echo "$BADGING" | grep -qE "uses-permission.*android\.permission\.INTERNET" \
