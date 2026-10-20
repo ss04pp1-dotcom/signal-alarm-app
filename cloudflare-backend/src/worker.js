@@ -661,6 +661,20 @@ const PAIR_POLL_LIMIT = 90;  // per 5 min per uid (client polls ~every 45 s)
 // runway per send; the 24 h TTL remains the final backstop.
 const PAIR_SERVE_MAX = 10;
 const pairServeCounts = new Map(); // signalId -> serves (per isolate)
+// v1.19.5: a linked device doc whose lastSeen is older than this may be
+// REBOUND by a fresh anonymous registration (self-healing reinstall /
+// cleared-data / revoked-session recovery). A linked phone that is alive
+// on the account refreshes lastSeen every <=15 min through its DIRECT
+// heartbeat (allowed by the rules), so a doc this stale means the linked
+// session is truly gone and the phone asking to register is the real one.
+// Freshly-linked docs are still refused exactly as before, so an attacker
+// who somehow knows a deviceId cannot use this channel to take over a
+// HEALTHY linked phone.
+const PAIR_REBIND_STALE_MS = 30 * 60 * 1000;
+// v1.19.5: pair/poll stamps devices.lastPollAt at most this often per doc
+// (write amplification guard; the client polls every 45-55 s).
+const PAIR_POLL_STAMP_MS = 5 * 60 * 1000;
+const pairPollStamps = new Map(); // deviceId -> last stamp epoch ms (per isolate)
 
 /** Verify a pairing-route caller: valid project token, any provider. */
 async function pairIdentity(request, env) {
@@ -751,13 +765,28 @@ async function handlePairRegister(request, env) {
     // the anonymous pairing channel — otherwise an attacker who knows a
     // deviceId could swap its linkPublicKey/fcmToken and wait for the owner
     // to re-link (credential theft) or silently kill its push channel
-    // (DoS). A legit REINSTALL (same deviceId, fresh anonymous session)
-    // hits this too: the recovery is the owner deleting the stale entry in
-    // Manage devices — the next poller register then creates a fresh doc
-    // with the new public key. (Linked phones never use this channel:
-    // they write directly as the account.)
+    // (DoS). A linked phone that is ALIVE refreshes lastSeen every <=15 min
+    // through its direct heartbeat, so a fresh linked doc is refused.
+    //
+    // v1.19.5 SELF-HEALING REBIND: the old hard 409 bricked a phone whose
+    // link once succeeded and whose session later died (reinstall, data
+    // clear, password change revoking the kid session): register refused
+    // -> pairAnonUid + linkPublicKey froze on the OLD anonymous session ->
+    // every poll 409'd forever -> the owner could send links all day and
+    // the phone could never pick one up (the "app open, latest version,
+    // still not linking" trap). Now: when the linked doc has gone STALE
+    // (lastSeen older than PAIR_REBIND_STALE_MS), the registration is
+    // accepted and the doc rebinds to the caller (fresh pairAnonUid, fresh
+    // linkPublicKey, accountLinked=false) — the phone becomes linkable
+    // again with zero manual steps. The owner-side Link button + password
+    // re-auth remains the only way credentials ever leave this project.
     if (existing && existing.accountLinked === true) {
-      return json({ error: 'device_linked' }, 409);
+      const seenMs = existing.lastSeen ? Date.parse(existing.lastSeen) : NaN;
+      const stale = !Number.isFinite(seenMs) || Date.now() - seenMs >= PAIR_REBIND_STALE_MS;
+      if (!stale) {
+        return json({ error: 'device_linked' }, 409);
+      }
+      console.log('pair/register: rebinding stale linked doc', deviceId);
     }
     const nowIso = new Date().toISOString();
 
@@ -828,6 +857,20 @@ async function handlePairPoll(request, env) {
     if (device.pairAnonUid !== id.uid) {
       // Only the session that registered this device may fetch its link.
       return json({ error: 'pair_not_registered' }, 409);
+    }
+
+    // v1.19.5: OWNER-VISIBLE LIVENESS. Stamp devices.lastPollAt (throttled
+    // to once per PAIR_POLL_STAMP_MS per doc) so the owner's Manage-devices
+    // list can show "that phone IS asking for the account" vs a silent/
+    // stale entry. Service-account write; the binding check above already
+    // proved the caller owns this doc. Best-effort: a failed stamp must
+    // never fail the poll itself.
+    const lastStamp = pairPollStamps.get(deviceId) || 0;
+    if (Date.now() - lastStamp > PAIR_POLL_STAMP_MS) {
+      pairPollStamps.set(deviceId, Date.now());
+      await fsPatchFields(pid, token, 'devices/' + encodeURIComponent(deviceId), {
+        lastPollAt: { timestampValue: new Date().toISOString() },
+      }).catch(() => {});
     }
 
     // Equality-only query -> served by auto single-field indexes (no

@@ -74,6 +74,14 @@ data class DeviceInfo(
      * storage. Null = old app version (cannot be remotely linked — update it).
      */
     val linkPublicKey: String? = null,
+    /**
+     * v1.19.5: the last time this device's UNLINKED app asked the worker
+     * pairing channel for the account (throttled server-side stamp written
+     * by /api/pair/poll; null = it has not asked since the feature shipped,
+     * or the phone is linked / runs an older worker). Lets the owner SEE a
+     * phone that is alive and waiting vs a silent or stale-duplicate entry.
+     */
+    val lastPollAt: Long? = null,
 ) {
     /**
      * One periodic location history point. Kept as a nested type so the

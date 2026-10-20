@@ -2136,6 +2136,22 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 "Only link phones YOU own.\n\n" +
                                 "Re-enter the account password to confirm:"
                         )
+                        // v1.19.5: guard against linking a STALE duplicate row
+                        // (a reinstall creates a fresh row with the same name —
+                        // linking the dead old one waits forever). If this entry
+                        // has not been heard from within the active window, say
+                        // so BEFORE the owner burns a send on it.
+                        if (!isDeviceActive(device)) {
+                            Text(
+                                "Heads-up: this entry was last heard from " +
+                                    "${Extensions.relativeTime(device.lastSeen)} ago. If that " +
+                                    "phone was recently reinstalled, Remove this entry — " +
+                                    "the phone re-adds itself (open its app once) and you " +
+                                    "can link the fresh entry instead.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Amber,
+                            )
+                        }
                         OutlinedTextField(
                             value = linkPassword,
                             onValueChange = { linkPassword = it },
@@ -2190,12 +2206,27 @@ private fun presenceLabel(device: DeviceInfo): String =
  * v1.19.0: one honest line about the remote account-link state of a device,
  * shown in Manage devices. Null = nothing to say (owner's own full phone,
  * or an old doc that reports nothing).
+ * v1.19.5: for an UNLINKED kid phone the line now also says whether the
+ * phone is actually ASKING for the account (the worker stamps
+ * devices.lastPollAt on every authenticated poll) — "asking" = the phone
+ * is alive, its binding is current and the owner just needs to send the
+ * link; "has not asked" = its app is not running, too old, or this row is
+ * a stale duplicate from a previous install.
  */
 private fun accountLinkLine(device: DeviceInfo): String? {
     if (device.appType != "kid") return null
     return when {
         device.accountLinked == true -> "Account: linked"
-        device.linkPublicKey != null -> "Account: NOT linked — tap Link to connect it"
+        device.linkPublicKey != null -> {
+            val lp = device.lastPollAt
+            val asking = when {
+                lp == null -> " — phone has not asked yet (open its app once)"
+                System.currentTimeMillis() - lp < 5 * 60_000L ->
+                    " — phone is asking for the account NOW"
+                else -> " — phone last asked ${Extensions.relativeTime(lp)} ago"
+            }
+            "Account: NOT linked$asking"
+        }
         else -> "Account: NOT linked (that phone needs app v1.19.0+ first)"
     }
 }

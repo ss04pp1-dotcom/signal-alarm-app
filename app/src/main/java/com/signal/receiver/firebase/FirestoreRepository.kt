@@ -117,6 +117,8 @@ class FirestoreRepository(
                 // v1.19.0 ACCOUNT LINK state (absent on older versions).
                 accountLinked = doc.getBoolean("accountLinked"),
                 linkPublicKey = doc.getString("linkPublicKey")?.takeIf { it.isNotBlank() },
+                // v1.19.5: worker-stamped pairing liveness (null = never asked).
+                lastPollAt = (doc.get("lastPollAt") as? com.google.firebase.Timestamp)?.toDate()?.time,
             )
         }
     }

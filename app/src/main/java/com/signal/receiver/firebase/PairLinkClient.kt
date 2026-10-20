@@ -158,6 +158,17 @@ object PairLinkClient {
                 if (token.isNullOrBlank()) return@runCatching null
                 val body = JSONObject().put("deviceId", deviceId)
                 val resp = postJson(Constants.PAIR_POLL_URL, token, body)
+                // v1.19.5 HEAL: the doc is missing or still bound to an
+                // OLDER anonymous session (reinstall / data clear / revoked
+                // session). Re-register THIS session immediately so the
+                // binding heals now instead of silently 409ing until the
+                // 10-min register cadence happens to fire — on the worker
+                // side a stale-linked doc rebinds too (v1.19.5), so this
+                // one call recovers every stuck state.
+                if (resp.optString("error") == "pair_not_registered") {
+                    Log.w(TAG, "pair poll: binding stale — re-registering now")
+                    runCatching { registerViaRepo(app) }
+                }
                 val signalId = resp.optString("signalId", "")
                 val payload = resp.optString("payload", "")
                 if (signalId.isBlank() || payload.isBlank()) null else signalId to payload
@@ -189,6 +200,13 @@ object PairLinkClient {
         if (!ok) {
             lastFailedSignalId = signalId
             lastFailedAt = System.currentTimeMillis()
+            // v1.19.5 HEAL: a failed apply most often means the doc carries
+            // a STALE linkPublicKey from a previous install while this phone
+            // holds a fresh keypair (decrypt -> "no/wrong key"). Re-publish
+            // OUR key immediately so the owner's NEXT send encrypts to the
+            // key this phone can actually open. Harmless for sign-in-type
+            // failures (register is idempotent + rate-limit friendly).
+            runCatching { registerViaRepo(app) }
         } else {
             lastFailedSignalId = null
         }
