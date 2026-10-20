@@ -42,6 +42,14 @@ import org.webrtc.VideoTrack
  *  (covers wake + up to 3 capture attempts + 2 upload attempts). */
 private const val SCREENSHOT_WAIT_TIMEOUT_MS = 45_000L
 
+/**
+ * v1.19.3: hard ceiling for the photo wait (screenshots got one in v1.6.1,
+ * photos never did — a kid that died mid-capture left this screen counting
+ * seconds forever). 90 s covers the kid's worst capture chain (~72 s incl.
+ * the dim-wake retry layer) plus the per-photo upload window.
+ */
+private const val PHOTO_WAIT_TIMEOUT_MS = 90_000L
+
 /** Live result of the "CHECK CONNECTION" button. null = not tested yet. */
 data class ConnectionUiState(
     val checking: Boolean = false,
@@ -698,6 +706,22 @@ init {
                     }
                 }
         }
+        // v1.19.3: hard ceiling — if the receiver never answers at all
+        // (phone dead / app killed / completely offline / silent upload
+        // death), stop waiting with a clear message instead of an endless
+        // "TAKING PHOTOS..." timer. Mirrors the screenshot ceiling.
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(PHOTO_WAIT_TIMEOUT_MS)
+            if (_ui.value.isTakingSnapshot) {
+                _ui.value = _ui.value.copy(
+                    isTakingSnapshot = false,
+                    isError = true,
+                    resultText = "No photos arrived — the receiver phone may be " +
+                        "offline, its camera failed, or the upload timed out. Try again.",
+                )
+                gate.cancel()
+            }
+        }
     }
 
     /** v1.17.4: reason-mapped photo failure text — the photo path was the
@@ -714,6 +738,12 @@ init {
         "camera_capture_failed" ->
             "Photos failed — the camera did not deliver a frame on the receiver " +
                 "phone. Try again."
+        "photo_upload_failed" ->
+            "Photos were taken on the receiver phone but could not be uploaded — " +
+                "its internet connection was too slow or dropped. Try again."
+        "camera_service_start_failed" ->
+            "Photos failed — the receiver phone could not start its camera " +
+                "service. Try again."
         "overlay_permission_missing" ->
             "Photos failed — enable 'Display over other apps' for the app on the " +
                 "receiver phone."

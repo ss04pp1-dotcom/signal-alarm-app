@@ -172,12 +172,32 @@ class CameraService : LifecycleService() {
 
             // ---- Upload on the app scope so the write survives this service.
             val app = SignalApp.get(this)
+            val backPhoto = back
+            val frontPhoto = front
             app.appScope.launch {
-                withTimeoutOrNull(20_000L) {
-                    if (front == null && back == null) {
+                if (backPhoto == null && frontPhoto == null) {
+                    withTimeoutOrNull(8_000L) {
                         app.firestoreRepository.markSignalFailed(signalId, "camera_capture_failed")
-                    } else {
-                        app.firestoreRepository.updateSignalImages(signalId, front, back)
+                    }
+                    return@launch
+                }
+                // v1.19.3: each photo is its OWN doc write with its own
+                // retries, and a total failure is REPORTED. The old single
+                // front+back write (~700 KB) had one 20 s window, no retry
+                // and an ignored Result — a slow uplink (e.g. both phones
+                // sharing one hotspot) silently dropped EVERY photo and the
+                // owner's screen just counted seconds forever.
+                var anyOk = false
+                if (backPhoto != null &&
+                    uploadPhotoWithRetry(app, signalId, "backImageBase64", backPhoto)
+                ) anyOk = true
+                if (frontPhoto != null &&
+                    uploadPhotoWithRetry(app, signalId, "frontImageBase64", frontPhoto)
+                ) anyOk = true
+                if (!anyOk) {
+                    Log.e(TAG, "Both photo uploads failed — reporting photo_upload_failed")
+                    withTimeoutOrNull(8_000L) {
+                        app.firestoreRepository.markSignalFailed(signalId, "photo_upload_failed")
                     }
                 }
             }
@@ -186,6 +206,32 @@ class CameraService : LifecycleService() {
             releaseWakeLock()
             stopSelfClean()
         }
+    }
+
+    /**
+     * v1.19.3: one photo, up to 2 attempts (30 s each, 1 s apart). The
+     * Result is CHECKED — a failed write must either retry or end in an
+     * honest markSignalFailed, never silence. Returns true when the photo
+     * is (or became) visible in Firestore.
+     */
+    private suspend fun uploadPhotoWithRetry(
+        app: SignalApp,
+        signalId: String,
+        field: String,
+        photoBase64: String,
+    ): Boolean {
+        var attempt = 0
+        while (attempt < 2) {
+            attempt++
+            val ok = withTimeoutOrNull(30_000L) {
+                app.firestoreRepository.updateSignalPhoto(signalId, field, photoBase64)
+            }?.isSuccess == true
+            if (ok) return true
+            Log.w(TAG, "Photo upload attempt $attempt for $field failed" +
+                (if (attempt < 2) " — retrying" else " — giving up on this photo"))
+            if (attempt < 2) delay(1_000)
+        }
+        return false
     }
 
     /** Bind both cameras in turn and return (front, back) base64 photos. */

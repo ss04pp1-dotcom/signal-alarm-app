@@ -111,6 +111,19 @@ object RealtimeSignaling {
     }.getOrNull()
 
     /**
+     * v1.19.3: one-shot status read for the CLOCK-FREE realtime staleness
+     * check (SignalHandler + SignalsListener catch-up). The owner's client
+     * writes a terminal status ("failed" / "stop") to the session doc the
+     * moment it gives up (answer watchdog, user stop, connect timeout), so
+     * reading the doc decides freshness WITHOUT comparing wall clocks — a
+     * kid phone with a skewed clock (seen in the wild: hours ahead) used to
+     * discard EVERY realtime wake as "stale" and realtime never connected.
+     */
+    suspend fun readStatus(sessionId: String): String? = runCatching {
+        doc(sessionId).get().await().getString("status")
+    }.getOrNull()
+
+    /**
      * v1.17.4: delete a finished session doc. Every realtime session left
      * a doc in /rt_sessions FOREVER (offer/answer SDP, candidate arrays,
      * diag text) — pure dead weight that never gets read again. The owner's

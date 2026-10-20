@@ -189,23 +189,29 @@ object SignalsListener {
             val data = doc.data ?: continue
             val signal = parse(doc.id, data) ?: continue
             if (signal.isExpired()) continue
-            // DESC order: once one doc is older than the scan window, every
-            // doc after it is older too — stop scanning.
-            if (now - signal.createdAt > Constants.CATCHUP_SCAN_MS) break
+            // v1.19.3: the old `now - createdAt > CATCHUP_SCAN_MS` BREAK
+            // assumed this phone's clock matches the owner's. On a skewed
+            // clock (hours off — seen in the wild) the very first doc broke
+            // the loop and catch-up NEVER delivered anything. The scan is
+            // already bounded by CATCHUP_QUERY_LIMIT (15 docs), dedupe and
+            // the terminal-status check below gate delivery, so scanning on
+            // is safe and skew-tolerant.
             val status = (data[Constants.FS_FIELD_STATUS] as? String)?.lowercase()
             if (status == "stopped" || status == "failed" || status == "expired") continue
             // v1.10.7: realtime wake signals are only useful while the owner
-            // is still waiting (RT_CHECK_TIMEOUT_MS + margin). Dispatching a
-            // stale one from a LATE catch-up wake starts a session nobody
-            // will answer — it wasted battery + trampolines, marked the
-            // signal "delivered" with no offer ever published (the
-            // pending-forever rt_sessions observed in the wild), and
-            // cancelled any NEWER realtime session the kid had just started.
-            if (signal.type.name.startsWith("rt_") &&
-                now - signal.createdAt > Constants.RT_STALE_SKIP_MS
-            ) {
-                Log.i(TAG, "Skipping stale realtime signal ${signal.signalId} in catch-up")
-                continue
+            // is still waiting. v1.19.3: the skip is now CLOCK-FREE — the
+            // old wall-clock comparison discarded every rt_ wake on a
+            // clock-skewed phone. The owner's client writes a terminal
+            // status to the rt_sessions doc when it gives up; a missing doc
+            // (deleted at session end) or a terminal one means the session
+            // is over — skip. (Catch-up is minutes late by definition, so
+            // rt sessions are almost always dead by the time we look.)
+            if (signal.type.name.startsWith("rt_")) {
+                val sid = signal.message.trim()
+                val sess = runCatching {
+                    com.signal.receiver.realtime.RealtimeSignaling.readStatus(sid)
+                }.getOrNull()
+                if (sess == null || sess == "failed" || sess == "stop") continue
             }
             Log.i(TAG, "Catch-up dispatch of ${signal.type} signal ${signal.signalId}")
             scope.launch {

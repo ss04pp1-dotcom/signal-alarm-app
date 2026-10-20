@@ -617,6 +617,30 @@ class FirestoreRepository(
             .await()
     }
 
+    /**
+     * v1.19.3: ONE photo per doc update. The kid now uploads the front and
+     * back photos as two separate writes (see CameraService): half the
+     * payload per write, and a slow/failed SECOND photo can no longer take
+     * the first one down with it — the owner's listener already treats the
+     * two fields independently.
+     */
+    suspend fun updateSignalPhoto(
+        signalId: String,
+        field: String,
+        photoBase64: String,
+    ): Result<Unit> = runCatching {
+        require(field == "frontImageBase64" || field == "backImageBase64") {
+            "updateSignalPhoto: unexpected field '$field'"
+        }
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update(
+                field,
+                PayloadCrypto.encryptToPayload(Base64.decode(photoBase64, Base64.DEFAULT)),
+                "status", "delivered",
+            )
+            .await()
+    }
+
     fun observeSignalImages(signalId: String): kotlinx.coroutines.flow.Flow<Map<String, String?>> = kotlinx.coroutines.flow.callbackFlow {
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->

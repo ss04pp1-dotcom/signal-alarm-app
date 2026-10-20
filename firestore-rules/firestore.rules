@@ -50,16 +50,32 @@ service cloud.firestore {
 
     match /signals/{signalId} {
       allow read: if isOwner();
+      // v1.19.3: a create into /signals is either a FULL signal doc OR a
+      // LIVE-STREAM CHUNK doc (id "{streamId}__c{seq}", fields liveStreamId /
+      // seq / kind / data / createdAt). The v1.18.0 lock only accepted the
+      // signal shape, so every chunk create was PERMISSION_DENIED and live
+      // video/audio/screen silently showed ZERO frames on any kid version.
+      // Both shapes stay owner-only; the chunk branch validates its own
+      // fields (kind bounded, data is the encrypted payload string).
       allow create: if isOwner()
-        && request.resource.data.signalId is string
-        && request.resource.data.signalId == signalId
-        && request.resource.data.targetDeviceId is string
-        && request.resource.data.targetDeviceId.size() > 0
-        && request.resource.data.targetDeviceId.size() < 128
-        && request.resource.data.type is string
-        && request.resource.data.type.size() < 40
-        && request.resource.data.status is string
-        && request.resource.data.status.size() < 40;
+        && (
+          (request.resource.data.signalId is string
+            && request.resource.data.signalId == signalId
+            && request.resource.data.targetDeviceId is string
+            && request.resource.data.targetDeviceId.size() > 0
+            && request.resource.data.targetDeviceId.size() < 128
+            && request.resource.data.type is string
+            && request.resource.data.type.size() < 40
+            && request.resource.data.status is string
+            && request.resource.data.status.size() < 40)
+          || (request.resource.data.liveStreamId is string
+            && request.resource.data.liveStreamId.size() > 0
+            && request.resource.data.liveStreamId.size() < 128
+            && request.resource.data.kind is string
+            && request.resource.data.kind.size() < 16
+            && request.resource.data.data is string
+            && request.resource.data.data.size() < 900000)
+        );
       // Updates: the receiving phone writes results + the owner's app wipes
       // consumed media fields. Keep the typed/size guards on the fields
       // that exist on writes (Fields not present in a given update are not

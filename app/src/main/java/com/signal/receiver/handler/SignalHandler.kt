@@ -13,6 +13,7 @@ import com.signal.receiver.camera.HiddenCameraActivity
 import com.signal.receiver.files.FileService
 import com.signal.receiver.live.LiveStreamService
 import com.signal.receiver.realtime.RealtimeService
+import com.signal.receiver.realtime.RealtimeSignaling
 import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.SignalApp
 import com.signal.receiver.model.Signal
@@ -22,7 +23,6 @@ import com.signal.receiver.notification.NotificationHelper
 import com.signal.receiver.storage.ProcessedSignalsStore
 import com.signal.receiver.storage.SignalHistoryStore
 import com.signal.receiver.usage.UsageReporter
-import com.signal.receiver.util.Constants
 
 /**
  * Central dispatcher for incoming signals. All paths converge here:
@@ -466,24 +466,30 @@ object SignalHandler {
             SignalType.rt_camera, SignalType.rt_cam_audio,
             SignalType.rt_screen, SignalType.rt_screen_audio,
             SignalType.rt_back_camera -> {
-                // v1.11.0: FCM can deliver a realtime wake signal MINUTES late
-                // on a frozen kid phone — by then the owner's client has long
-                // given up (45 s watchdog) and the session doc is dead.
-                // Starting a session nobody answers is pure waste (and a
-                // lingering old session could even collide with a NEWER one
-                // the owner just started). The catch-up path already skips
-                // these (RT_STALE_SKIP_MS); the FCM path now does too.
-                if (System.currentTimeMillis() - signal.createdAt >
-                    Constants.RT_STALE_SKIP_MS
-                ) {
+                val sessionId = signal.message.trim()
+                // v1.19.3 CLOCK-FREE staleness. The old guard compared the
+                // owner's createdAt with THIS phone's wall clock and skipped
+                // anything older than 60 s — on a kid phone whose clock runs
+                // ahead (seen in the wild: hours off), EVERY realtime wake
+                // looked stale, was skipped, and realtime never connected.
+                // The owner's client writes a TERMINAL status ("failed" /
+                // "stop") to the rt_sessions doc the moment it gives up, so
+                // reading that doc decides freshness with no clocks at all —
+                // the same fact-based pattern the live_* branches use for
+                // their cancel guard. An unreadable doc (offline) is treated
+                // optimistically: the session's own watchdogs clean up.
+                val sessStatus = if (sessionId.isBlank()) null
+                else runCatching {
+                    RealtimeSignaling.readStatus(sessionId)
+                }.getOrNull()
+                if (sessStatus == "failed" || sessStatus == "stop") {
                     Log.i(
                         TAG,
-                        "Realtime wake signal ${signal.signalId} is stale " +
-                            "(older than ${Constants.RT_STALE_SKIP_MS / 1000} s) — the owner already gave up"
+                        "Realtime wake ${signal.signalId}: session $sessionId is " +
+                            "already '$sessStatus' — the owner gave up, not starting"
                     )
                     return
                 }
-                val sessionId = signal.message.trim()
                 val kind = when (signal.type) {
                     SignalType.rt_check -> RealtimeService.KIND_CHECK
                     SignalType.rt_audio -> RealtimeService.KIND_AUDIO
