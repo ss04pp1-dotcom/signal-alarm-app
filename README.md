@@ -725,3 +725,24 @@ the app needs it, so the dependency is simply removed:
 If the phones have NOT been updated + linked yet, leave `deploy_rules=false`
 — the locked rules would lock the phones out of their own database until
 they are linked.
+
+### Vercel dashboard auto-deploy: the commit author must match the account
+
+The Vercel GitHub integration auto-deploys every push to `main` (this is
+separate from the `deploy-vercel` job in this repo, which stays skipped
+while the `VERCEL_*` secrets are unset — the dashboard auto-deploy is what
+keeps the backup backend updated). On the **Hobby plan with a private
+repo**, Vercel **blocks** any deployment whose **commit author email does
+not belong to the Vercel/GitHub account owner** — bot identities such as
+`dev@signalalarm.local` show a red *"Deployment Blocked"* entry.
+
+- Every commit that pushes to this repo is authored as the GitHub account
+  identity `ss04pp1-dotcom <283581759+ss04pp1-dotcom@users.noreply.github.com>`
+  (GitHub maps the noreply form to the account). Set it once in any clone:
+  `git config user.email 283581759+ss04pp1-dotcom@users.noreply.github.com`.
+- If a deployment is still blocked, connect GitHub to the Vercel account:
+  **Vercel → Settings → Login Connections → GitHub** (Hobby verifies the
+  commit author is the team owner).
+- Blocked entries in the deployment history are harmless — delete them from
+  the dashboard if the red badge is annoying. A NEW push after the fix gets
+  a fresh (green) deployment; the blocked one is never retried as-is.

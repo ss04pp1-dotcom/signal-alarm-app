@@ -307,7 +307,10 @@ jobs:
           echo "Deployed $URL from commit ${GITHUB_SHA::7}; smoke GET=405." >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
-  # Firebase — Functions (+ optional LOCKED rules). MANUAL ONLY.
+  # Firebase — LOCKED rules (+ best-effort legacy-function cleanup).
+  # MANUAL ONLY (workflow_dispatch): deploy_rules=true locks the database
+  # to the OWNER_EMAIL account. Functions can never deploy here (no
+  # billing) — see the v1.19.2 note at the top of this file.
   # ---------------------------------------------------------------------------
   deploy-firebase:
     if: github.event_name == 'workflow_dispatch'
