@@ -137,7 +137,11 @@ object PairLinkClient {
      * into a harmless false).
      */
     suspend fun pollOnce(app: SignalApp): Boolean = pollMutex.withLock {
-        if (!app.authGate.needsAccountUi()) return@withLock false
+        // v1.19.2: the FULL setup check, not the session-only one — a kid
+        // phone whose link apply was interrupted after Firebase persisted
+        // the session but before the local identity landed must KEEP
+        // polling so the owner's re-link heals it.
+        if (!app.authGate.needsSetup()) return@withLock false
         val fetched = withContext(Dispatchers.IO) {
             runCatching {
                 val deviceId = app.settingsStore.data.first().deviceId
@@ -235,7 +239,9 @@ object PairLinkPoller {
                 var lastRegisterAt = 0L
                 while (true) {
                     try {
-                        if (app.authGate.needsAccountUi()) {
+                        // v1.19.2: needsSetup (session + local identity) —
+                        // a half-linked kid keeps registering/polling.
+                        if (app.authGate.needsSetup()) {
                             val now = System.currentTimeMillis()
                             if (now - lastRegisterAt >= REGISTER_EVERY_MS) {
                                 runCatching { PairLinkClient.registerViaRepo(app) }

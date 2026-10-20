@@ -84,9 +84,15 @@ fun AppNavHost() {
         onDispose { FirebaseAuth.getInstance().removeAuthStateListener(listener) }
     }
     // First evaluation (also covers a listener that never fires because the
-    // user object is cached and unchanged).
+    // user object is cached and unchanged). v1.19.2: the FULL async check —
+    // a phone whose sign-in was interrupted after Firebase persisted the
+    // session but before the local identity (email + media key) landed has
+    // needsAccountUi()==false yet is NOT set up; re-showing the Account
+    // screen once heals it (the re-typed password re-derives the media key).
+    // The auth-state listener above stays on the cheap sync check so a
+    // mid-sign-in snapshot can never flash the Account screen back up.
     androidx.compose.runtime.LaunchedEffect(Unit) {
-        needsAccount = app.authGate.needsAccountUi()
+        needsAccount = app.authGate.needsSetup()
         authChecked = true
     }
     if (authChecked && needsAccount && !AppMode.KID) {

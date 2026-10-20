@@ -701,13 +701,52 @@ the app needs it, so the dependency is simply removed:
 - The manual **Deploy Backends** run now has just two inputs:
   `delete_legacy_function` (default true) and `deploy_rules`.
 
+### v1.19.2 (app) — the "signed in but Settings says Not signed in" fix
+
+**Symptom (owner phone, 2026-10-20):** the first sign-in SUCCEEDED — the
+app opened past the Account screen — yet Settings → Account showed
+**"Not signed in"** forever, and **LINK ACCOUNT** refused with *"This
+phone has no account email on file"*.
+
+**Root cause:** the very first sign-in on a fresh account creation is TWO
+slow network round-trips (sign-in fails with the enumeration-protected
+generic error → account created). On the owner's ~0.5 KB/s link the create
+call took long enough that the app was force-closed mid-flight: Firebase's
+own background thread persisted the new session anyway, but the app-side
+DataStore writes (email, uid, media key) ran in the Account screen's
+cancellable UI scope and never executed. The nav gate checked ONLY the
+Firebase session, so every later open sailed straight into the app with a
+half-configured local identity — a state no code path could repair.
+
+**The fix (three layers):**
+
+1. **Non-cancellable persistence** — the identity writes in
+   `signInOrCreate` and `signInAccountFromLink` now run inside
+   `withContext(NonCancellable)`: once Firebase has the session, the local
+   writes complete no matter what the UI does.
+2. **Full-identity gate** — new `FirebaseAuthGate.needsSetup()` requires
+   the non-anonymous session AND the persisted email AND the media key.
+   The nav host uses it at open; a half-state re-shows the Account screen
+   ONCE and re-signing in heals everything (the re-typed password
+   re-derives the media key). `PairLinkClient`/`PairLinkPoller` use it too,
+   so a half-linked KID phone keeps polling and heals when the owner
+   re-links it.
+3. **Fallbacks** — the LINK ACCOUNT dialog and the Settings → Account row
+   fall back to the live session's email when the local copy is blank
+   (belt-and-braces; the gate already forces the clean re-setup).
+
+**Recovery for a phone already in the half-state:** install v1.19.2, open
+the app — the Account screen appears once — sign in with the same email +
+password. Done: Settings shows the email, linking works, the media key is
+restored. No reinstall, no data loss.
+
 ### Required one-time steps for the owner (in this order)
 
 > **Superseded by v1.19.0 (above):** step 2 is now owner-phone-only — kid
 > phones are linked remotely from Sender → Manage devices → **Link**, with
 > no account UI on them at all.
 
-1. **Install v1.19.1 on the owner phone** (full APK) and finish the
+1. **Install v1.19.2 on the owner phone** (full APK) and finish the
    **Account setup** there (email + password).
 2. **Install the kid APK on every kid phone** and grant the permissions —
    then **LINK** each one from the owner phone (Sender → Manage devices →

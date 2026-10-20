@@ -308,9 +308,15 @@ private fun AccountSection() {
         )
 
     SettingsCard("Account") {
+        // v1.19.2: display fallback — the live session's email when the
+        // local DataStore copy is somehow blank (interrupted first sign-in;
+        // the nav gate forces a clean re-setup, this keeps the text honest
+        // in every remaining corner case).
+        val shownEmail = settings.accountEmail
+            .ifBlank { app.authGate.accountUser()?.email ?: "" }
         Text(
-            if (settings.accountEmail.isBlank()) "Not signed in"
-            else settings.accountEmail,
+            if (shownEmail.isBlank()) "Not signed in"
+            else shownEmail,
             color = MaterialTheme.colorScheme.onSurface,
             fontWeight = FontWeight.Bold,
         )

@@ -393,7 +393,14 @@ init {
                 return@launch
             }
             // 2. Read this phone's account email (the one being delivered).
+            //    v1.19.2: fall back to the live Firebase session's email —
+            //    a phone whose sign-in was interrupted before the local
+            //    identity landed has a working session (verifyPassword just
+            //    reauthenticated it via user.email) but a blank DataStore
+            //    copy. The session email IS the account email; blocking the
+            //    link on the local copy alone served nobody.
             val email = app.settingsStore.data.first().accountEmail
+                .ifBlank { app.authGate.accountUser()?.email ?: "" }
             if (email.isBlank()) {
                 _ui.value = _ui.value.copy(
                     linkBusy = false,

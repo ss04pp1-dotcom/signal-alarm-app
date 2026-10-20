@@ -8,8 +8,10 @@ import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.FirebaseUser
 import com.signal.receiver.storage.SettingsStore
 import com.signal.receiver.util.PayloadCrypto
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import java.util.Base64
 
 /**
@@ -47,6 +49,32 @@ class FirebaseAuthGate(
 
     /** True when this phone still needs the one-time account setup / sign-in. */
     fun needsAccountUi(): Boolean = accountUser() == null
+
+    /**
+     * v1.19.2 FIX (the "signed in but Settings says Not signed in" state):
+     * the FULL setup check. The old session-only gate missed a phone whose
+     * sign-in was INTERRUPTED between the Firebase task completing (its own
+     * background thread persists the session no matter what) and the local
+     * DataStore writes — a force-close / navigation during the slow first
+     * create round-trip (the owner phone, 2026-10-20, on a ~0.5 KB/s link)
+     * left: Firebase session ALIVE + accountEmail/mediaKey NEVER WRITTEN.
+     * The app then opened straight past the gate forever while Settings
+     * showed "Not signed in" and LINK ACCOUNT refused to send.
+     *
+     * This check treats a phone as set up ONLY when BOTH halves exist: the
+     * non-anonymous Firebase session AND the persisted local identity
+     * (email + derived media key). A half-state re-shows the Account screen
+     * once; re-signing in heals it completely (the media key is re-derived
+     * from the re-typed password — the one thing that cannot be repaired
+     * from the session alone).
+     */
+    suspend fun needsSetup(): Boolean {
+        if (accountUser() == null) return true
+        return runCatching {
+            val s = settingsStore.data.first()
+            s.accountEmail.isBlank() || s.mediaKeyB64.isBlank()
+        }.getOrDefault(true)
+    }
 
     /**
      * Best-effort silent sign-in for background paths (heartbeat, FCM wake).
@@ -105,13 +133,19 @@ class FirebaseAuthGate(
                 throw mapAuthConfigError(second)
             }
         }) ?: error("Auth returned no user")
-        // Persist identity + derive the media key (audit S4). Both phones
-        // use the same account+password, so both end up with the same key.
-        settingsStore.setOwnerUid(account.uid)
-        settingsStore.setAccountEmail(trimmedEmail)
-        val keyBytes = PayloadCrypto.deriveKeyFromPassword(password)
-        PayloadCrypto.setDerivedKey(keyBytes)
-        settingsStore.setMediaKeyB64(Base64.getEncoder().encodeToString(keyBytes))
+        // v1.19.2 FIX: persist identity NON-CANCELLABLY. The old tail ran in
+        // the Account screen's UI scope — a force-close / navigation during
+        // the slow create round-trip cancelled it AFTER Firebase's own
+        // background thread had already persisted the session, producing
+        // the "signed in but no local identity" half-state. These writes
+        // now complete no matter what the UI does.
+        withContext(NonCancellable) {
+            settingsStore.setOwnerUid(account.uid)
+            settingsStore.setAccountEmail(trimmedEmail)
+            val keyBytes = PayloadCrypto.deriveKeyFromPassword(password)
+            PayloadCrypto.setDerivedKey(keyBytes)
+            settingsStore.setMediaKeyB64(Base64.getEncoder().encodeToString(keyBytes))
+        }
         account
     }
 
@@ -185,11 +219,17 @@ class FirebaseAuthGate(
         runCatching {
             val account = auth.signInWithEmailAndPassword(email.trim(), password).await().user
                 ?: error("Auth returned no user")
-            settingsStore.setOwnerUid(account.uid)
-            settingsStore.setAccountEmail(email.trim())
-            val keyBytes = PayloadCrypto.deriveKeyFromPassword(password)
-            PayloadCrypto.setDerivedKey(keyBytes)
-            settingsStore.setMediaKeyB64(Base64.getEncoder().encodeToString(keyBytes))
+            // v1.19.2: non-cancellable persistence — see signInOrCreate. The
+            // link apply path runs in a background poller scope, but the same
+            // guarantee applies: once Firebase has the session, the local
+            // identity writes must complete.
+            withContext(NonCancellable) {
+                settingsStore.setOwnerUid(account.uid)
+                settingsStore.setAccountEmail(email.trim())
+                val keyBytes = PayloadCrypto.deriveKeyFromPassword(password)
+                PayloadCrypto.setDerivedKey(keyBytes)
+                settingsStore.setMediaKeyB64(Base64.getEncoder().encodeToString(keyBytes))
+            }
             account
         }
 
