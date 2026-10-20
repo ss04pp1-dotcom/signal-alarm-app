@@ -197,7 +197,7 @@ object AccountLinker {
         //    ("save hosse, linked hosse na"). Terminal errors (wrong
         //    password / provider config / rate limit) skip the retries.
         var signedInOk = false
-        var lastError: Exception? = null
+        var lastError: Throwable? = null
         for (attempt in 1..SIGN_IN_ATTEMPTS) {
             val r = app.authGate.signInAccountFromLink(creds.first, creds.second)
             if (r.isSuccess) {
