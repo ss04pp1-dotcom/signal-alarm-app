@@ -390,6 +390,19 @@ class FirestoreRepository(
         doc.getString("payload")?.takeIf { it.isNotBlank() }
     }.getOrNull()
 
+    /**
+     * v1.19.4 — owner-side LINK watcher probe. Reads a signal doc's
+     * status + reason without touching it. Success(null) = the doc no
+     * longer exists (the kid consumed + DELETED it = the link applied);
+     * Failure = read error (caller retries next tick).
+     */
+    suspend fun peekSignal(signalId: String): Result<Pair<String, String?>?> = runCatching {
+        val doc = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .get().await()
+        if (!doc.exists()) null
+        else (doc.getString("status") ?: "sent") to doc.getString("reason")
+    }
+
     /** Delete a signal doc outright (consumed credential — never let it linger). */
     suspend fun deleteSignal(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)

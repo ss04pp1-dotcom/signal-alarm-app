@@ -206,6 +206,18 @@ class SignalApp : Application(), Configuration.Provider {
         // see SignalsListener.catchUp.
         runCatching { SignalsListener.catchUp(this) }
             .onFailure { Log.w(TAG, "Signal catch-up skipped: ${it.message}") }
+        // v1.19.4 — pairing poll on every wake. Under the LOCKED rules an
+        // unlinked kid phone cannot read signals, so catchUp above is DENIED
+        // for exactly the phone that needs the account_link. The poller loop
+        // covers process-start, but an OEM can kill the loop's host process
+        // while the heartbeat keep-alive still runs for a while — one extra
+        // worker poll per wake closes that gap. No-ops (one guard check) on
+        // a linked phone.
+        runCatching {
+            if (authGate.needsSetup()) {
+                com.signal.receiver.firebase.PairLinkClient.pollOnce(this)
+            }
+        }.onFailure { Log.w(TAG, "Pair link poll skipped: ${it.message}") }
     }
 
     override val workManagerConfiguration: Configuration

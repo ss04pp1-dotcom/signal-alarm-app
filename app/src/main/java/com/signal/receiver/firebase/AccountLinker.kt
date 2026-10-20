@@ -18,6 +18,7 @@ import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.spec.OAEPParameterSpec
 import javax.crypto.spec.PSource
+import kotlinx.coroutines.delay
 
 /**
  * v1.19.0 — ACCOUNT LINK: delivers the shared owner account to a phone that
@@ -65,6 +66,10 @@ object AccountLinker {
     private const val TAG = "AccountLinker"
     private const val KEY_BITS = 2048
     private const val PRIVATE_KEY_FILE = "account_link_key.pk8"
+
+    /** v1.19.4: sign-in attempts inside ONE apply (serve) — transient-heal. */
+    private const val SIGN_IN_ATTEMPTS = 3
+    private const val SIGN_IN_BACKOFF_MS = 4_000L
 
     /** In-memory cache of the public key (base64) so heartbeats never re-read the file twice. */
     @Volatile private var cachedPublicKeyB64: String? = null
@@ -184,11 +189,36 @@ object AccountLinker {
             repo.clearSignalPayload(signalId)
             return false
         }
-        // 2. Sign in with the shared account — exactly the same tail as the
-        //    Account screen path (persist identity, derive + store media key).
-        val signedIn = app.authGate.signInAccountFromLink(creds.first, creds.second)
-        if (signedIn.isFailure) {
-            Log.e(TAG, "account_link sign-in failed: ${signedIn.exceptionOrNull()?.message}")
+        // 2. Sign in with the shared account — v1.19.4: RETRY the sign-in on
+        //    transient failures. On a slow link (kid phone riding the owner's
+        //    hotspot at ~0.5 KB/s) a single await() can die on a network
+        //    blip, and every failed apply burned one of the worker's
+        //    PAIR_SERVE_MAX serves — 3 blips and the link was silently dead
+        //    ("save hosse, linked hosse na"). Terminal errors (wrong
+        //    password / provider config / rate limit) skip the retries.
+        var signedInOk = false
+        var lastError: Exception? = null
+        for (attempt in 1..SIGN_IN_ATTEMPTS) {
+            val r = app.authGate.signInAccountFromLink(creds.first, creds.second)
+            if (r.isSuccess) {
+                signedInOk = true
+                break
+            }
+            lastError = r.exceptionOrNull()
+            Log.w(TAG, "account_link sign-in attempt $attempt failed: ${lastError?.message}")
+            val m = lastError?.message?.lowercase() ?: ""
+            val terminal = m.contains("too many requests") ||
+                m.contains("operation not allowed") ||
+                m.contains("configuration_not_found") ||
+                m.contains("admin-restricted-operation") ||
+                // Enumeration-protected generic error covers wrong password
+                // AND unknown account — retrying cannot change the outcome.
+                m.contains("incorrect, malformed or has expired")
+            if (terminal) break
+            if (attempt < SIGN_IN_ATTEMPTS) delay(SIGN_IN_BACKOFF_MS * attempt)
+        }
+        if (!signedInOk) {
+            Log.e(TAG, "account_link sign-in failed after retries: ${lastError?.message}")
             repo.clearSignalPayload(signalId)
             return false
         }

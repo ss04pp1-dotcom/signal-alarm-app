@@ -189,6 +189,17 @@
             android:foregroundServiceType="dataSync"
             tools:targetApi="34" />
 
+        <!-- v1.19.4 ACCOUNT-LINK APPLY: the decrypt -> sign-in -> mark-linked
+             -> delete tail of a remote link runs HERE so OEM process killers
+             (Vivo swipe-close = force-stop) cannot murder a slow sign-in
+             mid-flight and silently burn the worker's serve budget. dataSync
+             only — nothing the holder could grant or revoke. -->
+        <service
+            android:name=".firebase.LinkApplyService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+            tools:targetApi="34" />
+
         <!-- v1.7.0 REALTIME (WebRTC P2P): direct phone-to-phone mic stream
              (microphone type), camera video track (camera type) and screen
              frames / connectivity checks (dataSync type). -->

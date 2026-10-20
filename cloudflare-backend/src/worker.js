@@ -652,7 +652,14 @@ async function handleTurn(request, env) {
 
 const PAIR_REG_LIMIT = 30;   // per 5 min per uid
 const PAIR_POLL_LIMIT = 90;  // per 5 min per uid (client polls ~every 45 s)
-const PAIR_SERVE_MAX = 3;
+// v1.19.4: raised 3 -> 10. The old budget of 3 was designed for a clean
+// consume, but on an aggressive OEM (Vivo force-stop semantics) + a slow
+// link the client's apply can die mid-sign-in AFTER a serve was counted —
+// three killed attempts retired the link silently and the owner's phone
+// showed "sent" forever with no feedback. The v1.19.4 client also spaces
+// failed re-serves 5 minutes apart, so 10 serves = ~50 min of retry
+// runway per send; the 24 h TTL remains the final backstop.
+const PAIR_SERVE_MAX = 10;
 const pairServeCounts = new Map(); // signalId -> serves (per isolate)
 
 /** Verify a pairing-route caller: valid project token, any provider. */
@@ -854,8 +861,8 @@ async function handlePairPoll(request, env) {
     if (serves > PAIR_SERVE_MAX) {
       // Consumed too many times without the doc being deleted — the link
       // keeps failing client-side (e.g. password rotated between send and
-      // consume). Retire it so the owner's list shows accountLinked=false
-      // and they can send a fresh one.
+      // consume, or the phone's apply keeps dying). Retire it so the owner's
+      // list shows accountLinked=false and they can send a fresh one.
       pairServeCounts.delete(best.id);
       await fsPatchFields(pid, token, 'signals/' + encodeURIComponent(best.id), {
         status: { stringValue: 'failed' },

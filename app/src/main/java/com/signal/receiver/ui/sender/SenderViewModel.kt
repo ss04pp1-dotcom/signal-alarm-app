@@ -50,6 +50,15 @@ private const val SCREENSHOT_WAIT_TIMEOUT_MS = 45_000L
  */
 private const val PHOTO_WAIT_TIMEOUT_MS = 90_000L
 
+/**
+ * v1.19.4: how long the LINK ACCOUNT card follows the sent signal's fate
+ * (kid polls within ~45-55 s when its app is alive; the foreground-guarded
+ * apply of v1.19.4 can legitimately take a couple of minutes on a slow
+ * link). Poll cadence for the watcher itself.
+ */
+private const val LINK_WATCH_MS = 4 * 60_000L
+private const val LINK_POLL_MS = 6_000L
+
 /** Live result of the "CHECK CONNECTION" button. null = not tested yet. */
 data class ConnectionUiState(
     val checking: Boolean = false,
@@ -423,10 +432,9 @@ init {
                 .sendAccountLinkSignal(device.deviceId, publicKey, email, password)
             _ui.value = if (result.isSuccess) {
                 _ui.value.copy(
-                    linkBusy = false,
-                    linkMessage = "Account sent to '${device.deviceName}'. The phone " +
-                        "signs in by itself — no action needed on it. It shows " +
-                        "as linked within seconds (or after its next wake).",
+                    linkBusy = true, // stays busy until the watcher below resolves
+                    linkMessage = "Account sent to '${device.deviceName}'. Waiting for " +
+                        "that phone to pick it up…",
                     linkError = false,
                 )
             } else {
@@ -438,12 +446,91 @@ init {
                 )
             }
             loadDevices(quiet = true)
+            // 4. v1.19.4 — WATCH the link's fate and tell the owner the
+            //    truth instead of an eternal optimistic message. A consumed
+            //    doc is DELETED by the kid; a serve-limit retirement flips
+            //    status to failed; silence means the phone never polled.
+            result.getOrNull()?.let { watchLinkOutcome(it, device) }
         }
     }
 
-    /** Clear the LINK ACCOUNT result card. */
+    /**
+     * v1.19.4 — follow one account_link signal for up to 4 minutes and
+     * report what actually happened:
+     *  • doc gone (deleted by the kid) or devices.accountLinked=true
+     *      → SUCCESS ("Linked");
+     *  • status=failed (reason link_serve_limit / account_link_failed)
+     *      → the phone DID poll but its apply keeps failing — update it to
+     *        v1.19.4+ (foreground-guarded apply) and re-send;
+     *  • still status=sent at the deadline
+     *      → the phone has not polled at all — its app is not running; open
+     *        it once on that phone, or wait for its next wake (~15 min).
+     */
+    private fun watchLinkOutcome(signalId: String, device: DeviceInfo) {
+        viewModelScope.launch {
+            val deadline = System.currentTimeMillis() + LINK_WATCH_MS
+            var outcome: String? = null
+            while (outcome == null && System.currentTimeMillis() < deadline) {
+                delay(LINK_POLL_MS)
+                // Result<Pair(status, reason)?>: Success(null) = doc deleted
+                // (consumed by the kid); Failure = transient read error.
+                val peek = app.firestoreRepository.peekSignal(signalId)
+                if (peek.isFailure) continue // network hiccup — keep waiting
+                when (val snap = peek.getOrThrow()) {
+                    null -> outcome =
+                        if (deviceNowLinked(device)) "linked" else "consumed"
+                    else -> when (snap.first) {
+                        "failed" -> outcome = "failed:" + (snap.second ?: "unknown")
+                        else -> if (deviceNowLinked(device)) outcome = "linked"
+                    }
+                }
+            }
+            val oc = outcome
+            _ui.value = when (oc) {
+                "linked", "consumed" -> _ui.value.copy(
+                    linkBusy = false,
+                    linkMessage = "Linked — '${device.deviceName}' signed in and is " +
+                        "now on the account.",
+                    linkError = false,
+                )
+                null -> _ui.value.copy(
+                    linkBusy = false,
+                    linkMessage = "No response from '${device.deviceName}' yet — its app " +
+                        "has not picked up the link. Open the app once on that phone " +
+                        "(keep it open ~1 min) and this message will update, or wait for " +
+                        "its next automatic wake (~15 min).",
+                    linkError = false,
+                )
+                else -> {
+                    val reason = oc.substringAfter(':')
+                    val hint = if (reason == "link_serve_limit")
+                        "That phone received the link several times but could not " +
+                            "finish applying it — its app is being killed in the " +
+                            "background. Update it to v1.19.4+ and send again."
+                    else
+                        "That phone tried to apply the link but failed ($reason). " +
+                            "Update it to v1.19.4+ and send again."
+                    _ui.value.copy(
+                        linkBusy = false,
+                        linkMessage = hint,
+                        linkError = true,
+                    )
+                }
+            }
+            loadDevices(quiet = true)
+        }
+    }
+
+    /** True when the device doc currently says accountLinked=true. */
+    private suspend fun deviceNowLinked(device: DeviceInfo): Boolean = runCatching {
+        app.firestoreRepository.getDevices()
+            .getOrDefault(emptyList())
+            .firstOrNull { it.deviceId == device.deviceId }?.accountLinked == true
+    }.getOrDefault(false)
+
+    /** Clear the LINK ACCOUNT result card (also frees the button). */
     fun dismissLinkMessage() {
-        _ui.value = _ui.value.copy(linkMessage = null)
+        _ui.value = _ui.value.copy(linkMessage = null, linkBusy = false)
     }
 
     /**

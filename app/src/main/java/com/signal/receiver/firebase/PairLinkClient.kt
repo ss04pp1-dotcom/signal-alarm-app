@@ -73,6 +73,14 @@ object PairLinkClient {
     private const val CONNECT_MS = 8_000
     private const val READ_MS = 10_000
 
+    /** v1.19.4: after a FAILED apply, wait this long before re-serving the
+     *  same signal — stops the poller burning the worker's serves at one
+     *  per 45-55 s when the apply keeps failing for a non-transient reason. */
+    private const val FAILED_SERVE_BACKOFF_MS = 5 * 60_000L
+
+    @Volatile private var lastFailedSignalId: String? = null
+    @Volatile private var lastFailedAt = 0L
+
     /** Never double-poll: FCM fast path, the 45 s loop and the SignalHandler
      *  fallback can all race after one account_link message. */
     private val pollMutex = Mutex()
@@ -162,8 +170,29 @@ object PairLinkClient {
         // pattern that guarantees the smart cast below on every Kotlin
         // version: after this line `fetched` is non-null.
         if (fetched == null) return@withLock false
-        Log.i(TAG, "pair poll: got account_link ${fetched.first} — applying")
-        AccountLinker.applyLinkPayload(app, fetched.first, fetched.second)
+        val signalId = fetched.first
+        // v1.19.4 backoff: a signal whose apply just failed gets breathing
+        // room — the worker's PAIR_SERVE_MAX is a hard budget, don't burn it
+        // on a tight retry loop.
+        if (signalId == lastFailedSignalId &&
+            System.currentTimeMillis() - lastFailedAt < FAILED_SERVE_BACKOFF_MS
+        ) {
+            return@withLock false
+        }
+        Log.i(TAG, "pair poll: got account_link $signalId — applying (foreground)")
+        // v1.19.4: the apply runs inside LinkApplyService (foreground +
+        // wake lock). On OEM killers (Vivo) the OLD in-place apply was
+        // killed mid-sign-in on slow links — every kill burned a serve and
+        // after 3 the link died silently. The service makes the apply
+        // survive; retries live inside AccountLinker.applyLinkPayload.
+        val ok = LinkApplyService.apply(app, signalId, fetched.second)
+        if (!ok) {
+            lastFailedSignalId = signalId
+            lastFailedAt = System.currentTimeMillis()
+        } else {
+            lastFailedSignalId = null
+        }
+        ok
     }
 
     // ------------------------------------------------------------------
