@@ -674,6 +674,57 @@ class FirestoreRepository(
         awaitClose { listener.remove() }
     }
 
+    /**
+     * v1.19.7: per-lens photo-set outcome written by the kid once BOTH
+     * photo uploads have been attempted (see CameraService).
+     * [complete] = the set is final; the error fields carry the kid's
+     * honest reason for a missing photo ("front_capture_failed" /
+     * "front_upload_failed" / the back variants).
+     */
+    data class PhotoCompletion(
+        val complete: Boolean,
+        val frontError: String?,
+        val backError: String?,
+    )
+
+    /** v1.19.7: kid-side final marker for a snapshot's photo set. The
+     *  owner's app stops waiting for further photos and wipes the cloud
+     *  copy as soon as it sees this. */
+    suspend fun markPhotoSetComplete(
+        signalId: String,
+        frontError: String?,
+        backError: String?,
+    ): Result<Unit> = runCatching {
+        val updates = mutableMapOf<String, Any>("photoSetComplete" to true)
+        frontError?.let { updates["frontPhotoError"] = it }
+        backError?.let { updates["backPhotoError"] = it }
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .update(updates)
+            .await()
+    }
+
+    /** v1.19.7: owner-side watcher for the kid's photo-set completion
+     *  marker. Emits only when the doc carries photo-set state (marker or
+     *  a per-lens error), so a quiet doc costs nothing. */
+    fun observePhotoCompletion(signalId: String): kotlinx.coroutines.flow.Flow<PhotoCompletion?> = kotlinx.coroutines.flow.callbackFlow {
+        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null && snapshot.exists()) {
+                    val complete = snapshot.getBoolean("photoSetComplete") == true
+                    val frontError = snapshot.getString("frontPhotoError")
+                    val backError = snapshot.getString("backPhotoError")
+                    if (complete || frontError != null || backError != null) {
+                        trySend(PhotoCompletion(complete, frontError, backError))
+                    }
+                }
+            }
+        awaitClose { listener.remove() }
+    }
+
     /** Write the captured screen frame (base64 JPEG) onto the signal doc. */
     suspend fun updateSignalScreenshot(signalId: String, screenshotBase64: String) = runCatching {
         // No isOnline guard — Firestore queues offline and syncs later.
@@ -854,6 +905,11 @@ class FirestoreRepository(
             .update(
                 "frontImageBase64", FieldValue.delete(),
                 "backImageBase64", FieldValue.delete(),
+                // v1.19.7: the photo-set marker + per-lens diagnostics go
+                // away with the payloads — the doc is fully reset.
+                "photoSetComplete", FieldValue.delete(),
+                "frontPhotoError", FieldValue.delete(),
+                "backPhotoError", FieldValue.delete(),
             )
             .await()
     }

@@ -145,59 +145,110 @@ class CameraService : LifecycleService() {
         try {
             val pm = getSystemService<PowerManager>()
             val screenWasOff = pm?.isInteractive != true
+            val app = SignalApp.get(this)
 
             // ---- Layer 1: fully stealthy — the display stays exactly as is.
-            val first = runCatching { tryCaptureBoth() }
-                .onFailure { Log.e(TAG, "Layer-1 capture failed", it) }
-                .getOrElse { null to null }
-            var front: String? = first.first
-            var back: String? = first.second
+            // v1.19.7: each lens now gets its OWN retry ladder with
+            // escalating settle delays. The old code gave every lens a
+            // single bind attempt — and the FRONT lens, bound ~400 ms
+            // after the back shot, is the classic victim: several HALs
+            // (Vivo / Oppo / Realme ...) refuse the first rebind to the
+            // other lens while it is "still closing", so the front photo
+            // failed silently on those devices (no retry, no dim-wake
+            // because the back photo HAD arrived, no diagnostic).
+            var provider = acquireProvider()
+            var back = provider?.let {
+                captureLensWithRetries(it, CameraSelector.DEFAULT_BACK_CAMERA, "back", attempts = 2)
+            }
+            // The back photo's upload starts the moment it exists — the
+            // owner's app shows photos progressively (v1.19.7), and the
+            // front ladder below can legitimately take ~30 s on a
+            // stubborn HAL.
+            var backUploaded = false
+            val backUploadJob = back?.let { photo ->
+                app.appScope.launch {
+                    backUploaded = uploadPhotoWithRetry(app, signalId, "backImageBase64", photo)
+                }
+            }
+            var front = provider?.let {
+                captureLensWithRetries(it, CameraSelector.DEFAULT_FRONT_CAMERA, "front", attempts = 3)
+            }
 
-            // ---- Layer 2: dim-wake retry, only when layer 1 produced
-            // nothing AND the display was off. See the class kdoc.
-            if (front == null && back == null && screenWasOff) {
-                Log.w(TAG, "Stealth capture produced nothing — retrying with a dim display wake")
+            // ---- Layer 2: dim-wake retry when EITHER lens is missing.
+            // v1.19.6 and earlier required BOTH to be null — a lone
+            // front-camera failure was final. Now the missing lens gets
+            // one more ladder with the display dimly on (Android 14
+            // while-in-use rules and some HALs refuse a camera open with
+            // the display fully off).
+            if ((front == null || back == null) && screenWasOff) {
+                Log.w(
+                    TAG,
+                    "Missing lens after stealth pass (front=${front != null}, " +
+                        "back=${back != null}) — retrying with a dim display wake"
+                )
                 runCatching {
                     startActivity(Intent(this, DimWakeActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     })
                 }.onFailure { Log.w(TAG, "DimWakeActivity launch failed", it) }
                 delay(1500) // let the near-black activity turn the display on
-                val second = runCatching { tryCaptureBoth() }
-                    .onFailure { Log.e(TAG, "Layer-2 capture failed", it) }
-                    .getOrElse { null to null }
-                front = front ?: second.first
-                back = back ?: second.second
+                if (provider == null) provider = acquireProvider()
+                if (provider != null) {
+                    if (back == null) {
+                        back = captureLensWithRetries(
+                            provider, CameraSelector.DEFAULT_BACK_CAMERA, "back", attempts = 2
+                        )
+                    }
+                    if (front == null) {
+                        front = captureLensWithRetries(
+                            provider, CameraSelector.DEFAULT_FRONT_CAMERA, "front", attempts = 2
+                        )
+                    }
+                }
+            }
+            var frontUploaded = false
+            val frontUploadJob = front?.let { photo ->
+                app.appScope.launch {
+                    frontUploaded = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo)
+                }
             }
 
-            // ---- Upload on the app scope so the write survives this service.
-            val app = SignalApp.get(this)
-            val backPhoto = back
-            val frontPhoto = front
+            // Uploads run on the app scope (they survive this service);
+            // wait for both before writing the final marker.
+            backUploadJob?.join()
+            frontUploadJob?.join()
+
+            val backOk = back != null && backUploaded
+            val frontOk = front != null && frontUploaded
             app.appScope.launch {
-                if (backPhoto == null && frontPhoto == null) {
+                val frontErr = when {
+                    front == null -> "front_capture_failed"
+                    !frontUploaded -> "front_upload_failed"
+                    else -> null
+                }
+                val backErr = when {
+                    back == null -> "back_capture_failed"
+                    !backUploaded -> "back_upload_failed"
+                    else -> null
+                }
+                if (back == null && front == null) {
                     withTimeoutOrNull(8_000L) {
                         app.firestoreRepository.markSignalFailed(signalId, "camera_capture_failed")
                     }
-                    return@launch
-                }
-                // v1.19.3: each photo is its OWN doc write with its own
-                // retries, and a total failure is REPORTED. The old single
-                // front+back write (~700 KB) had one 20 s window, no retry
-                // and an ignored Result — a slow uplink (e.g. both phones
-                // sharing one hotspot) silently dropped EVERY photo and the
-                // owner's screen just counted seconds forever.
-                var anyOk = false
-                if (backPhoto != null &&
-                    uploadPhotoWithRetry(app, signalId, "backImageBase64", backPhoto)
-                ) anyOk = true
-                if (frontPhoto != null &&
-                    uploadPhotoWithRetry(app, signalId, "frontImageBase64", frontPhoto)
-                ) anyOk = true
-                if (!anyOk) {
+                } else if (!backOk && !frontOk) {
+                    // Photos exist but NOTHING landed in the cloud — honest
+                    // failure so the owner's status watcher stops waiting.
                     Log.e(TAG, "Both photo uploads failed — reporting photo_upload_failed")
                     withTimeoutOrNull(8_000L) {
                         app.firestoreRepository.markSignalFailed(signalId, "photo_upload_failed")
+                    }
+                } else {
+                    // v1.19.7 completion marker: tells the owner's app the
+                    // photo set is FINAL (stop waiting, wipe the cloud
+                    // copy) and carries the honest per-lens reason for
+                    // any missing photo.
+                    withTimeoutOrNull(8_000L) {
+                        app.firestoreRepository.markPhotoSetComplete(signalId, frontErr, backErr)
                     }
                 }
             }
@@ -234,27 +285,49 @@ class CameraService : LifecycleService() {
         return false
     }
 
-    /** Bind both cameras in turn and return (front, back) base64 photos. */
-    private suspend fun tryCaptureBoth(): Pair<String?, String?> {
-        val provider = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+    /** CameraX provider, or null when init times out (logged). */
+    private suspend fun acquireProvider(): ProcessCameraProvider? =
+        withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
             // NOTE: inside withTimeoutOrNull's lambda, `this` is the
             // CoroutineScope — the service must be named explicitly.
             ProcessCameraProvider.getInstance(this@CameraService).await()
         } ?: run {
             Log.e(TAG, "CameraX init timed out")
-            return null to null
+            null
         }
-        // Back photo first, then front. Small delay between the two so the
-        // camera HAL settles after rebinding (avoids black/green frames on
-        // the second shot).
-        val back = withTimeoutOrNull(SHOT_TIMEOUT_MS) {
-            captureCompressed(provider, CameraSelector.DEFAULT_BACK_CAMERA)
+
+    /**
+     * v1.19.7: ONE lens, up to [attempts] tries with escalating settle
+     * delays (400 / 900 / 1600 ms). Rebinding to the OTHER lens right
+     * after a shot is the flakiest moment of the whole pipeline — several
+     * HALs (Vivo / Oppo / Realme ...) fail the first rebind while the
+     * previous camera is still closing, and a single-attempt front shot
+     * meant the owner silently lost the front photo forever. Each retry
+     * waits longer for the HAL to settle before rebinding.
+     */
+    private suspend fun captureLensWithRetries(
+        cameraProvider: ProcessCameraProvider,
+        cameraSelector: CameraSelector,
+        lens: String,
+        attempts: Int,
+    ): String? {
+        val settleDelays = longArrayOf(400L, 900L, 1600L)
+        var attempt = 0
+        while (attempt < attempts.coerceAtMost(settleDelays.size)) {
+            delay(settleDelays[attempt])
+            val shot = withTimeoutOrNull(SHOT_TIMEOUT_MS) {
+                runCatching { captureCompressed(cameraProvider, cameraSelector) }.getOrNull()
+            }
+            if (shot != null) return shot
+            attempt++
+            Log.w(
+                TAG,
+                "$lens lens shot failed (attempt $attempt/$attempts)" +
+                    (if (attempt < attempts) " — retrying after a longer settle"
+                    else " — giving up on this lens")
+            )
         }
-        delay(400)
-        val front = withTimeoutOrNull(SHOT_TIMEOUT_MS) {
-            captureCompressed(provider, CameraSelector.DEFAULT_FRONT_CAMERA)
-        }
-        return front to back
+        return null
     }
 
     /**
@@ -398,7 +471,7 @@ class CameraService : LifecycleService() {
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::CameraService",
-        ).apply { acquire(120_000L) /* 2 min cap — covers both retry layers */ }
+        ).apply { acquire(150_000L) /* 2.5 min cap — covers v1.19.7 per-lens retry ladders + dim-wake */ }
     }
 
     private fun releaseWakeLock() {

@@ -53,9 +53,12 @@ class DimWakeActivity : ComponentActivity() {
         )
 
         // Finish as soon as the capture completes (the service flips the
-        // flag in its finally block), with a hard 16s safety cap.
+        // flag in its finally block), with a hard safety cap. v1.19.7:
+        // 16 s -> 30 s — the per-lens retry ladders can legitimately run
+        // ~25 s inside the dim-wake layer; the early-exit on captureActive
+        // still ends it the moment the capture is done.
         lifecycleScope.launch {
-            withTimeoutOrNull(16_000L) {
+            withTimeoutOrNull(30_000L) {
                 CameraService.captureActive.first { !it }
             }
             finish()

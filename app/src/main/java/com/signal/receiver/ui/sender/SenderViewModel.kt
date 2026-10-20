@@ -753,19 +753,75 @@ init {
     }
     
     private fun observeSnapshotResult(signalId: String) {
-        // LEAK FIX: the old collector NEVER terminated — every snapshot button
-        // tap added another permanent Firestore listener + repeated UI writes.
-        // They now cancel as soon as any photo (or a failure status) arrives.
-        // GATE FIX: the two collectors die TOGETHER — previously the survivor
-        // of a failed attempt kept its Firestore listener open until the
-        // ViewModel died (one dangling listener per attempt).
+        // v1.19.7 REWRITE — the old observer killed itself (AND wiped the
+        // cloud copy) the moment the FIRST photo arrived. Since v1.19.3
+        // the kid uploads front and back as TWO SEPARATE writes (back
+        // first, front seconds later), so the front photo landed after
+        // the owner had already stopped listening — captured fine,
+        // uploaded fine, and silently thrown away. THIS observer:
+        //   - shows each photo PROGRESSIVELY as it lands,
+        //   - keeps listening until the kid's photoSetComplete marker
+        //     (new kids), or BOTH photos are seen, or a one-shot grace
+        //     timer expires ~30 s after the first photo (old kids never
+        //     write the marker), or the 90 s ceiling / a failure status
+        //     ends the wait,
+        //   - only THEN wipes the cloud copy, and
+        //   - says plainly when the front (or back) photo never came,
+        //     with the kid's own diagnostic reason when it has one.
         val gate = Job()
+        snapshotGate?.cancel() // a re-tap instantly retires the old attempt
+        snapshotGate = gate
+        activeSnapshotSignalId = signalId
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+        val graceStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun stale() = activeSnapshotSignalId != signalId
+
+        fun finish(text: String?, error: Boolean, wipe: Boolean) {
+            if (finished.getAndSet(true)) return
+            if (stale()) {
+                gate.cancel() // a newer attempt owns the UI now
+                return
+            }
+            _ui.value = _ui.value.copy(isTakingSnapshot = false, isError = error)
+            if (text != null) _ui.value = _ui.value.copy(resultText = text)
+            if (wipe) wipeCloudPayload {
+                app.firestoreRepository.clearSignalImageFields(signalId)
+            }
+            gate.cancel()
+        }
+
+        /** Honest summary incl. the kid's per-lens diagnostic (v1.19.7). */
+        fun missingPhotoNote(frontError: String?, backError: String?): String {
+            val haveFront = _ui.value.frontImageBase64 != null
+            val haveBack = _ui.value.backImageBase64 != null
+            val sb = StringBuilder()
+            if (haveFront || haveBack) {
+                sb.append("Photos received — saved on this phone (cloud copy deleted).")
+            }
+            if (!haveFront) {
+                sb.append("\n⚠ Front camera photo did not arrive")
+                frontError?.let { sb.append(" (").append(it).append(")") }
+                sb.append(" — the receiver phone's front camera failed, is blocked by its ROM, or it has none.")
+            }
+            if (!haveBack) {
+                sb.append("\n⚠ Back camera photo did not arrive")
+                backError?.let { sb.append(" (").append(it).append(")") }
+                sb.append(".")
+            }
+            return sb.toString()
+        }
+
+        // Photos — progressive display; the listener stays alive for the
+        // second photo instead of dying on the first.
         viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalImages(signalId).collect { images ->
+                if (stale()) return@collect
                 val front = images["front"]
                 val back = images["back"]
                 // OWNER PRIVACY: decode (encrypted or legacy-plain), keep ONE
-                // local copy on THIS phone, then wipe the cloud copy.
+                // local copy on THIS phone, then wipe the cloud copy at the
+                // end of the set (see finish()).
                 var frontBytes: ByteArray? = null
                 var backBytes: ByteArray? = null
                 kotlinx.coroutines.withContext(Dispatchers.IO) {
@@ -776,24 +832,54 @@ init {
                 }
                 if (frontBytes != null || backBytes != null) {
                     _ui.value = _ui.value.copy(
-                        frontImageBase64 = frontBytes?.let { toPlainBase64(it) },
-                        backImageBase64 = backBytes?.let { toPlainBase64(it) },
+                        frontImageBase64 = (frontBytes?.let { toPlainBase64(it) })
+                            ?: _ui.value.frontImageBase64,
+                        backImageBase64 = (backBytes?.let { toPlainBase64(it) })
+                            ?: _ui.value.backImageBase64,
                         isTakingSnapshot = false,
-                        resultText = "Photos received — saved on this phone (cloud copy deleted)."
                     )
-                    wipeCloudPayload {
-                        app.firestoreRepository.clearSignalImageFields(signalId)
+                    val haveFront = _ui.value.frontImageBase64 != null
+                    val haveBack = _ui.value.backImageBase64 != null
+                    if (haveFront && haveBack) {
+                        finish(
+                            "Both photos received — saved on this phone (cloud copy deleted).",
+                            error = false, wipe = true,
+                        )
+                    } else {
+                        _ui.value = _ui.value.copy(
+                            resultText = "Photo received — waiting for the other camera..."
+                        )
+                        // OLD kid apps (≤ v1.19.6) never write the completion
+                        // marker: start a one-shot grace timer on the first
+                        // photo and finalize with whatever arrived.
+                        if (graceStarted.compareAndSet(false, true)) {
+                            viewModelScope.launch(gate) {
+                                kotlinx.coroutines.delay(30_000L)
+                                finish(missingPhotoNote(null, null), error = false, wipe = true)
+                            }
+                        }
                     }
                 } else if (front != null || back != null) {
                     // A payload arrived but could not be decoded at all —
                     // still stop waiting, but tell the owner honestly.
-                    _ui.value = _ui.value.copy(
-                        isTakingSnapshot = false,
-                        isError = true,
-                        resultText = "Photos received but could not be decoded."
+                    finish(
+                        "Photos received but could not be decoded.",
+                        error = true, wipe = true,
                     )
                 }
-                if (front != null || back != null) gate.cancel()
+            }
+        }
+        // v1.19.7: the kid's photoSetComplete marker — the set is final.
+        viewModelScope.launch(gate) {
+            app.firestoreRepository.observePhotoCompletion(signalId).collect { c ->
+                if (c?.complete == true) {
+                    // Let the images listener drain its final photo
+                    // snapshot first (the kid writes this marker AFTER both
+                    // photo writes; listener delivery order is not
+                    // guaranteed).
+                    kotlinx.coroutines.delay(2_500L)
+                    finish(missingPhotoNote(c.frontError, c.backError), error = false, wipe = true)
+                }
             }
         }
         viewModelScope.launch(gate) {
@@ -804,14 +890,7 @@ init {
             app.firestoreRepository.observeSignalStatusWithReason(signalId)
                 .collect { (status, reason) ->
                     if (status == SignalStatus.failed || status == SignalStatus.expired) {
-                        if (_ui.value.isTakingSnapshot) {
-                            _ui.value = _ui.value.copy(
-                                isTakingSnapshot = false,
-                                isError = true,
-                                resultText = photoFailureText(reason),
-                            )
-                        }
-                        gate.cancel()
+                        finish(photoFailureText(reason), error = true, wipe = false)
                     }
                 }
         }
@@ -821,15 +900,11 @@ init {
         // "TAKING PHOTOS..." timer. Mirrors the screenshot ceiling.
         viewModelScope.launch(gate) {
             kotlinx.coroutines.delay(PHOTO_WAIT_TIMEOUT_MS)
-            if (_ui.value.isTakingSnapshot) {
-                _ui.value = _ui.value.copy(
-                    isTakingSnapshot = false,
-                    isError = true,
-                    resultText = "No photos arrived — the receiver phone may be " +
-                        "offline, its camera failed, or the upload timed out. Try again.",
-                )
-                gate.cancel()
-            }
+            finish(
+                "No photos arrived — the receiver phone may be offline, its " +
+                    "camera failed, or the upload timed out. Try again.",
+                error = true, wipe = false,
+            )
         }
     }
 
@@ -1066,6 +1141,18 @@ init {
             kotlinx.coroutines.withTimeoutOrNull(8000L) { runCatching { wipe() } }
         }
     }
+
+    /**
+     * v1.19.7: the snapshot attempt that currently owns the UI. Timers and
+     * listeners of an older attempt check this before writing state, so a
+     * re-tap can never be clobbered by the previous attempt's grace timer
+     * or 90 s ceiling firing late.
+     */
+    private var activeSnapshotSignalId: String? = null
+
+    /** v1.19.7: the gate of the CURRENT snapshot attempt — cancelled the
+     *  instant a newer attempt starts (retires all its listeners). */
+    private var snapshotGate: Job? = null
 
     private fun toPlainBase64(bytes: ByteArray): String =
         android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
