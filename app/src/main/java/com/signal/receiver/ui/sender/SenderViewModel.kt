@@ -1203,6 +1203,10 @@ init {
     private val livePickedUp = mutableSetOf<String>()
     /** Doc-key dedupe "{sid}:{seq}" — seq numbers restart per retry signal. */
     private val liveSeenDocs = mutableSetOf<String>()
+    /** v1.19.10: idle-finish watchdog — restarted on every chunk doc that
+     *  lands; when it fires, data was flowing and has gone silent → the
+     *  stream finished (max length) or the phone went offline. */
+    private var liveIdleJob: Job? = null
 
     // v1.12.0 FILE MANAGER — one gate per browse so a new folder tap
     // immediately replaces the previous request's listeners.
@@ -1397,7 +1401,14 @@ init {
             }
         }
         stopLiveAudio()
+        // v1.19.10: `sending` MUST clear here. startLiveStream only clears
+        // it after a SUCCESSFUL send — when every send failed on this
+        // phone's own network (or the user STOPs mid-wake) it stayed true
+        // forever: the LIVE buttons stayed greyed-out and the bottom status
+        // bar kept its "waiting" classification (⏳ + a ticking timer) on
+        // "Live broadcast ended." for HOURS (measured: 3164 s in the wild).
         _ui.value = _ui.value.copy(
+            sending = false,
             live = LiveStreamUiState(),
             resultText = if (keepResultText) "Live broadcast ended." else _ui.value.resultText,
         )
@@ -1405,6 +1416,8 @@ init {
 
     /** Cancel every collector/watcher of the current live session. */
     private fun cancelLiveJobs() {
+        liveIdleJob?.cancel()
+        liveIdleJob = null
         liveCollectors.forEach { it.cancel() }
         liveCollectors.clear()
         liveWatchers.forEach { it.cancel() }
@@ -1421,6 +1434,24 @@ init {
                 onChunk = { seq, chunkKind, data ->
                     // Dedupe by sid+seq — seq restarts on every retry signal.
                     if (!liveSeenDocs.add("$signalId:$seq")) return@observeLiveChunks
+                    // v1.19.10 idle-finish watchdog: every landing chunk
+                    // pushes it back. Chunk cadence is 1.2-2 s, so 45 s of
+                    // total silence means the stream hit its max length or
+                    // the phone went offline — close the session as finished
+                    // instead of leaving a stale "streaming..." card forever.
+                    liveIdleJob?.cancel()
+                    liveIdleJob = viewModelScope.launch {
+                        delay(Constants.LIVE_IDLE_FINISH_MS)
+                        val st = _ui.value.live
+                        if (st.active && st.phase == "live") {
+                            _ui.value = _ui.value.copy(
+                                resultText = "Live broadcast finished — the " +
+                                    "phone stopped sending (max length reached " +
+                                    "or it went offline mid-stream).",
+                            )
+                            endLiveStreamLocally(false)
+                        }
+                    }
                     // Chunks are encrypted in the cloud (owner-only privacy)
                     // — decode here, then hand PLAIN base64 to the existing
                     // playback / frame-render paths.
@@ -1519,7 +1550,12 @@ init {
                             // session). Any picked-up signal now takes over
                             // the UI; terminal events of THAT signal end the
                             // session correctly.
-                            if (_ui.value.live.phase != "live") {
+                            // v1.19.10: only ENTER the delivered phase once
+                            // (a second retry's delivered must not re-take
+                            // the UI nor arm a second watchdog).
+                            if (_ui.value.live.phase != "live" &&
+                                _ui.value.live.phase != "delivered"
+                            ) {
                                 _ui.value = _ui.value.copy(
                                     live = _ui.value.live.copy(
                                         signalId = signalId,
@@ -1527,6 +1563,34 @@ init {
                                         statusText = "Phone picked it up — starting the $kind stream...",
                                     )
                                 )
+                                // v1.19.10 delivered-but-no-data watchdog: the
+                                // phone answered, but if no chunk doc lands
+                                // within 2 min the stream died right after
+                                // pickup (deep freeze, or an OLD kid app
+                                // whose chunk writes are all being refused by
+                                // the deployed rules — those versions have no
+                                // UploadGuard and burn the whole stream into
+                                // a void). Close honestly instead of sitting
+                                // on "starting the stream..." forever. Child
+                                // of this watcher → cancelled with the session.
+                                launch {
+                                    delay(Constants.LIVE_DELIVERED_NO_DATA_MS)
+                                    val st = _ui.value.live
+                                    if (st.active && st.phase == "delivered" &&
+                                        liveSeenDocs.isEmpty()
+                                    ) {
+                                        _ui.value = _ui.value.copy(
+                                            isError = true,
+                                            resultText = "The phone picked the " +
+                                                "command up but no stream data arrived " +
+                                                "within 2 minutes — the stream died on " +
+                                                "that phone (deep freeze or its uploads " +
+                                                "were refused). Try again; if it repeats, " +
+                                                "update the app on that phone.",
+                                        )
+                                        endLiveStreamLocally(false)
+                                    }
+                                }
                             }
                         }
                         SignalStatus.failed, SignalStatus.expired, SignalStatus.stopped -> {

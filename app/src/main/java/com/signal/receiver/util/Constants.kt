@@ -242,6 +242,21 @@ object Constants {
     /** File manager: lighter budget (3 pushes ≈ 50 s). */
     const val FILES_WAKE_MAX_PUSHES = 3
 
+    // --- v1.19.10 owner-side LIVE honesty timers ---
+    // The kid writes "delivered" the moment it picks the command up, BEFORE
+    // the stream service even starts. If no chunk doc lands within this
+    // window the stream died on that phone (deep freeze right after pickup,
+    // or an OLD kid app whose every chunk write is being refused by the
+    // deployed rules and which has no UploadGuard to say so) — the owner
+    // closes the session honestly instead of sitting on
+    // "starting the stream..." forever.
+    const val LIVE_DELIVERED_NO_DATA_MS = 120_000L
+    // Data WAS flowing and then went silent for this long (chunk cadence is
+    // 1.2-2 s, so this is 20+ missed chunks) — the stream hit its max length
+    // or the phone went offline mid-stream. Close as finished instead of
+    // leaving a stale "streaming..." card up forever.
+    const val LIVE_IDLE_FINISH_MS = 45_000L
+
     // --- v1.9.0 Notification listener buffer (kid side) ---
     /** On-disk ring buffer of captured notifications: newest 300 kept, older
      *  than 48 h dropped on every write. Feeds the remote NOTIFICATIONS
