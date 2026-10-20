@@ -385,11 +385,11 @@ class LiveStreamService : LifecycleService() {
                     val mySeq = seq
                     launch {
                         inFlight.withPermit {
+                            // writeLiveChunk is itself a runCatching — it
+                            // returns Result<Unit> and never throws.
                             uploadGuard.record(
-                                runCatching {
-                                    SignalApp.get(this@LiveStreamService).firestoreRepository
-                                        .writeLiveChunk(streamId, mySeq, KIND_AUDIO, b64)
-                                }
+                                SignalApp.get(this@LiveStreamService).firestoreRepository
+                                    .writeLiveChunk(streamId, mySeq, KIND_AUDIO, b64)
                             )
                         }
                     }
@@ -539,11 +539,11 @@ class LiveStreamService : LifecycleService() {
                         val mySeq = seq
                         launch {
                             inFlight.withPermit {
+                                // writeLiveChunk is itself a runCatching — it
+                                // returns Result<Unit> and never throws.
                                 uploadGuard.record(
-                                    runCatching {
-                                        SignalApp.get(this@LiveStreamService).firestoreRepository
-                                            .writeLiveChunk(streamId, mySeq, KIND_VIDEO, b64)
-                                    }
+                                    SignalApp.get(this@LiveStreamService).firestoreRepository
+                                        .writeLiveChunk(streamId, mySeq, KIND_VIDEO, b64)
                                 )
                             }
                         }
@@ -745,11 +745,11 @@ class LiveStreamService : LifecycleService() {
                     val mySeq = seq
                     launch {
                         inFlight.withPermit {
+                            // writeLiveChunk is itself a runCatching — it
+                            // returns Result<Unit> and never throws.
                             uploadGuard.record(
-                                runCatching {
-                                    SignalApp.get(this@LiveStreamService).firestoreRepository
-                                        .writeLiveChunk(streamId, mySeq, KIND_SCREEN, b64)
-                                }
+                                SignalApp.get(this@LiveStreamService).firestoreRepository
+                                    .writeLiveChunk(streamId, mySeq, KIND_SCREEN, b64)
                             )
                         }
                     }
