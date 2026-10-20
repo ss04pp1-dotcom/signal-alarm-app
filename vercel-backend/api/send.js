@@ -152,7 +152,20 @@ export default async function handler(req, res) {
 
     try {
       await messaging.send(message);
-      await snap.ref.update({ status: 'delivered', deliveredAt: new Date() });
+      // v1.19.6 HONEST-STATUS FIX (mirror of the Cloudflare Worker): FCM
+      // ACCEPTING a message is not the phone processing it, and the old
+      // instant 'delivered' (a) hid account_link payloads from the pairing
+      // poll on the worker (which only serves status='sent' docs) and
+      // (b) told the owner "phone picked it up" while it was frozen or
+      // dead, stopping the app's cold-wake retries. Ordinary signals now
+      // get 'pushed' (unknown statuses fall back to 'sent' in every client
+      // generation); the receiver's own post-dispatch write remains the
+      // only 'delivered'. account_link docs keep status='sent' untouched.
+      const pushPatch = { pushedAt: new Date() };
+      if (String(data.type || '') !== 'account_link') {
+        pushPatch.status = 'pushed';
+      }
+      await snap.ref.update(pushPatch);
       return res.status(200).json({ success: true });
     } catch (sendError) {
       // A permanently DEAD token (app uninstalled / data cleared / rotated)

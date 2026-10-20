@@ -521,6 +521,25 @@ init {
         }
     }
 
+    /**
+     * v1.19.6: honest heads-up when the TARGET phone is not on the account
+     * yet. Under the locked rules an unlinked phone still RECEIVES the
+     * command (FCM needs no auth) and may even run its camera — but every
+     * result write (photos / audio / live chunks / even the failure report)
+     * is DENIED, so the owner would wait the full 90 s timeout for media
+     * that can never arrive. This note states the real cause up front
+     * instead of letting the command die silently.
+     */
+    private fun unlinkedTargetNote(): String {
+        val target = _ui.value.targetDeviceId
+        if (target.isBlank()) return ""
+        val known = _ui.value.devices.firstOrNull { it.deviceId == target }
+        return if (known?.accountLinked == true) "" else
+            " NOTE: '${known?.deviceName ?: target}' is not linked yet — it cannot return " +
+                "photos, audio or streams until you send it the account " +
+                "(Manage devices → LINK ACCOUNT)."
+    }
+
     /** True when the device doc currently says accountLinked=true. */
     private suspend fun deviceNowLinked(device: DeviceInfo): Boolean = runCatching {
         app.firestoreRepository.getDevices()
@@ -692,7 +711,7 @@ init {
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(sending = false, resultText = "Signal sent. Waiting ${duration}s for audio to be recorded...")
+                _ui.value = _ui.value.copy(sending = false, resultText = "Signal sent. Waiting ${duration}s for audio to be recorded..." + unlinkedTargetNote())
                 observeAudioResult(signalId)
             }.onFailure { t ->
                 _ui.value = _ui.value.copy(sending = false, isError = true, isRecordingAudio = false, resultText = "Failed to send signal: ${t.message}")
@@ -722,7 +741,10 @@ init {
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(sending = false, resultText = "Signal sent. Waiting for photos...")
+                _ui.value = _ui.value.copy(
+                    sending = false,
+                    resultText = "Signal sent. Waiting for photos..." + unlinkedTargetNote(),
+                )
                 observeSnapshotResult(signalId)
             }.onFailure { t ->
                 _ui.value = _ui.value.copy(sending = false, isError = true, isTakingSnapshot = false, resultText = "Failed to send signal: ${t.message}")
@@ -863,7 +885,10 @@ init {
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(sending = false, resultText = "Signal sent. Waiting for screenshot...")
+                _ui.value = _ui.value.copy(
+                    sending = false,
+                    resultText = "Signal sent. Waiting for screenshot..." + unlinkedTargetNote(),
+                )
                 observeScreenshotResult(signalId)
             }.onFailure { t ->
                 _ui.value = _ui.value.copy(sending = false, isError = true, isTakingScreenshot = false, resultText = "Failed to send signal: ${t.message}")
@@ -1185,7 +1210,7 @@ init {
                         signalId = sid,
                         phase = "sent",
                         statusText = if (push == 1)
-                            "Command sent — waiting for the phone to pick it up..."
+                            "Command sent — waiting for the phone to pick it up..." + unlinkedTargetNote()
                         else
                             "Still waking the phone — wake push $push/" +
                                 "${Constants.WAKE_RETRY_MAX_PUSHES} sent (a deeply " +

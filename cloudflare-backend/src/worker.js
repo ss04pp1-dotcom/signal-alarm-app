@@ -1073,10 +1073,30 @@ export default {
         return json({ error: extractFcmError(errText) || 'fcm_send_failed: ' + fcmRes.status }, 500);
       }
 
-      await fsPatchFields(pid, token, 'signals/' + encodeURIComponent(signalId), {
-        status: { stringValue: 'delivered' },
-        deliveredAt: { timestampValue: new Date().toISOString() },
-      });
+      // v1.19.6 HONEST-STATUS FIX. This write used to say status='delivered'
+      // the moment FCM ACCEPTED the message — but FCM accepting is not the
+      // phone processing it (a force-stopped / frozen phone accepts and
+      // queues the push for minutes to hours; ttl is 24 h). The premature
+      // 'delivered' caused three measured bugs:
+      //   1. account_link DEADLOCK: /api/pair/poll only serves
+      //      status='sent' docs, so the instant 'delivered' made the link
+      //      payload INVISIBLE to the very poll built to deliver it — the
+      //      "app open, latest version, still not linking" trap.
+      //   2. LIVE / LOCK / snapshot owner UI: "Phone picked it up…" while
+      //      the phone was dead, and the v1.13.0 cold-wake retry loop
+      //      stopped on the lie (phase left "sent"), defeating its whole
+      //      purpose on frozen ROMs.
+      // Now: ordinary signals get status='pushed' (unknown statuses map to
+      // 'sent' in every client generation, so old apps are unaffected) and
+      // the RECEIVER's own markSignalDelivered — written after actual
+      // dispatch — is the only honest 'delivered'. account_link docs keep
+      // status='sent' untouched (only a diagnostic pushedAt is stamped) so
+      // the pairing poll can serve them.
+      const pushPatch = { pushedAt: { timestampValue: new Date().toISOString() } };
+      if (String(signal.type || '') !== 'account_link') {
+        pushPatch.status = { stringValue: 'pushed' };
+      }
+      await fsPatchFields(pid, token, 'signals/' + encodeURIComponent(signalId), pushPatch);
 
       return json({ success: true }, 200);
     } catch (error) {
