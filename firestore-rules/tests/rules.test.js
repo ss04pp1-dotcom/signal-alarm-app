@@ -163,6 +163,65 @@ describe('signals collection', () => {
   });
 });
 
+describe('signals collection — LIVE-STREAM CHUNK docs (v1.19.3)', () => {
+  // Exact shape FirestoreRepository.writeLiveChunk produces: ids
+  // "{streamId}__c{seq}" with fields liveStreamId/seq/kind/data/createdAt
+  // (no signalId/targetDeviceId/type/status — the v1.18.0 lock denied these
+  // creates and broke every live broadcast with zero frames).
+  const chunk = (seq) => ({
+    liveStreamId: 'sig_live_1',
+    seq,
+    kind: 'video',
+    data: 'enc2:' + 'A'.repeat(1000),
+    createdAt: new Date(),
+  });
+
+  it('owner can create, query, read and delete chunk docs', async () => {
+    const db = ownerDb();
+    await assertSucceeds(
+      db.collection('signals').doc('sig_live_1__c0').set(chunk(0))
+    );
+    await assertSucceeds(
+      db.collection('signals').doc('sig_live_1__c1').set(chunk(1))
+    );
+    // The owner's observeLiveChunks listener shape:
+    await assertSucceeds(
+      db.collection('signals').whereEqualTo('liveStreamId', 'sig_live_1').get()
+    );
+    await assertSucceeds(db.collection('signals').doc('sig_live_1__c0').get());
+    await assertSucceeds(db.collection('signals').doc('sig_live_1__c0').delete());
+  });
+
+  it('attacker cannot create or read chunk docs', async () => {
+    const db = attackerDb();
+    await assertFails(db.collection('signals').doc('sig_live_1__c0').set(chunk(0)));
+    await assertFails(
+      db.collection('signals').whereEqualTo('liveStreamId', 'sig_live_1').get()
+    );
+  });
+
+  it('authenticated-without-email and unauthenticated cannot create chunk docs', async () => {
+    await assertFails(noEmailDb().collection('signals').doc('sig_live_1__c0').set(chunk(0)));
+    await assertFails(unauthDb().collection('signals').doc('sig_live_1__c0').set(chunk(0)));
+  });
+
+  it('malformed chunk shapes are rejected (integrity)', async () => {
+    const db = ownerDb();
+    // missing liveStreamId entirely:
+    await assertFails(
+      db.collection('signals').doc('sig_live_1__c2').set({ seq: 2, kind: 'video', data: 'x', createdAt: new Date() })
+    );
+    // kind field too long (must be < 16):
+    await assertFails(
+      db.collection('signals').doc('sig_live_1__c3').set({ ...chunk(3), kind: 'k'.repeat(20) })
+    );
+    // data payload must be a string:
+    await assertFails(
+      db.collection('signals').doc('sig_live_1__c4').set({ ...chunk(4), data: 12345 })
+    );
+  });
+});
+
 describe('rt_sessions collection', () => {
   const validSession = {
     kind: 'check',
