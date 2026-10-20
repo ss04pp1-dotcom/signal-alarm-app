@@ -21,3 +21,10 @@ compatibility_date = "2024-12-01"
 # for the lowest Firestore/FCM round-trip time:
 # [placement]
 # mode = "smart"
+
+# v1.19.2 — TTL cleanup cron (replaces the Firebase Functions
+# scheduledTtlCleanup, which can never be deployed: the GCP project has no
+# billing account and Function builds need Artifact Registry/Cloud Run).
+# Free plan: cron triggers included, 48 runs/day is negligible quota.
+[triggers]
+crons = ["*/30 * * * *"]

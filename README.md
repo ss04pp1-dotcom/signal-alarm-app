@@ -674,8 +674,32 @@ the signal that carries its credentials once the rules lock.
 
 **Backend deployment:** one workflow now handles everything —
 `.github/workflows/deploy-backends.yml`. The Worker (and Vercel, once its
-secrets are set) deploys automatically on push; **Functions + the LOCKED
-rules deploy manually** (Actions → Deploy Backends → Run workflow).
+secrets are set) deploys automatically on push; **the LOCKED rules deploy
+manually** (Actions → Deploy Backends → Run workflow).
+
+## v1.19.2 — billing-free backend (no card, ever)
+
+**Context:** the GCP project has **no billing account** (the owner has no
+card). Cloud Functions builds require Artifact Registry + Cloud Build (+
+Cloud Run for gen2) — all Blaze-only — so `firebase deploy --only functions`
+fails with `403 artifactregistry` **forever on this project**. Nothing about
+the app needs it, so the dependency is simply removed:
+
+- **TTL cleanup moved into the Worker.** `scheduledTtlCleanup` is now the
+  `scheduled` handler in `cloudflare-backend/src/worker.js`, driven by a
+  Cron Trigger (`*/30 * * * *` in `wrangler.toml`). It runs on the Workers
+  **free plan**, uses the same service account via the Firestore REST API
+  (which bypasses security rules), and sweeps expired `signals` (>26 h)
+  and stale `rt_sessions` (>2 h) docs, batched 100 per run.
+- **`functions/` is retired** — kept for reference only; the workflow no
+  longer tries to deploy it.
+- **The legacy live `onSignalCreated`** is deleted **best-effort** by the
+  manual workflow run (`firebase functions:delete` builds no container, so
+  it needs no billing). If even that fails it is harmless: the
+  receiver-side signalId dedup (5-min window) already hides its duplicate
+  pushes.
+- The manual **Deploy Backends** run now has just two inputs:
+  `delete_legacy_function` (default true) and `deploy_rules`.
 
 ### Required one-time steps for the owner (in this order)
 
@@ -683,20 +707,21 @@ rules deploy manually** (Actions → Deploy Backends → Run workflow).
 > phones are linked remotely from Sender → Manage devices → **Link**, with
 > no account UI on them at all.
 
-1. **Push this release, install v1.18.0 on BOTH phones** (update installs
-   over v1.17.4 — same signature).
-2. On each phone: open the app → **Account setup** → enter the SAME email +
-   password (first phone creates the account).
+1. **Install v1.19.1 on the owner phone** (full APK) and finish the
+   **Account setup** there (email + password).
+2. **Install the kid APK on every kid phone** and grant the permissions —
+   then **LINK** each one from the owner phone (Sender → Manage devices →
+   LINK ACCOUNT). No account UI exists on kid phones.
 3. Set the `OWNER_EMAIL` GitHub secret to that exact email
-   (Settings → Secrets and variables → Actions).
+   (Settings → Secrets and variables → Actions). ✅ done
 4. Enable **Email/Password** in Firebase Console → Authentication →
    Sign-in method (if it is not already on).
-5. Run **Deploy Backends** (Actions tab) with `deploy_functions=true`,
-   `deploy_rules=true`. This also removes the legacy `onSignalCreated`
-   function — the duplicate-notification sender.
+5. Run **Deploy Backends** (Actions tab) with `deploy_rules=true`.
+   This locks the database to the owner account. New kid phones stay
+   linkable afterwards through the Worker pairing channel (`/api/pair/*`).
 6. Optional: set `VERCEL_TOKEN` / `VERCEL_ORG_ID` / `VERCEL_PROJECT_ID`
    secrets to re-enable the Vercel backup push backend.
 
-If the phones have NOT been updated + signed in yet, deploy functions but
-leave `deploy_rules=false` — the locked rules would lock the phones out of
-their own database until they complete account setup.
+If the phones have NOT been updated + linked yet, leave `deploy_rules=false`
+— the locked rules would lock the phones out of their own database until
+they are linked.

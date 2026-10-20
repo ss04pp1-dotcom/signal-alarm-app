@@ -1,27 +1,41 @@
-name: Deploy Backends (v1.18.0)
+name: Deploy Backends (v1.19.2)
 
 # =============================================================================
 # ONE workflow for ALL backend services (audit B1..B7):
 #
-#   deploy-worker    Cloudflare Worker  — AUTO on push touching cloudflare-backend/
+#   deploy-worker    Cloudflare Worker (push+TURN+pairing+TTL cron) — AUTO on
+#                    push touching cloudflare-backend/
 #   deploy-vercel    Vercel function    — AUTO on push touching vercel-backend/
 #   rules-tests      Firestore rules unit tests (emulator) — on rules change + manual
-#   deploy-firebase  Functions + Rules — MANUAL ONLY (workflow_dispatch)
+#   deploy-firebase  Rules (+ legacy function cleanup) — MANUAL ONLY
 #
-# Why manual for Firebase: deploying the LOCKED rules is a production security
-# change. The order that MUST be followed (documented in the release notes):
-#   1. Update BOTH phones to the app version with account sign-in and finish
-#      the Account setup on each (same email + password on both).
+# v1.19.2: Firebase FUNCTIONS can never be deployed — the GCP project has NO
+# billing account (owner has no card) and every Function build needs
+# Artifact Registry + Cloud Build (+ Cloud Run for gen2), all Blaze-only.
+# The scheduledTtlCleanup job therefore moved into the Worker as a Cron
+# Trigger (free). The functions/ folder is kept for reference only.
+# The legacy onSignalCreated that is still live from the old deploy is
+# removed best-effort via `firebase functions:delete` (no container build,
+# no Artifact Registry) — and if even that fails it is harmless: the
+# receiver-side signalId dedup already suppresses its duplicate pushes.
+#
+# Why manual for the rules: deploying the LOCKED rules is a production
+# security change. The order that MUST be followed (documented in the
+# release notes):
+#   1. Update the owner phone to v1.19+ and finish the Account setup;
+#      install the kid APK on every kid phone and LINK each one
+#      (Sender -> Manage devices -> LINK ACCOUNT).
 #   2. Set the OWNER_EMAIL secret to that exact email.
 #   3. Run this workflow with deploy_rules=true.
 # Deploying the rules before the phones can sign in locks them out of their
 # own database until they complete setup — which is why it can never be on
-# a push trigger.
+# a push trigger. (New kid phones stay linkable even after the rules are
+# live: the Worker pairing channel /api/pair/* is the designed path in.)
 #
 # Secrets used (Settings -> Secrets and variables -> Actions):
 #   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, SERVICE_ACCOUNT, TURN_KEY_ID,
 #   CF_TURN_TOKEN           (existing, used by the Worker job)
-#   OWNER_EMAIL              (optional until rules deploy: the shared account email)
+#   OWNER_EMAIL              (required for the rules deploy: the shared account email)
 #   VERCEL_TOKEN, VERCEL_ORG_ID, VERCEL_PROJECT_ID  (Vercel job; skipped with a
 #                             visible warning while unset)
 #   RELEASE_* are NOT used here (they belong to build.yml).
@@ -38,17 +52,16 @@ on:
     paths:
       - 'cloudflare-backend/**'
       - 'vercel-backend/**'
-      - 'functions/**'
       - 'firestore-rules/**'
       - '.github/workflows/deploy-backends.yml'
   workflow_dispatch:
     inputs:
-      deploy_functions:
-        description: 'Deploy Firebase Functions (also REMOVES the live onSignalCreated duplicate sender)'
+      delete_legacy_function:
+        description: 'Best-effort delete of the live onSignalCreated (duplicate push sender). Needs no billing; failure is only a warning.'
         type: boolean
         default: true
       deploy_rules:
-        description: 'Deploy the LOCKED Firestore rules — ONLY after BOTH phones are updated + signed in'
+        description: 'Deploy the LOCKED Firestore rules — ONLY after the owner phone is signed in and every kid phone is LINKED'
         type: boolean
         default: false
 
@@ -336,17 +349,25 @@ jobs:
           cp /tmp/rules.deploy firestore-rules/firestore.rules
           echo "rules prepared for owner: $OWNER_EMAIL"
 
-      - name: Deploy Functions (removes the live onSignalCreated duplicate)
-        if: ${{ github.event.inputs.deploy_functions != 'false' }}
+      - name: Delete legacy onSignalCreated (best-effort, no billing needed)
+        id: legacy_delete
+        if: ${{ github.event.inputs.delete_legacy_function != 'false' }}
+        continue-on-error: true
         env:
           GOOGLE_APPLICATION_CREDENTIALS: /tmp/sa.json
         run: |
           npm i -g firebase-tools@13
-          firebase deploy --only functions --project "$PID" --non-interactive | tee /tmp/fn.log
-          if ! grep -qiE 'deployed|updated' /tmp/fn.log; then
-            echo "::error::Functions deploy output did not confirm success — see log above."; exit 1
+          # A direct delete builds no container -> no Artifact Registry / no
+          # billing. If the SA lacks permission this fails softly and the
+          # receiver-side signalId dedup keeps hiding the duplicate pushes.
+          firebase functions:delete onSignalCreated --force --project "$PID" --non-interactive 2>&1 | tee /tmp/fn.log || true
+          if grep -qiE 'deleted|successfully' /tmp/fn.log; then
+            echo "deleted=true" >> "$GITHUB_OUTPUT"
+            echo "legacy onSignalCreated deleted."
+          else
+            echo "deleted=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Could not delete onSignalCreated (missing permission or already gone). Harmless: receiver-side dedup suppresses its duplicate pushes. TTL cleanup now runs in the Worker cron anyway."
           fi
-          echo "functions deployed (scheduledTtlCleanup live; any onSignalCreated removed)"
 
       - name: Deploy LOCKED Firestore rules
         if: ${{ github.event.inputs.deploy_rules == 'true' }}
@@ -365,7 +386,8 @@ jobs:
           {
             echo "### Firebase"
             echo "Project: $PID · commit ${GITHUB_SHA::7}"
-            echo "functions: ${{ github.event.inputs.deploy_functions != 'false' && 'deployed' || 'skipped' }}"
-            echo "rules: ${{ github.event.inputs.deploy_rules == 'true' && 'LOCKED rules deployed' || 'skipped (run again with deploy_rules=true after BOTH phones are signed in)' }}"
-            echo "Verification: deploy outputs checked; the scheduled function cannot be probed from outside — watch Console -> Functions -> scheduledTtlCleanup logs after 30 min. Phones must still send/receive after the rules change (that is the live test)."
+            echo "functions deploy: IMPOSSIBLE without billing (no card) — TTL cleanup lives in the Worker cron since v1.19.2; functions/ kept for reference only"
+            echo "legacy onSignalCreated: ${{ steps.legacy_delete.outputs.deleted == 'true' && 'deleted' || 'kept (harmless — receiver dedup hides the duplicate push)' }}"
+            echo "rules: ${{ github.event.inputs.deploy_rules == 'true' && 'LOCKED rules deployed' || 'skipped (run again with deploy_rules=true after every phone is signed in / linked)' }}"
+            echo "Verification: watch the Worker logs (Cron 'every 30 minutes') for 'TTL cleanup:' lines. Phones must still send/receive after the rules change (that is the live test)."
           } >> "$GITHUB_STEP_SUMMARY"

@@ -369,6 +369,118 @@ async function fsRunQuery(projectId, token, structuredQuery) {
   return out;
 }
 
+/**
+ * v1.19.2 — DELETE a document (used by the TTL cron sweep). 404 counts as
+ * success (already gone). Throws on anything else so the sweep can count it.
+ */
+async function fsDeleteDoc(projectId, token, path) {
+  const res = await fetch(fsBase(projectId) + '/' + path, {
+    method: 'DELETE',
+    headers: { Authorization: 'Bearer ' + token },
+  });
+  if (!res.ok && res.status !== 404) {
+    throw new Error('firestore_delete_failed: ' + res.status + ' ' + (await res.text()).slice(0, 200));
+  }
+  return res.ok;
+}
+
+// ---------------------------------------------------------------------------
+// v1.19.2 CRON — TTL cleanup (moved from Firebase Functions; billing-free)
+// ---------------------------------------------------------------------------
+// The GCP project has NO billing account (no card), so Firebase Functions
+// can never be deployed (Function builds need Artifact Registry + Cloud
+// Build + Cloud Run, all Blaze-only). The scheduledTtlCleanup job moves
+// HERE instead: a plain Worker Cron Trigger — free on the Workers free
+// plan, uses the SAME service account the fetch handler already holds, and
+// the SA path BYPASSES the Firestore rules (works before AND after the
+// locked-rules deploy).
+//
+//   every 30 min: delete /signals docs with expiresAt < now (fallback:
+//   createdAt < now-26h for docs without expiresAt) and /rt_sessions docs
+//   older than 2 h — batched at 100 per run per collection so a burst can
+//   never blow the 30 s CPU budget; the next run continues the sweep.
+// ---------------------------------------------------------------------------
+
+const TTL_SIGNAL_MS = 26 * 60 * 60 * 1000; // 24 h doc TTL + 2 h slack
+const TTL_RT_SESSION_MS = 2 * 60 * 60 * 1000; // sessions live <= 10 min
+const TTL_BATCH_LIMIT = 100;
+
+async function ttlSweepCollection(pid, token, collection, primary, fallback) {
+  // primary/fallback: { field, cutoffIso } — the fallback ONLY runs when the
+  // primary QUERY itself errors (never when it merely returns empty), and it
+  // carries its OWN cutoff so a "delete old docs" rule can never become
+  // "delete everything". Mirrors the retired Functions job's behavior.
+  const mkQuery = (q) => ({
+    from: [{ collectionId: collection }],
+    where: {
+      fieldFilter: {
+        field: { fieldPath: q.field },
+        op: 'LESS_THAN',
+        value: { timestampValue: q.cutoffIso },
+      },
+    },
+    limit: TTL_BATCH_LIMIT,
+  });
+  let rows;
+  try {
+    rows = await fsRunQuery(pid, token, mkQuery(primary));
+  } catch (e) {
+    console.warn('ttl(' + collection + ') primary sweep failed:', e && e.message);
+    if (!fallback) return 0;
+    rows = await fsRunQuery(pid, token, mkQuery(fallback));
+  }
+  let deleted = 0;
+  for (const r of rows) {
+    try {
+      if (await fsDeleteDoc(pid, token, collection + '/' + encodeURIComponent(r.id))) deleted++;
+    } catch (e) {
+      console.warn('ttl delete ' + collection + '/' + r.id + ' failed:', e && e.message);
+    }
+  }
+  return deleted;
+}
+
+async function ttlSweep(env) {
+  const sa = serviceAccount(env);
+  if (!sa) {
+    console.warn('ttl: SERVICE_ACCOUNT not configured — sweep skipped');
+    return;
+  }
+  const token = await getAccessToken(sa);
+  const pid = sa.project_id;
+  const now = Date.now();
+  let signalsDeleted = 0;
+  let sessionsDeleted = 0;
+  try {
+    // signals: createdAt older than 26 h (24 h doc TTL + 2 h slack);
+    // fallback expiresAt < now for old docs that lack createdAt.
+    signalsDeleted = await ttlSweepCollection(
+      pid, token, 'signals',
+      { field: 'createdAt', cutoffIso: new Date(now - TTL_SIGNAL_MS).toISOString() },
+      { field: 'expiresAt', cutoffIso: new Date(now).toISOString() }
+    );
+  } catch (e) {
+    console.warn('ttl signals sweep failed:', e && e.message);
+  }
+  try {
+    // rt_sessions: a session lives <= 10 min; 2 h covers every clock skew +
+    // the kid's delete-on-end path. updatedAt is the same cutoff fallback.
+    sessionsDeleted = await ttlSweepCollection(
+      pid, token, 'rt_sessions',
+      { field: 'createdAt', cutoffIso: new Date(now - TTL_RT_SESSION_MS).toISOString() },
+      { field: 'updatedAt', cutoffIso: new Date(now - TTL_RT_SESSION_MS).toISOString() }
+    );
+  } catch (e) {
+    console.warn('ttl rt_sessions sweep failed:', e && e.message);
+  }
+  if (signalsDeleted || sessionsDeleted) {
+    console.log(
+      'TTL cleanup: ' + signalsDeleted + ' signal(s), ' +
+        sessionsDeleted + ' rt_session(s) removed'
+    );
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Handler
 // ---------------------------------------------------------------------------
@@ -765,6 +877,14 @@ async function handlePairPoll(request, env) {
 // ---------------------------------------------------------------------------
 
 export default {
+  // Cron Trigger (wrangler.toml [triggers]) — the TTL cleanup that used to
+  // be a paid-plan Firebase Function. Fires every 30 min.
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(
+      ttlSweep(env).catch((e) => console.error('ttl sweep crashed:', e && e.message))
+    );
+  },
+
   async fetch(request, env) {
     const path = new URL(request.url).pathname.toLowerCase();
     if (path === '/api/turn' || path.endsWith('/turn')) {
