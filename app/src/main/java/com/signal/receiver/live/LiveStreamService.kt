@@ -510,7 +510,11 @@ class LiveStreamService : LifecycleService() {
                 val inFlight = Semaphore(2) // keep Firestore writes off the capture path
                 while (scope.isActive && seq < Constants.LIVE_VIDEO_MAX_FRAMES) {
                     val started = SystemClock.elapsedRealtime()
-                    val b64 = withTimeoutOrNull(8_000L) { captureFrame(imageCapture) }
+                    // Local non-null copy: `imageCapture` is a var that can be
+                    // reassigned by the rebind recovery below, so the compiler
+                    // cannot smart-cast it inside the captureFrame lambda.
+                    val currentCapture = imageCapture ?: break
+                    val b64 = withTimeoutOrNull(8_000L) { captureFrame(currentCapture) }
                     if (b64 != null) {
                         consecutiveFailures = 0
                         val mySeq = seq
