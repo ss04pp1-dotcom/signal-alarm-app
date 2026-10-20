@@ -57,6 +57,17 @@ service cloud.firestore {
       // video/audio/screen silently showed ZERO frames on any kid version.
       // Both shapes stay owner-only; the chunk branch validates its own
       // fields (kind bounded, data is the encrypted payload string).
+      //
+      // v1.19.9 NOTE: because these rules could not be deployed from CI
+      // (the service account lacks firebaserules permission), the app now
+      // writes chunk docs in a HYBRID shape that ALSO carries the
+      // signal-shape fields (signalId == docId, targetDeviceId =
+      // "live:{streamId}" — never a real device id, type = "live_chunk",
+      // status = "chunk") so chunks pass the still-deployed v1.18.0 lock.
+      // NEVER tighten the chunk branch (or the signal branch) in a way
+      // that drops those extra fields or requires targetDeviceId to be a
+      // real device id — that would re-break every live broadcast and file
+      // download. See FirestoreRepository.writeLiveChunk.
       allow create: if isOwner()
         && (
           (request.resource.data.signalId is string

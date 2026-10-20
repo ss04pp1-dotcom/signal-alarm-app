@@ -339,10 +339,19 @@ class LiveStreamService : LifecycleService() {
         record.startRecording()
         val pcm = ShortArray(chunkSamples)
         var seq = 0
+        // v1.19.9: honest give-up when the first chunk writes all fail.
+        val uploadGuard = UploadGuard()
         try {
             coroutineScope {
                 val inFlight = Semaphore(3) // uploads never block the mic
                 while (scope.isActive && seq < Constants.LIVE_AUDIO_MAX_CHUNKS) {
+                    // v1.19.9: rules regression / dead network — every chunk
+                    // write is failing and none has ever landed. Stop
+                    // honestly instead of streaming 10 minutes into a void.
+                    if (uploadGuard.dead) {
+                        reportFailure(streamId, "live_audio_upload_failed")
+                        break
+                    }
                     // Fill the chunk (read may need several calls).
                     var filled = 0
                     while (filled < chunkSamples && scope.isActive) {
@@ -376,10 +385,12 @@ class LiveStreamService : LifecycleService() {
                     val mySeq = seq
                     launch {
                         inFlight.withPermit {
-                            runCatching {
-                                SignalApp.get(this@LiveStreamService).firestoreRepository
-                                    .writeLiveChunk(streamId, mySeq, KIND_AUDIO, b64)
-                            }
+                            uploadGuard.record(
+                                runCatching {
+                                    SignalApp.get(this@LiveStreamService).firestoreRepository
+                                        .writeLiveChunk(streamId, mySeq, KIND_AUDIO, b64)
+                                }
+                            )
                         }
                     }
                     seq++
@@ -505,10 +516,18 @@ class LiveStreamService : LifecycleService() {
         // REBIND after the first 5-strike streak recovers streams that used
         // to be reported dead. Only once; a second streak is final.
         var reboundOnce = false
+        // v1.19.9: honest give-up when the first chunk writes all fail.
+        val uploadGuard = UploadGuard()
         try {
             coroutineScope {
                 val inFlight = Semaphore(2) // keep Firestore writes off the capture path
                 while (scope.isActive && seq < Constants.LIVE_VIDEO_MAX_FRAMES) {
+                    // v1.19.9: rules regression / dead network — stop
+                    // honestly instead of a silent zero-frame "success".
+                    if (uploadGuard.dead) {
+                        reportFailure(streamId, "live_video_upload_failed")
+                        break
+                    }
                     val started = SystemClock.elapsedRealtime()
                     // Local non-null copy: `imageCapture` is a var that can be
                     // reassigned by the rebind recovery below, so the compiler
@@ -520,10 +539,12 @@ class LiveStreamService : LifecycleService() {
                         val mySeq = seq
                         launch {
                             inFlight.withPermit {
-                                runCatching {
-                                    SignalApp.get(this@LiveStreamService).firestoreRepository
-                                        .writeLiveChunk(streamId, mySeq, KIND_VIDEO, b64)
-                                }
+                                uploadGuard.record(
+                                    runCatching {
+                                        SignalApp.get(this@LiveStreamService).firestoreRepository
+                                            .writeLiveChunk(streamId, mySeq, KIND_VIDEO, b64)
+                                    }
+                                )
                             }
                         }
                         seq++
@@ -705,9 +726,17 @@ class LiveStreamService : LifecycleService() {
         }
         var seq = 0
         var consecutiveFailures = 0
+        // v1.19.9: honest give-up when the first chunk writes all fail.
+        val uploadGuard = UploadGuard()
         coroutineScope {
             val inFlight = Semaphore(2)
             while (scope.isActive && seq < Constants.LIVE_SCREEN_MAX_FRAMES) {
+                // v1.19.9: rules regression / dead network — stop honestly
+                // instead of a silent zero-frame "success".
+                if (uploadGuard.dead) {
+                    reportFailure(streamId, "live_screen_upload_failed")
+                    break
+                }
                 val started = SystemClock.elapsedRealtime()
                 val bytes = withTimeoutOrNull(8_000L) { captureScreenFrame() }
                 if (bytes != null && bytes.isNotEmpty()) {
@@ -716,10 +745,12 @@ class LiveStreamService : LifecycleService() {
                     val mySeq = seq
                     launch {
                         inFlight.withPermit {
-                            runCatching {
-                                SignalApp.get(this@LiveStreamService).firestoreRepository
-                                    .writeLiveChunk(streamId, mySeq, KIND_SCREEN, b64)
-                            }
+                            uploadGuard.record(
+                                runCatching {
+                                    SignalApp.get(this@LiveStreamService).firestoreRepository
+                                        .writeLiveChunk(streamId, mySeq, KIND_SCREEN, b64)
+                                }
+                            )
                         }
                     }
                     seq++
@@ -784,6 +815,34 @@ class LiveStreamService : LifecycleService() {
 
     private fun hasPermission(permission: String): Boolean =
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    /**
+     * v1.19.9 silent-upload guard. In production the deployed Firestore
+     * rules denied every chunk create (the chunk-aware rules fix never
+     * shipped — the CI service account cannot deploy rules) and the stream
+     * loops swallowed each write failure: a stream "finished" with ZERO
+     * chunks while the owner's LIVE card sat on "starting the stream..."
+     * forever. If the FIRST 3 chunk writes all fail before ANY succeeds,
+     * the stream is unsalvageable — stop and report an honest upload
+     * failure. (A late failure AFTER chunks have landed is normal network
+     * churn and does not trip this.)
+     */
+    private class UploadGuard {
+        private val failures = java.util.concurrent.atomic.AtomicInteger(0)
+        private val anySuccess = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /** Set once the first-3-writes-all-failed condition is met. */
+        @Volatile var dead = false
+            private set
+
+        fun record(result: Result<Unit>) {
+            if (result.isSuccess) {
+                anySuccess.set(true)
+            } else if (!anySuccess.get() && failures.incrementAndGet() >= 3) {
+                dead = true
+            }
+        }
+    }
 
     private fun reportFailure(signalId: String, reason: String) {
         val app = SignalApp.get(this)

@@ -205,6 +205,44 @@ describe('signals collection — LIVE-STREAM CHUNK docs (v1.19.3)', () => {
     await assertFails(unauthDb().collection('signals').doc('sig_live_1__c0').set(chunk(0)));
   });
 
+  // v1.19.9: the app now writes chunks in a HYBRID shape — the v1.18.0
+  // chunk-aware fix above was NEVER deployable from CI (service account
+  // lacks firebaserules permission), so the production rules are still the
+  // v1.18.0 lock, whose create branch accepts ONLY the signal shape. The
+  // hybrid doc carries BOTH the signal-shape fields (signalId == docId,
+  // "live:"-prefixed targetDeviceId, type "live_chunk", status "chunk")
+  // AND the chunk-shape fields, so it must pass THIS ruleset's chunk
+  // branch (extra fields are irrelevant) — and would equally pass the
+  // deployed v1.18.0 lock via its signal branch.
+  const hybridChunk = (seq) => ({
+    signalId: 'sig_live_1__c' + seq,
+    targetDeviceId: 'live:sig_live_1',
+    type: 'live_chunk',
+    status: 'chunk',
+    liveStreamId: 'sig_live_1',
+    seq,
+    kind: 'video',
+    data: 'enc2:' + 'A'.repeat(1000),
+    createdAt: new Date(),
+  });
+
+  it('owner can create HYBRID chunk docs (v1.19.9 shape) and query them', async () => {
+    const db = ownerDb();
+    await assertSucceeds(
+      db.collection('signals').doc('sig_live_1__c0').set(hybridChunk(0))
+    );
+    await assertSucceeds(
+      db.collection('signals').where('liveStreamId', '==', 'sig_live_1').get()
+    );
+    await assertSucceeds(db.collection('signals').doc('sig_live_1__c0').delete());
+  });
+
+  it('attacker cannot create HYBRID chunk docs', async () => {
+    await assertFails(
+      attackerDb().collection('signals').doc('sig_live_1__c0').set(hybridChunk(0))
+    );
+  });
+
   it('malformed chunk shapes are rejected (integrity)', async () => {
     const db = ownerDb();
     // missing liveStreamId entirely:

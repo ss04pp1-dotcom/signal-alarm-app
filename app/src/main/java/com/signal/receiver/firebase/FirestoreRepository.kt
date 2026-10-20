@@ -765,23 +765,51 @@ class FirestoreRepository(
 
     // --- LIVE broadcast chunk plumbing -------------------------------
     // Chunks are stored as their OWN documents in the existing /signals
-    // collection with ids "{streamSignalId}__c{seq}" — no Firestore rules
-    // change and no new index needed (single-field equality query). They
-    // carry no targetDeviceId, so they never pollute the history views.
+    // collection with ids "{streamSignalId}__c{seq}" — no new index needed
+    // (single-field equality query).
+    //
+    // v1.19.9 HYBRID SHAPE. The chunk-aware rules fix from v1.19.3 was
+    // NEVER deployed: the CI service account lacks firebaserules permission
+    // (every "Deploy Backends" dispatch with deploy_rules=true died on
+    // firebaserules 403), so the rules live in production are still the
+    // v1.18.0 lock — whose create branch accepts ONLY the signal shape
+    // (signalId == docId + targetDeviceId + type + status as bounded
+    // strings). Every chunk create has been PERMISSION_DENIED since that
+    // lock went live: live audio / video / screen AND file downloads all
+    // wrote ZERO chunks and the owner sat on "starting the stream..."
+    // forever. This shape satisfies BOTH generations:
+    //   (a) the DEPLOYED v1.18.0 create branch via the signal-shape fields
+    //       (signalId == the chunk doc's own id, targetDeviceId is the
+    //       "live:"-prefixed stream id — never a real device id, so chunk
+    //       docs stay out of every device-targeted query: catch-up scan,
+    //       History list, clear-previous sweeps);
+    //   (b) the fixed chunk branch (liveStreamId / kind / data) whenever
+    //       the rules deploy eventually lands.
+    // SignalsListener.parse also ignores type "live_chunk" (unknown wire
+    // type -> null), so even a direct doc scan can never dispatch a chunk
+    // as a command.
 
     /** Receiver side: publish one live chunk (WAV audio or JPEG frame). */
     suspend fun writeLiveChunk(
         streamSignalId: String,
         seq: Int,
-        kind: String,            // "audio" | "video"
+        kind: String,            // "audio" | "video" | "screen" | "file"
         dataBase64: String,
     ): Result<Unit> = runCatching {
+        val chunkDocId = "${streamSignalId}__c$seq"
         // Encrypted like every other media payload; the owner's app deletes
         // each chunk doc as it consumes it.
         fs.collection(Constants.FS_COLLECTION_SIGNALS)
-            .document("${streamSignalId}__c$seq")
+            .document(chunkDocId)
             .set(
                 mapOf(
+                    // Signal-shape fields (pass the deployed v1.18.0 lock).
+                    "signalId" to chunkDocId,
+                    "targetDeviceId" to "live:${streamSignalId.take(120)}",
+                    "type" to "live_chunk",
+                    "status" to "chunk",
+                    // Chunk-shape fields (pass the fixed v1.19.3+ rules and
+                    // drive the owner's liveStreamId equality query).
                     Constants.LIVE_FIELD_STREAM_ID to streamSignalId,
                     "seq" to seq,
                     "kind" to kind,

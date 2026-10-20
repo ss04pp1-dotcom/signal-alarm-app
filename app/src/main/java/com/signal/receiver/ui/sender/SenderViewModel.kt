@@ -1577,6 +1577,8 @@ init {
             "The camera could not start on that phone (in use by another app?)."
         "live_video_capture_failed" ->
             "The camera stopped delivering frames on that phone — in use by another app, or frozen."
+        "live_video_upload_failed", "live_audio_upload_failed", "live_screen_upload_failed" ->
+            "The stream could not upload its data to the cloud from that phone (no internet / database refused the write). Check that phone's connection and try again."
         "live_audio_init_failed" ->
             "The microphone could not start on that phone."
         "live_audio_mic_failed" ->
