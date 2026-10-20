@@ -35,6 +35,7 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.R
 import com.signal.receiver.SignalApp
+import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.ForegroundGate
@@ -43,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -103,6 +105,18 @@ class LiveStreamService : LifecycleService() {
             private set
 
         /**
+         * v1.19.8: live-flag so [DimWakeActivity] can end its dim display
+         * the moment a live-video capture finishes (mirrors
+         * CameraService.captureActive).
+         */
+        val captureActive = MutableStateFlow(false)
+
+        /** v1.19.8: same-kind duplicate wake signals within this window are
+         *  coalesced into the RUNNING stream instead of restarting it (see
+         *  onStartCommand). */
+        private const val DUPLICATE_WAKE_WINDOW_MS = 60_000L
+
+        /**
          * v1.10.8: [stopCreatedAtMs] = wall-clock ms of the STOP signal's
          * creation. When delivery is delayed by the phone's power manager
          * (measured: up to ~2 min in the wild), a STOP created BEFORE the
@@ -119,8 +133,24 @@ class LiveStreamService : LifecycleService() {
     private var audioRecord: AudioRecord? = null
 
     // v1.10.8 state:
-    /** When the RUNNING stream's own signal was created (stale-stop guard). */
+    /**
+     * v1.10.8: when the RUNNING stream's own signal was created (stale-stop
+     * guard). This is the SIGNAL's creation time on the OWNER's clock.
+     */
     @Volatile private var streamStartedAtMs = 0L
+
+    /**
+     * v1.19.8: LOCAL wall-clock time the current stream STARTED on this
+     * phone. The wake-burst coalescing below must not use
+     * [streamStartedAtMs] — that is the owner's SEND time, which can be
+     * minutes in the past when a frozen phone finally thaws (all queued
+     * wake pushes then arrive within seconds of each other).
+     */
+    @Volatile private var lastStartLocalMs = 0L
+
+    /** v1.19.8: kind of the currently running stream ("audio"/"video"/"screen"). */
+    @Volatile private var currentKind: String? = null
+
     /** Post-stream warm-hold (see [scheduleEndOfStream]). */
     private var graceJob: Job? = null
 
@@ -185,6 +215,31 @@ class LiveStreamService : LifecycleService() {
         val entered = ForegroundGate.enter(this, NOTIF_ID, buildNotification(), typedFgs(kind))
         if (!entered) Log.w(TAG, "typed FGS rejected — running via fallback type")
 
+        // v1.19.8 WAKE-BURST COALESCING. The owner's cold-wake loop sends up
+        // to 7 signals, 25 s apart, while this phone is frozen. When the ROM
+        // finally thaws the process, FCM delivers EVERY queued push within
+        // seconds of each other — and each has a DIFFERENT signalId, so the
+        // dedupe store lets all 7 through. The old always-replace behavior
+        // ran stopStreamInternally() + a full camera rebind for EACH one: a
+        // 7x rebind storm within ~2 s that Vivo/Oppo/Realme camera HALs do
+        // not survive (frames never come, the 5-failure streak fires,
+        // live_video_capture_failed — "live broadcast never works on this
+        // phone"). A same-kind start while a stream of that kind is RUNNING
+        // and started locally < 60 s ago is a duplicate wake for the stream
+        // that is ALREADY RUNNING: keep the stream, skip the restart.
+        // (Different kind, or an older stream, still replaces as before.)
+        if (streamJob?.isActive == true && currentKind == kind &&
+            System.currentTimeMillis() - lastStartLocalMs < DUPLICATE_WAKE_WINDOW_MS
+        ) {
+            Log.i(
+                TAG,
+                "Same-kind stream already running (started locally " +
+                    "${System.currentTimeMillis() - lastStartLocalMs} ms ago) — " +
+                    "signal $signalId is a duplicate wake, keeping the live stream"
+            )
+            return START_NOT_STICKY
+        }
+
         // One stream at a time: a previous stream (if any) is replaced.
         stopStreamInternally()
         // v1.10.8: a pending post-stream warm-hold is replaced by the new
@@ -195,6 +250,9 @@ class LiveStreamService : LifecycleService() {
         instance = this
         streamStartedAtMs = intent?.getLongExtra("createdAt", 0L)?.takeIf { it > 0 }
             ?: System.currentTimeMillis()
+        lastStartLocalMs = System.currentTimeMillis()
+        currentKind = kind
+        captureActive.value = true
         acquireWakeLock()
 
         val myGen = generation.incrementAndGet()
@@ -231,15 +289,11 @@ class LiveStreamService : LifecycleService() {
                 else -> streamVideo(signalId, scope)
             }
         } finally {
-            // v1.17.3 (audit F4): generation-guarded. This finally unwinds
-            // asynchronously — it can run AFTER a newer stream's
-            // streamAudio() already put ITS AudioRecord into the shared
-            // field, and the old unconditional releaseMic() here KILLED
-            // that newer stream's mic (its next read failed and the fresh
-            // stream died "mysteriously" right after a restart). Only the
-            // paths that intentionally kill the CURRENT stream
-            // (stopStreamInternally, onDestroy) keep the unguarded variant.
             if (generation.get() == myGen) releaseMic()
+            // v1.19.8: the capture truly ended — a dim-wake display waiting
+            // on this flag can go dark again. Generation-guarded so an OLD
+            // stream's finally never darkens a NEWER stream's window.
+            if (generation.get() == myGen) captureActive.value = false
             // v1.10.8: end-of-stream hygiene (late chunk sweep +
             // warm-hold) instead of a hard immediate stopSelfClean().
             scheduleEndOfStream(signalId, myGen)
@@ -400,34 +454,40 @@ class LiveStreamService : LifecycleService() {
      *    so network latency never delays the next frame.
      */
     private suspend fun streamVideo(streamId: String, scope: CoroutineScope) {
-        val provider = withTimeoutOrNull(15_000L) {
-            ProcessCameraProvider.getInstance(this@LiveStreamService).await()
-        } ?: run {
-            reportFailure(streamId, "live_video_camera_init_failed")
-            return
-        }
+        val pm = getSystemService<PowerManager>()
+        val screenWasOff = pm?.isInteractive != true
 
-        val imageCapture = try {
-            ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                .setResolutionSelector(
-                    ResolutionSelector.Builder()
-                        .setResolutionStrategy(
-                            ResolutionStrategy(
-                                Size(640, 480),
-                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER,
-                            )
-                        )
-                        .build()
-                )
-                .build()
-                .also {
-                    provider.bindToLifecycle(
-                        cameraLifecycle, CameraSelector.DEFAULT_FRONT_CAMERA, it
-                    )
+        // v1.19.8: the bind now has the SAME resilience the v1.19.7 snapshot
+        // got — a retry ladder with escalating settle delays. The old single
+        // bind attempt meant one flaky HAL answer (typical right after the
+        // camera was used by another app, or on a cold front camera) killed
+        // the whole live stream instantly with live_video_camera_init_failed.
+        var provider = withTimeoutOrNull(15_000L) {
+            ProcessCameraProvider.getInstance(this@LiveStreamService).await()
+        }
+        var imageCapture = provider?.let { tryBindVideo(it) }
+
+        // v1.19.8: dim-wake layer (snapshot has had it since v1.17.x) — some
+        // HALs and Android 14's while-in-use rules refuse a camera OPEN with
+        // the display fully off. One near-black 1px display wake, then retry
+        // whatever is still missing.
+        if ((provider == null || imageCapture == null) && screenWasOff) {
+            Log.w(TAG, "Live-video bind incomplete with the display off — dim-wake retry")
+            runCatching {
+                startActivity(Intent(this, DimWakeActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra(DimWakeActivity.EXTRA_WATCH, DimWakeActivity.WATCH_LIVE)
+                })
+            }.onFailure { Log.w(TAG, "DimWakeActivity launch failed", it) }
+            delay(1500) // let the near-black activity turn the display on
+            if (provider == null) {
+                provider = withTimeoutOrNull(15_000L) {
+                    ProcessCameraProvider.getInstance(this@LiveStreamService).await()
                 }
-        } catch (e: Exception) {
-            Log.e(TAG, "camera binding failed", e)
+            }
+            if (imageCapture == null) imageCapture = provider?.let { tryBindVideo(it) }
+        }
+        if (imageCapture == null) {
             reportFailure(streamId, "live_video_camera_init_failed")
             return
         }
@@ -441,6 +501,10 @@ class LiveStreamService : LifecycleService() {
         // or errored inside captureFrame — 5 in a row is a genuinely dead
         // camera, not a transient).
         var consecutiveFailures = 0
+        // v1.19.8: a stuck CameraX session is a classic — one full UNBIND +
+        // REBIND after the first 5-strike streak recovers streams that used
+        // to be reported dead. Only once; a second streak is final.
+        var reboundOnce = false
         try {
             coroutineScope {
                 val inFlight = Semaphore(2) // keep Firestore writes off the capture path
@@ -462,6 +526,18 @@ class LiveStreamService : LifecycleService() {
                     } else {
                         consecutiveFailures++
                         if (consecutiveFailures >= 5) {
+                            if (!reboundOnce) {
+                                reboundOnce = true
+                                Log.w(TAG, "5 frames failed — rebinding the camera once before giving up")
+                                runCatching { provider?.unbindAll() }
+                                delay(900)
+                                val retry = provider?.let { tryBindVideo(it) }
+                                if (retry != null) {
+                                    imageCapture = retry
+                                    consecutiveFailures = 0
+                                    continue
+                                }
+                            }
                             reportFailure(streamId, "live_video_capture_failed")
                             break
                         }
@@ -475,9 +551,47 @@ class LiveStreamService : LifecycleService() {
                 }
             }
         } finally {
-            runCatching { provider.unbindAll() }
+            runCatching { provider?.unbindAll() }
         }
         Log.i(TAG, "Live video finished after $seq frames")
+    }
+
+    /**
+     * v1.19.8: build the ImageCapture use case and bind the FRONT camera,
+     * up to 3 attempts with escalating settle delays (400/900/1600 ms) —
+     * the same ladder the v1.19.7 snapshot capture uses. Vivo / Oppo /
+     * Realme HALs regularly refuse the FIRST bind after a rebind (camera
+     * "still closing"), which used to kill live video instantly.
+     */
+    private suspend fun tryBindVideo(provider: ProcessCameraProvider): ImageCapture? {
+        val settleDelays = longArrayOf(400L, 900L, 1600L)
+        for (attempt in settleDelays.indices) {
+            delay(settleDelays[attempt])
+            val bound = runCatching {
+                ImageCapture.Builder()
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .setResolutionSelector(
+                        ResolutionSelector.Builder()
+                            .setResolutionStrategy(
+                                ResolutionStrategy(
+                                    Size(640, 480),
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER,
+                                )
+                            )
+                            .build()
+                    )
+                    .build()
+                    .also {
+                        provider.unbindAll()
+                        provider.bindToLifecycle(
+                            cameraLifecycle, CameraSelector.DEFAULT_FRONT_CAMERA, it
+                        )
+                    }
+            }.getOrNull()
+            if (bound != null) return bound
+            Log.w(TAG, "Live-video camera bind failed (attempt ${attempt + 1}/3)")
+        }
+        return null
     }
 
     /** Take one picture with the already-bound use case (no rebind cost). */

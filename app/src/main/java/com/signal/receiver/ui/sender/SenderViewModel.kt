@@ -1311,6 +1311,30 @@ init {
                 val ph = _ui.value.live.phase
                 if (ph != "sent" && ph != "stalled") break
             }
+            // v1.19.8: honest give-up. The 7th push got one full extra
+            // wake interval to be picked up and the phone still has not
+            // answered — say so instead of leaving "wake push 7/7" on the
+            // screen forever. The session itself stays alive: if the phone
+            // thaws late, its catch-up can still start the stream and the
+            // collectors pick it up seamlessly. Also covers the case where
+            // EVERY send failed on this phone's own network (phase never
+            // left ""/sending never cleared).
+            kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
+            if (isActive && _ui.value.live.active) {
+                val ph = _ui.value.live.phase
+                if (ph == "" || ph == "sent" || ph == "stalled") {
+                    _ui.value = _ui.value.copy(
+                        sending = false,
+                        live = _ui.value.live.copy(
+                            statusText = "The phone did not pick up any of the " +
+                                "${Constants.WAKE_RETRY_MAX_PUSHES} wake commands — it is deeply " +
+                                "frozen, offline, or was swiped away. If it wakes up late the " +
+                                "stream can still start on its own; otherwise open the app " +
+                                "once on that phone, tap STOP LIVE, and try again.",
+                        ),
+                    )
+                }
+            }
         }
     }
 
@@ -1485,9 +1509,20 @@ init {
                                     }
                                 }
                             }
-                            if (_ui.value.live.signalId == signalId && _ui.value.live.phase != "live") {
+                            // v1.19.8: FOLLOW THE WINNER. The old code only
+                            // updated the phase when this signal was ALSO
+                            // the "current" one (live.signalId) — but every
+                            // wake push overwrites live.signalId, so when a
+                            // phone picked up an EARLIER retry the phase
+                            // stayed "sent" (and a later failure of the
+                            // winning signal was then IGNORED, hanging the
+                            // session). Any picked-up signal now takes over
+                            // the UI; terminal events of THAT signal end the
+                            // session correctly.
+                            if (_ui.value.live.phase != "live") {
                                 _ui.value = _ui.value.copy(
                                     live = _ui.value.live.copy(
+                                        signalId = signalId,
                                         phase = "delivered",
                                         statusText = "Phone picked it up — starting the $kind stream...",
                                     )

@@ -26,6 +26,14 @@ import kotlinx.coroutines.withTimeoutOrNull
  */
 class DimWakeActivity : ComponentActivity() {
 
+    companion object {
+        /** v1.19.8: which capture flag to watch — "camera" (snapshot,
+         *  CameraService — default) or "live" (LiveStreamService). */
+        const val EXTRA_WATCH = "watch"
+        const val WATCH_CAMERA = "camera"
+        const val WATCH_LIVE = "live"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -52,14 +60,22 @@ class DimWakeActivity : ComponentActivity() {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         )
 
-        // Finish as soon as the capture completes (the service flips the
-        // flag in its finally block), with a hard safety cap. v1.19.7:
-        // 16 s -> 30 s — the per-lens retry ladders can legitimately run
-        // ~25 s inside the dim-wake layer; the early-exit on captureActive
-        // still ends it the moment the capture is done.
+        // Finish as soon as the capture completes (the watched service
+        // flips its flag in its finally block), with a hard safety cap.
+        // v1.19.7: 16 s -> 30 s — the per-lens retry ladders can
+        // legitimately run ~25 s inside the dim-wake layer; the early-exit
+        // on the capture flag still ends it the moment the capture is done.
+        // v1.19.8: the caller picks WHICH flag to watch (snapshot camera
+        // vs live stream) via the "watch" extra.
+        val watchLive = intent?.getStringExtra(EXTRA_WATCH) == WATCH_LIVE
+        val activeFlow = if (watchLive) {
+            com.signal.receiver.live.LiveStreamService.captureActive
+        } else {
+            CameraService.captureActive
+        }
         lifecycleScope.launch {
             withTimeoutOrNull(30_000L) {
-                CameraService.captureActive.first { !it }
+                activeFlow.first { !it }
             }
             finish()
         }
