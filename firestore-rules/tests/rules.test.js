@@ -184,9 +184,9 @@ describe('signals collection — LIVE-STREAM CHUNK docs (v1.19.3)', () => {
     await assertSucceeds(
       db.collection('signals').doc('sig_live_1__c1').set(chunk(1))
     );
-    // The owner's observeLiveChunks listener shape:
+    // The owner's observeLiveChunks listener shape (JS SDK: where/==):
     await assertSucceeds(
-      db.collection('signals').whereEqualTo('liveStreamId', 'sig_live_1').get()
+      db.collection('signals').where('liveStreamId', '==', 'sig_live_1').get()
     );
     await assertSucceeds(db.collection('signals').doc('sig_live_1__c0').get());
     await assertSucceeds(db.collection('signals').doc('sig_live_1__c0').delete());
@@ -196,7 +196,7 @@ describe('signals collection — LIVE-STREAM CHUNK docs (v1.19.3)', () => {
     const db = attackerDb();
     await assertFails(db.collection('signals').doc('sig_live_1__c0').set(chunk(0)));
     await assertFails(
-      db.collection('signals').whereEqualTo('liveStreamId', 'sig_live_1').get()
+      db.collection('signals').where('liveStreamId', '==', 'sig_live_1').get()
     );
   });
 
