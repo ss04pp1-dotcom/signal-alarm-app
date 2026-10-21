@@ -265,6 +265,13 @@ data class SenderUiState(
     val deviceLabels: Map<String, String> = emptyMap(),
     /** v1.19.11: deviceId -> epoch-ms of the acknowledged rebind warning. */
     val rebindAcks: Map<String, Long> = emptyMap(),
+    /** v1.19.12: THIS phone's own device id — the entry carrying it gets a
+     *  "📱 this phone" badge everywhere, so the OTHER entries are instantly
+     *  recognizable as "other phones" without ever showing a raw id. */
+    val ownDeviceId: String = "",
+    /** v1.19.12: deviceId of a pending IDENTIFY ring (null = idle). Disables
+     *  the Ring button while one identification is already running. */
+    val identifyBusyFor: String? = null,
     val targetLocationUpdatedAt: Long = 0L,
     val trackingActive: Boolean = false,
     val connection: ConnectionUiState = ConnectionUiState(),
@@ -293,7 +300,14 @@ class SenderViewModel(
 init {
         viewModelScope.launch {
             val s = app.settingsStore.data.first()
-            _ui.value = _ui.value.copy(targetDeviceId = s.deviceId, loadingDevices = true)
+            _ui.value = _ui.value.copy(
+                targetDeviceId = s.deviceId,
+                // v1.19.12: remembered so every device row can badge the
+                // owner's OWN entry ("📱 this phone") — the anchor that makes
+                // every OTHER entry identifiable at a glance.
+                ownDeviceId = s.deviceId,
+                loadingDevices = true,
+            )
             loadDevices()
         }
         // Keep the device list + presence fresh while the Sender screen is
@@ -400,6 +414,86 @@ init {
     fun setDeviceLabel(deviceId: String, name: String) {
         viewModelScope.launch {
             app.settingsStore.setDeviceLabel(deviceId, name)
+        }
+    }
+
+    /**
+     * v1.19.12 IDENTIFY RING — the definitive answer to "which entry is
+     * which phone?". Sends a plain ALARM to the given device, lets it ring
+     * for [Constants.IDENTIFY_RING_MS], then auto-sends STOP. Deliberately
+     * uses only `alarm` + `stop` — the two OLDEST signal types — so the
+     * phone rings correctly even if it still runs a pre-identify app build
+     * (both flavors: kid rings with its STOP notification, full rings with
+     * the alarm screen; the auto-stop ends either one).
+     *
+     * The ring is owner-initiated and loud on purpose: the phone that just
+     * made noise IS the entry you tapped — no id, battery-watching or guess-
+     * work needed. Works on the owner's OWN entry too (this phone rings).
+     */
+    fun identifyDevice(deviceId: String) {
+        if (deviceId.isBlank() || _ui.value.identifyBusyFor != null) return
+        if (!Extensions.isOnline(app)) {
+            _ui.value = _ui.value.copy(
+                isError = true,
+                resultText = "No internet connection — the identify ring cannot be sent.",
+            )
+            return
+        }
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(
+                identifyBusyFor = deviceId,
+                isError = false,
+                resultText = "Identify ring sent — that phone will ring loudly for " +
+                    "${Constants.IDENTIFY_RING_MS / 1000} seconds, then stop by itself. " +
+                    "Whichever phone just rang is THIS entry.",
+            )
+            val ring = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Identify",
+                    message = "Identification ring from the owner's phone (auto-stops)",
+                    type = SignalType.alarm,
+                    targetDeviceId = deviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+            if (ring.isFailure) {
+                _ui.value = _ui.value.copy(
+                    identifyBusyFor = null,
+                    isError = true,
+                    resultText = "Identify ring could not be sent: ${ring.exceptionOrNull()?.message ?: "unknown error"}",
+                )
+                return@launch
+            }
+            // Let it ring…
+            kotlinx.coroutines.delay(Constants.IDENTIFY_RING_MS)
+            // …then stop it. Two attempts (network blips are the only failure
+            // mode here); a failed stop is honestly reported — the target
+            // phone's own STOP action (kid notification / alarm screen) still
+            // works as the manual fallback.
+            var stopped = false
+            for (attempt in 0..1) {
+                if (stopped) break
+                stopped = runCatching {
+                    kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                        app.firestoreRepository.sendSignal(
+                            title = "Stop",
+                            message = "Identification ring finished",
+                            type = SignalType.stop,
+                            targetDeviceId = deviceId,
+                        )
+                    }?.isSuccess
+                }.getOrNull() == true
+                if (!stopped && attempt == 0) kotlinx.coroutines.delay(3_000L)
+            }
+            _ui.value = _ui.value.copy(
+                identifyBusyFor = null,
+                isError = !stopped,
+                resultText = if (stopped)
+                    "Identify ring finished (auto-stopped after ${Constants.IDENTIFY_RING_MS / 1000} s). " +
+                        "The phone that just rang is the entry you selected."
+                else
+                    "The ring was sent, but the auto-stop may have failed — if that phone " +
+                        "is still ringing, stop it from its own screen (STOP button).",
+            )
         }
     }
 

@@ -98,6 +98,11 @@ class FirestoreRepository(
                 // THIS phone's version and would mask a stale phone.
                 appVersion = doc.getString("appVersion")?.takeIf { it.isNotBlank() },
                 lastSeen = (doc.get("lastSeen") as? com.google.firebase.Timestamp)?.toDate()?.time ?: 0L,
+                // v1.19.12: when this entry first appeared ("Added X ago" in
+                // the owner UI). 0L = the doc carries no createdAt (pre-v1.18.0
+                // doc, or a very old build) — the UI then says "unknown (old
+                // entry)" instead of lying with the data-class default (now).
+                createdAt = (doc.get("createdAt") as? com.google.firebase.Timestamp)?.toDate()?.time ?: 0L,
                 // v1.8.0 permission health snapshot (absent on old versions).
                 perm = (doc.get("perm") as? Map<*, *>)?.entries
                     ?.mapNotNull { (k, v) ->

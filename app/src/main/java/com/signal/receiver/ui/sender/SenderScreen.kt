@@ -183,7 +183,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         state.activeDevices.forEach { device ->
                             DropdownMenuItem(
                                 text = {
-                                    DeviceOptionLabel(device, state.deviceLabels)
+                                    DeviceOptionLabel(device, state.deviceLabels, state.ownDeviceId)
                                 },
                                 onClick = {
                                     viewModel.setTargetDeviceId(device.deviceId)
@@ -2118,11 +2118,32 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                         deviceDisplayName(device, state.deviceLabels) + tag,
                                         fontWeight = FontWeight.SemiBold,
                                     )
+                                    // v1.19.12: this row is THIS phone itself — the
+                                    // anchor that identifies every OTHER row too.
+                                    if (state.ownDeviceId.isNotBlank() &&
+                                        device.deviceId == state.ownDeviceId
+                                    ) {
+                                        Text(
+                                            "📱 This phone — the one in your hand",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Amber,
+                                        )
+                                    }
                                     Text(
                                         presenceLabel(device),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = if (isDeviceActive(device)) Success else MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                    // v1.19.12: when this entry first appeared — a
+                                    // recently-added row here is the freshly-linked /
+                                    // reinstalled phone (its predecessor goes stale).
+                                    if (device.createdAt > 0L) {
+                                        Text(
+                                            "Added ${Extensions.relativeTime(device.createdAt)} ago",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                     // v1.19.11: un-acknowledged rebind marker — the
                                     // same warning the pinned card shows for the
                                     // selected device, visible here for ANY device.
@@ -2274,6 +2295,16 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 title = { Text(deviceDisplayName(device, state.deviceLabels)) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        // v1.19.12: the direct answer to "which phone is this
+                        // entry?" — either the phone in your hand, or another
+                        // one (which the 🔔 Ring button below will identify
+                        // physically in seconds).
+                        InfoLine(
+                            "Which phone is this?",
+                            if (state.ownDeviceId.isNotBlank() && device.deviceId == state.ownDeviceId)
+                                "📱 This phone — the one in your hand"
+                            else "Another phone (not this one)",
+                        )
                         InfoLine("Model / registered name", device.deviceName)
                         InfoLine(
                             "Type",
@@ -2281,6 +2312,12 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         )
                         InfoLine("App version", device.appVersion ?: "unknown (old build)")
                         InfoLine("Presence", presenceLabel(device))
+                        InfoLine(
+                            "Added",
+                            if (device.createdAt > 0L)
+                                "${Extensions.relativeTime(device.createdAt)} ago"
+                            else "unknown (old entry)",
+                        )
                         accountLinkLine(device)?.let { InfoLine("Account", it) }
                         device.batteryPct?.let {
                             InfoLine(
@@ -2304,6 +2341,14 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         }
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
+                            "Tap 🔔 RING to make this entry's phone ring loudly for 6 " +
+                                "seconds — whichever phone makes noise IS this entry. " +
+                                "Works even on old app builds.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
                             "Device ID (for support — tap to copy):",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2323,6 +2368,19 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 },
                 confirmButton = {
                     Row {
+                        // v1.19.12 IDENTIFY RING: 6 s loud ring + auto-stop on
+                        // the entry's phone — the physical, cannot-mistake-it
+                        // way to tell which entry is which phone.
+                        TextButton(
+                            onClick = { viewModel.identifyDevice(device.deviceId) },
+                            enabled = state.identifyBusyFor == null,
+                        ) {
+                            Text(
+                                if (state.identifyBusyFor == device.deviceId) "Ringing…"
+                                else "🔔 Ring",
+                                color = Amber,
+                            )
+                        }
                         TextButton(onClick = {
                             renameText = state.deviceLabels[device.deviceId] ?: ""
                             infoTarget = null
@@ -2517,7 +2575,11 @@ private fun permHealthLabel(device: DeviceInfo): String? {
 }
 
 @Composable
-private fun DeviceOptionLabel(device: DeviceInfo, labels: Map<String, String>) {
+private fun DeviceOptionLabel(
+    device: DeviceInfo,
+    labels: Map<String, String>,
+    ownDeviceId: String = "",
+) {
     val active = isDeviceActive(device)
     val marker = if (active) "🟢" else "🟡"
     val status = presenceLabel(device)
@@ -2528,6 +2590,28 @@ private fun DeviceOptionLabel(device: DeviceInfo, labels: Map<String, String>) {
         // v1.19.11: the owner's own label (fallback: the phone's model) —
         // the raw device id no longer appears anywhere in the picker.
         Text("$marker ${deviceDisplayName(device, labels)}$tag — $status")
+        // v1.19.12: THE anchor for telling entries apart — the row carrying
+        // this phone's own id says so outright; every other row is by
+        // elimination another phone. No raw id needed, ever.
+        if (ownDeviceId.isNotBlank() && device.deviceId == ownDeviceId) {
+            Text(
+                "📱 This phone — the one in your hand",
+                style = MaterialTheme.typography.bodySmall,
+                color = Amber,
+            )
+        }
+        // v1.19.12: fresh entries (a just-linked or just-reinstalled phone
+        // registers a NEW doc) get an instantly recognizable badge + their
+        // first-seen age, so "which one is the new phone?" answers itself.
+        if (device.createdAt > 0L &&
+            System.currentTimeMillis() - device.createdAt < Constants.DEVICE_NEW_MS
+        ) {
+            Text(
+                "🆕 New — added ${Extensions.relativeTime(device.createdAt)} ago",
+                style = MaterialTheme.typography.bodySmall,
+                color = Amber,
+            )
+        }
         // v1.16.1: app-version line — a stale build on the OTHER phone is
         // visible right in the picker (the 2026-10-19 WiFi relay=0 case was
         // exactly a stale kid app; nothing on screen could say so).

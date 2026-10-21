@@ -97,6 +97,17 @@ object Constants {
      *  (very likely uninstalled). Generous enough that a phone that is
      *  merely offline for a few days is NOT hidden. */
     const val DEVICE_STALE_MS = 7 * 24 * 60 * 60 * 1000L
+    /** v1.19.12: a device doc younger than this gets a "New" badge + an
+     *  "Added X ago" line in the picker — the fastest way to spot a
+     *  freshly-linked / freshly-reinstalled phone (a reinstall creates a
+     *  NEW entry; the old one goes stale). 72 h covers a weekend of not
+     *  looking without permanently badge-ing every device. */
+    const val DEVICE_NEW_MS = 72 * 60 * 60 * 1000L
+    /** v1.19.12 IDENTIFY RING: how long the identification ring plays on
+     *  the target phone before THIS phone auto-sends the stop signal.
+     *  Uses plain alarm + stop — the two OLDEST signal types — so it works
+     *  even if the other phone still runs a very old app build. */
+    const val IDENTIFY_RING_MS = 6_000L
     const val WORK_NAME_HEARTBEAT = "heartbeat_work"
 
     // --- v1.12.0 FILE MANAGER (real-time browse + chunked download) ---
