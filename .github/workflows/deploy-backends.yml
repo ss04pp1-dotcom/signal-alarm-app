@@ -35,7 +35,9 @@ name: Deploy Backends (v1.19.2)
 # Secrets used (Settings -> Secrets and variables -> Actions):
 #   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, SERVICE_ACCOUNT, TURN_KEY_ID,
 #   CF_TURN_TOKEN           (existing, used by the Worker job)
-#   OWNER_EMAIL              (required for the rules deploy: the shared account email)
+#   OWNER_EMAIL              (REQUIRED since v1.19.11 for EVERY deploy: the Worker
+#                             hard-fails closed without it at runtime and this
+#                             workflow hard-fails when the secret is absent)
 #   VERCEL_TOKEN, VERCEL_ORG_ID, VERCEL_PROJECT_ID  (Vercel job; skipped with a
 #                             visible warning while unset)
 #   RELEASE_* are NOT used here (they belong to build.yml).
@@ -170,9 +172,14 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           OWNER_EMAIL: ${{ secrets.OWNER_EMAIL }}
         run: |
+          # v1.19.11 (audit step 2): OWNER_EMAIL is REQUIRED. The worker now
+          # fails closed at runtime when the secret is missing (500 instead
+          # of accepting any project token), so deploying without it would
+          # take /api/send + /api/turn down — hard-fail HERE instead, before
+          # the new code ever reaches production.
           if [ -z "$OWNER_EMAIL" ]; then
-            echo "::warning::OWNER_EMAIL secret not set — /api/send + /api/turn accept any account of this Firebase project (with warnings) until it is set. Set it to the shared account's email."
-            exit 0
+            echo "::error::OWNER_EMAIL secret not set — the worker fails closed without it (v1.19.11). Set it to the shared account's email and re-run."
+            exit 1
           fi
           printf '%s' "$OWNER_EMAIL" | npx wrangler secret put OWNER_EMAIL
           echo "OWNER_EMAIL bound."
@@ -288,9 +295,17 @@ jobs:
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           OWNER_EMAIL: ${{ secrets.OWNER_EMAIL }}
         run: |
+          # v1.19.11 (audit step 2): OWNER_EMAIL is REQUIRED — the function
+          # fails closed at runtime without it (500 instead of accepting any
+          # project token). Push it as the project's PRODUCTION env var on
+          # every deploy (remove + re-add keeps it in sync with the GitHub
+          # secret and makes the step idempotent), then build + deploy.
           if [ -z "$OWNER_EMAIL" ]; then
-            echo "::warning::OWNER_EMAIL not set — the Vercel /api/send accepts any account of this project (with warnings) until set."
+            echo "::error::OWNER_EMAIL secret not set — the Vercel function fails closed without it (v1.19.11). Set it to the shared account's email and re-run."
+            exit 1
           fi
+          npx vercel@latest env rm OWNER_EMAIL production -y --token "$VERCEL_TOKEN" >/dev/null 2>&1 || true
+          printf '%s' "$OWNER_EMAIL" | npx vercel@latest env add OWNER_EMAIL production --token "$VERCEL_TOKEN"
           npx vercel@latest pull --yes --environment=production --token "$VERCEL_TOKEN" >/dev/null
           npx vercel@latest build --prod --token "$VERCEL_TOKEN" >/dev/null
           npx vercel@latest deploy --prebuilt --prod --token "$VERCEL_TOKEN" | tee /tmp/vercel.log

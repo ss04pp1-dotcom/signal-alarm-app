@@ -12,10 +12,13 @@
  *     zero npm deps) + issuer/audience/expiry + email match with the
  *     OWNER_EMAIL secret. Knowing a signalId alone no longer triggers a
  *     push; a static header no longer mints TURN credentials.
- *   • GRACE WINDOW (AUTH_GRACE_UNTIL_MS): while set in the future,
- *     unauthenticated calls are still served with a logged warning so the
- *     two phones keep working until they update to v1.18.0+. After it, both
- *     routes fail closed (401/403). Deploy the new phones promptly.
+ *   • v1.19.11: the v1.18.0 GRACE WINDOW is REMOVED — both routes fail
+ *     closed (401/403) for every unauthenticated caller. Both phones run
+ *     v1.19.10 (Bearer on every call), so nothing legit is affected.
+ *   • v1.19.11: OWNER_EMAIL is now REQUIRED at runtime — a missing secret
+ *     is a hard 500 instead of silently accepting any project token
+ *     (fail-closed, audit step 2). CI also fails the deploy when the
+ *     GitHub secret is absent.
  *   • In-memory per-isolate rate limiting (audited abuse protection): the
  *     two real phones cannot come close; a flood gets dropped. KV-backed
  *     limiting would be stronger but needs a dashboard binding (documented).
@@ -124,10 +127,10 @@ async function getAccessToken(sa) {
 //   https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com
 // WebCrypto imports a JWK natively, so verification needs no library.
 
-const AUTH_GRACE_UNTIL_MS = Date.parse('2026-11-02T00:00:00Z');
-// ^ 14 days after the v1.18.0 release. Until then, legacy app versions
-// (no Authorization header) are served with a warning. After that, both
-// routes fail closed. Bump this forward if the phones update late.
+// v1.19.11: the AUTH_GRACE_UNTIL_MS grace window that used to live here is
+// REMOVED — /api/send and /api/turn now fail closed (401/403) for callers
+// without a valid Firebase ID token. Both phones run v1.19.10+, which sends
+// the Bearer token on every backend call.
 
 let cachedJwks = null;
 let cachedJwksAt = 0; // epoch ms
@@ -273,8 +276,8 @@ function allowRequest(key, limit, windowMs) {
 const SEND_LIMIT = 30;      // per 5 min per identity
 const SEND_WINDOW_MS = 5 * 60 * 1000;
 const TURN_LIMIT = 20;      // per 5 min per identity
-// Unauthenticated (grace-window) callers share ONE bucket, tighter still.
-const ANON_LIMIT = 10;
+// v1.19.11: ANON_LIMIT (the shared grace-window bucket) was removed together
+// with the grace window — every caller is now an authenticated identity.
 
 // ---------------------------------------------------------------------------
 // Firestore REST helpers
@@ -548,26 +551,26 @@ async function handleTurn(request, env) {
     return json({ error: 'turn_not_configured' }, 503);
   }
 
-  // v1.18.0 (audit S5): verify the caller. Old clients without a token are
-  // served during the grace window with a warning; after it, 403.
+  // v1.18.0 (audit S5): verify the caller. v1.19.11: the grace window is
+  // GONE — every caller without a valid token is refused (both phones run
+  // v1.19.10+, which always sends the Bearer token).
   const verdict = await verifyIdToken(request, sa).catch((e) => ({
     ok: false,
     reason: 'verify_error: ' + (e && e.message),
   }));
-  let identity;
-  if (verdict.ok) {
-    if (env.OWNER_EMAIL &&
-        String(verdict.email).toLowerCase() !== String(env.OWNER_EMAIL).toLowerCase()) {
-      return json({ error: 'forbidden: not the owner account' }, 403);
-    }
-    identity = 'id:' + verdict.email;
-  } else if (Date.now() < AUTH_GRACE_UNTIL_MS) {
-    console.warn('turn: unauthenticated caller (' + verdict.reason + ') — grace window, serving anyway');
-    identity = 'anon';
-  } else {
+  if (!verdict.ok) {
     return json({ error: 'unauthorized: ' + verdict.reason }, 403);
   }
-  if (!allowRequest('turn/' + identity, identity === 'anon' ? ANON_LIMIT : TURN_LIMIT, SEND_WINDOW_MS)) {
+  // v1.19.11: OWNER_EMAIL is REQUIRED — a missing secret FAILS CLOSED with
+  // 500 instead of silently accepting any token of this Firebase project.
+  if (!env.OWNER_EMAIL) {
+    return json({ error: 'owner_email_not_configured' }, 500);
+  }
+  if (String(verdict.email).toLowerCase() !== String(env.OWNER_EMAIL).toLowerCase()) {
+    return json({ error: 'forbidden: not the owner account' }, 403);
+  }
+  const identity = 'id:' + verdict.email;
+  if (!allowRequest('turn/' + identity, TURN_LIMIT, SEND_WINDOW_MS)) {
     return json({ error: 'rate_limited' }, 429);
   }
 
@@ -761,6 +764,15 @@ async function handlePairRegister(request, env) {
     const pid = id.sa.project_id;
     const path = 'devices/' + encodeURIComponent(deviceId);
     const existing = await fsGetDoc(pid, token, path);
+    // v1.19.11 REBIND MARKER: true when this registration takes over a
+    // STALE LINKED doc (the self-healing rebind path). The doc then carries
+    // `rebindAt` so the OWNER app can show a warning card ("this device was
+    // re-registered from a different install — was that you?"). This is the
+    // chosen mitigation for the rebind window: it does NOT block anything
+    // (a block would re-brick legitimate reinstalls), it just makes every
+    // takeover VISIBLE to the only person who can judge it. The kid app
+    // never reads or shows this field — the warning is owner-side only.
+    let rebind = false;
     // GUARD: an ALREADY-LINKED device doc must not be overwritten through
     // the anonymous pairing channel — otherwise an attacker who knows a
     // deviceId could swap its linkPublicKey/fcmToken and wait for the owner
@@ -787,6 +799,7 @@ async function handlePairRegister(request, env) {
         return json({ error: 'device_linked' }, 409);
       }
       console.log('pair/register: rebinding stale linked doc', deviceId);
+      rebind = true;
     }
     const nowIso = new Date().toISOString();
 
@@ -819,6 +832,7 @@ async function handlePairRegister(request, env) {
     if (net) fields.net = { stringValue: net };
     if (wifi) fields.wifi = { stringValue: wifi };
     if (linkPublicKey) fields.linkPublicKey = { stringValue: linkPublicKey };
+    if (rebind) fields.rebindAt = { timestampValue: nowIso };
     if (!existing) {
       fields.createdAt = { timestampValue: parseTs(body.createdAt) || nowIso };
     }
@@ -972,27 +986,25 @@ export default {
 
     try {
       // v1.18.0 (audit S6): verify the caller's ID token BEFORE doing any
-      // Firestore work. Knowing a signalId must not be enough.
+      // Firestore work. Knowing a signalId must not be enough. v1.19.11:
+      // the grace window is GONE — fail closed for every bad/missing token.
       const verdict = await verifyIdToken(request, sa).catch((e) => ({
         ok: false,
         reason: 'verify_error: ' + (e && e.message),
       }));
-      let identity;
-      if (verdict.ok) {
-        if (env.OWNER_EMAIL &&
-            String(verdict.email).toLowerCase() !== String(env.OWNER_EMAIL).toLowerCase()) {
-          return json({ error: 'forbidden: not the owner account' }, 403);
-        }
-        identity = 'id:' + verdict.email;
-      } else if (Date.now() < AUTH_GRACE_UNTIL_MS) {
-        console.warn(
-          'send: unauthenticated caller (' + verdict.reason + ') — grace window, serving anyway'
-        );
-        identity = 'anon';
-      } else {
+      if (!verdict.ok) {
         return json({ error: 'unauthorized: ' + verdict.reason }, 401);
       }
-      if (!allowRequest('send/' + identity, identity === 'anon' ? ANON_LIMIT : SEND_LIMIT, SEND_WINDOW_MS)) {
+      // v1.19.11: OWNER_EMAIL is REQUIRED — a missing secret FAILS CLOSED
+      // with 500 instead of silently accepting any project token.
+      if (!env.OWNER_EMAIL) {
+        return json({ error: 'owner_email_not_configured' }, 500);
+      }
+      if (String(verdict.email).toLowerCase() !== String(env.OWNER_EMAIL).toLowerCase()) {
+        return json({ error: 'forbidden: not the owner account' }, 403);
+      }
+      const identity = 'id:' + verdict.email;
+      if (!allowRequest('send/' + identity, SEND_LIMIT, SEND_WINDOW_MS)) {
         return json({ error: 'rate_limited' }, 429);
       }
 

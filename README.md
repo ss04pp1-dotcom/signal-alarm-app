@@ -785,3 +785,45 @@ not belong to the Vercel/GitHub account owner** — bot identities such as
 - Blocked entries in the deployment history are harmless — delete them from
   the dashboard if the red badge is annoying. A NEW push after the fix gets
   a fresh (green) deployment; the blocked one is never retried as-is.
+
+## v1.19.11 — security close-out + named devices
+
+The three decisions from the security audit, implemented:
+
+1. **Grace window removed (both backends).** `/api/send` and `/api/turn`
+   now fail closed (401/403) for every caller without a valid Firebase ID
+   token — the v1.18.0 grace window (`AUTH_GRACE_UNTIL_MS`, was 2026-11-02)
+   is deleted ahead of schedule. Both phones run v1.19.10+ (Bearer token
+   on every backend call), so nothing legitimate changes.
+2. **OWNER_EMAIL fails closed everywhere.** Worker + Vercel now return
+   `500 owner_email_not_configured` when the runtime secret/env var is
+   missing, instead of silently accepting ANY token of the Firebase
+   project. The deploy workflow hard-fails when the GitHub secret is
+   absent, and the Vercel job pushes `OWNER_EMAIL` into the project's
+   production env on every deploy. NOTE: if the Vercel **dashboard**
+   auto-deploy (not this workflow) is what updates the backup backend,
+   set `OWNER_EMAIL` once in Vercel → Settings → Environment Variables —
+   until then the backup function answers 500 and the Worker (primary)
+   carries everything.
+3. **Rebind warning (owner-only).** The worker's `/api/pair/register`
+   stamps `devices.rebindAt` whenever the self-healing rebind takes over a
+   stale linked doc. The owner's Sender screen turns that into a red
+   warning card ("re-registered from a different install — was that you?")
+   with **It was me** (acknowledge; a NEW later rebind warns again) and
+   **Remove** buttons, plus a ⚠ line in Manage devices. The kid app NEVER
+   reads or shows anything about it — no warning, no notification, nothing.
+
+Plus the sender device picker rework (owner request):
+
+- The target picker is **select-only** — it used to be a free-text field
+  where one edited character silently redirected every signal; now you can
+  only pick from the list.
+- **Your own names**: gear → pencil lets you name each phone ("My phone",
+  "Sold phone"); the picker, dropdown, manage list and dialogs show the
+  name (fallback: the phone's model). Names live only on the owner's
+  phone — nothing extra touches Firestore or the rules.
+- The raw device id no longer appears anywhere in the Sender UI. The full
+  id (with tap-to-copy) lives in exactly one place: gear → **ⓘ Info**.
+- The kid app no longer displays its own device id (it was step 1 of the
+  rebind attack: read the id on the sold phone, force-stop, re-register
+  from an attacker's install after the 30-min stale window).

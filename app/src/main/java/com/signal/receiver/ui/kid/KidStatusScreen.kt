@@ -98,7 +98,12 @@ fun KidStatusScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 InfoRow("Device", Build.MODEL)
-                InfoRow("Device ID", state.deviceId.ifBlank { "—" })
+                // v1.19.11: the raw Device ID row is REMOVED from the kid /
+                // sold-phone app. It was the first step of the rebind attack
+                // (read the id here, force-stop the app, re-register it from
+                // an attacker's install after the 30-min stale window). The
+                // owner can still see the full id any time on THEIR phone
+                // (Sender -> gear -> Info). Nothing on this phone needs it.
                 InfoRow("Connection", state.connStatusText)
                 InfoRow("Protection", if (state.allCritical) "Active" else "Incomplete")
             }

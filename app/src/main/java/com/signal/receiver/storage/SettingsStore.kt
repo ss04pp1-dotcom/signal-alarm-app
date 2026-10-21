@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.signal.receiver.model.SignalType
 import kotlinx.coroutines.flow.Flow
@@ -51,6 +52,14 @@ class SettingsStore(private val context: Context) {
         val DEFAULT_BEHAVIOR = stringPreferencesKey("default_behavior")
         val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
         val LAST_SIGNAL_AT = intPreferencesKey("last_signal_at") // not actually used; keep optional
+        // v1.19.11 DEVICE LABELS: owner-chosen display names for devices
+        // (deviceId -> human label, e.g. "Sold phone"). Stored ONLY on THIS
+        // phone — the raw deviceId never appears in the picker once a label
+        // exists, and nothing about the label ever touches Firestore (no
+        // rules dependency, no sync needed: this is the single owner phone).
+        // Keys are dynamic: label_<deviceId> / rebindack_<deviceId>.
+        const val LABEL_PREFIX = "label_"
+        const val REBIND_ACK_PREFIX = "rebindack_"
     }
 
     val data: Flow<AppSettings> = context.dataStore.data.map { p ->
@@ -105,6 +114,50 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[Keys.DEFAULT_BEHAVIOR] = type.wire }
     suspend fun setOnboardingDone(done: Boolean) =
         context.dataStore.edit { it[Keys.ONBOARDING_DONE] = done }
+
+    // ---------------------------------------------------------------------
+    // v1.19.11 DEVICE LABELS + REBIND ACKS (owner phone only, local-only)
+    // ---------------------------------------------------------------------
+
+    /** Live map of deviceId -> owner-chosen display name (blank = none). */
+    val deviceLabels: Flow<Map<String, String>> = context.dataStore.data.map { p ->
+        p.asMap().entries
+            .filter { it.key.name.startsWith(Keys.LABEL_PREFIX) }
+            .associate { (k, v) ->
+                k.name.removePrefix(Keys.LABEL_PREFIX) to (v as? String ?: "")
+            }
+            .filterValues { it.isNotBlank() }
+    }
+
+    /** Live map of deviceId -> epoch-ms of the rebind warning the owner
+     *  already acknowledged ("It was me"). A warning shows only while
+     *  doc.rebindAt differs from the acked value. */
+    val rebindAcks: Flow<Map<String, Long>> = context.dataStore.data.map { p ->
+        p.asMap().entries
+            .filter { it.key.name.startsWith(Keys.REBIND_ACK_PREFIX) }
+            .mapNotNull { (k, v) ->
+                val id = k.name.removePrefix(Keys.REBIND_ACK_PREFIX)
+                when (v) {
+                    is Long -> id to v
+                    is Int -> id to v.toLong()
+                    is String -> v.toLongOrNull()?.let { id to it }
+                    else -> null
+                }
+            }
+            .toMap()
+    }
+
+    /** Set (or clear, when [name] is blank) this device's display name. */
+    suspend fun setDeviceLabel(deviceId: String, name: String) = context.dataStore.edit { p ->
+        val key = stringPreferencesKey(Keys.LABEL_PREFIX + deviceId)
+        if (name.isBlank()) p.remove(key) else p[key] = name.trim().take(40)
+    }
+
+    /** Acknowledge the rebind warning for this device at [rebindAtMs]. */
+    suspend fun ackRebind(deviceId: String, rebindAtMs: Long) = context.dataStore.edit { p ->
+        val key = longPreferencesKey(Keys.REBIND_ACK_PREFIX + deviceId)
+        p[key] = rebindAtMs
+    }
 
     // v1.10.5: setBackendUrl + the backend_url key REMOVED — push backends
     // are fixed in Constants (PUSH_PRIMARY_URL + DEFAULT_BACKEND_URL) and

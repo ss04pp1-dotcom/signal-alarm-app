@@ -82,6 +82,15 @@ data class DeviceInfo(
      * phone that is alive and waiting vs a silent or stale-duplicate entry.
      */
     val lastPollAt: Long? = null,
+    /**
+     * v1.19.11 REBIND MARKER: set by the Worker's /api/pair/register when a
+     * STALE LINKED doc is taken over by a fresh registration (the v1.19.5
+     * self-healing rebind). The OWNER app turns this into a warning card
+     * ("this device was re-registered from a different install — was that
+     * you?") — the kid app NEVER reads or shows it. Survives heartbeats
+     * (merge writes). Null = this doc was never rebound.
+     */
+    val rebindAt: Long? = null,
 ) {
     /**
      * One periodic location history point. Kept as a nested type so the

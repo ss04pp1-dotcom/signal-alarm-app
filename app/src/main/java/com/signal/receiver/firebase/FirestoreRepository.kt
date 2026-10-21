@@ -119,6 +119,10 @@ class FirestoreRepository(
                 linkPublicKey = doc.getString("linkPublicKey")?.takeIf { it.isNotBlank() },
                 // v1.19.5: worker-stamped pairing liveness (null = never asked).
                 lastPollAt = (doc.get("lastPollAt") as? com.google.firebase.Timestamp)?.toDate()?.time,
+                // v1.19.11: worker-stamped rebind marker — the doc was taken
+                // over by a fresh registration while linked+stale (owner-side
+                // warning card; kid app never reads it).
+                rebindAt = (doc.get("rebindAt") as? com.google.firebase.Timestamp)?.toDate()?.time,
             )
         }
     }

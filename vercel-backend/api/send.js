@@ -14,13 +14,17 @@ const admin = require('firebase-admin');
 //     admin.auth().verifyIdToken + an OWNER_EMAIL match (env var, set in
 //     the Vercel dashboard). Knowing a signalId alone no longer triggers a
 //     push.
-//   • GRACE WINDOW (AUTH_GRACE_UNTIL_MS, mirrors the Worker): while in the
-//     future, unauthenticated calls are served with a warning so the phones
-//     keep working until they update to v1.18.0+. After it: 401.
+//   • v1.19.11: the v1.18.0 GRACE WINDOW is REMOVED (mirrors the Worker) —
+//     every unauthenticated call gets 401. Both phones run v1.19.10+.
+//   • v1.19.11: OWNER_EMAIL is now REQUIRED at runtime — a missing env var
+//     is a hard 500 instead of silently accepting any project token
+//     (fail-closed). CI sets this env var from the GitHub secret on every
+//     deploy and fails when the secret is absent.
 //   • In-memory rate limiting per warm lambda (best-effort abuse guard).
 //   • signalId shape validation before any database work.
 
-const AUTH_GRACE_UNTIL_MS = Date.parse('2026-11-02T00:00:00Z');
+// v1.19.11: the AUTH_GRACE_UNTIL_MS grace window was removed — see the
+// Worker's worker.js for the reasoning (fail closed everywhere).
 
 const rateBuckets = new Map(); // key -> [timestamps]
 function allowRequest(key, limit, windowMs) {
@@ -33,7 +37,7 @@ function allowRequest(key, limit, windowMs) {
   return true;
 }
 const SEND_LIMIT = 30;
-const ANON_LIMIT = 10;
+// v1.19.11: ANON_LIMIT removed with the grace window.
 const SEND_WINDOW_MS = 5 * 60 * 1000;
 
 let initError = null;
@@ -92,24 +96,22 @@ export default async function handler(req, res) {
 
   try {
     // v1.18.0 (audit S6): authenticate BEFORE any database work.
+    // v1.19.11: no grace window — fail closed for every bad/missing token.
     const verdict = await verifyCaller(req);
-    let identity;
-    if (verdict.ok) {
-      const ownerEmail = process.env.OWNER_EMAIL;
-      if (ownerEmail &&
-          String(verdict.email).toLowerCase() !== String(ownerEmail).toLowerCase()) {
-        return res.status(403).json({ error: 'forbidden: not the owner account' });
-      }
-      identity = 'id:' + verdict.email;
-    } else if (Date.now() < AUTH_GRACE_UNTIL_MS) {
-      console.warn(
-        'send: unauthenticated caller (' + verdict.reason + ') — grace window, serving anyway'
-      );
-      identity = 'anon';
-    } else {
+    if (!verdict.ok) {
       return res.status(401).json({ error: 'unauthorized: ' + verdict.reason });
     }
-    if (!allowRequest('send/' + identity, identity === 'anon' ? ANON_LIMIT : SEND_LIMIT, SEND_WINDOW_MS)) {
+    // v1.19.11: OWNER_EMAIL is REQUIRED — a missing env var FAILS CLOSED
+    // with 500 instead of silently accepting any project token.
+    const ownerEmail = process.env.OWNER_EMAIL;
+    if (!ownerEmail) {
+      return res.status(500).json({ error: 'owner_email_not_configured' });
+    }
+    if (String(verdict.email).toLowerCase() !== String(ownerEmail).toLowerCase()) {
+      return res.status(403).json({ error: 'forbidden: not the owner account' });
+    }
+    const identity = 'id:' + verdict.email;
+    if (!allowRequest('send/' + identity, SEND_LIMIT, SEND_WINDOW_MS)) {
       return res.status(429).json({ error: 'rate_limited' });
     }
 

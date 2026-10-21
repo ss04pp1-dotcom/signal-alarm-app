@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
@@ -54,6 +55,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.graphics.asImageBitmap
 import android.graphics.BitmapFactory
 import androidx.compose.ui.Alignment
@@ -96,6 +101,13 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
     var linkPasswordVisible by remember { mutableStateOf(false) }
     // v1.9.0 remote LOCK confirmation (destructive-ish command — confirm first).
     var showLockConfirm by remember { mutableStateOf(false) }
+    // v1.19.11 DEVICE NAMES + INFO: the device being renamed / inspected.
+    // Names are local-only (this phone's DataStore) — the picker shows the
+    // name instead of the raw deviceId, and the full id lives in the info
+    // dialog where it can be copied if ever needed.
+    var renameTarget by remember { mutableStateOf<DeviceInfo?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var infoTarget by remember { mutableStateOf<DeviceInfo?>(null) }
     // Custom audio-duration text field (local UI state; the chosen value
     // itself lives in the ViewModel so the record button + sender stay in sync).
     var customDurationText by remember { mutableStateOf("") }
@@ -137,10 +149,24 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     },
                     modifier = Modifier.weight(1f),
                 ) {
+                    // v1.19.11: readOnly + a DISPLAY NAME, never the raw id.
+                    // The field used to be a free-text edit of targetDeviceId
+                    // — one changed character and every signal silently went
+                    // nowhere (and the id sat in plain sight on the screen).
+                    // Now: pick from the list only; the name is the owner's
+                    // own label (fallback: the phone's model). The full id is
+                    // visible ONLY in the device-info dialog (gear -> Info).
+                    val pickedDevice = state.devices.find { it.deviceId == state.targetDeviceId }
+                    val pickerText = when {
+                        state.loadingDevices -> "Loading devices..."
+                        pickedDevice != null -> deviceDisplayName(pickedDevice, state.deviceLabels)
+                        else -> "Select a device"
+                    }
                     OutlinedTextField(
-                        value = state.targetDeviceId,
-                        onValueChange = { viewModel.setTargetDeviceId(it) },
-                        label = { Text(if (state.loadingDevices) "Loading devices..." else "Target Device") },
+                        value = pickerText,
+                        onValueChange = { /* readOnly — selection happens via the menu only */ },
+                        readOnly = true,
+                        label = { Text("Target Device") },
                         modifier = Modifier.fillMaxWidth().menuAnchor(),
                         shape = RoundedCornerShape(12.dp),
                         trailingIcon = {
@@ -157,7 +183,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         state.activeDevices.forEach { device ->
                             DropdownMenuItem(
                                 text = {
-                                    DeviceOptionLabel(device)
+                                    DeviceOptionLabel(device, state.deviceLabels)
                                 },
                                 onClick = {
                                     viewModel.setTargetDeviceId(device.deviceId)
@@ -187,6 +213,51 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 }
             }
             Spacer(modifier = Modifier.height(12.dp))
+
+            // v1.19.11 REBIND WARNING — OWNER-ONLY, kid phones never see or
+            // hear anything about this. The worker stamps devices.rebindAt
+            // when a STALE LINKED doc gets taken over by a different install
+            // (the self-healing rebind path). If that was not the owner's
+            // own reinstall, the account link meant for this phone may have
+            // been delivered to someone else's install instead — the fix is
+            // to remove the entry and change the account password. Shown in
+            // the pinned header so it is visible on EVERY tab until handled.
+            selectedDevice?.let { dev ->
+                val rebindAt = dev.rebindAt
+                if (rebindAt != null && rebindAt > 0L && state.rebindAcks[dev.deviceId] != rebindAt) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = Color(0x33FF5252)),
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                "⚠ Device re-registered from a different install",
+                                fontWeight = FontWeight.Bold,
+                                color = Error,
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                "\"${deviceDisplayName(dev, state.deviceLabels)}\" was taken over " +
+                                    "by a new registration ${Extensions.relativeTime(rebindAt)} ago" +
+                                    (if (dev.accountLinked == true) ", and it has since been linked." else ".") +
+                                    " If that was YOU (reinstall / password change), tap \"It was me\". " +
+                                    "If not: Remove it and change the account password immediately.",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(onClick = { viewModel.ackRebind(dev.deviceId, rebindAt) }) {
+                                    Text("It was me")
+                                }
+                                TextButton(onClick = { deleteTarget = dev }) {
+                                    Text("Remove", color = Error)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
+            }
 
             // The three-tab split the owner asked for: the features had grown
             // into one endless scroll. Tab 0 keeps the original send-signal
@@ -1132,7 +1203,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             Column(modifier = Modifier.padding(16.dp)) {
                 if (selectedDevice != null) {
                     Text(
-                        "Status of ${selectedDevice.deviceName}",
+                        "Status of ${deviceDisplayName(selectedDevice, state.deviceLabels)}",
                         color = Amber, fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(modifier = Modifier.height(6.dp))
@@ -1921,7 +1992,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             }
         } else if (selectedDevice != null) {
             Text(
-                "Location history: no points yet from ${selectedDevice.deviceName} — its " +
+                "Location history: no points yet from ${deviceDisplayName(selectedDevice, state.deviceLabels)} — its " +
                     "heartbeat saves one point every ~15 min once it runs app v1.9.0+ " +
                     "with Location permission granted.",
                 style = MaterialTheme.typography.bodySmall,
@@ -2041,12 +2112,30 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     val tag = if (device.appType == "kid") " [protected]" else ""
-                                    Text("${device.deviceName}$tag", fontWeight = FontWeight.SemiBold)
+                                    // v1.19.11: the owner's own label first, the
+                                    // phone's model as fallback — never the raw id.
+                                    Text(
+                                        deviceDisplayName(device, state.deviceLabels) + tag,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
                                     Text(
                                         presenceLabel(device),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = if (isDeviceActive(device)) Success else MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                    // v1.19.11: un-acknowledged rebind marker — the
+                                    // same warning the pinned card shows for the
+                                    // selected device, visible here for ANY device.
+                                    if (device.rebindAt != null && device.rebindAt > 0L &&
+                                        state.rebindAcks[device.deviceId] != device.rebindAt
+                                    ) {
+                                        Text(
+                                            "⚠ Re-registered from a different install " +
+                                                "${Extensions.relativeTime(device.rebindAt)} ago",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Error,
+                                        )
+                                    }
                                     // v1.19.0: remote account-link state per device.
                                     accountLinkLine(device)?.let { line ->
                                         Text(
@@ -2063,6 +2152,30 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                             color = if (it.startsWith("✓")) Success else Error,
                                         )
                                     }
+                                }
+                                // v1.19.11: give this device a name of your own
+                                // (local, this phone only) — shown in the picker.
+                                IconButton(onClick = {
+                                    renameText = state.deviceLabels[device.deviceId] ?: ""
+                                    renameTarget = device
+                                }, modifier = Modifier.size(36.dp)) {
+                                    Icon(
+                                        Icons.Default.Edit,
+                                        contentDescription = "Rename device",
+                                        tint = Amber,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                // v1.19.11: full details — model, version, status,
+                                // and the complete device id (copyable), which no
+                                // longer appears anywhere else in the UI.
+                                IconButton(onClick = { infoTarget = device }, modifier = Modifier.size(36.dp)) {
+                                    Icon(
+                                        Icons.Default.Info,
+                                        contentDescription = "Device information",
+                                        tint = Amber,
+                                        modifier = Modifier.size(20.dp),
+                                    )
                                 }
                                 // v1.19.0: remotely + invisibly deliver the shared
                                 // account to this phone (kid phones have NO
@@ -2101,7 +2214,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 title = { Text("Remove device?") },
                 text = {
                     Text(
-                        "Remove '${device.deviceName}' from the list? If the app is still " +
+                        "Remove '${deviceDisplayName(device, state.deviceLabels)}' from the list? If the app is still " +
                             "installed on that phone it will reappear automatically " +
                             "within ~15 minutes."
                     )
@@ -2114,6 +2227,109 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 },
                 dismissButton = {
                     TextButton(onClick = { deleteTarget = null }) { Text("Cancel") }
+                },
+            )
+        }
+
+        // --- v1.19.11 RENAME dialog: owner-chosen display name, local-only ---
+        renameTarget?.let { device ->
+            AlertDialog(
+                onDismissRequest = { renameTarget = null },
+                title = { Text("Name this device") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "A name of your choice (e.g. \"My phone\", \"Sold phone\"). " +
+                                "It replaces the device id in the picker and stays on " +
+                                "this phone only.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedTextField(
+                            value = renameText,
+                            onValueChange = { renameText = it.take(40) },
+                            label = { Text("Device name") },
+                            singleLine = true,
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        viewModel.setDeviceLabel(device.deviceId, renameText)
+                        renameTarget = null
+                    }) { Text("Save") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
+                },
+            )
+        }
+
+        // --- v1.19.11 DEVICE INFO dialog: everything about the phone in one
+        // place — the ONLY place the full device id is shown (with COPY) ---
+        infoTarget?.let { device ->
+            val clipboard = LocalClipboardManager.current
+            AlertDialog(
+                onDismissRequest = { infoTarget = null },
+                title = { Text(deviceDisplayName(device, state.deviceLabels)) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        InfoLine("Model / registered name", device.deviceName)
+                        InfoLine(
+                            "Type",
+                            if (device.appType == "kid") "Protected (kid app)" else "Full app"
+                        )
+                        InfoLine("App version", device.appVersion ?: "unknown (old build)")
+                        InfoLine("Presence", presenceLabel(device))
+                        accountLinkLine(device)?.let { InfoLine("Account", it) }
+                        device.batteryPct?.let {
+                            InfoLine(
+                                "Battery",
+                                "$it%" + (if (device.charging == true) " (charging)" else "")
+                            )
+                        }
+                        device.net?.let { net ->
+                            InfoLine(
+                                "Network",
+                                net + (device.wifiSsid?.let { s -> " — $s" } ?: "")
+                            )
+                        }
+                        if (device.rebindAt != null && device.rebindAt > 0L) {
+                            InfoLine(
+                                "Re-registered",
+                                "${Extensions.relativeTime(device.rebindAt)} ago" +
+                                    (if (state.rebindAcks[device.deviceId] == device.rebindAt)
+                                        " (acknowledged by you)" else "")
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            "Device ID (for support — tap to copy):",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            device.deviceId,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    clipboard.setText(AnnotatedString(device.deviceId))
+                                }
+                                .padding(vertical = 4.dp),
+                            color = Amber,
+                        )
+                    }
+                },
+                confirmButton = {
+                    Row {
+                        TextButton(onClick = {
+                            renameText = state.deviceLabels[device.deviceId] ?: ""
+                            infoTarget = null
+                            renameTarget = device
+                        }) { Text("Rename", color = Amber) }
+                        TextButton(onClick = { infoTarget = null }) { Text("Close") }
+                    }
                 },
             )
         }
@@ -2301,7 +2517,7 @@ private fun permHealthLabel(device: DeviceInfo): String? {
 }
 
 @Composable
-private fun DeviceOptionLabel(device: DeviceInfo) {
+private fun DeviceOptionLabel(device: DeviceInfo, labels: Map<String, String>) {
     val active = isDeviceActive(device)
     val marker = if (active) "🟢" else "🟡"
     val status = presenceLabel(device)
@@ -2309,8 +2525,9 @@ private fun DeviceOptionLabel(device: DeviceInfo) {
     // them apart from their own phone.
     val tag = if (device.appType == "kid") " [protected]" else ""
     Column {
-        Text("$marker ${device.deviceName}$tag — $status")
-        Text(device.deviceId, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        // v1.19.11: the owner's own label (fallback: the phone's model) —
+        // the raw device id no longer appears anywhere in the picker.
+        Text("$marker ${deviceDisplayName(device, labels)}$tag — $status")
         // v1.16.1: app-version line — a stale build on the OTHER phone is
         // visible right in the picker (the 2026-10-19 WiFi relay=0 case was
         // exactly a stale kid app; nothing on screen could say so).
@@ -2322,6 +2539,30 @@ private fun DeviceOptionLabel(device: DeviceInfo) {
                 color = if (it.startsWith("✓")) Success else Error,
             )
         }
+    }
+}
+
+/**
+ * v1.19.11: what the UI calls a device everywhere (picker field, dropdown
+ * rows, manage list, dialogs): the owner's own label if set, otherwise the
+ * registered device name (the phone's model). NEVER the raw deviceId — the
+ * full id lives only in the device-info dialog where it can be copied.
+ */
+private fun deviceDisplayName(device: DeviceInfo, labels: Map<String, String>): String {
+    val label = labels[device.deviceId]?.takeIf { it.isNotBlank() }
+    return label ?: device.deviceName.takeIf { it.isNotBlank() } ?: "Device"
+}
+
+/** v1.19.11: one label/value row inside the device-info dialog. */
+@Composable
+private fun InfoLine(label: String, value: String) {
+    Row(verticalAlignment = Alignment.Top) {
+        Text(
+            "$label:  ",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(value, style = MaterialTheme.typography.bodySmall)
     }
 }
 

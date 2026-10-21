@@ -261,6 +261,10 @@ data class SenderUiState(
     val isSendingLock: Boolean = false,
     val targetLat: Double? = null,
     val targetLng: Double? = null,
+    /** v1.19.11: owner-chosen display names (deviceId -> label), local-only. */
+    val deviceLabels: Map<String, String> = emptyMap(),
+    /** v1.19.11: deviceId -> epoch-ms of the acknowledged rebind warning. */
+    val rebindAcks: Map<String, Long> = emptyMap(),
     val targetLocationUpdatedAt: Long = 0L,
     val trackingActive: Boolean = false,
     val connection: ConnectionUiState = ConnectionUiState(),
@@ -305,6 +309,20 @@ init {
         viewModelScope.launch {
             delay(1200L) // give silent sign-in a moment
             checkConnection()
+        }
+
+        // v1.19.11 DEVICE LABELS + REBIND ACKS: local, live-updated. Labels
+        // replace the raw deviceId in the picker; acks remember which rebind
+        // warnings the owner already dismissed with "It was me".
+        viewModelScope.launch {
+            app.settingsStore.deviceLabels.collect { labels ->
+                _ui.value = _ui.value.copy(deviceLabels = labels)
+            }
+        }
+        viewModelScope.launch {
+            app.settingsStore.rebindAcks.collect { acks ->
+                _ui.value = _ui.value.copy(rebindAcks = acks)
+            }
         }
 
         // OWNER MEDIA VAULT: hydrate the locally saved LATEST audio / photos /
@@ -374,6 +392,23 @@ init {
                 app.firestoreRepository.deleteDevice(it.deviceId)
             }
             loadDevices(quiet = true)
+        }
+    }
+
+    /** v1.19.11: set (or clear) this device's owner-chosen display name —
+     *  local-only, never written to Firestore. */
+    fun setDeviceLabel(deviceId: String, name: String) {
+        viewModelScope.launch {
+            app.settingsStore.setDeviceLabel(deviceId, name)
+        }
+    }
+
+    /** v1.19.11: the owner said "It was me" on a rebind warning — remember
+     *  that exact rebindAt as acknowledged so the card does not return
+     *  (a NEW, later rebind still warns again). */
+    fun ackRebind(deviceId: String, rebindAtMs: Long) {
+        viewModelScope.launch {
+            app.settingsStore.ackRebind(deviceId, rebindAtMs)
         }
     }
 
