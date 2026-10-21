@@ -409,11 +409,36 @@ init {
         }
     }
 
-    /** v1.19.11: set (or clear) this device's owner-chosen display name —
-     *  local-only, never written to Firestore. */
+    /**
+     * v1.19.11: owner-chosen display name, saved locally (this phone's
+     * picker). v1.19.13: ALSO pushed to the device's CLOUD doc so the
+     * name appears on that phone's own app (kid status screen shows
+     * "Name: ..."). LOCAL always wins on THIS phone's screen — a tampered
+     * cloud field can never change what the owner sees. The cloud push is
+     * best-effort with an honest message: if it fails (offline / rules),
+     * the local name still works and the owner is told to retry.
+     */
     fun setDeviceLabel(deviceId: String, name: String) {
         viewModelScope.launch {
+            // 1. Local first — instant, and it outranks the cloud copy on
+            //    this phone forever.
             app.settingsStore.setDeviceLabel(deviceId, name)
+            // 2. Cloud push — so the name shows on THAT phone's app too.
+            val push = app.firestoreRepository.setDeviceOwnerLabel(deviceId, name)
+            val trimmed = name.trim()
+            _ui.value = _ui.value.copy(
+                isError = push.isFailure,
+                resultText = when {
+                    push.isSuccess && trimmed.isEmpty() ->
+                        "Name removed — it disappears from your picker and that phone's app."
+                    push.isSuccess ->
+                        "Name saved. \"$trimmed\" now shows in your picker and on that phone's app."
+                    else ->
+                        "Saved on this phone, but the name could not be sent to that phone " +
+                            "(${push.exceptionOrNull()?.message ?: "network error"}). " +
+                            "Rename it again when this phone is online."
+                },
+            )
         }
     }
 

@@ -28,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -55,6 +56,21 @@ fun KidStatusScreen(
 ) {
     val state by viewModel.ui.collectAsState()
     LaunchedEffect(Unit) { viewModel.refresh() }
+
+    // v1.19.13: the owner's chosen name for THIS phone (set on the owner's
+    // app via Sender -> gear -> pencil, pushed to this device's cloud doc).
+    // Shown below as "Name: ..." — how the holder tells which entry they
+    // are, and how the owner confirms which phone an entry is. Reads ONLY
+    // this device's own doc, ONLY this one field; the device id used to
+    // address the doc is never shown anywhere (v1.19.11). Hidden entirely
+    // while loading / offline / no name set — nothing changes for phones
+    // the owner has not named.
+    val ownerName by produceState<String?>(initialValue = null, state.deviceId) {
+        if (value == null && state.deviceId.isNotBlank()) {
+            value = com.signal.receiver.SignalApp.get()
+                .firestoreRepository.getOwnerLabel(state.deviceId)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -98,6 +114,8 @@ fun KidStatusScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 InfoRow("Device", Build.MODEL)
+                // v1.19.13: the owner-set name — shown ONLY when one exists.
+                ownerName?.let { InfoRow("Name", it) }
                 // v1.19.11: the raw Device ID row is REMOVED from the kid /
                 // sold-phone app. It was the first step of the rebind attack
                 // (read the id here, force-stop the app, re-register it from

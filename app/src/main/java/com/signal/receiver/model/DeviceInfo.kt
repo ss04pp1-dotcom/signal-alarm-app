@@ -91,6 +91,23 @@ data class DeviceInfo(
      * (merge writes). Null = this doc was never rebound.
      */
     val rebindAt: Long? = null,
+    /**
+     * v1.19.13: the owner-chosen name pushed to the CLOUD device doc
+     * (field "ownerLabel") — unlike the v1.19.11 local-only label, this
+     * copy travels with the device. Written ONLY by the owner's phone
+     * (Sender -> gear -> pencil); registration/heartbeat maps never
+     * contain the key, so merge() preserves it forever. The kid/sold
+     * phone shows it on its status screen as its device name — how the
+     * holder tells which entry they are, and how the owner confirms
+     * which phone an entry is, with no device id anywhere.
+     *
+     * SECURITY: it is a display-only string (max 40 chars, trimmed,
+     * blank = none). It cannot register, bind or authenticate anything —
+     * the rebind attack needs the device ID, which is never present here.
+     * The owner's own phone always prefers its LOCAL label for display,
+     * so a tampered cloud field cannot change what the owner sees.
+     */
+    val ownerLabel: String? = null,
 ) {
     /**
      * One periodic location history point. Kept as a nested type so the

@@ -128,6 +128,12 @@ class FirestoreRepository(
                 // over by a fresh registration while linked+stale (owner-side
                 // warning card; kid app never reads it).
                 rebindAt = (doc.get("rebindAt") as? com.google.firebase.Timestamp)?.toDate()?.time,
+                // v1.19.13: the owner-chosen name (cloud copy, set via the
+                // owner's Rename). Display-only; never written by this phone.
+                // Hard-capped at 40 chars on READ as well — a tampered doc
+                // cannot flood the UI. Null/blank = no name set.
+                ownerLabel = doc.getString("ownerLabel")
+                    ?.takeIf { it.isNotBlank() }?.take(40),
             )
         }
     }
@@ -137,6 +143,45 @@ class FirestoreRepository(
             .update("lastSeen", Timestamp.now())
             .await()
     }
+
+    /**
+     * v1.19.13: push the owner-chosen name for a device to its CLOUD doc
+     * (field "ownerLabel"). Called ONLY from the owner's Rename — the
+     * registration/heartbeat maps never contain this key, so merge()
+     * preserves it across every refresh from either phone. A blank name
+     * DELETES the field, so a cleared name vanishes from the kid phone
+     * as well. Write path is the owner's authenticated session (the
+     * shared account since v1.19.0).
+     */
+    suspend fun setDeviceOwnerLabel(deviceId: String, label: String): Result<Unit> = runCatching {
+        val trimmed = label.trim()
+        if (trimmed.isEmpty()) {
+            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                .update("ownerLabel", FieldValue.delete())
+                .await()
+        } else {
+            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                .update("ownerLabel", trimmed.take(40))
+                .await()
+        }
+    }
+
+    /**
+     * v1.19.13: one-shot read of a device's owner-set name — used by the
+     * KID/sold phone to show "Name: <owner's choice>" on its status
+     * screen. Reads the device's own doc only; the device id used to
+     * address it is NEVER displayed anywhere on that phone (v1.19.11).
+     * Returns null on missing field / offline / any failure — the row
+     * simply stays hidden then. Read-side cap of 40 chars mirrors the
+     * write side.
+     */
+    suspend fun getOwnerLabel(deviceId: String): String? = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .get()
+            .await()
+            .getString("ownerLabel")
+            ?.takeIf { it.isNotBlank() }?.take(40)
+    }.getOrNull()
 
     /**
      * Best-effort presence heartbeat. Re-writes the FULL device doc (merge)

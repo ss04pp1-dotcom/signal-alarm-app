@@ -2260,9 +2260,11 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            "A name of your choice (e.g. \"My phone\", \"Sold phone\"). " +
-                                "It replaces the device id in the picker and stays on " +
-                                "this phone only.",
+                            "A name of your choice (e.g. \"Tam\", \"My phone\"). " +
+                                "It replaces the device id in your picker AND appears " +
+                                "on that phone's own app as its device name — that is " +
+                                "how you both tell which entry is which phone. Keep the " +
+                                "name neutral; whoever holds that phone will see it.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -2628,13 +2630,24 @@ private fun DeviceOptionLabel(
 
 /**
  * v1.19.11: what the UI calls a device everywhere (picker field, dropdown
- * rows, manage list, dialogs): the owner's own label if set, otherwise the
- * registered device name (the phone's model). NEVER the raw deviceId — the
- * full id lives only in the device-info dialog where it can be copied.
+ * rows, manage list, dialogs): the owner's own LOCAL label if set, then
+ * the CLOUD owner-label (v1.19.13), otherwise the registered device name
+ * (the phone's model). NEVER the raw deviceId — the full id lives only in
+ * the device-info dialog where it can be copied.
  */
 private fun deviceDisplayName(device: DeviceInfo, labels: Map<String, String>): String {
-    val label = labels[device.deviceId]?.takeIf { it.isNotBlank() }
-    return label ?: device.deviceName.takeIf { it.isNotBlank() } ?: "Device"
+    // 1. The owner's LOCAL label — instant, and untouchable from the
+    //    cloud: nothing anyone writes to Firestore can change what this
+    //    screen shows once a local name exists.
+    labels[device.deviceId]?.takeIf { it.isNotBlank() }?.let { return it }
+    // 2. v1.19.13: the cloud copy of the owner's own name (set by the
+    //    same Rename button, pushed to the device doc). Used when this
+    //    phone has no local label — e.g. after the owner reinstalled the
+    //    app. The owner set this value themselves, so it is trusted for
+    //    display; local always outranks it above.
+    device.ownerLabel?.takeIf { it.isNotBlank() }?.let { return it }
+    // 3. The phone's registered model name (Build.MODEL at registration).
+    return device.deviceName.takeIf { it.isNotBlank() } ?: "Device"
 }
 
 /** v1.19.11: one label/value row inside the device-info dialog. */
