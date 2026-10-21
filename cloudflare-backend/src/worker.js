@@ -800,6 +800,20 @@ async function handlePairRegister(request, env) {
       }
       console.log('pair/register: rebinding stale linked doc', deviceId);
       rebind = true;
+    } else if (existing && existing.pairAnonUid && existing.pairAnonUid !== id.uid) {
+      // v1.19.14 (audit M1): an UNLINKED doc re-registered by a DIFFERENT
+      // anonymous session used to leave no marker at all — the linked+stale
+      // path above stamps rebindAt, this path did not, so a takeover of a
+      // still-pending entry was invisible to the owner. Stamp rebindAt for
+      // parity: the owner's red card + "It was me" ack already handle the
+      // flow, and the card shows on the pending entry itself (the owner's
+      // device list includes not-yet-linked docs). A SAME-session
+      // re-registration (the normal pending refresh — app restart while
+      // still unlinked) keeps the same pairAnonUid and stamps nothing.
+      // Needs the deviceId, so this is visibility for a knowledge holder,
+      // not a new attack surface.
+      console.log('pair/register: unlinked doc re-registered by a different session', deviceId);
+      rebind = true;
     }
     const nowIso = new Date().toISOString();
 

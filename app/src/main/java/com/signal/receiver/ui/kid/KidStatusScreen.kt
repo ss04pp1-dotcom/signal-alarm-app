@@ -44,6 +44,7 @@ import com.signal.receiver.ui.theme.Amber
 import com.signal.receiver.ui.theme.DarkCard
 import com.signal.receiver.ui.theme.Error
 import com.signal.receiver.ui.theme.Success
+import kotlinx.coroutines.delay
 
 /**
  * Original Kid Home Status screen matching the previous app UI.
@@ -66,9 +67,23 @@ fun KidStatusScreen(
     // while loading / offline / no name set — nothing changes for phones
     // the owner has not named.
     val ownerName by produceState<String?>(initialValue = null, state.deviceId) {
-        if (value == null && state.deviceId.isNotBlank()) {
-            value = com.signal.receiver.SignalApp.get()
-                .firestoreRepository.getOwnerLabel(state.deviceId)
+        if (state.deviceId.isNotBlank()) {
+            // v1.19.14 (audit L1): a single read meant one transient miss
+            // (offline moment / doc not readable yet) hid the name until
+            // the screen was reopened. Retry with backoff — bounded (5
+            // tries over about a minute) so a phone the owner never named
+            // never polls forever. Reopening the screen always starts
+            // fresh, and a set name still arrives on the very first try.
+            var waitMs = 2_000L
+            for (attempt in 1..5) {
+                if (value != null) break
+                value = com.signal.receiver.SignalApp.get()
+                    .firestoreRepository.getOwnerLabel(state.deviceId)
+                if (value == null && attempt < 5) {
+                    delay(waitMs)
+                    waitMs = minOf(waitMs * 2, 32_000L)
+                }
+            }
         }
     }
 

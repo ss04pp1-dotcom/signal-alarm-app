@@ -2176,8 +2176,14 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 }
                                 // v1.19.11: give this device a name of your own
                                 // (local, this phone only) — shown in the picker.
+                                // v1.19.14 (audit L4): prefill falls back to the
+                                // CLOUD copy (v1.19.13) when no local label exists
+                                // — e.g. after a reinstall — so a named device
+                                // never looks unnamed here; saving fixes both.
                                 IconButton(onClick = {
-                                    renameText = state.deviceLabels[device.deviceId] ?: ""
+                                    renameText = state.deviceLabels[device.deviceId]?.takeIf { it.isNotBlank() }
+                                        ?: device.ownerLabel?.takeIf { it.isNotBlank() }
+                                        ?: ""
                                     renameTarget = device
                                 }, modifier = Modifier.size(36.dp)) {
                                     Icon(
@@ -2384,7 +2390,12 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                             )
                         }
                         TextButton(onClick = {
-                            renameText = state.deviceLabels[device.deviceId] ?: ""
+                            // v1.19.14 (audit L4): same cloud-name fallback as the
+                            // picker's pencil — local label, else the v1.19.13 cloud
+                            // copy, else empty.
+                            renameText = state.deviceLabels[device.deviceId]?.takeIf { it.isNotBlank() }
+                                ?: device.ownerLabel?.takeIf { it.isNotBlank() }
+                                ?: ""
                             infoTarget = null
                             renameTarget = device
                         }) { Text("Rename", color = Amber) }

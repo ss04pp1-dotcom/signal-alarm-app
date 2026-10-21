@@ -297,6 +297,11 @@ class SenderViewModel(
     private val _ui = MutableStateFlow(SenderUiState())
     val ui: StateFlow<SenderUiState> = _ui
 
+    /** v1.19.14 (audit M2): true once the owner picks a target in the
+     *  picker — after that the one-time auto-select in [applyDevices]
+     *  must never touch the choice again. */
+    private var userPickedTarget = false
+
 init {
         viewModelScope.launch {
             val s = app.settingsStore.data.first()
@@ -375,12 +380,30 @@ init {
     private fun applyDevices(devs: List<DeviceInfo>) {
         val now = System.currentTimeMillis()
         val sorted = devs.sortedByDescending { it.lastSeen }
-        _ui.value = _ui.value.copy(
+        val next = _ui.value.copy(
             devices = sorted,
             activeDevices = sorted.filter { now - it.lastSeen < Constants.DEVICE_STALE_MS },
             staleDevices = sorted.filter { now - it.lastSeen >= Constants.DEVICE_STALE_MS },
             loadingDevices = false,
         )
+        // v1.19.14 (audit M2): fresh installs defaulted the picker to the
+        // owner's OWN phone (the historic self-test default), so an owner
+        // who tapped ALARM without noticing rang their own phone instead
+        // of the kid's. When exactly ONE other device exists, that is
+        // obviously the intended target — select it automatically. Fires
+        // only while the target is still the untouched default (never
+        // after any manual pick), and with two or more other devices the
+        // choice is ambiguous, so the default stays and the v1.19.12
+        // "This phone" badge keeps it visible.
+        val own = next.ownDeviceId
+        if (!userPickedTarget && own.isNotBlank() && next.targetDeviceId == own) {
+            val others = sorted.filter { it.deviceId != own }
+            if (others.size == 1) {
+                _ui.value = next.copy(targetDeviceId = others.first().deviceId)
+                return
+            }
+        }
+        _ui.value = next
     }
 
     fun refreshDevices() {
@@ -779,7 +802,13 @@ init {
     fun setTitle(v: String) { _ui.value = _ui.value.copy(title = v) }
     fun setMessage(v: String) { _ui.value = _ui.value.copy(message = v) }
     fun setType(v: SignalType) { _ui.value = _ui.value.copy(type = v) }
-    fun setTargetDeviceId(v: String) { _ui.value = _ui.value.copy(targetDeviceId = v) }
+    fun setTargetDeviceId(v: String) {
+        // v1.19.14 (audit M2): any manual pick locks the target — the
+        // one-time auto-select in applyDevices() only ever replaces the
+        // untouched own-phone default, never the owner's explicit choice.
+        userPickedTarget = true
+        _ui.value = _ui.value.copy(targetDeviceId = v)
+    }
     fun setAudioDurationSec(v: Int) {
         _ui.value = _ui.value.copy(
             audioDurationSec = v.coerceIn(Constants.AUDIO_DURATION_MIN_SEC, Constants.AUDIO_DURATION_MAX_SEC)

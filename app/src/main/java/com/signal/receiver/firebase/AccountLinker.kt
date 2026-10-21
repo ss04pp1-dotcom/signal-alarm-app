@@ -227,6 +227,12 @@ object AccountLinker {
         //    and refresh presence under the new (account) session.
         runCatching { repo.markDeviceLinked(creds.first) }
         runCatching { app.presenceTick() }
+        // v1.19.14 (audit L2): the signals fallback listener may be deep in
+        // a PERMISSION_DENIED backoff from the unlinked days — poke it
+        // awake now that this phone is on the account (its signals query
+        // is allowed again, so the reattach succeeds and the backoff
+        // resets to the normal 30 s cadence).
+        SignalsListener.poke()
         // 4. DELETE the credential doc — never leave the ciphertext behind.
         //    (After the sign-in above this phone IS the owner account, so
         //    the delete is allowed even under the locked rules.)

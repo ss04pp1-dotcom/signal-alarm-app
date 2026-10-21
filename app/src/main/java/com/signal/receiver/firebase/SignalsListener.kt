@@ -4,6 +4,7 @@ import android.util.Log
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.QuerySnapshot
@@ -59,9 +60,28 @@ object SignalsListener {
     private const val REATTACH_DELAY_MS = 30_000L
     private const val DEVICE_ID_POLL_MS = 5_000L
 
+    /**
+     * v1.19.14 (audit L2): an UNLINKED phone's signals query is refused
+     * by the locked rules, so the old fixed 30 s reattach burned a denied
+     * query twice a minute for as long as the phone sat pending. On
+     * repeated PERMISSION_DENIED the wait now escalates (30 s -> 1 min ->
+     * 2 min -> 5 min cap) and resets the moment a listener attaches
+     * healthy again. [poke] lets AccountLinker cut the wait short the
+     * instant the phone links — the query is allowed from that moment,
+     * so the fallback listener returns immediately instead of one
+     * backoff step late. The FCM push and presenceTick catch-up paths
+     * never depended on this loop.
+     */
+    private const val DENIED_BACKOFF_MAX_MS = 5 * 60_000L
+
     @Volatile private var started = false
     @Volatile private var lastCatchUpAt = 0L
+    @Volatile private var poked = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** v1.19.14: wake a sleeping reattach delay — see DENIED_BACKOFF_MAX_MS.
+     *  Safe to call any time, from any thread; one call shortens one wait. */
+    fun poke() { poked = true }
 
     /** Idempotent — call from [SignalApp.onCreate]. */
     fun ensureStarted(app: SignalApp) {
@@ -84,14 +104,26 @@ object SignalsListener {
         }
 
         val fs = FirebaseFirestore.getInstance()
+        var deniedDelay = REATTACH_DELAY_MS
         while (true) {
             val dead = CompletableDeferred<Boolean>()
             var firstSnapshot = true
+            var attached = false
+            var denied = false
             val registration: ListenerRegistration = fs
                 .collection(Constants.FS_COLLECTION_SIGNALS)
                 .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, deviceId)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
+                        // v1.19.14: PERMISSION_DENIED (unlinked phone under
+                        // the locked rules) escalates the next wait; any
+                        // other drop (network hiccup, Firestore reconnect)
+                        // keeps the standard 30 s. Completing `dead` after
+                        // these writes makes them visible to the awaiting
+                        // side (CompletableDeferred provides the
+                        // happens-before edge).
+                        denied = (error as? FirebaseFirestoreException)?.code ==
+                            FirebaseFirestoreException.Code.PERMISSION_DENIED
                         Log.w(TAG, "Listener dropped: ${error.message} — reattaching soon")
                         dead.complete(true)
                         return@addSnapshotListener
@@ -100,6 +132,7 @@ object SignalsListener {
                     if (firstSnapshot) {
                         // Existing docs are history — never replay them.
                         firstSnapshot = false
+                        attached = true
                         Log.i(TAG, "Signals fallback listener attached")
                         return@addSnapshotListener
                     }
@@ -109,7 +142,24 @@ object SignalsListener {
             // re-attach (fresh attach skips its initial snapshot again).
             dead.await()
             registration.remove()
-            delay(REATTACH_DELAY_MS)
+            if (attached) deniedDelay = REATTACH_DELAY_MS // healthy — reset
+            val waitMs = if (denied) {
+                val w = deniedDelay
+                deniedDelay = (deniedDelay * 2).coerceAtMost(DENIED_BACKOFF_MAX_MS)
+                w
+            } else {
+                REATTACH_DELAY_MS
+            }
+            // 1 s granularity so poke() (the phone just linked) can cut the
+            // wait short at any point; the flag is consumed here so one
+            // poke never shortens more than one wait.
+            var waited = 0L
+            while (waited < waitMs && !poked) {
+                val step = minOf(1_000L, waitMs - waited)
+                delay(step)
+                waited += step
+            }
+            poked = false
         }
     }
 
