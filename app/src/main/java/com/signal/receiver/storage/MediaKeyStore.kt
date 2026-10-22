@@ -68,8 +68,8 @@ class MediaKeyStore(
             (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
             val spec = android.security.keystore.KeyGenParameterSpec.Builder(
                 KEY_ALIAS,
-                android.security.keystore.KeyGenParameterSpec.PURPOSE_ENCRYPT or
-                    android.security.keystore.KeyGenParameterSpec.PURPOSE_DECRYPT,
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or
+                    android.security.keystore.KeyProperties.PURPOSE_DECRYPT,
             )
                 .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
@@ -154,7 +154,11 @@ class MediaKeyStore(
         }
         val json = JSONObject(String(plain, Charsets.UTF_8))
         val out = mutableMapOf<String, DevKey>()
-        for (did in json.keySet()) {
+        // org.json.Iterator loop (keys() since API 1) — keySet() for-in hit
+        // an ambiguous-iterator resolution on the CI compiler.
+        val kit = json.keys()
+        while (kit.hasNext()) {
+            val did = kit.next()
             val e = json.optJSONObject(did) ?: continue
             val keyId = e.optString("keyId")
             val b64 = e.optString("key")
@@ -178,9 +182,9 @@ class MediaKeyStore(
                 val iv = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
                 val c = Cipher.getInstance("AES/GCM/NoPadding")
                 c.init(Cipher.ENCRYPT_MODE, wk, GCMParameterSpec(128, iv))
-                byteArrayOf(WRAP_KEYSTORE) + iv + c.doFinal(plain)
+                byteArrayOf(WRAP_KEYSTORE.toByte()) + iv + c.doFinal(plain)
             } else {
-                byteArrayOf(WRAP_PLAIN) + plain
+                byteArrayOf(WRAP_PLAIN.toByte()) + plain
             }
             cacheFile.parentFile?.mkdirs()
             cacheFile.writeBytes(out)
@@ -225,7 +229,9 @@ class MediaKeyStore(
                 val out = mutableMapOf<String, DevKey>()
                 val all = json.optJSONObject("keys")
                 if (all != null) {
-                    for (d in all.keySet()) {
+                    val ait = all.keys()
+                    while (ait.hasNext()) {
+                        val d = ait.next()
                         val e = all.optJSONObject(d) ?: continue
                         val keyId = e.optString("keyId")
                         val raw = runCatching { Base64.getDecoder().decode(e.optString("key")) }.getOrNull()
@@ -261,7 +267,8 @@ class MediaKeyStore(
         private const val TAG = "MediaKeyStore"
         private const val CACHE_NAME = "media_keys.bin"
         private const val KEY_ALIAS = "media_key_wrap_v1"
-        private const val WRAP_KEYSTORE: Byte = 0x01
-        private const val WRAP_PLAIN: Byte = 0x02
+        // Int (not Byte): the when-subject in loadFromCache is Int.
+        private const val WRAP_KEYSTORE = 1
+        private const val WRAP_PLAIN = 2
     }
 }

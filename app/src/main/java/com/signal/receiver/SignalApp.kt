@@ -6,7 +6,7 @@ import android.util.Log
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
-import com.google.firebase.appcheck.playintegrity.PlayIntegrityProviderFactory
+import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
 import com.signal.receiver.alarm.AlarmEngine
 import com.signal.receiver.alarm.AlarmService
 import com.signal.receiver.firebase.FcmTokenRegistrar
@@ -91,8 +91,10 @@ class SignalApp : Application(), Configuration.Provider {
         runCatching {
             com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
                 .installAppCheckProviderFactory(
+                    // App Check 18.0.0 (BOM 33.3.0) renamed the class in
+                    // 17.0.0: PlayIntegrityAppCheckProviderFactory.
                     if (BuildConfig.DEBUG) DebugAppCheckProviderFactory.getInstance()
-                    else PlayIntegrityProviderFactory.getInstance(),
+                    else PlayIntegrityAppCheckProviderFactory.getInstance(),
                 )
         }.onFailure { Log.w(TAG, "App Check init deferred: ${it.message}") }
 
