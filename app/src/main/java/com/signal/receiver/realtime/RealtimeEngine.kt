@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import org.webrtc.AudioSource
 import org.webrtc.Camera2Enumerator
+import org.webrtc.CameraEnumerationAndroid
 import org.webrtc.CameraVideoCapturer
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
@@ -29,6 +30,7 @@ import org.webrtc.audio.JavaAudioDeviceModule
 import java.nio.ByteBuffer
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 /**
  * v1.7.0 REALTIME — kid-side WebRTC engine (the PUBLISHER).
@@ -308,10 +310,10 @@ class RealtimeEngine(
                         capturer.initialize(
                             surfaceHelper, context, videoSource!!.capturerObserver
                         )
-                        // v1.20.1: 15 fps reads as stutter ("কেটে কেটে") as
-                        // soon as anything in the scene moves — 24 fps is the
-                        // call-grade floor and still cheap at 640x480.
-                        capturer.startCapture(640, 480, 24)
+                        // v1.20.1: 24 fps call-grade motion; v1.20.2: EXACT
+                        // full-FOV 4:3 size (see fullFovCaptureSize) + the
+                        // sharper 1280x960 face view (same as flip-to-front).
+                        startCaptureFullFov(capturer, enumerator, cameraName, 1280, 960, 24)
                         videoCapturer = capturer
                         pc!!.addTrack(
                             factory!!.createVideoTrack("kid_video", videoSource),
@@ -338,9 +340,9 @@ class RealtimeEngine(
                         capturer.initialize(
                             surfaceHelper, context, videoSource!!.capturerObserver
                         )
-                        // v1.20.1: 15 -> 24 fps — same smoothness fix as the
-                        // voice+camera mode.
-                        capturer.startCapture(640, 480, 24)
+                        // v1.20.1: 24 fps; v1.20.2: EXACT full-FOV 4:3 size —
+                        // same fix as the voice+camera mode.
+                        startCaptureFullFov(capturer, enumerator, cameraName, 1280, 960, 24)
                         videoCapturer = capturer
                         val track = factory!!.createVideoTrack("kid_video", videoSource)
                         pc!!.addTrack(track, listOf("kid_stream"))
@@ -371,13 +373,16 @@ class RealtimeEngine(
                         )
                         // v1.20.0 WIDE AREA: 1280x720 was a 16:9 CROP of the
                         // 4:3 sensor — it threw away roughly a third of the
-                        // vertical view. 1600x1200 (the capturer snaps to the
-                        // nearest supported 4:3 format, e.g. 1440x1080) uses
-                        // the FULL sensor area: the maximum room coverage
-                        // the lens physically gives, plus real detail at
-                        // distance (text on walls, street signs) instead of
-                        // the 720p smears.
-                        capturer.startCapture(1600, 1200, 15)
+                        // vertical view. v1.20.2 THE SNAPSHOT-vs-REALTIME FIX:
+                        // just ASKING for a 4:3 size (1600x1200) was not
+                        // enough — WebRTC's closest-match picks sizes by
+                        // |Δwidth|+|Δheight|, and on HALs without 1600x1200
+                        // the 16:9 1920x1080 often wins (diff 440 vs the 4:3
+                        // 1280x960's 560), silently cropping the sensor again.
+                        // We now pick an EXACT 4:3 size from the device's own
+                        // supported-format list — the same full-sensor view
+                        // the SNAPSHOT feature (CameraX default 4:3) captures.
+                        startCaptureFullFov(capturer, enumerator, cameraName, 1600, 1200, 15)
                         videoCapturer = capturer
                         val track = factory!!.createVideoTrack("kid_video", videoSource)
                         pc!!.addTrack(track, listOf("kid_stream"))
@@ -617,11 +622,13 @@ class RealtimeEngine(
             val capturer = enumerator.createCapturer(cameraName, cameraEvents())
             candidate = capturer
             capturer.initialize(helper, context, src.capturerObserver)
+            // v1.20.2: EXACT full-FOV 4:3 size on both lenses (see
+            // fullFovCaptureSize) — the flipped BACK view must show the same
+            // area as a snapshot, and 24 fps keeps the front face view fluid.
             if (enumerator.isFrontFacing(cameraName)) {
-                // v1.20.1: 24 fps — see the start() capture notes.
-                capturer.startCapture(1280, 960, 24)
+                startCaptureFullFov(capturer, enumerator, cameraName, 1280, 960, 24)
             } else {
-                capturer.startCapture(1600, 1200, 15)
+                startCaptureFullFov(capturer, enumerator, cameraName, 1600, 1200, 15)
             }
             capturer
         }.onFailure {
@@ -647,8 +654,11 @@ class RealtimeEngine(
                 val capturer = enumerator.createCapturer(name, cameraEvents())
                 rc = capturer
                 capturer.initialize(helper, context, src.capturerObserver)
-                if (enumerator.isFrontFacing(name)) capturer.startCapture(1280, 960, 24)
-                else capturer.startCapture(1600, 1200, 15)
+                // v1.20.2: exact 4:3 full-FOV size here too.
+                if (enumerator.isFrontFacing(name))
+                    startCaptureFullFov(capturer, enumerator, name, 1280, 960, 24)
+                else
+                    startCaptureFullFov(capturer, enumerator, name, 1600, 1200, 15)
                 capturer
             }.onFailure {
                 Log.e(TAG, "camera swap REVERT also failed", it)
@@ -775,6 +785,75 @@ class RealtimeEngine(
 
     /** This engine's own candidate counts — "host=2 srflx=2 relay=2". */
     fun ownCandidateCounts(): String = countCandidates(ownCandidates)
+
+    /**
+     * v1.20.2 THE "REALTIME SHOWS LESS AREA THAN THE SNAPSHOT" FIX.
+     *
+     * The SNAPSHOT feature (CameraX ImageCapture) defaults to the sensor's
+     * FULL 4:3 view — the maximum area the lens physically gives. The
+     * realtime path used to just call startCapture(1600, 1200, 15) and let
+     * WebRTC's closest-match pick the actual size: |Δw|+|Δh|, so on devices
+     * without a 1600x1200 mode the 16:9 1920x1080 often WON over the 4:3
+     * 1280x960 (440 vs 560) — a silent ~25% vertical crop of the very view
+     * the user asked to maximize.
+     *
+     * This picks an EXACT 4:3 (±0.03) size straight from the device's own
+     * supported-format list — the closest one to (idealWidth, idealHeight),
+     * capped at 2048x1536 (3.1 MP) so no weak encoder is handed a 12 MP
+     * stream. Returns null when the camera reports no 4:3 mode at all (rare,
+     * e.g. some 16:9-only sensors); the caller then falls back to the legacy
+     * closest-match behavior — the same view as before, never worse.
+     */
+    private fun fullFovCaptureSize(
+        enumerator: Camera2Enumerator,
+        cameraName: String,
+        idealWidth: Int,
+        idealHeight: Int,
+    ): CameraEnumerationAndroid.CaptureFormat? {
+        val formats = runCatching { enumerator.getSupportedFormats(cameraName) }
+            .getOrNull()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return null
+        val maxArea = 2048 * 1536
+        return formats
+            .filter { f ->
+                val w = f.width
+                val h = f.height
+                if (w <= 0 || h <= 0 || w * h > maxArea) return@filter false
+                abs(w.toDouble() / h - 4.0 / 3.0) <= 0.03
+            }
+            .minByOrNull { f ->
+                abs(f.width - idealWidth) + abs(f.height - idealHeight)
+            }
+    }
+
+    /**
+     * v1.20.2: start capture at the EXACT full-FOV 4:3 size this camera
+     * really supports (falls back to the legacy closest-match request when
+     * the device lists no 4:3 mode). One choke point used by every camera
+     * kind, the live flip and the swap revert.
+     */
+    private fun startCaptureFullFov(
+        capturer: CameraVideoCapturer,
+        enumerator: Camera2Enumerator,
+        cameraName: String,
+        idealWidth: Int,
+        idealHeight: Int,
+        fps: Int,
+    ) {
+        val f = fullFovCaptureSize(enumerator, cameraName, idealWidth, idealHeight)
+        if (f != null) {
+            Log.i(
+                TAG,
+                "full-FOV capture ${f.width}x${f.height} @≤${f.framerate.max / 1000}fps " +
+                    "(ideal $idealWidth x $idealHeight @$fps)"
+            )
+            capturer.startCapture(f.width, f.height, fps)
+        } else {
+            Log.w(TAG, "no 4:3 mode listed for $cameraName — legacy closest-match fallback")
+            capturer.startCapture(idealWidth, idealHeight, fps)
+        }
+    }
 
     /**
      * v1.20.1: set MAINTAIN_FRAMERATE on every VIDEO sender — the encoder
