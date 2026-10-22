@@ -78,6 +78,14 @@ class RealtimeClient(private val context: Context) {
 
         /** v1.20.0: the kid could not swap (honest reason string). */
         fun onCameraSideFailed(reason: String) {}
+
+        /**
+         * v1.20.1: the kid RECEIVED the flip request and has STARTED the
+         * lens swap (sent before the slow camera close+reopen). The owner
+         * switches its timeout from "no answer = old version" to "still
+         * switching, slow camera" waiting. Default no-op for compat.
+         */
+        fun onCameraSideAck() {}
     }
 
     companion object {
@@ -609,6 +617,14 @@ class RealtimeClient(private val context: Context) {
                             }
                             teardown()
                         }
+                        return
+                    }
+                    if (message == "camswap_ack") {
+                        // v1.20.1: instant ack — the kid is switching lenses
+                        // (close+reopen can take 6 s+ on some camera HALs).
+                        // Must be checked BEFORE "camswapped:"/failed — it is
+                        // a distinct literal, but keeping the family together.
+                        listener?.onCameraSideAck()
                         return
                     }
                     if (message.startsWith("camswapped:")) {

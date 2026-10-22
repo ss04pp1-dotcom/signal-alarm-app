@@ -116,6 +116,10 @@ data class RtUiState(
     val cameraSide: String = "",
     /** v1.20.0: a camswap request is in flight (FLIP button disabled). */
     val flipPending: Boolean = false,
+    /** v1.20.1: the kid acked the flip (v1.20.1+ kid) — it IS switching,
+    *  just slowly re-opening the camera; the owner then waits for the
+    *  final camswapped:/camswap_failed: instead of timing out at 6 s. */
+    val flipAck: Boolean = false,
 )
 
 /** One row of the remote APP USAGE report (label, minutes, last used). */
@@ -2218,10 +2222,25 @@ init {
                         rt = r.copy(
                             cameraSide = side,
                             flipPending = false,
+                            flipAck = false,
                             statusText = "Camera switched to the " +
                                 (if (side == "back") "BACK" else "FRONT") + " lens — live. " +
                                 if (side == "back") "Widest full-area view."
                                 else "Face view.",
+                        )
+                    )
+                }
+
+                // v1.20.1: the kid acked — lens swap in progress on a phone
+                // whose camera re-open can legally take several seconds.
+                override fun onCameraSideAck() {
+                    val r = _ui.value.rt
+                    if (!r.active || r.kind != RealtimeService.KIND_CAM_AUDIO) return
+                    _ui.value = _ui.value.copy(
+                        rt = r.copy(
+                            flipAck = true,
+                            statusText = "Switching the lens — the other phone is re-opening " +
+                                "its camera (this can take a few seconds on some phones)…"
                         )
                     )
                 }
@@ -2233,6 +2252,7 @@ init {
                     _ui.value = _ui.value.copy(
                         rt = r.copy(
                             flipPending = false,
+                            flipAck = false,
                             statusText = "Camera switch failed ($reason)."
                         )
                     )
@@ -2249,8 +2269,10 @@ init {
     /**
      * v1.20.0 FLIP CAMERA: ask the kid (over the live data channel) to swap
      * the voice+camera session's lens front<->back. The kid replies
-     * camswapped:/camswap_failed:; a 6 s fallback clears the pending state
-     * honestly (older kid versions simply ignore the unknown message).
+     * camswapped:/camswap_failed:; v1.20.1 adds a two-stage honest timeout:
+     * no ACK within 6 s = old kid version / dead control channel; ACK but
+     * no final result by 15 s = a slow camera re-open on that phone (some
+     * HALs legally take 6 s+ to close one lens and open the other).
      */
     fun rtFlipCamera() {
         val r = _ui.value.rt
@@ -2268,18 +2290,40 @@ init {
         _ui.value = _ui.value.copy(
             rt = r.copy(
                 flipPending = true,
+                flipAck = false,
                 statusText = "Asking the other phone to switch camera…"
             )
         )
         viewModelScope.launch {
-            kotlinx.coroutines.delay(6_000L)
+            // v1.20.1: poll instead of a single fixed sleep — the flip can
+            // legally finish at ANY moment via the kid's reply, and the two
+            // deadlines (6 s no-ack, 15 s no-result) need different honest
+            // messages. On any final result (flipPending=false) we stop.
+            var waited = 0L
+            while (waited < 15_000L) {
+                kotlinx.coroutines.delay(1_000L)
+                waited += 1_000L
+                val cur = _ui.value.rt
+                if (!cur.flipPending) return@launch
+                if (waited >= 6_000L && !cur.flipAck) {
+                    _ui.value = _ui.value.copy(
+                        rt = cur.copy(
+                            flipPending = false,
+                            statusText = "No answer to the camera-switch request — the other " +
+                                "phone may be on an older version (needs v1.20.0+)."
+                        )
+                    )
+                    return@launch
+                }
+            }
             val cur = _ui.value.rt
             if (cur.flipPending) {
                 _ui.value = _ui.value.copy(
                     rt = cur.copy(
                         flipPending = false,
-                        statusText = "No answer to the camera-switch request — the other " +
-                            "phone may be on an older version (needs v1.20.0+)."
+                        statusText = "The camera switch is taking unusually long on the other " +
+                            "phone (slow camera re-open). If the view does not change in a " +
+                            "moment, tap FLIP again."
                     )
                 )
             }

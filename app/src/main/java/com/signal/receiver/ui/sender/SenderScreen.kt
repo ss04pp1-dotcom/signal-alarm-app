@@ -1111,6 +1111,20 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     },
                                     modifier = Modifier.fillMaxWidth().height(320.dp),
                                 )
+                                // v1.20.1 THE SILENT-FLIP FIX: the live camera
+                                // branch NEVER rendered statusText before — every
+                                // flip outcome (switched / failed / timed out /
+                                // still switching) is written to statusText, so
+                                // on v1.20.0 the button just quietly re-enabled
+                                // and the user was told NOTHING. This line makes
+                                // each state visible right under the video.
+                                if (state.rt.statusText.isNotBlank()) {
+                                    Text(
+                                        state.rt.statusText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                                 Text(
                                     when (state.rt.kind) {
                                         RealtimeService.KIND_CAM_AUDIO ->

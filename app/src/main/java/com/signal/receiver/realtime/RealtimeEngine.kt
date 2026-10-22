@@ -17,6 +17,7 @@ import org.webrtc.PeerConnectionFactory
 import org.webrtc.RTCStats
 import org.webrtc.RTCStatsCollectorCallback
 import org.webrtc.RTCStatsReport
+import org.webrtc.RtpParameters
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SessionDescription
@@ -307,7 +308,10 @@ class RealtimeEngine(
                         capturer.initialize(
                             surfaceHelper, context, videoSource!!.capturerObserver
                         )
-                        capturer.startCapture(640, 480, 15)
+                        // v1.20.1: 15 fps reads as stutter ("কেটে কেটে") as
+                        // soon as anything in the scene moves — 24 fps is the
+                        // call-grade floor and still cheap at 640x480.
+                        capturer.startCapture(640, 480, 24)
                         videoCapturer = capturer
                         pc!!.addTrack(
                             factory!!.createVideoTrack("kid_video", videoSource),
@@ -334,7 +338,9 @@ class RealtimeEngine(
                         capturer.initialize(
                             surfaceHelper, context, videoSource!!.capturerObserver
                         )
-                        capturer.startCapture(640, 480, 15)
+                        // v1.20.1: 15 -> 24 fps — same smoothness fix as the
+                        // voice+camera mode.
+                        capturer.startCapture(640, 480, 24)
                         videoCapturer = capturer
                         val track = factory!!.createVideoTrack("kid_video", videoSource)
                         pc!!.addTrack(track, listOf("kid_stream"))
@@ -379,6 +385,22 @@ class RealtimeEngine(
                     // screen + check: no media tracks — frames / ping-pong go
                     // over the data channel created below.
                 }
+
+                // v1.20.1 THE "VIDEO KEEPS CUTING" FIX: with no degradation
+                // preference the encoder's default (BALANCED) sheds BOTH
+                // frames and pixels as it likes on a weak / relayed link —
+                // that is exactly the intermittent freeze the user sees
+                // ("কেটে যায়", sometimes more, sometimes less, following the
+                // link's congestion). MAINTAIN_FRAMERATE makes the encoder
+                // defend the FRAME RATE and shed pixels instead: the motion
+                // stays continuous, and because downscaling keeps the same
+                // field of view the visible AREA (Q3's wide view) is never
+                // cropped — the picture just gets softer while the link is
+                // bad, then sharpens again. Applied to every video sender,
+                // once here (some builds accept it pre-negotiation) and once
+                // more on CONNECTED (guaranteed negotiated state) — the call
+                // is idempotent and best-effort by design.
+                applyPreferFramerate()
 
                 // Unreliable + unordered: a late frame is worthless — the
                 // newest one is already on its way. Keeps latency minimal.
@@ -552,6 +574,18 @@ class RealtimeEngine(
      */
     private fun handleCameraSwapRequest() {
         if (stopped) return
+        // v1.20.1: ANY unexpected crash inside the swap must still produce
+        // an honest reply — on v1.20.0 a surprise exception anywhere before
+        // the runCatching (e.g. the enumerator itself dying) meant total
+        // silence and an owner-side timeout with no explanation.
+        runCatching { performCameraSwap() }.onFailure {
+            Log.e(TAG, "camera swap crashed", it)
+            sendText("camswap_failed:" + (it.message ?: "unexpected error while switching"))
+        }
+    }
+
+    /** v1.20.0 original swap body — see [handleCameraSwapRequest]. */
+    private fun performCameraSwap() {
         val src = videoSource
         val helper = surfaceHelper
         if (kind != RealtimeService.KIND_CAM_AUDIO || src == null || helper == null) {
@@ -584,7 +618,8 @@ class RealtimeEngine(
             candidate = capturer
             capturer.initialize(helper, context, src.capturerObserver)
             if (enumerator.isFrontFacing(cameraName)) {
-                capturer.startCapture(1280, 960, 15)
+                // v1.20.1: 24 fps — see the start() capture notes.
+                capturer.startCapture(1280, 960, 24)
             } else {
                 capturer.startCapture(1600, 1200, 15)
             }
@@ -612,7 +647,7 @@ class RealtimeEngine(
                 val capturer = enumerator.createCapturer(name, cameraEvents())
                 rc = capturer
                 capturer.initialize(helper, context, src.capturerObserver)
-                if (enumerator.isFrontFacing(name)) capturer.startCapture(1280, 960, 15)
+                if (enumerator.isFrontFacing(name)) capturer.startCapture(1280, 960, 24)
                 else capturer.startCapture(1600, 1200, 15)
                 capturer
             }.onFailure {
@@ -669,6 +704,10 @@ class RealtimeEngine(
                     // type actually won (host = true direct, relay = TURN)
                     // and the measured RTT of that exact path.
                     reportSelectedPair("kid", "owner")
+                    // v1.20.1: re-apply the smooth-motion preference once
+                    // negotiated — some builds reject setParameters before
+                    // the answer exists, and this one must not be missable.
+                    executor.execute { applyPreferFramerate() }
                 }
                 PeerConnection.PeerConnectionState.FAILED ->
                     listener.onStateChanged("failed")
@@ -712,7 +751,14 @@ class RealtimeEngine(
                 // on the engine executor so it serializes with start()/stop()
                 // and any earlier swap; the reply (camswapped:… /
                 // camswap_failed:…) rides this same channel.
+                // v1.20.1: ack IMMEDIATELY, before the slow camera close+
+                // reopen even starts — closing one lens and opening the
+                // other takes 6 s+ on some camera HALs, and the owner's old
+                // single 6 s timeout fired into silence mid-swap. With the
+                // ack the owner KNOWS this phone is switching and waits for
+                // the final result instead of reporting a fake timeout.
                 if (message == "camswap") {
+                    sendText("camswap_ack")
                     executor.execute { handleCameraSwapRequest() }
                 }
             }.onFailure { Log.w(TAG, "data-channel message failed", it) }
@@ -729,6 +775,29 @@ class RealtimeEngine(
 
     /** This engine's own candidate counts — "host=2 srflx=2 relay=2". */
     fun ownCandidateCounts(): String = countCandidates(ownCandidates)
+
+    /**
+     * v1.20.1: set MAINTAIN_FRAMERATE on every VIDEO sender — the encoder
+     * sheds pixels (same field of view, softer detail) instead of whole
+     * frames on a weak link, so live video stays in motion. Safe on audio
+     * kinds (no video senders -> no-op) and on any failure (best-effort,
+     * logged, never fatal).
+     */
+    private fun applyPreferFramerate() {
+        val p = pc ?: return
+        runCatching {
+            for (sender in p.senders) {
+                val t = sender.track() ?: continue
+                if (t.kind() != "video") continue
+                val params = sender.parameters ?: continue
+                params.degradationPreference =
+                    RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+                if (!sender.setParameters(params)) {
+                    Log.w(TAG, "degradationPreference not accepted yet (will retry on CONNECTED)")
+                }
+            }
+        }.onFailure { Log.w(TAG, "degradation preference skip: ${it.message}") }
+    }
 
     /**
      * v1.15.0: pc.getStats -> the SELECTED candidate pair. Wrapped in
