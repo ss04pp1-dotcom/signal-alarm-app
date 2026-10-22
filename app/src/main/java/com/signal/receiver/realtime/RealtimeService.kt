@@ -485,9 +485,14 @@ class RealtimeService : LifecycleService() {
                                             // check, so the source is ownerIceJson.)
                                             TurnCredentials.seedFromShared(applicationContext, ownerIceJson.get())
                                         }
-                                        currentEngine.set(
-                                            buildEngine(true, retryServers).also { it.start() }
-                                        )
+                                        // v1.20.3: clear applied candidates + re-feed already-seen
+                                        // owner candidates so the new relay-only engine receives them.
+                                        applied.clear()
+                                        val eng2 = buildEngine(true, retryServers).also { it.start() }
+                                        currentEngine.set(eng2)
+                                        ownerCandidatesSeen.forEach { c ->
+                                            if (applied.add(c)) eng2.onRemoteCandidate(c)
+                                        }
                                     }
                                     // v1.17.2: THIS engine is the relay-only retry
                                     // (forceRelay) and it died — the honest end.
@@ -648,40 +653,80 @@ class RealtimeService : LifecycleService() {
             //    doc, and end the session.
             if (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO) {
                 launch {
-                    var consecutiveFailures = 0
+                    // v1.20.3: wait until the WebRTC connection is LIVE and
+                    // the DataChannel is OPEN before taking any screenshots —
+                    // capturing during the SDP/ICE handshake only discarded
+                    // frames and tripped Android's takeScreenshot rate limit
+                    // before the owner could see a single frame.
+                    while (isActive && (!everConnected.get() ||
+                        currentEngine.get()?.isDataChannelOpen() != true)
+                    ) {
+                        delay(150L)
+                    }
+                    var consecutiveHardFailures = 0
+                    var rateLimitStreak = 0
                     while (isActive) {
+                        val engNow = currentEngine.get()
+                        if (engNow == null || !engNow.isDataChannelOpen()) {
+                            delay(200L)
+                            continue
+                        }
                         val started = SystemClock.elapsedRealtime()
-                        val bytes = withTimeoutOrNull(8_000L) { captureScreenFrame() }
+                        val (bytes, errCode) = withTimeoutOrNull(8_000L) {
+                            captureScreenFrameWithCode()
+                        } ?: (null to -1)
                         if (bytes != null && bytes.isNotEmpty()) {
-                            consecutiveFailures = 0
-                            currentEngine.get()?.sendFrame(bytes)
+                            consecutiveHardFailures = 0
+                            rateLimitStreak = 0
+                            engNow.sendFrame(bytes)
+                            val spent = SystemClock.elapsedRealtime() - started
+                            delay((Constants.RT_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(180L))
+                        } else if (errCode == 3) {
+                            // ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT (3):
+                            // Android rate-limited this tick because the previous
+                            // shot was < ~1 s ago. Back off 650 ms so the window
+                            // clears immediately, and do NOT count rate-limit
+                            // ticks as a dead AccessibilityService unless 25 in a
+                            // row fail (~16 s of zero frames).
+                            rateLimitStreak++
+                            if (rateLimitStreak >= 25) {
+                                consecutiveHardFailures = 5
+                            }
+                            if (consecutiveHardFailures < 5) {
+                                delay(650L)
+                                continue
+                            }
                         } else {
-                            consecutiveFailures++
-                            if (consecutiveFailures >= 5) {
-                                Log.w(
-                                    TAG,
-                                    "screen capture failed $consecutiveFailures times in a " +
-                                        "row — ending realtime session"
-                                )
-                                diag(
-                                    "screen capture failed 5x in a row — the " +
-                                        "accessibility screenshot API stopped delivering " +
-                                        "frames on this phone"
-                                )
-                                currentEngine.get()?.sendScreenCaptureError(
-                                    "accessibility capture failed repeatedly"
-                                )
-                                eScope.launch {
-                                    runCatching {
-                                        RealtimeSignaling.setStatus(sessionId, "failed")
-                                    }
-                                }
-                                this@coroutineScope.cancel("screen capture failed")
-                                return@launch
+                            consecutiveHardFailures++
+                            if (consecutiveHardFailures < 5) {
+                                // Give the display / accessibility service 900 ms
+                                // to settle before the next attempt.
+                                delay(900L)
+                                continue
                             }
                         }
-                        val spent = SystemClock.elapsedRealtime() - started
-                        delay((Constants.RT_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(250L))
+                        if (consecutiveHardFailures >= 5) {
+                            Log.w(
+                                TAG,
+                                "screen capture failed $consecutiveHardFailures times in a " +
+                                    "row — ending realtime session"
+                            )
+                            diag(
+                                "screen capture failed 5x in a row — the " +
+                                    "accessibility screenshot API stopped delivering " +
+                                    "frames on this phone"
+                            )
+                            currentEngine.get()?.sendScreenCaptureError(
+                                "accessibility capture failed repeatedly"
+                            )
+                            eScope.launch {
+                                runCatching {
+                                    RealtimeSignaling.setStatus(sessionId, "failed")
+                                }
+                            }
+                            this@coroutineScope.cancel("screen capture failed")
+                            return@launch
+                        }
                     }
                 }
             }
@@ -748,7 +793,14 @@ class RealtimeService : LifecycleService() {
                 if (ownTurnJson == null) {
                     TurnCredentials.seedFromShared(applicationContext, ownerIceJson.get())
                 }
-                currentEngine.set(buildEngine(true, servers).also { it.start() })
+                // v1.20.3: clear applied candidates + re-feed already-seen
+                // owner candidates so the proactive relay-only engine gets them.
+                applied.clear()
+                val eng2 = buildEngine(true, servers).also { it.start() }
+                currentEngine.set(eng2)
+                ownerCandidatesSeen.forEach { c ->
+                    if (applied.add(c)) eng2.onRemoteCandidate(c)
+                }
             }
 
             // D) Hard safety cap — nothing streams forever.
@@ -785,16 +837,21 @@ class RealtimeService : LifecycleService() {
         }
     }
 
-    /** One accessibility-captured screen frame (JPEG bytes or null). */
-    private suspend fun captureScreenFrame(): ByteArray? =
+    /** One accessibility-captured screen frame (JPEG bytes or null) + errorCode. */
+    private suspend fun captureScreenFrameWithCode(): Pair<ByteArray?, Int> =
         suspendCancellableCoroutine { cont ->
             val queued = runCatching {
-                ScreenshotService.requestLiveFrame { bytes ->
-                    if (cont.isActive) runCatching { cont.resumeWith(Result.success(bytes)) }
+                ScreenshotService.requestLiveFrameWithCode(
+                    Constants.RT_SCREEN_MAX_DIM_PX,
+                    Constants.RT_SCREEN_MAX_RAW_BYTES,
+                ) { bytes, errCode ->
+                    if (cont.isActive) {
+                        runCatching { cont.resumeWith(Result.success(bytes to errCode)) }
+                    }
                 }
             }.getOrDefault(false)
             if (!queued && cont.isActive) {
-                runCatching { cont.resumeWith(Result.success(null)) }
+                runCatching { cont.resumeWith(Result.success(null to -1)) }
             }
         }
 

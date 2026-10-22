@@ -221,9 +221,14 @@ object Constants {
      * the happy path gains zero latency.
      */
     const val RT_OWNER_ICE_WAIT_MS = 6_000L
-    /** Screen frames over the realtime data channel — slightly faster than
-     *  the chunked LIVE_SCREEN cadence because delivery is instant. */
-    const val RT_SCREEN_FRAME_INTERVAL_MS = 1_200L
+    /** Screen frames over the realtime data channel — v1.20.3: 550 ms
+     *  (~2 fps, the fastest cadence Android 11+ AccessibilityService
+     *  takeScreenshot sustains without permanently tripping its rate limit)
+     *  plus lighter 720 px / 38 KB JPEG frames so every frame fits in fewer
+     *  SCTP packets and renders near-instantly like a continuous screen share. */
+    const val RT_SCREEN_FRAME_INTERVAL_MS = 550L
+    const val RT_SCREEN_MAX_DIM_PX = 720
+    const val RT_SCREEN_MAX_RAW_BYTES = 38_000
     /**
      * v1.11.0: how long the realtime service stays foreground AFTER a session
      * ends — the exact same "grace warm-hold" fix LIVE streams got in

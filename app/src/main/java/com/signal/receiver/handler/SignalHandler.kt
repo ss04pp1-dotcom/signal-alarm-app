@@ -502,6 +502,7 @@ object SignalHandler {
                 val needsForeground = kind == RealtimeService.KIND_AUDIO ||
                         kind == RealtimeService.KIND_CAMERA ||
                         kind == RealtimeService.KIND_CAM_AUDIO ||
+                        kind == RealtimeService.KIND_SCREEN ||
                         kind == RealtimeService.KIND_SCREEN_AUDIO ||
                         kind == RealtimeService.KIND_BACK_CAMERA
                 when {

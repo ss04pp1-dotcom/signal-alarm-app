@@ -257,17 +257,25 @@ class ScreenshotService : AccessibilityService() {
      * transient errors — the caller simply skips that tick and retries on
      * the next cadence step.
      */
-    private fun captureFrameForLive(onReady: (ByteArray?) -> Unit) {
+    private fun captureFrameForLive(
+        maxDimPx: Int,
+        maxRawBytes: Int,
+        onReady: (ByteArray?, Int) -> Unit,
+    ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            deliverLiveFrame(null, onReady)
+            deliverLiveFrame(null, -1, onReady)
             return
         }
         // v1.6.1: wake-if-off for live frames too, so LIVE SCREEN keeps
         // streaming even after the receiver's display goes to sleep.
-        withScreenAwake { doCaptureFrameForLive(onReady) }
+        withScreenAwake { doCaptureFrameForLive(maxDimPx, maxRawBytes, onReady) }
     }
 
-    private fun doCaptureFrameForLive(onReady: (ByteArray?) -> Unit) {
+    private fun doCaptureFrameForLive(
+        maxDimPx: Int,
+        maxRawBytes: Int,
+        onReady: (ByteArray?, Int) -> Unit,
+    ) {
         try {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
@@ -278,44 +286,54 @@ class ScreenshotService : AccessibilityService() {
                         val software = toSoftwareBitmap(result)
                         if (software == null) {
                             Log.e(TAG, "live-screen decode failed")
-                            deliverLiveFrame(null, onReady)
+                            deliverLiveFrame(null, -1, onReady)
                             return
                         }
                         SignalApp.get(this@ScreenshotService).appScope.launch(Dispatchers.Default) {
-                            val bytes = runCatching { compressForLive(software) }.getOrNull()
-                            deliverLiveFrame(bytes, onReady)
+                            val bytes = runCatching {
+                                compressForLive(software, maxDimPx, maxRawBytes)
+                            }.getOrNull()
+                            deliverLiveFrame(bytes, if (bytes != null) 0 else -1, onReady)
                         }
                     }
 
                     override fun onFailure(errorCode: Int) {
                         Log.w(TAG, "live-screen takeScreenshot failed: $errorCode")
-                        deliverLiveFrame(null, onReady)
+                        deliverLiveFrame(null, errorCode, onReady)
                     }
                 },
             )
         } catch (t: Throwable) {
             Log.e(TAG, "live-screen takeScreenshot threw", t)
-            deliverLiveFrame(null, onReady)
+            deliverLiveFrame(null, -1, onReady)
         }
     }
 
     /** Always hop the callback off the accessibility main thread. */
-    private fun deliverLiveFrame(bytes: ByteArray?, onReady: (ByteArray?) -> Unit) {
-        SignalApp.get(this).appScope.launch(Dispatchers.Default) { onReady(bytes) }
+    private fun deliverLiveFrame(
+        bytes: ByteArray?,
+        errorCode: Int,
+        onReady: (ByteArray?, Int) -> Unit,
+    ) {
+        SignalApp.get(this).appScope.launch(Dispatchers.Default) { onReady(bytes, errorCode) }
     }
 
     /**
      * Live-screen compression — smaller and faster than the one-shot
-     * screenshot path: ≤1080 px on the long side (keeps on-screen text
-     * readable), ≤60 KB JPEG, so each Firestore write lands (and propagates
-     * to the owner) quickly. Both the source and any scaled copy are
-     * recycled.
+     * screenshot path: ≤1080 px / ≤60 KB for Firestore chunks, or
+     * ≤720 px / ≤38 KB for WebRTC realtime screen frames (v1.20.3) so
+     * frames encode and cross the data channel at high cadence. Both the
+     * source and any scaled copy are recycled.
      */
-    private fun compressForLive(source: Bitmap): ByteArray? {
+    private fun compressForLive(
+        source: Bitmap,
+        maxDimPx: Int = Constants.LIVE_SCREEN_MAX_DIM_PX,
+        maxRawBytes: Int = Constants.LIVE_SCREEN_MAX_RAW_BYTES,
+    ): ByteArray? {
         val maxSide = maxOf(source.width, source.height)
         var bitmap = source
-        if (maxSide > Constants.LIVE_SCREEN_MAX_DIM_PX) {
-            val scale = Constants.LIVE_SCREEN_MAX_DIM_PX.toFloat() / maxSide
+        if (maxSide > maxDimPx) {
+            val scale = maxDimPx.toFloat() / maxSide
             bitmap = Bitmap.createScaledBitmap(
                 source,
                 (source.width * scale).toInt().coerceAtLeast(1),
@@ -331,7 +349,7 @@ class ScreenshotService : AccessibilityService() {
                 bitmap.compress(Bitmap.CompressFormat.JPEG, quality, bos)
                 out = bos.toByteArray()
                 quality -= 12
-            } while (out.size > Constants.LIVE_SCREEN_MAX_RAW_BYTES && quality >= 22)
+            } while (out.size > maxRawBytes && quality >= 22)
             return out
         } catch (t: Throwable) {
             Log.e(TAG, "live-screen compression failed", t)
@@ -396,11 +414,29 @@ class ScreenshotService : AccessibilityService() {
          * with the compressed JPEG bytes — or null when the frame could not
          * be captured/compressed (soft failure; caller retries next tick).
          */
-        fun requestLiveFrame(onReady: (ByteArray?) -> Unit): Boolean {
+        fun requestLiveFrame(onReady: (ByteArray?) -> Unit): Boolean =
+            requestLiveFrameWithCode(
+                Constants.LIVE_SCREEN_MAX_DIM_PX,
+                Constants.LIVE_SCREEN_MAX_RAW_BYTES,
+            ) { bytes, _ -> onReady(bytes) }
+
+        /**
+         * v1.20.3 REALTIME SCREEN entry point: lets the caller pick the
+         * faster realtime compression target (720 px / 38 KB) AND inspect
+         * the accessibility errorCode (3 = rate limit, 1 = display/internal
+         * transition) so a fast 550 ms cadence that hits Android's rate
+         * limit backs off cleanly instead of counting toward the 5-strike
+         * fatal failure streak.
+         */
+        fun requestLiveFrameWithCode(
+            maxDimPx: Int = Constants.RT_SCREEN_MAX_DIM_PX,
+            maxRawBytes: Int = Constants.RT_SCREEN_MAX_RAW_BYTES,
+            onReady: (ByteArray?, Int) -> Unit,
+        ): Boolean {
             val svc = instance ?: return false
             val main = ContextCompat.getMainExecutor(svc)
             return runCatching {
-                main.execute { svc.captureFrameForLive(onReady) }
+                main.execute { svc.captureFrameForLive(maxDimPx, maxRawBytes, onReady) }
             }.isSuccess
         }
     }

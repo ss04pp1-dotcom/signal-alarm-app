@@ -1005,14 +1005,23 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     Spacer(modifier = Modifier.height(8.dp))
                     when (state.rt.kind) {
                         RealtimeService.KIND_SCREEN, RealtimeService.KIND_SCREEN_AUDIO -> {
-                            if (state.rt.frameBase64 != null) {
+                            if (state.rt.frameBytes != null || state.rt.frameBase64 != null) {
                                 val rtFrameBitmap by produceState<android.graphics.Bitmap?>(
                                     initialValue = null,
+                                    state.rt.framesReceived,
                                     state.rt.frameBase64,
                                 ) {
-                                    value = withContext(Dispatchers.Default) {
-                                        decodeBase64Bitmap(state.rt.frameBase64)
+                                    val decoded = withContext(Dispatchers.Default) {
+                                        val bytes = state.rt.frameBytes
+                                        if (bytes != null && bytes.isNotEmpty()) {
+                                            runCatching {
+                                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                            }.getOrNull()
+                                        } else {
+                                            decodeBase64Bitmap(state.rt.frameBase64)
+                                        }
                                     }
+                                    if (decoded != null) value = decoded
                                 }
                                 if (rtFrameBitmap != null) {
                                     Image(

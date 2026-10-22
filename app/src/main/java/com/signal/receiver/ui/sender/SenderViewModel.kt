@@ -23,6 +23,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
@@ -108,6 +109,9 @@ data class RtUiState(
     val statusText: String = "",
     /** Screen frames (JPEG base64) — displayed exactly like the LIVE feed. */
     val frameBase64: String? = null,
+    /** v1.20.3: raw JPEG bytes of the latest realtime screen frame — decoded
+     *  directly to Bitmap in the UI without a Base64 encode/decode round-trip. */
+    val frameBytes: ByteArray? = null,
     val framesReceived: Int = 0,
     /** Camera video track (rendered through SurfaceViewRenderer). */
     val videoTrack: VideoTrack? = null,
@@ -2054,13 +2058,15 @@ init {
                     override fun onPhase(phase: String, message: String) {
                         if (phase != "connecting") phoneAnswered.set(true)
                         if (phase == "failed" || phase == "stopped") {
-                            if (_ui.value.rt.checking && _ui.value.rt.checkOk == null) {
-                                _ui.value = _ui.value.copy(
-                                    rt = _ui.value.rt.copy(
-                                        checking = false, checkOk = false,
-                                        checkText = message.ifBlank { "Realtime is NOT available right now." },
+                            _ui.update { cur ->
+                                if (cur.rt.checking && cur.rt.checkOk == null) {
+                                    cur.copy(
+                                        rt = cur.rt.copy(
+                                            checking = false, checkOk = false,
+                                            checkText = message.ifBlank { "Realtime is NOT available right now." },
+                                        )
                                     )
-                                )
+                                } else cur
                             }
                         }
                     }
@@ -2070,25 +2076,27 @@ init {
                     override fun onVideoTrack(track: VideoTrack) { /* not in check mode */ }
 
                     override fun onRtt(roundTripMs: Long) {
-                        _ui.value = _ui.value.copy(
-                            rt = _ui.value.rt.copy(
-                                checking = false, checkOk = true,
-                                checkText = "Realtime is AVAILABLE — connection speed " +
-                                    "$roundTripMs ms. Screen / camera / audio will be " +
-                                    "near-instant." +
-                                    (pairInfo.get()?.let { "\nPath: $it" } ?: ""),
+                        _ui.update { cur ->
+                            cur.copy(
+                                rt = cur.rt.copy(
+                                    checking = false, checkOk = true,
+                                    checkText = "Realtime is AVAILABLE — connection speed " +
+                                        "$roundTripMs ms. Screen / camera / audio will be " +
+                                        "near-instant." +
+                                        (pairInfo.get()?.let { "\nPath: $it" } ?: ""),
+                                )
                             )
-                        )
+                        }
                     }
 
                     override fun onPairInfo(info: String) {
                         pairInfo.set(info)
-                        val r = _ui.value.rt
-                        if (r.checkOk == true && !r.checking &&
-                            !r.checkText.contains("Path:")) {
-                            _ui.value = _ui.value.copy(
-                                rt = r.copy(checkText = r.checkText + "\nPath: $info")
-                            )
+                        _ui.update { cur ->
+                            val r = cur.rt
+                            if (r.checkOk == true && !r.checking &&
+                                !r.checkText.contains("Path:")) {
+                                cur.copy(rt = r.copy(checkText = r.checkText + "\nPath: $info"))
+                            } else cur
                         }
                     }
                 },
@@ -2157,105 +2165,123 @@ init {
                 listener = object : RealtimeClient.Listener {
                     override fun onPhase(phase: String, message: String) {
                         if (phase != "connecting") phoneAnswered.set(true)
-                        val r = _ui.value.rt
-                        if (!r.active) return
-                        when (phase) {
-                            "negotiating" -> _ui.value = _ui.value.copy(
-                                rt = r.copy(phase = "negotiating",
-                                    statusText = message.ifBlank {
-                                        "The phone is up — setting up the direct link…"
-                                    })
-                            )
-                            "live" -> _ui.value = _ui.value.copy(
-                                rt = r.copy(phase = "live", statusText = "Direct connection live — this is REALTIME ($label).")
-                            )
-                            "stopped" -> _ui.value = _ui.value.copy(
-                                rt = RtUiState(checkOk = r.checkOk, checkText = r.checkText)
-                                    .let { it.copy(statusText = "") }
-                            )
-                            "failed" -> {
-                                _ui.value = _ui.value.copy(
+                        _ui.update { cur ->
+                            val r = cur.rt
+                            if (!r.active) return@update cur
+                            when (phase) {
+                                "negotiating" -> cur.copy(
+                                    rt = r.copy(
+                                        phase = "negotiating",
+                                        statusText = message.ifBlank {
+                                            "The phone is up — setting up the direct link…"
+                                        },
+                                    )
+                                )
+                                "live" -> cur.copy(
+                                    rt = r.copy(
+                                        phase = "live",
+                                        statusText = "Direct connection live — this is REALTIME ($label).",
+                                    )
+                                )
+                                "stopped" -> cur.copy(
+                                    rt = RtUiState(checkOk = r.checkOk, checkText = r.checkText)
+                                        .let { it.copy(statusText = "") }
+                                )
+                                "failed" -> cur.copy(
                                     rt = RtUiState(
                                         checkOk = r.checkOk, checkText = r.checkText,
                                     ),
                                     resultText = message.ifBlank { "Realtime $label failed." },
                                     isError = true,
                                 )
+                                else -> cur
                             }
                         }
                     }
 
                 override fun onFrame(jpeg: ByteArray) {
-                    val r = _ui.value.rt
-                    _ui.value = _ui.value.copy(
-                        rt = r.copy(
-                            frameBase64 = android.util.Base64.encodeToString(jpeg, android.util.Base64.NO_WRAP),
-                            framesReceived = r.framesReceived + 1,
-                            phase = "live",
+                    _ui.update { cur ->
+                        val r = cur.rt
+                        if (!r.active) return@update cur
+                        cur.copy(
+                            rt = r.copy(
+                                frameBytes = jpeg,
+                                framesReceived = r.framesReceived + 1,
+                                phase = "live",
+                            )
                         )
-                    )
+                    }
                 }
 
                 override fun onVideoTrack(track: VideoTrack) {
-                    _ui.value = _ui.value.copy(
-                        rt = _ui.value.rt.copy(videoTrack = track, phase = "live")
-                    )
+                    _ui.update { cur ->
+                        if (!cur.rt.active) return@update cur
+                        cur.copy(rt = cur.rt.copy(videoTrack = track, phase = "live"))
+                    }
                 }
 
                 override fun onRtt(roundTripMs: Long) { /* stream mode — not used */ }
 
                 override fun onPairInfo(info: String) {
-                    val r = _ui.value.rt
-                    if (!r.active) return
-                    _ui.value = _ui.value.copy(
-                        rt = r.copy(
-                            statusText = "Direct connection live — this is REALTIME ($label). Path: $info"
+                    _ui.update { cur ->
+                        val r = cur.rt
+                        if (!r.active) return@update cur
+                        cur.copy(
+                            rt = r.copy(
+                                statusText = "Direct connection live — this is REALTIME ($label). Path: $info"
+                            )
                         )
-                    )
+                    }
                 }
 
                 // v1.20.0: the kid finished the requested camera swap.
                 override fun onCameraSide(side: String) {
-                    val r = _ui.value.rt
-                    if (!r.active || r.kind != RealtimeService.KIND_CAM_AUDIO) return
-                    _ui.value = _ui.value.copy(
-                        rt = r.copy(
-                            cameraSide = side,
-                            flipPending = false,
-                            flipAck = false,
-                            statusText = "Camera switched to the " +
-                                (if (side == "back") "BACK" else "FRONT") + " lens — live. " +
-                                if (side == "back") "Widest full-area view."
-                                else "Face view.",
+                    _ui.update { cur ->
+                        val r = cur.rt
+                        if (!r.active || r.kind != RealtimeService.KIND_CAM_AUDIO) return@update cur
+                        cur.copy(
+                            rt = r.copy(
+                                cameraSide = side,
+                                flipPending = false,
+                                flipAck = false,
+                                statusText = "Camera switched to the " +
+                                    (if (side == "back") "BACK" else "FRONT") + " lens — live. " +
+                                    if (side == "back") "Widest full-area view."
+                                    else "Face view.",
+                            )
                         )
-                    )
+                    }
                 }
 
                 // v1.20.1: the kid acked — lens swap in progress on a phone
                 // whose camera re-open can legally take several seconds.
                 override fun onCameraSideAck() {
-                    val r = _ui.value.rt
-                    if (!r.active || r.kind != RealtimeService.KIND_CAM_AUDIO) return
-                    _ui.value = _ui.value.copy(
-                        rt = r.copy(
-                            flipAck = true,
-                            statusText = "Switching the lens — the other phone is re-opening " +
-                                "its camera (this can take a few seconds on some phones)…"
+                    _ui.update { cur ->
+                        val r = cur.rt
+                        if (!r.active || r.kind != RealtimeService.KIND_CAM_AUDIO) return@update cur
+                        cur.copy(
+                            rt = r.copy(
+                                flipAck = true,
+                                statusText = "Switching the lens — the other phone is re-opening " +
+                                    "its camera (this can take a few seconds on some phones)…"
+                            )
                         )
-                    )
+                    }
                 }
 
                 // v1.20.0: the kid could not swap (honest reason).
                 override fun onCameraSideFailed(reason: String) {
-                    val r = _ui.value.rt
-                    if (!r.active || r.kind != RealtimeService.KIND_CAM_AUDIO) return
-                    _ui.value = _ui.value.copy(
-                        rt = r.copy(
-                            flipPending = false,
-                            flipAck = false,
-                            statusText = "Camera switch failed ($reason)."
+                    _ui.update { cur ->
+                        val r = cur.rt
+                        if (!r.active || r.kind != RealtimeService.KIND_CAM_AUDIO) return@update cur
+                        cur.copy(
+                            rt = r.copy(
+                                flipPending = false,
+                                flipAck = false,
+                                statusText = "Camera switch failed ($reason)."
+                            )
                         )
-                    )
+                    }
                 }
                 },
             )

@@ -96,6 +96,11 @@ class RealtimeClient(private val context: Context) {
     private val eglBase = EglBase.create()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val appliedCandidates = ConcurrentHashMap.newKeySet<String>()
+    /** v1.20.3: kid candidates that arrived before remoteDescription was
+     *  applied on the current pc — flushed on onSetSuccess so early trickle
+     *  candidates are never lost. */
+    private val pendingRemoteCandidates = ArrayList<String>()
+    @Volatile private var remoteDescriptionSet = false
 
     /** Exposed so the UI's SurfaceViewRenderer can share the same GL context. */
     val eglContext: EglBase.Context get() = eglBase.eglBaseContext
@@ -265,11 +270,17 @@ class RealtimeClient(private val context: Context) {
                 // next snapshot re-deliver it to the new pc.
                 session.kidCandidates.forEach { c ->
                     val p = pc
-                    if (p != null && appliedCandidates.add(c)) {
+                    if (p != null && remoteDescriptionSet && appliedCandidates.add(c)) {
                         executor.execute {
                             runCatching {
                                 RealtimeEngine.stringToCandidate(c)
                                     ?.let { p.addIceCandidate(it) }
+                            }
+                        }
+                    } else if (p != null && !remoteDescriptionSet) {
+                        executor.execute {
+                            if (!pendingRemoteCandidates.contains(c)) {
+                                pendingRemoteCandidates.add(c)
                             }
                         }
                     }
@@ -331,6 +342,12 @@ class RealtimeClient(private val context: Context) {
                 // candidates re-applied to a relay-only pc simply cannot
                 // pair (harmless).
                 appliedCandidates.clear()
+                pendingRemoteCandidates.clear()
+                remoteDescriptionSet = false
+                // v1.20.3: reset screen-frame watchdog flags on rebuild so a
+                // relay-retry pc starts a fresh watchdog window when connected.
+                screenWatchdogStarted = false
+                gotDataChannelFrame = false
 
                 if (factory == null) {
                     PeerConnectionFactory.initialize(
@@ -395,6 +412,21 @@ class RealtimeClient(private val context: Context) {
                 pc!!.setRemoteDescription(
                     object : SdpObserver {
                         override fun onSetSuccess() {
+                            executor.execute {
+                                remoteDescriptionSet = true
+                                val cur = pc
+                                if (cur != null && pendingRemoteCandidates.isNotEmpty()) {
+                                    val snapshot = ArrayList(pendingRemoteCandidates)
+                                    pendingRemoteCandidates.clear()
+                                    for (cStr in snapshot) {
+                                        if (appliedCandidates.add(cStr)) {
+                                            RealtimeEngine.stringToCandidate(cStr)?.let { cand ->
+                                                runCatching { cur.addIceCandidate(cand) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             pc!!.createAnswer(object : SdpObserver {
                                 override fun onCreateSuccess(desc: SessionDescription) {
                                     pc!!.setLocalDescription(object : SdpObserver {
@@ -753,7 +785,16 @@ class RealtimeClient(private val context: Context) {
     }
 
     private fun fail(message: String) {
+        if (stopped) return
+        stopped = true
         listener?.onPhase("failed", message)
+        val sid = sessionId
+        if (sid != null) {
+            SignalApp.get(context).appScope.launch {
+                runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+            }
+        }
+        teardown()
     }
 
     /** v1.14.0: switch this session's audio output — loud speaker <-> earpiece. */

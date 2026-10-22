@@ -207,6 +207,11 @@ class RealtimeEngine(
     private var pc: PeerConnection? = null
     private var dataChannel: DataChannel? = null
     private val appliedCandidates = HashSet<String>()
+    /** v1.20.3: candidates that arrived before pc / remoteDescription was
+     *  ready — queued on the engine executor and flushed in onRemoteAnswer
+     *  so early trickle candidates are never silently dropped. */
+    private val pendingRemoteCandidates = ArrayList<String>()
+    private var remoteDescriptionSet = false
 
     /** v1.15.0: this engine's OWN gathered candidates (SDP strings) — the
      *  relay count answers "did the TURN allocation actually work here?". */
@@ -407,11 +412,15 @@ class RealtimeEngine(
                 // is idempotent and best-effort by design.
                 applyPreferFramerate()
 
-                // Unreliable + unordered: a late frame is worthless — the
-                // newest one is already on its way. Keeps latency minimal.
+                // v1.20.3: unordered + maxRetransmits = 2. With 0 retransmits,
+                // a 38-60 KB screen frame splits into ~30-50 SCTP chunks and
+                // ANY single lost packet discards the entire JPEG frame (which
+                // froze the screen on mobile data / WiFi). Allowing up to 2
+                // fast retransmits recovers single-packet drops while staying
+                // non-blocking and low-latency.
                 val dcInit = DataChannel.Init().apply {
                     ordered = false
-                    maxRetransmits = 0
+                    maxRetransmits = 2
                 }
                 dataChannel = pc!!.createDataChannel("rt", dcInit)
                 dataChannel!!.registerObserver(dcObserver)
@@ -452,6 +461,21 @@ class RealtimeEngine(
                 p.setRemoteDescription(
                     object : SdpObserver {
                         override fun onSetSuccess() {
+                            executor.execute {
+                                remoteDescriptionSet = true
+                                val cur = pc
+                                if (cur != null && pendingRemoteCandidates.isNotEmpty()) {
+                                    val snapshot = ArrayList(pendingRemoteCandidates)
+                                    pendingRemoteCandidates.clear()
+                                    for (cStr in snapshot) {
+                                        if (appliedCandidates.add(cStr)) {
+                                            stringToCandidate(cStr)?.let { cand ->
+                                                runCatching { cur.addIceCandidate(cand) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             listener.onStateChanged("connecting")
                         }
                         override fun onCreateSuccess(p0: SessionDescription?) {}
@@ -472,7 +496,13 @@ class RealtimeEngine(
     /** One owner ICE candidate arrived from the session doc. */
     fun onRemoteCandidate(candidateString: String) {
         executor.execute {
-            val p = pc ?: return@execute
+            val p = pc
+            if (p == null || !remoteDescriptionSet) {
+                if (!pendingRemoteCandidates.contains(candidateString)) {
+                    pendingRemoteCandidates.add(candidateString)
+                }
+                return@execute
+            }
             if (!appliedCandidates.add(candidateString)) return@execute
             val candidate = stringToCandidate(candidateString) ?: return@execute
             runCatching { p.addIceCandidate(candidate) }
@@ -522,6 +552,13 @@ class RealtimeEngine(
      * the channel chokes (the old behavior could buffer megabytes on a slow
      * link, which surfaced as "the screen froze then jumped").
      */
+    /** v1.20.3: true only when the WebRTC DataChannel is actually OPEN —
+     *  lets the screen pump wait until frames can really be delivered
+     *  instead of burning Android's takeScreenshot rate limit during
+     *  the SDP/ICE handshake. */
+    fun isDataChannelOpen(): Boolean =
+        runCatching { dataChannel?.state() == DataChannel.State.OPEN }.getOrDefault(false)
+
     fun sendFrame(jpeg: ByteArray): Boolean {
         val dc = dataChannel ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
