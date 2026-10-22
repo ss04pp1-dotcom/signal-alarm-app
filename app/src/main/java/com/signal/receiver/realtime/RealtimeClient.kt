@@ -278,8 +278,24 @@ class RealtimeClient(private val context: Context) {
                             }
                         }
                     } else if (p != null && !remoteDescriptionSet) {
+                        // v1.20.4 RACE FIX: the remoteDescriptionSet check
+                        // above runs on the COLLECTOR thread, but the
+                        // onSetSuccess flush runs on the executor — a candidate
+                        // spotted pre-answer could be queued to pending AFTER
+                        // the flush already drained it (stranded until the next
+                        // doc snapshot, possibly forever). Re-check INSIDE the
+                        // task, serialized with the flush: by the time this
+                        // runs, either apply it directly or genuinely queue it.
                         executor.execute {
-                            if (!pendingRemoteCandidates.contains(c)) {
+                            val cur = pc
+                            if (cur == null) return@execute
+                            if (remoteDescriptionSet) {
+                                if (appliedCandidates.add(c)) {
+                                    RealtimeEngine.stringToCandidate(c)?.let { cand ->
+                                        runCatching { cur.addIceCandidate(cand) }
+                                    }
+                                }
+                            } else if (!pendingRemoteCandidates.contains(c)) {
                                 pendingRemoteCandidates.add(c)
                             }
                         }
@@ -964,9 +980,9 @@ class RealtimeClient(private val context: Context) {
     /**
      * v1.17.3 (audit F1): connected-but-no-SCREEN-frames watchdog — the
      * data-channel twin of [startNoFramesWatchdog]. The kid's screen pump
-     * sends one JPEG roughly every 1.2 s, so if CONNECTED and NOTHING
-     * binary ever arrives for ~10 s, the capture on the other phone is
-     * dead or the channel is broken: fail honestly instead of a black
+     * (v1.20.3) sends one JPEG roughly every 550 ms, so if CONNECTED and
+     * NOTHING binary ever arrives for ~10 s, the capture on the other phone
+     * is dead or the channel is broken: fail honestly instead of a black
      * rectangle. Any binary message cancels it (screen frames are the only
      * binary traffic on this channel). The kid-side 5-streak guard is the
      * primary fix; this net catches the cases it cannot report.

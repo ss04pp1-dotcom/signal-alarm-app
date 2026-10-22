@@ -542,16 +542,6 @@ class RealtimeEngine(
             }
         }
 
-    /**
-     * Screen mode: send one JPEG frame. Returns false when the channel is
-     * not open yet (the caller simply skips this tick) — or, v1.18.0 (audit
-     * R4), when the channel is BACKED UP: more than [MAX_BUFFERED_BYTES]
-     * already queued unsent means the network cannot keep this cadence, and
-     * on an unordered/unreliable channel a queued frame is a wasted frame —
-     * dropping it keeps the stream live instead of ballooning latency until
-     * the channel chokes (the old behavior could buffer megabytes on a slow
-     * link, which surfaced as "the screen froze then jumped").
-     */
     /** v1.20.3: true only when the WebRTC DataChannel is actually OPEN —
      *  lets the screen pump wait until frames can really be delivered
      *  instead of burning Android's takeScreenshot rate limit during
@@ -559,6 +549,16 @@ class RealtimeEngine(
     fun isDataChannelOpen(): Boolean =
         runCatching { dataChannel?.state() == DataChannel.State.OPEN }.getOrDefault(false)
 
+    /**
+     * Screen mode: send one JPEG frame. Returns false when the channel is
+     * not open yet (the caller simply skips this tick) — or, v1.18.0 (audit
+     * R4), when the channel is BACKED UP: more than [MAX_BUFFERED_BYTES]
+     * already queued unsent means the network cannot keep this cadence, and
+     * on an unordered channel a queued frame is a wasted frame — dropping
+     * it keeps the stream live instead of ballooning latency until the
+     * channel chokes (the old behavior could buffer megabytes on a slow
+     * link, which surfaced as "the screen froze then jumped").
+     */
     fun sendFrame(jpeg: ByteArray): Boolean {
         val dc = dataChannel ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
