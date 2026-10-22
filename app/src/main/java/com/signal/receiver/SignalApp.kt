@@ -5,16 +5,20 @@ import android.content.Context
 import android.util.Log
 import androidx.work.Configuration
 import androidx.work.WorkManager
+import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
+import com.google.firebase.appcheck.playintegrity.PlayIntegrityProviderFactory
 import com.signal.receiver.alarm.AlarmEngine
 import com.signal.receiver.alarm.AlarmService
 import com.signal.receiver.firebase.FcmTokenRegistrar
 import com.signal.receiver.firebase.FirebaseAuthGate
 import com.signal.receiver.firebase.FirestoreRepository
+import com.signal.receiver.firebase.PairingGate
 import com.signal.receiver.firebase.SignalsListener
 import com.signal.receiver.notification.NotificationChannels
 import com.signal.receiver.notification.NotificationHelper
 import com.signal.receiver.permission.PermissionManager
 import com.signal.receiver.receiver.HeartbeatScheduler
+import com.signal.receiver.storage.MediaKeyStore
 import com.signal.receiver.storage.ProcessedSignalsStore
 import com.signal.receiver.storage.SettingsStore
 import com.signal.receiver.storage.SignalHistoryStore
@@ -60,6 +64,12 @@ class SignalApp : Application(), Configuration.Provider {
     lateinit var authGate: FirebaseAuthGate
         private set
 
+    // --- v1.21.0 security hardening ---
+    lateinit var pairingGate: PairingGate
+        private set
+    lateinit var mediaKeyStore: MediaKeyStore
+        private set
+
     // --- Infrastructure ---
     lateinit var notificationHelper: NotificationHelper
         private set
@@ -71,6 +81,20 @@ class SignalApp : Application(), Configuration.Provider {
     override fun onCreate() {
         super.onCreate()
         instance = this
+
+        // v1.21.0: Firebase App Check — silent Play Integrity attestation on
+        // release builds (permissive debug factory on debug builds so local
+        // dev keeps working). Installed BEFORE anything else touches Firebase.
+        // Tokens ride on every Worker call (X-Firebase-AppCheck); the Worker
+        // verifies them (observation mode now, required after the
+        // ENFORCE_APP_CHECK flip). No user action ever — see docs/SECURITY.md.
+        runCatching {
+            com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
+                .installAppCheckProviderFactory(
+                    if (BuildConfig.DEBUG) DebugAppCheckProviderFactory.getInstance()
+                    else PlayIntegrityProviderFactory.getInstance(),
+                )
+        }.onFailure { Log.w(TAG, "App Check init deferred: ${it.message}") }
 
         // Storage first (no Firebase dep).
         settingsStore = SettingsStore(this)
@@ -89,6 +113,8 @@ class SignalApp : Application(), Configuration.Provider {
         authGate = FirebaseAuthGate(this, settingsStore)
         firestoreRepository = FirestoreRepository(this, settingsStore)
         fcmRegistrar = FcmTokenRegistrar(this, settingsStore, firestoreRepository)
+        pairingGate = PairingGate(com.google.firebase.auth.FirebaseAuth.getInstance(), settingsStore)
+        mediaKeyStore = MediaKeyStore(this, settingsStore)
 
         // Disable automatic background topic sync to prevent hard failure exceptions on emulators
         runCatching {
@@ -99,30 +125,15 @@ class SignalApp : Application(), Configuration.Provider {
         // The registrar internally dedupes against the cached token.
         appScope.launch {
             try {
-                authGate.silentSignIn()
-                fcmRegistrar.ensureRegistered()
+                startupChain()
             } catch (t: Throwable) {
-                Log.w(TAG, "Token registration deferred: ${t.message}")
+                Log.w(TAG, "Startup chain deferred: ${t.message}")
             }
         }
 
-        // v1.18.0 (audit S4): restore the PBKDF2-derived media key from the
-        // app-private DataStore so PayloadCrypto can encrypt/decrypt with the
-        // "enc2:" generation from the first process second. Written at account
-        // sign-in (FirebaseAuthGate.signInOrCreate); absent until then, in
-        // which case the legacy "enc1:" generation keeps working.
-        appScope.launch {
-            try {
-                val s = settingsStore.data.first()
-                if (s.mediaKeyB64.isNotBlank()) {
-                    val bytes = java.util.Base64.getDecoder().decode(s.mediaKeyB64)
-                    com.signal.receiver.util.PayloadCrypto.setDerivedKey(bytes)
-                    Log.i(TAG, "media key restored (${bytes.size * 8} bits)")
-                }
-            } catch (t: Throwable) {
-                Log.w(TAG, "Media key restore failed: ${t.message}")
-            }
-        }
+        // v1.18.0 derived-key restore now lives inside startupChain()
+        // (step 2) so it is ordered before the v1.21.0 pairing + key steps
+        // on EVERY wake path, not just process start.
 
         // v1.7.3 — SECOND delivery path: while this process is alive, a direct
         // Firestore listener receives signals addressed to this device even
@@ -168,6 +179,59 @@ class SignalApp : Application(), Configuration.Provider {
     }
 
     /**
+     * v1.21.0 STARTUP ORDER — the sequence itself is the security fix. Every
+     * step is idempotent and deferred-safe; an offline first launch behaves
+     * exactly like v1.20.4 and the next presence tick retries.
+     *
+     *   1. silent sign-in (account session if linked; anonymous otherwise)
+     *   2. restore the enc2 derived key from DataStore (no-op if absent)
+     *   3. KID FLAVOR + not yet paired: try /api/pair/token — 503 (the
+     *      RULES_KID_READY rollout gate) and every other failure defers
+     *      quietly; on success the session becomes { role:"kid", did }
+     *   4. load THIS device's enc3 media key (memory -> Keystore-wrapped
+     *      cache -> /api/key); fallback to enc2/enc1 writes meanwhile
+     *   5. OWNER (full) FLAVOR: refresh ALL device keys (did=all) so the
+     *      owner decodes every kid's enc3 payloads
+     *   6. ensure FCM registration (unchanged, self-healing)
+     */
+    private suspend fun startupChain() {
+        authGate.silentSignIn()
+
+        // (2) derived-key restore: quick local read, no network.
+        val s = settingsStore.data.first()
+        if (s.mediaKeyB64.isNotBlank()) {
+            runCatching {
+                val bytes = java.util.Base64.getDecoder().decode(s.mediaKeyB64)
+                com.signal.receiver.util.PayloadCrypto.setDerivedKey(bytes)
+            }.onFailure { Log.w(TAG, "Media key restore failed: ${it.message}") }
+        }
+
+        // (3) kid pairing — deferred-safe by design (see PairingGate).
+        if (com.signal.receiver.util.AppMode.KID && !s.paired) {
+            val did = s.deviceId
+            if (did.isNotBlank()) {
+                runCatching { pairingGate.ensurePaired(did) }
+                    .onFailure { Log.w(TAG, "Pairing deferred: ${it.message}") }
+            }
+        }
+
+        // (4) this device's own media key.
+        if (s.deviceId.isNotBlank()) {
+            runCatching { mediaKeyStore.ensureOwnKey(s.deviceId) }
+                .onFailure { Log.w(TAG, "Own media key deferred: ${it.message}") }
+        }
+
+        // (5) owner phone: every device's key (decode path for kids' enc3).
+        if (!com.signal.receiver.util.AppMode.KID) {
+            runCatching { mediaKeyStore.ensureAllKeys() }
+                .onFailure { Log.w(TAG, "All-keys refresh deferred: ${it.message}") }
+        }
+
+        // (6) FCM registration as before.
+        fcmRegistrar.ensureRegistered()
+    }
+
+    /**
      * One presence tick shared by EVERY heartbeat driver (exact alarm,
      * WorkManager backup, FCM wake, activity resume).
      *
@@ -180,13 +244,13 @@ class SignalApp : Application(), Configuration.Provider {
      * phone within one heartbeat cycle (~15 min) at the latest.
      */
     suspend fun presenceTick() {
-        // v1.18.0: a phone with no account session (or an anonymous legacy
-        // session) is shown the Account screen by the UI gate. Background
-        // paths keep trying silently — everything below is already
-        // failure-tolerant, and while the OLD (open) rules are still live an
-        // anonymous session keeps working exactly as before.
-        runCatching { authGate.silentSignIn() }
-            .onFailure { Log.w(TAG, "silentSignIn deferred: ${it.message}") }
+        // v1.21.0: the full ordered chain (sign-in -> derived-key restore ->
+        // pairing -> media keys -> registration) on EVERY wake path, so a
+        // deferred step heals within one heartbeat cycle (~15 min). A phone
+        // with no account session is shown the Account screen by the UI gate;
+        // background paths keep trying silently, exactly as before.
+        runCatching { startupChain() }
+            .onFailure { Log.w(TAG, "presence chain deferred: ${it.message}") }
         if (authGate.needsAccountUi()) {
             Log.i(TAG, "presenceTick: account setup still pending on this phone")
         }

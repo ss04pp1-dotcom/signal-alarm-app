@@ -62,6 +62,16 @@ function noEmailDb() {
 function unauthDb() {
   return testEnv.unauthenticatedContext().firestore();
 }
+function kidDb(did) {
+  // v1.21.0: a PAIRED KID session — the custom token's claims ride at the
+  // ID token's top level exactly like this. In production only the Worker's
+  // /api/pair/token can mint role:'kid' (same service account that signs
+  // every other piece of this stack); here we verify the RULES bound such
+  // a session to its own did no matter who holds it.
+  return testEnv
+    .authenticatedContext('uid-kid', { role: 'kid', did: did || 'dev_kid1' })
+    .firestore();
+}
 
 const validDevice = {
   deviceId: 'dev_test1',
@@ -291,5 +301,212 @@ describe('rt_sessions collection', () => {
   it('unauthenticated is denied everything', async () => {
     const db = unauthDb();
     await assertFails(db.collection('rt_sessions').doc('sess_1').set(validSession));
+  });
+});
+
+
+// =============================================================================
+// v1.21.0 — PAIRED KID SESSIONS (role:'kid' + did claim)
+// =============================================================================
+describe('v1.21.0 kid sessions — devices', () => {
+  const kidDevice = {
+    deviceId: 'dev_kid1',
+    deviceName: 'KidPhone',
+    fcmToken: 'tok_kid',
+    ownerUid: 'uid-owner',
+    platform: 'android',
+    appVersion: '1.21.0',
+    appType: 'kid',
+    pairAnonUid: 'uid-kid-old',
+    accountLinked: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    lastSeen: new Date(),
+  };
+
+  it('owner seeds the kid device doc (as in production)', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(kidDevice));
+  });
+
+  it('kid can GET its own device doc', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(kidDevice));
+    await assertSucceeds(kidDb().collection('devices').doc('dev_kid1').get());
+  });
+
+  it('kid can UPDATE its own doc (heartbeat heal) with identity unchanged', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(kidDevice));
+    await assertSucceeds(
+      kidDb().collection('devices').doc('dev_kid1')
+        .set({ ...kidDevice, lastSeen: new Date(), fcmToken: 'tok_kid2' }, { merge: true })
+    );
+  });
+
+  it('kid CANNOT change ownerUid (re-link to another account)', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(kidDevice));
+    await assertFails(
+      kidDb().collection('devices').doc('dev_kid1')
+        .set({ ownerUid: 'uid-attacker' }, { merge: true })
+    );
+  });
+
+  it('kid CANNOT change appType (re-brand as owner device)', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(kidDevice));
+    await assertFails(
+      kidDb().collection('devices').doc('dev_kid1')
+        .set({ appType: 'full' }, { merge: true })
+    );
+  });
+
+  it('kid CANNOT forge the pairing bindings (pairAnonUid / accountLinked)', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(kidDevice));
+    await assertFails(
+      kidDb().collection('devices').doc('dev_kid1')
+        .set({ pairAnonUid: 'someone-else' }, { merge: true })
+    );
+    await assertFails(
+      kidDb().collection('devices').doc('dev_kid1')
+        .set({ accountLinked: false }, { merge: true })
+    );
+  });
+
+  it('kid CANNOT GET, CREATE or DELETE any device doc; CANNOT LIST devices', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_test1').set(validDevice));
+    const db = kidDb();
+    await assertFails(db.collection('devices').doc('dev_test1').get());
+    await assertFails(db.collection('devices').get());                    // list
+    await assertFails(db.collection('devices').doc('dev_kid1').delete());
+    await assertFails(db.collection('devices').doc('dev_kid1').set(kidDevice));
+  });
+});
+
+describe('v1.21.0 kid sessions — signals + live chunks', () => {
+  // The parent command: the owner's sendSignal writes this targeting the kid.
+  const parentForKid = {
+    signalId: 'sig_parent_kid',
+    title: 'live',
+    message: 'sig_parent_kid',
+    type: 'rt_check',
+    targetDeviceId: 'dev_kid1',
+    senderUid: 'uid-owner',
+    createdAt: new Date(),
+    status: 'sent',
+  };
+  const parentForOther = {
+    ...parentForKid,
+    signalId: 'sig_parent_other',
+    targetDeviceId: 'dev_other_kid',
+  };
+
+  const kidHybrid = (seq, overrides) => ({
+    signalId: 'sig_parent_kid__c' + seq,
+    targetDeviceId: 'live:sig_parent_kid',
+    type: 'live_chunk',
+    status: 'chunk',
+    liveStreamId: 'sig_parent_kid',
+    seq,
+    kind: 'video',
+    did: 'dev_kid1',
+    data: 'enc3:dev_kid1#1a2b3c4d:' + 'A'.repeat(1000),
+    createdAt: new Date(),
+    ...overrides,
+  });
+
+  it('kid can GET its own command and LIST signals (delivery paths)', async () => {
+    const db = ownerDb();
+    await assertSucceeds(db.collection('signals').doc('sig_parent_kid').set(parentForKid));
+    const kid = kidDb();
+    await assertSucceeds(kid.collection('signals').doc('sig_parent_kid').get());
+    await assertSucceeds(
+      kid.collection('signals').where('targetDeviceId', '==', 'dev_kid1').get()
+    ); // catch-up + fallback listener query
+  });
+
+  it('kid can UPDATE its own command (status/result) but NOT its target/sender/type', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    const kid = kidDb();
+    await assertSucceeds(
+      kid.collection('signals').doc('sig_parent_kid')
+        .update({ status: 'delivered', deliveredAt: new Date() })
+    );
+    await assertFails(
+      kid.collection('signals').doc('sig_parent_kid').update({ targetDeviceId: 'dev_other_kid' })
+    );
+    await assertFails(
+      kid.collection('signals').doc('sig_parent_kid').update({ type: 'message' })
+    );
+  });
+
+  it('kid can CREATE its OWN hybrid live chunk (did + parent targets it)', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    await assertSucceeds(
+      kidDb().collection('signals').doc('sig_parent_kid__c0').set(kidHybrid(0))
+    );
+  });
+
+  it('kid CANNOT create a chunk with a FORGED did (another device stamp)', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    await assertFails(
+      kidDb().collection('signals').doc('sig_parent_kid__c1').set(kidHybrid(1, { did: 'dev_other_kid' }))
+    );
+  });
+
+  it('kid CANNOT create a chunk into ANOTHER device stream (parent get() gate)', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_other').set(parentForOther));
+    await assertFails(
+      kidDb().collection('signals').doc('sig_parent_other__c0').set(kidHybrid(0, {
+        liveStreamId: 'sig_parent_other',
+        did: 'dev_kid1',
+      }))
+    );
+  });
+
+  it('kid can DELETE its own did-stamped chunk (end-of-stream sweep)', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    const kid = kidDb();
+    await assertSucceeds(kid.collection('signals').doc('sig_parent_kid__c0').set(kidHybrid(0)));
+    await assertSucceeds(kid.collection('signals').doc('sig_parent_kid__c0').delete());
+  });
+
+  it('kid CANNOT delete a non-chunk (no did) doc, even its own command', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    await assertFails(kidDb().collection('signals').doc('sig_parent_kid').delete());
+  });
+
+  it('a kid session for ANOTHER did cannot touch this kid docs', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    const otherKid = testEnv
+      .authenticatedContext('uid-kid2', { role: 'kid', did: 'dev_other_kid' })
+      .firestore();
+    await assertFails(otherKid.collection('signals').doc('sig_parent_kid').get());
+    await assertFails(otherKid.collection('signals').doc('sig_parent_kid').update({ status: 'x' }));
+    await assertFails(otherKid.collection('signals').doc('sig_parent_kid__c9').set(kidHybrid(9)));
+  });
+});
+
+describe('v1.21.0 kid sessions — rt_sessions + config', () => {
+  it('kid can GET + UPDATE a session doc; CANNOT create or delete', async () => {
+    await assertSucceeds(
+      ownerDb().collection('rt_sessions').doc('sess_1')
+        .set({ kind: 'check', status: 'pending', createdAt: new Date() })
+    );
+    const kid = kidDb();
+    await assertSucceeds(kid.collection('rt_sessions').doc('sess_1').get());
+    await assertSucceeds(
+      kid.collection('rt_sessions').doc('sess_1').update({ offerSdp: 'v=0...', kidDiag: 'relay ok' })
+    );
+    await assertFails(
+      kid.collection('rt_sessions').doc('sess_2').set({ kind: 'check', status: 'pending' })
+    );
+    await assertFails(kid.collection('rt_sessions').doc('sess_1').delete());
+  });
+
+  it('config/media_key_* docs are denied to EVERYONE (owner, kid, attacker)', async () => {
+    const doc = 'config/media_key_dev_kid1';
+    await assertFails(ownerDb().doc(doc).get());
+    await assertFails(kidDb().doc(doc).get());
+    await assertFails(attackerDb().doc(doc).get());
+    await assertFails(ownerDb().doc(doc).set({ keyB64: 'AAA', keyId: 'x#1' }));
+    await assertFails(kidDb().doc(doc).set({ keyB64: 'AAA', keyId: 'x#1' }));
   });
 });

@@ -370,6 +370,15 @@ object Constants {
     const val PAIR_REGISTER_URL = "https://signal-alarm-push.salman61902.workers.dev/api/pair/register"
     const val PAIR_POLL_URL = "https://signal-alarm-push.salman61902.workers.dev/api/pair/poll"
 
+    /** v1.21.0 — kid-session pairing: swaps the kid phone's shared-account
+     *  session for a custom token carrying { role:"kid", did }. The Worker
+     *  gates it with the RULES_KID_READY deploy flag (503 = defer). */
+    const val PAIR_TOKEN_URL = "https://signal-alarm-push.salman61902.workers.dev/api/pair/token"
+
+    /** v1.21.0 — base URL of the Worker (no path); the new authenticated
+     *  security routes live here: /api/pair/token + /api/key. */
+    const val PUSH_BASE_URL = "https://signal-alarm-push.salman61902.workers.dev"
+
     /**
      * v1.10.7 — catch-up must NOT dispatch realtime wake signals older than
      * this: the owner's client gives up after [RT_CHECK_TIMEOUT_MS] (45 s),

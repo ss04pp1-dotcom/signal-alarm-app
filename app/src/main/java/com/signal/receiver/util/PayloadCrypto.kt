@@ -8,6 +8,7 @@ import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Envelope encryption for every media payload (recorded audio, camera photos,
@@ -15,50 +16,88 @@ import javax.crypto.spec.SecretKeySpec
  *
  * OWNER'S PRIVACY RULE: only the owner's app may ever be able to open these
  * media files. If the Firestore database (or any backend store) is hacked,
- * the attacker gets nothing but AES-GCM ciphertext.
+ * the attacker gets AES-GCM ciphertext.
  *
- * v1.18.0 KEY MANAGEMENT (audit S4): the key is NO LONGER a fixed string
- * compiled into the APK (decompilable by anyone holding the APK). It is now
- * DERIVED from the shared ACCOUNT PASSWORD the user types at sign-in
- * (PBKDF2-HMAC-SHA256, 120k iterations) on BOTH phones, and stored only in
- * the app's private DataStore. The wire prefix "enc2:" marks the new
- * generation; the legacy "enc1:" (static key) and plain-base64 generations
- * are still DECODED so old recordings / photos keep playing after update.
+ * WIRE GENERATIONS (decode order — newest first):
+ *   "enc3:<keyId>:<iv||ct>" — v1.21.0+, PER-DEVICE server key from /api/key.
+ *                            The keyId ("<deviceId>#<hex8>") travels inside
+ *                            every blob, so the owner knows exactly WHICH
+ *                            device's key a blob needs. The keys live in
+ *                            config/media_key_{did} docs (server-only; clients get them
+ *                            from the Worker, never from Firestore).
+ *   "enc2:<iv||ct>"         — v1.18.0..v1.20.4, key derived from the shared
+ *                            account password (PBKDF2). Decode-compat kept.
+ *   "enc1:<iv||ct>"         — v1.5.2..v1.17.4, static key in the APK.
+ *                            Decode-compat kept (LEGACY — see FIX 4 note).
+ *   anything else            — legacy plain base64 (pre-v1.5.2).
  *
- * Wire formats:
- *   "enc2:" + base64( IV(12) || ciphertext+tag )  — v1.18.0+, derived key
- *   "enc1:" + base64( IV(12) || ciphertext+tag )  — v1.5.2..v1.17.4, static key
- *   anything else → legacy plain base64 (pre-v1.5.2 recordings)
+ * WHY PER-DEVICE KEYS (v1.21.0, security fix 2): a key shared by every phone
+ * means a compromised kid phone can decrypt ANOTHER device's stored media.
+ * Each device now encrypts under its OWN key (the owner phone holds them
+ * all, fetched via /api/key?did=all), so a leaked kid key decrypts nothing
+ * but that kid's own payloads.
  *
- * Uses java.util.Base64 (API 26+, minSdk 26) instead of android.util.Base64
- * so the object is pure-JVM and unit-testable without Robolectric.
+ * FIX 4 (legacy keys) — REMOVAL TRIGGER, both blocks marked below:
+ *   1. Wait until every phone runs v1.21.0+ (all NEW writes are enc3) and
+ *      scripts/count-legacy-payloads.js reports ZERO enc1/enc2/plain blobs.
+ *   2. Then delete [legacyKey] + the enc2/enc1/plain decode branches + the
+ *      enc2/enc1 write fallbacks. Until then DO NOT remove: every stored
+ *      v1.5.2..v1.20.4 blob would become permanently unreadable.
+ *
+ * Uses java.util.Base64 (API 26+, minSdk 26) so the object is pure-JVM and
+ * unit-testable without Robolectric.
  */
 object PayloadCrypto {
 
+    private const val V3_PREFIX = "enc3:"
     private const val V2_PREFIX = "enc2:"
     private const val V1_PREFIX = "enc1:"
     private const val IV_LEN = 12
     private const val TAG_BITS = 128
 
-    /**
-     * v1.18.0: the derived key. Set once at app start (SignalApp reads the
-     * DataStore copy written at sign-in) via [setDerivedKey]. Null until the
-     * user completes account setup on this phone.
-     */
+    // ------------------------------------------------------------------
+    // v1.21.0: server-managed per-device keys (enc3). primary = THIS
+    // phone's own device key (used for every NEW payload this phone
+    // writes); the map additionally holds every OTHER device's key on the
+    // owner phone (decode-only) so the owner can open any kid's media.
+    // ------------------------------------------------------------------
+    data class ServerKey(val keyId: String, val aes: SecretKeySpec)
+
+    @Volatile
+    private var primaryServerKey: ServerKey? = null
+
+    private val serverKeys = ConcurrentHashMap<String, ServerKey>()
+
+    /** Register THIS device's key (memory). Idempotent. */
+    fun setPrimaryServerKey(keyId: String, rawKey: ByteArray) {
+        if (keyId.isBlank() || rawKey.size != 32) return
+        val sk = ServerKey(keyId, SecretKeySpec(rawKey, "AES"))
+        primaryServerKey = sk
+        serverKeys[keyId] = sk
+    }
+
+    /** Register another device's key (owner phone, decode-only). */
+    fun addServerKey(keyId: String, rawKey: ByteArray) {
+        if (keyId.isBlank() || rawKey.size != 32) return
+        serverKeys[keyId] = ServerKey(keyId, SecretKeySpec(rawKey, "AES"))
+    }
+
+    fun hasServerKey(keyId: String): Boolean = serverKeys.containsKey(keyId)
+
+    /** True when this phone can ENCRYPT with the v1.21.0 generation. */
+    fun hasV3Key(): Boolean = primaryServerKey != null
+
+    // ------------------------------------------------------------------
+    // v1.18.0: PBKDF2-derived key (enc2). LEGACY WRITE FALLBACK ONLY —
+    // FIX 4 removal block #1 (see header).
+    // ------------------------------------------------------------------
     @Volatile
     private var derivedKey: SecretKeySpec? = null
 
-    /**
-     * v1.18.0: PBKDF2 parameters. 120k iterations of SHA-256 is the current
-     * OWASP guidance for PBKDF2-HMAC-SHA256; the salt is a fixed app string
-     * (not a secret — it only prevents precomputed rainbow tables).
-     */
     private const val PBKDF2_ITERATIONS = 120_000
     private const val PBKDF2_SALT = "signal-alarm::media::v2::kdf::salt::2026"
     private const val KEY_BITS = 256
 
-    /** v1.18.0: derive the media key from the account password (both phones
-     *  use the same shared account, so both derive the SAME key). */
     fun deriveKeyFromPassword(password: String): ByteArray {
         val spec = PBEKeySpec(
             password.toCharArray(),
@@ -70,24 +109,23 @@ object PayloadCrypto {
         return factory.generateSecret(spec).encoded
     }
 
-    /** Called at app start (and after a fresh sign-in) with the stored bytes. */
     fun setDerivedKey(keyBytes: ByteArray?) {
         derivedKey = if (keyBytes != null && keyBytes.size == 32) {
             SecretKeySpec(keyBytes, "AES")
         } else null
     }
 
-    /** True when this phone can ENCRYPT with the v1.18.0 generation. */
     fun hasV2Key(): Boolean = derivedKey != null
 
     /** Encrypt raw media bytes into the best storable payload this phone can produce. */
     fun encryptToPayload(plain: ByteArray): String {
-        // v1.18.0: prefer the derived key; a phone that somehow has none
-        // (account not set up yet) still encrypts with the legacy static key
-        // rather than silently sending plaintext.
-        val key = derivedKey ?: legacyKey()
-        val prefix = if (derivedKey != null) V2_PREFIX else V1_PREFIX
-        return encryptWith(key, prefix, plain)
+        // v1.21.0: prefer this device's own server key (enc3). A phone that
+        // has none yet (first launch before /api/key answered) falls back to
+        // the derived key (enc2), then the legacy static key (enc1) — never
+        // plaintext.
+        primaryServerKey?.let { return encryptWith(it.aes, V3_PREFIX + it.keyId + ":", plain) }
+        derivedKey?.let { return encryptWith(it, V2_PREFIX, plain) }
+        return encryptWith(legacyKey(), V1_PREFIX, plain)
     }
 
     private fun encryptWith(key: SecretKeySpec, prefix: String, plain: ByteArray): String {
@@ -100,26 +138,45 @@ object PayloadCrypto {
 
     /**
      * Decode a media payload read from Firestore back into raw bytes.
-     * Handles ALL wire generations (newest first):
-     *  - "enc2:…" → derived key (v1.18.0+)
-     *  - "enc1:…" → legacy static key (v1.5.2..v1.17.4)
-     *  - anything else → legacy plain base64 (pre-v1.5.2)
-     * Returns null only when the payload can be neither decrypted nor
-     * base64-decoded (corrupt) — callers show a graceful error then.
+     * Handles ALL wire generations (newest first). Returns null only when
+     * the payload can be neither decrypted nor base64-decoded (corrupt, or
+     * an enc3 blob naming a key this phone does not hold yet) — callers
+     * show a graceful error then.
      */
     fun decodePayload(raw: String?): ByteArray? {
         if (raw.isNullOrBlank()) return null
-        if (raw.startsWith(V2_PREFIX)) {
-            val key = derivedKey ?: return null
-            return runCatching { decryptWith(key, raw.removePrefix(V2_PREFIX)) }.getOrNull()
-                ?: runCatching { decryptWith(legacyKey(), raw.removePrefix(V2_PREFIX)) }.getOrNull()
-        }
-        if (raw.startsWith(V1_PREFIX)) {
-            return runCatching { decryptWith(legacyKey(), raw.removePrefix(V1_PREFIX)) }.getOrNull()
-        }
+        if (raw.startsWith(V3_PREFIX)) return decodeV3(raw)
+        if (raw.startsWith(V2_PREFIX)) return decodeV2(raw)
+        if (raw.startsWith(V1_PREFIX)) return decodeV1(raw)
         return runCatching {
             Base64.getMimeDecoder().decode(raw)
         }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    // --- enc3: per-device server key ------------------------------------
+
+    private fun decodeV3(raw: String): ByteArray? {
+        // "enc3:<keyId>:<iv||ct>"; keyId = "<deviceId>#<hex8>" (no ':').
+        val body = raw.removePrefix(V3_PREFIX)
+        val sep = body.indexOf(':')
+        if (sep <= 0) return null
+        val keyId = body.substring(0, sep)
+        val sk = serverKeys[keyId] ?: return null
+        return runCatching { decryptWith(sk.aes, body.substring(sep + 1)) }.getOrNull()
+    }
+
+    // --- enc2: derived key — FIX 4 removal block #2 -----------------------
+
+    private fun decodeV2(raw: String): ByteArray? {
+        val key = derivedKey ?: return null
+        return runCatching { decryptWith(key, raw.removePrefix(V2_PREFIX)) }.getOrNull()
+            ?: runCatching { decryptWith(legacyKey(), raw.removePrefix(V2_PREFIX)) }.getOrNull()
+    }
+
+    // --- enc1: static key — FIX 4 removal block #3 ------------------------
+
+    private fun decodeV1(raw: String): ByteArray? {
+        return runCatching { decryptWith(legacyKey(), raw.removePrefix(V1_PREFIX)) }.getOrNull()
     }
 
     private fun decryptWith(key: SecretKeySpec, b64: String): ByteArray {
@@ -133,11 +190,11 @@ object PayloadCrypto {
     }
 
     /**
-     * v1.18.0: the legacy v1 static key — kept ONLY to decode "enc1:" data
-     * written by v1.5.2..v1.17.4 (old un-wiped docs, old OwnerMediaStore
-     * re-hydration). It no longer protects anything new: every NEW payload
-     * is "enc2:" under the derived key. Removing it would break the owner's
-     * own old media after update, so it stays for decode-compat only.
+     * LEGACY (FIX 4): the v1 static key — decode-compat ONLY for "enc1:"
+     * blobs written by v1.5.2..v1.17.4 and the enc2 fallback path. Every
+     * NEW payload from v1.21.0 is enc3; once the census script reports
+     * zero legacy blobs this whole block (plus decodeV1/decodeV2 and the
+     * enc1/enc2 write fallbacks above) gets deleted.
      */
     private fun legacyKey(): SecretKeySpec {
         val seed = "sIgNaL-aLaRm::mEdIa::2026::5f2a9c7e1b4d::kEy"

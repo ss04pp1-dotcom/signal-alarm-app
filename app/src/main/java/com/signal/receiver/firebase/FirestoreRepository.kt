@@ -853,6 +853,13 @@ class FirestoreRepository(
         val chunkDocId = "${streamSignalId}__c$seq"
         // Encrypted like every other media payload; the owner's app deletes
         // each chunk doc as it consumes it.
+        // v1.21.0: "did" stamps the WRITER's deviceId. Under the kid-aware
+        // rules a paired kid session may create a chunk doc only when did
+        // == its did claim AND the PARENT signal (fetched via get() by
+        // liveStreamId) targets it — one kid can never inject chunks into
+        // another owner's stream. The rules' delete branch also uses the
+        // stamp so the kid can sweep its OWN leftovers at stream end.
+        val myDid = settingsStore.data.first().deviceId
         fs.collection(Constants.FS_COLLECTION_SIGNALS)
             .document(chunkDocId)
             .set(
@@ -867,6 +874,7 @@ class FirestoreRepository(
                     Constants.LIVE_FIELD_STREAM_ID to streamSignalId,
                     "seq" to seq,
                     "kind" to kind,
+                    "did" to myDid,
                     "data" to PayloadCrypto.encryptToPayload(
                         Base64.decode(dataBase64, Base64.DEFAULT)),
                     "createdAt" to Timestamp.now(),

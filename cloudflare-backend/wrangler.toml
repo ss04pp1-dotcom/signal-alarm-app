@@ -28,3 +28,17 @@ compatibility_date = "2024-12-01"
 # Free plan: cron triggers included, 48 runs/day is negligible quota.
 [triggers]
 crons = ["*/30 * * * *"]
+
+# v1.21.0 — security rollout TOGGLES (both ship OFF; see docs/SECURITY.md).
+# These are vars, NOT secrets: they are deployment flags, not sensitive.
+#   RULES_KID_READY   '1' = /api/pair/token may start swapping kid sessions.
+#                      Flip ONLY after the kid-aware Firestore rules are
+#                      deployed (workflow "Deploy Backends" with
+#                      deploy_rules=true). An early swap under the old
+#                      owner-only rules locks the kid phone out.
+#   ENFORCE_APP_CHECK '1' = X-Firebase-AppCheck becomes REQUIRED on
+#                      /api/pair/token + /api/key. Flip only after every
+#                      phone runs v1.21.0+ (older versions send no header).
+[vars]
+RULES_KID_READY = ""
+ENFORCE_APP_CHECK = ""

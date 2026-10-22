@@ -20,17 +20,19 @@ name: Deploy Backends (v1.19.2)
 # receiver-side signalId dedup already suppresses its duplicate pushes.
 #
 # Why manual for the rules: deploying the LOCKED rules is a production
-# security change. The order that MUST be followed (documented in the
-# release notes):
-#   1. Update the owner phone to v1.19+ and finish the Account setup;
-#      install the kid APK on every kid phone and LINK each one
-#      (Sender -> Manage devices -> LINK ACCOUNT).
-#   2. Set the OWNER_EMAIL secret to that exact email.
-#   3. Run this workflow with deploy_rules=true.
+# security change. The order that MUST be followed (docs/SECURITY.md):
+#   1. Update BOTH phones to v1.21.0+ (this push ships the Worker's
+#      /api/pair/token GATED OFF — wrangler.toml [vars] RULES_KID_READY=""
+#      — so no phone swaps its session yet).
+#   2. Run this workflow with deploy_rules=true (OWNER_EMAIL secret must
+#      match the shared account's email).
+#   3. Set RULES_KID_READY='1' in wrangler.toml and push — the kid phones
+#      pair within one presence tick (<=15 min).
+#   4. Only after EVERY phone runs v1.21.0+: set ENFORCE_APP_CHECK='1'.
 # Deploying the rules before the phones can sign in locks them out of their
 # own database until they complete setup — which is why it can never be on
 # a push trigger. (New kid phones stay linkable even after the rules are
-# live: the Worker pairing channel /api/pair/* is the designed path in.)
+# live: the Worker pairing channel /api/pair/* is the designed path in.))
 #
 # Secrets used (Settings -> Secrets and variables -> Actions):
 #   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, SERVICE_ACCOUNT, TURN_KEY_ID,

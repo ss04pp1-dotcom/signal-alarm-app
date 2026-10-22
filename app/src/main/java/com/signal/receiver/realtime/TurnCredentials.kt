@@ -201,6 +201,15 @@ object TurnCredentials {
             if (!idToken.isNullOrBlank()) {
                 conn.setRequestProperty("Authorization", "Bearer $idToken")
             }
+            // v1.21.0: App Check attestation — proves a genuine, unmodified
+            // APK is calling. Best-effort (the Worker verifies when present;
+            // it becomes required only after the ENFORCE_APP_CHECK flip).
+            runCatching {
+                com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
+                    .getAppCheckToken(false).await()?.token
+            }.getOrNull()?.takeIf { it.isNotBlank() }?.let {
+                conn.setRequestProperty("X-Firebase-AppCheck", it)
+            }
             val code = conn.responseCode
             if (code != 200) {
                 Log.i(TAG, "/api/turn responded $code — not using TURN this session")

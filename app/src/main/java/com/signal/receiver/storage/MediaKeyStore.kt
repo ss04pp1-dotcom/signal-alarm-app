@@ -1,0 +1,267 @@
+package com.signal.receiver.storage
+
+import android.content.Context
+import android.util.Log
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.appcheck.FirebaseAppCheck
+import com.signal.receiver.util.Constants
+import com.signal.receiver.util.PayloadCrypto
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.KeyStore
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * v1.21.0 (security fix 2) — server-managed PER-DEVICE media keys.
+ *
+ * WHY: the media key used to be derived from the shared account password
+ * (v1.18.0) — one key for every phone, so a compromised kid phone could
+ * decrypt ANY device's stored media, and a weak account password meant weak
+ * encryption. Now every device gets its OWN 32-byte AES-256 key generated on
+ * the Worker (/api/key, stored in config/media_keys — clients have no rules
+ * access to that collection), and only the OWNER phone fetches them all.
+ *
+ * THE KID PHONE: fetches its own key once (memory -> disk cache -> /api/key),
+ * then every payload it writes is "enc3:<its keyId>:…" under a key that
+ * decrypts nothing but its own media.
+ *
+ * THE OWNER PHONE: additionally fetches did=all (one call, every device key)
+ * so it can decode every kid's enc3 payloads.
+ *
+ * OFFLINE / FIRST LAUNCH: memory -> Keystore-wrapped disk cache -> network.
+ * If all three fail, PayloadCrypto falls back to the enc2/enc1 generations
+ * for this launch — exactly the pre-v1.21.0 behavior — and the next
+ * presence tick retries. Nothing breaks while the Worker answers 5xx.
+ *
+ * Cache-at-rest: the whole key map is one file wrapped with an
+ * AndroidKeyStore AES-GCM key (never leaves the hardware-backed store).
+ * If the Keystore is broken on some device, it degrades to the app-private
+ * noBackupFilesDir file — the file is never backed up either way.
+ */
+class MediaKeyStore(
+    private val context: Context,
+    private val settingsStore: SettingsStore,
+) {
+
+    private val cacheFile: File
+        get() = File(context.noBackupFilesDir, CACHE_NAME)
+
+    // --- Android Keystore wrap key ----------------------------------------
+
+    @Volatile
+    private var keystoreFailed = false
+
+    private fun obtainWrapKey(): SecretKey? {
+        if (keystoreFailed) return null
+        return try {
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+            val spec = android.security.keystore.KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                android.security.keystore.KeyGenParameterSpec.PURPOSE_ENCRYPT or
+                    android.security.keystore.KeyGenParameterSpec.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            val gen = KeyGenerator.getInstance(
+                android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore"
+            )
+            gen.init(spec)
+            gen.generateKey()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Keystore unavailable — degrading to plain cache file")
+            keystoreFailed = true
+            null
+        }
+    }
+
+    // --- public API --------------------------------------------------------
+
+    /**
+     * THIS phone's own device key: memory -> cache -> /api/key?did=<deviceId>.
+     * Registers it as PayloadCrypto's primary (enc3 write key).
+     * Retried on every presence tick until it sticks.
+     */
+    suspend fun ensureOwnKey(deviceId: String): Result<Boolean> = runCatching {
+        if (deviceId.isBlank()) return@runCatching false
+        if (PayloadCrypto.hasV3Key()) return@runCatching true
+
+        loadFromCache()?.let { keys ->
+            keys[deviceId]?.let { own ->
+                PayloadCrypto.setPrimaryServerKey(own.keyId, own.raw)
+                // Owner phones also hold every other device's key already.
+                registerAll(keys)
+                return@runCatching true
+            }
+        }
+
+        val fetched = fetchKeys(ifNone = null, wantAll = false, did = deviceId)
+        fetched.keys[deviceId]?.let { own ->
+            PayloadCrypto.setPrimaryServerKey(own.keyId, own.raw)
+            persistToCache(fetched.keys)
+            true
+        } ?: false
+    }
+
+    /**
+     * OWNER phone: fetch did=all in one call (get-or-creates a key for every
+     * device doc on the Worker) and register each as a decode-only key.
+     * Safe to call repeatedly; a no-op while offline (next tick retries).
+     */
+    suspend fun ensureAllKeys(): Result<Boolean> = runCatching {
+        val fresh = fetchKeys(ifNone = null, wantAll = true, did = null)
+        val cached = loadFromCache() ?: emptyMap()
+        val merged = cached + fresh.keys
+        // Also keep THIS phone's own primary from the merged set.
+        merged[ownDeviceId()]?.let { PayloadCrypto.setPrimaryServerKey(it.keyId, it.raw) }
+        registerAll(merged)
+        if (fresh.keys.isNotEmpty()) persistToCache(merged)
+        true
+    }
+
+    // --- cache -------------------------------------------------------------
+
+    private data class DevKey(val keyId: String, val raw: ByteArray)
+
+    /** deviceId -> { keyId, keyB64 } from the on-disk cache (null if none). */
+    private fun loadFromCache(): Map<String, DevKey>? = runCatching {
+        val f = cacheFile
+        if (!f.exists() || f.length() < 6) return@runCatching null
+        val blob = f.readBytes()
+        val plain = when (blob[0].toInt()) {
+            WRAP_KEYSTORE -> {
+                val wk = obtainWrapKey() ?: return@runCatching null
+                val iv = blob.copyOfRange(1, 13)
+                val ct = blob.copyOfRange(13, blob.size)
+                val c = Cipher.getInstance("AES/GCM/NoPadding")
+                c.init(Cipher.DECRYPT_MODE, wk, GCMParameterSpec(128, iv))
+                c.doFinal(ct)
+            }
+            WRAP_PLAIN -> blob.copyOfRange(1, blob.size)
+            else -> return@runCatching null
+        }
+        val json = JSONObject(String(plain, Charsets.UTF_8))
+        val out = mutableMapOf<String, DevKey>()
+        for (did in json.keySet()) {
+            val e = json.optJSONObject(did) ?: continue
+            val keyId = e.optString("keyId")
+            val b64 = e.optString("key")
+            if (keyId.isBlank() || b64.isBlank()) continue
+            val raw = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: continue
+            if (raw.size != 32) continue
+            out[did] = DevKey(keyId, raw)
+        }
+        out
+    }.getOrNull()
+
+    private fun persistToCache(keys: Map<String, DevKey>) {
+        runCatching {
+            val json = JSONObject()
+            for ((did, k) in keys) {
+                json.put(did, JSONObject().put("keyId", k.keyId).put("key", Base64.getEncoder().encodeToString(k.raw)))
+            }
+            val plain = json.toString().toByteArray(Charsets.UTF_8)
+            val wk = obtainWrapKey()
+            val out = if (wk != null) {
+                val iv = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+                val c = Cipher.getInstance("AES/GCM/NoPadding")
+                c.init(Cipher.ENCRYPT_MODE, wk, GCMParameterSpec(128, iv))
+                byteArrayOf(WRAP_KEYSTORE) + iv + c.doFinal(plain)
+            } else {
+                byteArrayOf(WRAP_PLAIN) + plain
+            }
+            cacheFile.parentFile?.mkdirs()
+            cacheFile.writeBytes(out)
+        }.onFailure { Log.w(TAG, "cache persist failed: ${it.message}") }
+    }
+
+    private fun registerAll(keys: Map<String, DevKey>) {
+        for ((_, k) in keys) PayloadCrypto.addServerKey(k.keyId, k.raw)
+    }
+
+    private suspend fun ownDeviceId(): String =
+        runCatching { settingsStore.data.first().deviceId }.getOrNull().orEmpty()
+
+    // --- network -----------------------------------------------------------
+
+    private data class FetchedKeys(val keys: Map<String, DevKey>)
+
+    /**
+     * GET /api/key — with the Firebase ID token + App Check headers.
+     * did=all (owner) -> { keys: { did: {keyId, key} } }
+     * did=<deviceId>   -> { keyId, key }  (normalized into a one-entry map)
+     */
+    private suspend fun fetchKeys(ifNone: Nothing?, wantAll: Boolean, did: String?): FetchedKeys =
+        withContext(Dispatchers.IO) {
+            val url = URL(
+                if (wantAll) "${Constants.PUSH_BASE_URL}/api/key?did=all"
+                else "${Constants.PUSH_BASE_URL}/api/key?did=${did.orEmpty().trim()}"
+            )
+            val conn = url.openConnection() as HttpURLConnection
+            try {
+                conn.connectTimeout = 8000
+                conn.readTimeout = 8000
+                conn.requestMethod = "GET"
+                attachAuthHeaders(conn)
+                val code = conn.responseCode
+                if (code != 200) {
+                    Log.w(TAG, "/api/key responded $code — keys deferred this tick")
+                    return@withContext FetchedKeys(emptyMap())
+                }
+                val body = conn.inputStream.bufferedReader().readText()
+                val json = JSONObject(body)
+                val out = mutableMapOf<String, DevKey>()
+                val all = json.optJSONObject("keys")
+                if (all != null) {
+                    for (d in all.keySet()) {
+                        val e = all.optJSONObject(d) ?: continue
+                        val keyId = e.optString("keyId")
+                        val raw = runCatching { Base64.getDecoder().decode(e.optString("key")) }.getOrNull()
+                        if (keyId.isNotBlank() && raw != null && raw.size == 32) {
+                            out[d] = DevKey(keyId, raw)
+                        }
+                    }
+                } else {
+                    val keyId = json.optString("keyId")
+                    val raw = runCatching { Base64.getDecoder().decode(json.optString("key")) }.getOrNull()
+                    val d = did.orEmpty().trim()
+                    if (keyId.isNotBlank() && raw != null && raw.size == 32 && d.isNotBlank()) {
+                        out[d] = DevKey(keyId, raw)
+                    }
+                }
+                FetchedKeys(out)
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+    /** Bearer ID token + X-Firebase-AppCheck (both best-effort). */
+    private suspend fun attachAuthHeaders(conn: HttpURLConnection) {
+        runCatching {
+            FirebaseAuth.getInstance().currentUser?.getIdToken(false)?.await()?.token
+        }.getOrNull()?.let { conn.setRequestProperty("Authorization", "Bearer $it") }
+        runCatching {
+            FirebaseAppCheck.getInstance().getAppCheckToken(false).await().token
+        }.getOrNull()?.let { conn.setRequestProperty("X-Firebase-AppCheck", it) }
+    }
+
+    companion object {
+        private const val TAG = "MediaKeyStore"
+        private const val CACHE_NAME = "media_keys.bin"
+        private const val KEY_ALIAS = "media_key_wrap_v1"
+        private const val WRAP_KEYSTORE: Byte = 0x01
+        private const val WRAP_PLAIN: Byte = 0x02
+    }
+}

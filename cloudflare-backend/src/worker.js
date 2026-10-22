@@ -4,6 +4,33 @@
  * Routes:
  *   POST /api/send   {"signalId": "..."}  — FCM push for a signal doc
  *   GET  /api/turn   (or /turn)           — short-lived TURN relay credentials
+ *   POST /api/pair/register               — (v1.19.1) pairing channel: publish
+ *   POST /api/pair/poll                    — pairing channel: fetch account_link
+ *   POST /api/pair/token  (v1.21.0)      — mint a role:"kid" custom token
+ *   GET  /api/key?did=<deviceId>|all      — (v1.21.0) per-device media key
+ *
+ * v1.21.0 SECURITY ROLLOUT (fixes 1..4, ALL OBSERVATION MODE by default):
+ *   • /api/pair/token mints a Firebase CUSTOM TOKEN {role:'kid', did} so a
+ *     kid (sold-device) phone no longer needs to hold the shared owner
+ *     account session. GATED: returns 503 until the operator flips the
+ *     RULES_KID_READY wrangler var to '1' — swapping a session before the
+ *     kid-aware Firestore rules are live would lock that phone out. It can
+ *     only ever mint role:'kid' (devices with appType!='kid' are refused),
+ *     never an owner-level token.
+ *   • /api/key get-or-creates a 32-byte AES-256 media key PER DEVICE under
+ *     config/media_key_{did} docs (atomic create via a Firestore commit
+ *     exists:false precondition — two racing isolates converge on ONE key).
+ *     A kid session may only fetch its OWN device's key; the owner session
+ *     may fetch any / all. From v1.21.0 every NEW payload is "enc3:<keyId>:…"
+ *     under that device's key, so a compromised kid phone can never decrypt
+ *     another device's stored media even though the (already-deployed-shape)
+ *     rules let kid sessions LIST the signals collection.
+ *   • App Check: X-Firebase-AppCheck is verified when PRESENT on every new
+ *     route (invalid present token = 403). It becomes REQUIRED only when the
+ *     ENFORCE_APP_CHECK wrangler var is '1' — flip that in rollout step 3,
+ *     after every phone runs v1.21.0+.
+ *   • /api/turn additionally accepts paired kid sessions (role:'kid' + did);
+ *     /api/send stays owner-email-only (only the owner app ever calls it).
  *
  * v1.18.0 SECURITY (audit S5 + S6):
  *   • /api/send and /api/turn now REQUIRE a Firebase ID token
@@ -239,7 +266,17 @@ async function finishVerify(jwk, parts, payload) {
     dataBytes
   );
   if (!valid) return { ok: false, reason: 'bad_signature' };
-  return { ok: true, email: payload.email || null, uid: payload.user_id || payload.sub || null };
+  // v1.21.0: surface the custom claims (if any) — /api/turn accepts paired
+  // kid sessions, /api/key scopes kid requests to the did claim, and
+  // /api/pair/token is bound to the calling uid. Custom-token claims land at
+  // the TOP LEVEL of the ID token payload.
+  return {
+    ok: true,
+    email: payload.email || null,
+    uid: payload.user_id || payload.sub || null,
+    role: payload.role || null,
+    did: payload.did || null,
+  };
 }
 
 function b64UrlToBytes(s) {
@@ -566,10 +603,17 @@ async function handleTurn(request, env) {
   if (!env.OWNER_EMAIL) {
     return json({ error: 'owner_email_not_configured' }, 500);
   }
-  if (String(verdict.email).toLowerCase() !== String(env.OWNER_EMAIL).toLowerCase()) {
+  // v1.21.0: accept the shared owner account OR a PAIRED KID session
+  // (role:'kid' + did, minted by /api/pair/token). After pairing, a kid
+  // phone has no email claim — without this branch its realtime sessions
+  // would lose the TURN relay and silently regress to STUN-only.
+  const kidOk = verdict.role === 'kid' && !!verdict.did;
+  const ownerOk = verdict.email &&
+    String(verdict.email).toLowerCase() === String(env.OWNER_EMAIL).toLowerCase();
+  if (!ownerOk && !kidOk) {
     return json({ error: 'forbidden: not the owner account' }, 403);
   }
-  const identity = 'id:' + verdict.email;
+  const identity = kidOk ? 'did:' + verdict.did : 'id:' + verdict.email;
   if (!allowRequest('turn/' + identity, TURN_LIMIT, SEND_WINDOW_MS)) {
     return json({ error: 'rate_limited' }, 429);
   }
@@ -858,6 +902,275 @@ async function handlePairRegister(request, env) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// v1.21.0 — App Check verification (observation mode / ENFORCE_APP_CHECK)
+// ---------------------------------------------------------------------------
+// The Android app attaches "X-Firebase-AppCheck: <token>" to its Worker calls
+// (Play Integrity on release builds). Verification rules:
+//   header PRESENT  -> verified against the App Check REST API; invalid = 403.
+//   header ABSENT   -> allowed, EXCEPT when env.ENFORCE_APP_CHECK === '1'
+//                      (the post-rollout switch — flip it only after every
+//                      phone runs v1.21.0+, else old versions get locked out).
+// alreadyConsumed is logged, not failed: the two real phones cannot come
+// close to replay abuse, and a false positive there would break a working
+// phone for no security gain.
+
+async function appCheckOk(request, env, pid, oauthToken) {
+  const appToken = request.headers.get('x-firebase-appcheck');
+  if (!appToken) return env.ENFORCE_APP_CHECK !== '1';
+  try {
+    const res = await fetch(
+      'https://firebaseappcheck.googleapis.com/v1/projects/' +
+        encodeURIComponent(pid) + ':verifyAppCheckToken',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + oauthToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ appCheckToken: appToken }),
+      }
+    );
+    if (!res.ok) return false;
+    const out = await res.json();
+    if (out && out.alreadyConsumed) {
+      console.warn('appcheck: token already consumed (allowed)');
+    }
+    return !!(out && out.appCheckToken);
+  } catch (e) {
+    console.warn('appcheck verify error:', e && e.message);
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v1.21.0 — /api/pair/token: mint a role:"kid" custom token
+// ---------------------------------------------------------------------------
+// The kid phone signs in as today (shared account, delivered encrypted via
+// /api/pair/poll), then swaps that session for this custom token — same uid,
+// new claims { role: "kid", did: <deviceId> }. From then on the Firestore
+// rules bound that phone to its OWN device/signal/chunk docs and it no
+// longer holds the credentials of the shared owner account.
+//
+// A Firebase custom token is just an RS256 JWT signed with the service
+// account's private key (exactly what the Admin SDK does) — the Worker
+// already holds that key, so minting is a WebCrypto signature, zero deps.
+
+const PAIR_TOKEN_LIMIT = 12; // per 5 min per uid (a stuck loop retries <=4/h)
+
+async function mintCustomToken(sa, uid, claims) {
+  const now = Math.floor(Date.now() / 1000);
+  const header = { alg: 'RS256', typ: 'JWT' };
+  const payload = {
+    iss: sa.client_email,
+    sub: sa.client_email,
+    aud: 'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit',
+    iat: now,
+    exp: now + 3600,
+    uid: uid,
+    claims: claims,
+  };
+  const enc = new TextEncoder();
+  const unsigned =
+    b64UrlEncode(enc.encode(JSON.stringify(header))) +
+    '.' +
+    b64UrlEncode(enc.encode(JSON.stringify(payload)));
+  const key = await crypto.subtle.importKey(
+    'pkcs8',
+    pemToBinary(sa.private_key),
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signature = await crypto.subtle.sign(
+    'RSASSA-PKCS1-v1_5',
+    key,
+    enc.encode(unsigned)
+  );
+  return unsigned + '.' + b64UrlEncode(signature);
+}
+
+async function handlePairToken(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  // ROLLOUT GATE (docs/SECURITY.md step 3): a swapped session is only legal
+  // under the kid-aware Firestore rules. Until the operator confirms those
+  // rules are live (wrangler var RULES_KID_READY='1'), pairing must defer —
+  // an early swap under the still-deployed owner-only rules would lock the
+  // kid phone out of its own database. The app treats 503 as "try again on
+  // the next presence tick" and behaves exactly like v1.20.4 meanwhile.
+  if (env.RULES_KID_READY !== '1') {
+    return json({ deferred: true, reason: 'rules_kid_not_ready' }, 503);
+  }
+  const id = await pairIdentity(request, env); // any valid project token (anonymous or account)
+  if (id.error) return id.error;
+  if (!allowRequest('pairtoken/' + id.uid, PAIR_TOKEN_LIMIT, SEND_WINDOW_MS)) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  let body;
+  try { body = await request.json(); } catch { return json({ error: 'Invalid JSON body' }, 400); }
+  const deviceId = body && body.deviceId;
+  if (!deviceId || typeof deviceId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(deviceId)) {
+    return json({ error: 'Invalid deviceId' }, 400);
+  }
+
+  try {
+    const token = await getAccessToken(id.sa);
+    const pid = id.sa.project_id;
+    if (!(await appCheckOk(request, env, pid, token))) {
+      return json({ error: 'app_check_failed' }, 403);
+    }
+    const device = await fsGetDoc(pid, token, 'devices/' + encodeURIComponent(deviceId));
+    if (!device) return json({ error: 'device_not_registered' }, 404);
+    // Owner / full phones never downgrade themselves; a "full" device id
+    // minted here would hand an owner session kid-scoped power for nothing.
+    if (device.appType !== 'kid') return json({ error: 'not_a_kid_device' }, 403);
+    // Same uid in, same uid out — the swap keeps every pairing binding
+    // (pairAnonUid, devices doc ownerUid) intact.
+    const jwt = await mintCustomToken(id.sa, id.uid, { role: 'kid', did: deviceId });
+    return json({ token: jwt }, 200);
+  } catch (error) {
+    console.error('pair/token error:', error && error.message);
+    return json({ error: (error && error.message) || 'internal_error' }, 500);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v1.21.0 — /api/key: per-device media encryption keys
+// ---------------------------------------------------------------------------
+// GET /api/key?did=<deviceId>  -> { keyId, key }
+// GET /api/key?did=all         -> { keys: { <deviceId>: { keyId, key }, ... } }
+//   (did=all is OWNER-only; it get-or-creates a key for EVERY device doc so
+//    the owner phone can decode every kid's "enc3:" payloads in one call.)
+//
+// Storage: config/media_key_{deviceId} (one doc per device) — a collection the security rules
+// give clients NO access to; only this Worker (service account) touches it.
+// keyId format "<deviceId>#<hex8>" travels inside every "enc3:" blob, so the
+// owner knows WHICH device's key a blob needs without any lookup table.
+//
+// ATOMIC CREATE: two isolates racing on a fresh device both generate a key;
+// the commit carries currentDocument{exists:false}, so exactly one write
+// wins and the loser re-reads the winner's key — both phones converge on the
+// SAME key. Without this, a kid could encrypt under a key the owner never
+// sees (media permanently unreadable — the one unrecoverable failure).
+
+async function getOrCreateMediaKey(pid, token, did) {
+  // NOTE: Firestore document paths alternate collection/doc — this must
+  // stay TWO segments (config/media_key_<did>), never config/media_keys/<did>
+  // (three segments is an invalid doc path and the REST call fails).
+  const path = 'config/media_key_' + encodeURIComponent(did);
+  const existing = await fsGetDoc(pid, token, path);
+  if (existing && existing.keyB64 && existing.keyId) {
+    return { keyId: existing.keyId, key: existing.keyB64 };
+  }
+  const raw = crypto.getRandomValues(new Uint8Array(32));
+  let bin = '';
+  for (let i = 0; i < raw.length; i++) bin += String.fromCharCode(raw[i]);
+  const keyB64 = btoa(bin);
+  const rid = crypto.getRandomValues(new Uint8Array(4));
+  const hex8 = Array.from(rid).map((b) => b.toString(16).padStart(2, '0')).join('');
+  const keyId = did + '#' + hex8;
+  const res = await fetch(
+    'https://firestore.googleapis.com/v1/projects/' +
+      encodeURIComponent(pid) + '/databases/(default)/documents:commit',
+    {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: 'projects/' + encodeURIComponent(pid) +
+                '/databases/(default)/documents/' + path,
+              fields: {
+                keyB64: { stringValue: keyB64 },
+                keyId: { stringValue: keyId },
+                createdAt: { timestampValue: new Date().toISOString() },
+              },
+            },
+            currentDocument: { exists: false },
+          },
+        ],
+      }),
+    }
+  );
+  if (!res.ok) {
+    // 409/ALREADY_EXISTS: another isolate won the race — serve ITS key.
+    const winner = await fsGetDoc(pid, token, path);
+    if (winner && winner.keyB64 && winner.keyId) {
+      return { keyId: winner.keyId, key: winner.keyB64 };
+    }
+    throw new Error('media_key_create_failed: ' + res.status);
+  }
+  return { keyId, key: keyB64 };
+}
+
+const KEY_LIMIT = 30; // per 5 min per identity
+
+async function handleKey(request, env) {
+  if (request.method !== 'GET' && request.method !== 'POST') {
+    return json({ error: 'Method not allowed' }, 405);
+  }
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  if (!env.OWNER_EMAIL) return json({ error: 'owner_email_not_configured' }, 500);
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+
+  const ownerOk = verdict.email &&
+    String(verdict.email).toLowerCase() === String(env.OWNER_EMAIL).toLowerCase();
+  const kidOk = verdict.role === 'kid' && !!verdict.did;
+  if (!ownerOk && !kidOk) return json({ error: 'forbidden' }, 403);
+
+  let wantDid = null;
+  const q = new URL(request.url).searchParams.get('did');
+  if (q && /^[A-Za-z0-9_-]{1,128}$/.test(q)) wantDid = q;
+  if (!wantDid && request.method === 'POST') {
+    try {
+      const b = await request.json();
+      if (b && typeof b.did === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(b.did)) wantDid = b.did;
+    } catch { /* GET without ?did and unparseable POST body: fall through */ }
+  }
+  // A kid session may only ever ask for its OWN device's key.
+  if (kidOk && wantDid && wantDid !== 'all' && wantDid !== verdict.did) {
+    return json({ error: 'forbidden' }, 403);
+  }
+
+  try {
+    const token = await getAccessToken(sa);
+    const pid = sa.project_id;
+    if (!(await appCheckOk(request, env, pid, token))) {
+      return json({ error: 'app_check_failed' }, 403);
+    }
+    const identity = kidOk ? 'did:' + verdict.did : 'id:' + verdict.email;
+    if (!allowRequest('key/' + identity, KEY_LIMIT, SEND_WINDOW_MS)) {
+      return json({ error: 'rate_limited' }, 429);
+    }
+
+    if (wantDid === 'all') {
+      if (!ownerOk) return json({ error: 'forbidden' }, 403);
+      const devices = await fsRunQuery(pid, token, {
+        from: [{ collectionId: 'devices' }],
+        limit: 500,
+      });
+      const keys = {};
+      for (const d of devices) {
+        keys[d.id] = await getOrCreateMediaKey(pid, token, d.id);
+      }
+      return json({ keys }, 200);
+    }
+    const did = kidOk ? verdict.did : (wantDid || '');
+    if (!did) return json({ error: 'Missing did' }, 400);
+    const k = await getOrCreateMediaKey(pid, token, did);
+    return json(k, 200);
+  } catch (error) {
+    console.error('key error:', error && error.message);
+    return json({ error: (error && error.message) || 'internal_error' }, 500);
+  }
+}
+
 async function handlePairPoll(request, env) {
   if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
   const id = await pairIdentity(request, env);
@@ -973,6 +1286,13 @@ export default {
     }
     if (path === '/api/pair/poll') {
       return handlePairPoll(request, env);
+    }
+    // v1.21.0 security routes (all observation mode — see the header).
+    if (path === '/api/pair/token') {
+      return handlePairToken(request, env);
+    }
+    if (path === '/api/key') {
+      return handleKey(request, env);
     }
     if (request.method !== 'POST') {
       return json({ error: 'Method not allowed' }, 405);

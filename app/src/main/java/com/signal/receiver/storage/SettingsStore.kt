@@ -51,6 +51,8 @@ class SettingsStore(private val context: Context) {
         val FULLSCREEN_MESSAGE_ENABLED = booleanPreferencesKey("fullscreen_message_enabled")
         val DEFAULT_BEHAVIOR = stringPreferencesKey("default_behavior")
         val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
+        // v1.21.0 security hardening: kid-session pairing marker.
+        val PAIRED = booleanPreferencesKey("kid_paired")
         val LAST_SIGNAL_AT = intPreferencesKey("last_signal_at") // not actually used; keep optional
         // v1.19.11 DEVICE LABELS: owner-chosen display names for devices
         // (deviceId -> human label, e.g. "Sold phone"). Stored ONLY on THIS
@@ -72,6 +74,7 @@ class SettingsStore(private val context: Context) {
             ownerUid = p[Keys.OWNER_UID],
             mediaKeyB64 = p[Keys.MEDIA_KEY] ?: "",
             accountEmail = p[Keys.ACCOUNT_EMAIL] ?: "",
+            paired = p[Keys.PAIRED] ?: false,
             alarmSoundUri = p[Keys.ALARM_SOUND_URI] ?: "", // "" = system default
             alarmVolume = p[Keys.ALARM_VOLUME].takeIf { it in 0..100 } ?: 70,
             vibrationEnabled = p[Keys.VIBRATION_ENABLED] ?: true,
@@ -114,6 +117,12 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[Keys.DEFAULT_BEHAVIOR] = type.wire }
     suspend fun setOnboardingDone(done: Boolean) =
         context.dataStore.edit { it[Keys.ONBOARDING_DONE] = done }
+
+    // --- v1.21.0 security hardening ------------------------------------------
+    /** Kid flavor: set once the session was swapped for the paired custom
+     *  token. Cleared with app data; a re-install re-pairs automatically. */
+    suspend fun setPaired(paired: Boolean) =
+        context.dataStore.edit { it[Keys.PAIRED] = paired }
 
     // ---------------------------------------------------------------------
     // v1.19.11 DEVICE LABELS + REBIND ACKS (owner phone only, local-only)
@@ -181,4 +190,8 @@ data class AppSettings(
     val lastSignalAt: Long = 0L,
     val mediaKeyB64: String = "",
     val accountEmail: String = "",
+    /** v1.21.0: true once this kid phone swapped its session for the
+     *  paired custom token (role:"kid"). Survives restarts; cleared with
+     *  app data — the phone then re-links and re-pairs itself. */
+    val paired: Boolean = false,
 )

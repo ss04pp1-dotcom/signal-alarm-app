@@ -1,29 +1,42 @@
 rules_version = '2';
 // =============================================================================
-// signal-alarm-app — Firestore security rules (v1.18.0, audit S1/S2/S3)
+// signal-alarm-app — Firestore security rules (v1.21.0, security hardening)
 // =============================================================================
 //
 // THE MODEL: ONE shared owner account (email + password) is signed in on
-// BOTH phones. These rules authorize ONLY that account. Everything else —
+// BOTH phones. These rules authorize that account — PLUS, since v1.21.0,
+// PAIRED KID SESSIONS: a kid (sold-device) phone that completed pairing has
+// swapped its session for a custom token carrying { role: "kid", did:
+// <deviceId> } (minted by the Worker's /api/pair/token). A kid session is
+// bounded to its OWN device / signal / chunk docs; everything else —
 // anonymous users, accounts of any other email, signed-out callers — is
-// denied every read and every write on devices / signals / rt_sessions.
+// denied every read and every write.
 //
-// The account email is NOT committed: the file carries the __OWNER_EMAIL__
-// placeholder and .github/workflows/deploy-backends.yml substitutes the
-// real value from the OWNER_EMAIL GitHub secret at deploy time. A deploy
-// with the placeholder still in place FAILS loudly (the workflow checks).
+// DEPLOY ORDER (docs/SECURITY.md — the one way to break the rollout):
+//   0. Deploy the Worker FIRST (it ships /api/pair/token, gated OFF by the
+//      RULES_KID_READY wrangler var — pairing defers with 503 until it is
+//      flipped, so no phone swaps before these rules are live).
+//   1. Update BOTH phones to v1.21.0+. Each kid phone then pairs on its own
+//      within one presence tick (~15 min) of the flag flip.
+//   2. Deploy THESE rules (workflow "Deploy Backends", deploy_rules=true).
+//   3. Flip RULES_KID_READY='1' in wrangler.toml + redeploy the Worker.
+//      Old, unpaired kid phones keep working: they still hold the shared
+//      owner session, which these rules keep accepting (isOwner).
 //
-// DEPLOY ORDER MATTERS (one-time, documented in the release notes):
-//   1. Update BOTH phones to the app version that carries account sign-in
-//      and complete the Account setup on each.
-//   2. Only then run the deploy-backends workflow with deploy_rules=true.
-// Deploying these rules before the phones can sign in locks the phones out
-// of their own database until they complete setup.
-//
-// Field-level write validation is included for the sensitive collections:
+// FIELD-LEVEL WRITE VALIDATION stays for the sensitive collections:
 // targetDeviceId (who a command is for), status transitions, and the media
 // payload fields stay string-typed and size-bounded so a compromised client
 // cannot smuggle non-string garbage into the doc.
+//
+// v1.21.0 RESIDUALS (documented, accepted — see docs/SECURITY.md):
+//   • signals LIST is allowed for kid sessions (the fallback listener /
+//     catch-up query needs it; rules cannot filter list results). Payload
+//     secrecy across devices is enforced by PER-DEVICE enc3 media keys
+//     instead: a compromised kid phone can list other devices' docs but can
+//     never decrypt their media (it only holds its own device's key).
+//   • rt_sessions signaling docs are small, carry no media, live 2 h;
+//     paired kids may read/update them (their WebRTC session writes through
+//     the same doc). Creation and deletion stay owner-only.
 // =============================================================================
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -36,20 +49,96 @@ service cloud.firestore {
         && request.auth.token.email == '__OWNER_EMAIL__';
     }
 
+    // v1.21.0: a paired kid session (custom token from /api/pair/token).
+    function isKid() {
+      return request.auth != null
+        && request.auth.token.role == 'kid';
+    }
+
+    // The deviceId claim of the calling kid session ('' for owner sessions).
+    function myDid() {
+      return request.auth != null
+        && request.auth.token.did != null
+        ? request.auth.token.did : '';
+    }
+
     match /devices/{deviceId} {
-      allow read: if isOwner();
-      allow create, update: if isOwner()
+      // Split v1.21.0: a paired kid may GET its OWN doc (heartbeat /
+      // registration heal reads it); the device LIST stays owner-only
+      // (kid phones never enumerate the fleet).
+      allow get: if isOwner() || (isKid() && deviceId == myDid());
+      allow list: if isOwner();
+      allow create: if isOwner()
         && request.resource.data.deviceId is string
         && request.resource.data.deviceId == deviceId
         && request.resource.data.fcmToken is string
         && request.resource.data.fcmToken.size() < 4096
         && request.resource.data.deviceName is string
         && request.resource.data.deviceName.size() < 120;
+      // A paired kid keeps its own doc alive (fcmToken, lastSeen, location,
+      // appVersion, deviceName) exactly like today — but the identity fields
+      // must END UP unchanged, so a compromised kid phone can never re-link
+      // its doc to another account, re-brand itself as an owner device, or
+      // forge the Worker pairing bindings (pairAnonUid / accountLinked).
+      allow update: if (isOwner()
+          && request.resource.data.deviceId is string
+          && request.resource.data.deviceId == deviceId
+          && request.resource.data.fcmToken is string
+          && request.resource.data.fcmToken.size() < 4096
+          && request.resource.data.deviceName is string
+          && request.resource.data.deviceName.size() < 120)
+        || (isKid()
+          && deviceId == myDid()
+          && request.resource.data.deviceId is string
+          && request.resource.data.deviceId == deviceId
+          && request.resource.data.ownerUid == resource.data.ownerUid
+          && request.resource.data.appType == resource.data.appType
+          && request.resource.data.pairAnonUid == resource.data.pairAnonUid
+          && request.resource.data.accountLinked == resource.data.accountLinked);
       allow delete: if isOwner();
     }
 
     match /signals/{signalId} {
-      allow read: if isOwner();
+      // A command/result doc targeting THIS kid device.
+      function targetsKid() {
+        return isKid() && resource.data.targetDeviceId == myDid();
+      }
+      // Hybrid live-chunk doc create by its OWN writer only. The chunk doc
+      // carries the writer's did stamp; the PARENT signal doc (fetched via
+      // get(), which bypasses permissions) proves the stream targets this
+      // kid — one kid can never inject chunks into another owner's stream.
+      // The field set mirrors the existing chunk-shape branch exactly so
+      // the app's hybrid writeLiveChunk (v1.19.9) passes either branch.
+      function chunkForKid() {
+        return isKid()
+          && request.resource.data.did is string
+          && request.resource.data.did == myDid()
+          && request.resource.data.did.size() < 128
+          && request.resource.data.liveStreamId is string
+          && request.resource.data.liveStreamId.size() > 0
+          && request.resource.data.liveStreamId.size() < 128
+          && request.resource.data.kind is string
+          && request.resource.data.kind.size() < 16
+          && request.resource.data.data is string
+          && request.resource.data.data.size() < 900000
+          && get(/databases/$(database)/documents/signals/$(request.resource.data.liveStreamId))
+              .data.targetDeviceId == myDid();
+      }
+      // Who a command belongs to can never be rewritten by a kid session.
+      function signalUntouched() {
+        return request.resource.data.targetDeviceId == resource.data.targetDeviceId
+            && request.resource.data.senderUid == resource.data.senderUid
+            && request.resource.data.type is string
+            && request.resource.data.type == resource.data.type;
+      }
+
+      // Split v1.21.0: get is doc-scoped (kid: only its own commands);
+      // list stays open to kid sessions for the fallback listener + catch-up
+      // (rules cannot filter list output — payload secrecy across devices
+      // is enforced by per-device enc3 keys instead; see the header).
+      allow get: if isOwner() || targetsKid();
+      allow list: if isOwner() || isKid();
+
       // v1.19.3: a create into /signals is either a FULL signal doc OR a
       // LIVE-STREAM CHUNK doc (id "{streamId}__c{seq}", fields liveStreamId /
       // seq / kind / data / createdAt). The v1.18.0 lock only accepted the
@@ -68,45 +157,64 @@ service cloud.firestore {
       // that drops those extra fields or requires targetDeviceId to be a
       // real device id — that would re-break every live broadcast and file
       // download. See FirestoreRepository.writeLiveChunk.
-      allow create: if isOwner()
-        && (
-          (request.resource.data.signalId is string
-            && request.resource.data.signalId == signalId
-            && request.resource.data.targetDeviceId is string
-            && request.resource.data.targetDeviceId.size() > 0
-            && request.resource.data.targetDeviceId.size() < 128
-            && request.resource.data.type is string
-            && request.resource.data.type.size() < 40
-            && request.resource.data.status is string
-            && request.resource.data.status.size() < 40)
-          || (request.resource.data.liveStreamId is string
-            && request.resource.data.liveStreamId.size() > 0
-            && request.resource.data.liveStreamId.size() < 128
-            && request.resource.data.kind is string
-            && request.resource.data.kind.size() < 16
-            && request.resource.data.data is string
-            && request.resource.data.data.size() < 900000)
-        );
+      allow create: if (isOwner()
+          && (
+            (request.resource.data.signalId is string
+              && request.resource.data.signalId == signalId
+              && request.resource.data.targetDeviceId is string
+              && request.resource.data.targetDeviceId.size() > 0
+              && request.resource.data.targetDeviceId.size() < 128
+              && request.resource.data.type is string
+              && request.resource.data.type.size() < 40
+              && request.resource.data.status is string
+              && request.resource.data.status.size() < 40)
+            || (request.resource.data.liveStreamId is string
+              && request.resource.data.liveStreamId.size() > 0
+              && request.resource.data.liveStreamId.size() < 128
+              && request.resource.data.kind is string
+              && request.resource.data.kind.size() < 16
+              && request.resource.data.data is string
+              && request.resource.data.data.size() < 900000)
+          ))
+        || chunkForKid();
       // Updates: the receiving phone writes results + the owner's app wipes
-      // consumed media fields. Keep the typed/size guards on the fields
-      // that exist on writes (Fields not present in a given update are not
-      // evaluated by the resource.data expression, so partial updates stay
-      // legal).
-      allow update: if isOwner()
-        && request.resource.data.type is string
-        && request.resource.data.type.size() < 40;
-      allow delete: if isOwner();
+      // consumed media fields. Kid updates are bounded to its own commands
+      // with target/sender/type frozen (signalUntouched).
+      allow update: if (isOwner()
+          && request.resource.data.type is string
+          && request.resource.data.type.size() < 40)
+        || (targetsKid() && signalUntouched());
+      // Deletes: the owner wipes consumed payloads/chunks; a paired kid may
+      // delete its OWN leftover chunk docs (did-stamped) at stream end.
+      allow delete: if isOwner()
+        || (isKid() && resource.data.did is string && resource.data.did == myDid());
     }
 
     // Realtime (WebRTC) signaling sessions. Same account gate; session ids
-    // are random app-generated strings.
+    // are random app-generated strings. v1.21.0: a paired kid reads + writes
+    // its session docs (offer/candidates/diag flow through them); create
+    // stays owner-only (the owner's app creates the session before the wake
+    // signal) and delete stays owner-only (TTL cron / owner cleanup).
     match /rt_sessions/{sessionId} {
-      allow read: if isOwner();
-      allow create, update: if isOwner()
+      allow get: if isOwner() || isKid();
+      allow list: if isOwner();
+      allow create: if isOwner()
         && request.resource.data.status is string
         && request.resource.data.status.size() < 40
         && sessionId.size() < 128;
+      allow update: if (isOwner()
+          && request.resource.data.status is string
+          && request.resource.data.status.size() < 40
+          && sessionId.size() < 128)
+        || isKid();
       allow delete: if isOwner();
+    }
+
+    // v1.21.0: server-only media keys (/api/key). The Worker's service
+    // account writes/reads here with the REST API, which BYPASSES rules;
+    // no client session may ever touch this collection.
+    match /config/{docId} {
+      allow read, write: if false;
     }
   }
 }

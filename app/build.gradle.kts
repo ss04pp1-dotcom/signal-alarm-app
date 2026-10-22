@@ -14,8 +14,8 @@ android {
         applicationId = "com.self.signalalarm"
         minSdk = 26          // Android 8.0+ for notification channels + foreground service
         targetSdk = 34       // Android 14 for new foreground service types
-        versionCode = 67
-        versionName = "1.20.4"
+        versionCode = 68
+        versionName = "1.21.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -190,6 +190,10 @@ dependencies {
     implementation(libs.firebase.firestore.ktx)
     implementation(libs.firebase.auth.ktx)
     implementation(libs.firebase.installations.ktx)
+    // v1.21.0: App Check — silent Play Integrity attestation on release
+    // builds (debug factory via debugImplementation below). No console
+    // setup needed for observation mode; see docs/SECURITY.md.
+    implementation(libs.firebase.appcheck.playintegrity)
 
     // WorkManager (token refresh + retry)
     implementation(libs.androidx.work.runtime.ktx)
@@ -206,6 +210,10 @@ dependencies {
     implementation(libs.accompanist.permissions)
 
     // Debugging
+    // v1.21.0: App Check debug provider — dev/local installs keep working
+    // without Play Integrity (register the debug token in the console for
+    // testing; observation mode needs nothing at all).
+    debugImplementation(libs.firebase.appcheck.debug)
     debugImplementation(libs.androidx.ui.tooling)
 }
 
