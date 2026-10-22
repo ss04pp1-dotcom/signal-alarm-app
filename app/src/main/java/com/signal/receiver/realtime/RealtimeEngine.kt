@@ -232,6 +232,27 @@ class RealtimeEngine(
                     iceTransportsType = if (forceRelay)
                         PeerConnection.IceTransportsType.RELAY
                     else PeerConnection.IceTransportsType.ALL
+                    // v1.19.15 SMOOTHNESS: keep gathering ICE candidates for
+                    // the WHOLE session instead of stopping after the first
+                    // batch. When this phone's network changes mid-session
+                    // (WiFi <-> mobile data switch, weak-signal hand-off),
+                    // fresh candidates for the new interface are trickled to
+                    // the session doc; the owner applies them (dedup-protected),
+                    // so ICE can move the link onto a working pair instead of
+                    // dying. Compat: both onIceGatheringChange handlers in this
+                    // codebase are no-ops, and candidates flow through the same
+                    // onIceCandidate -> session-doc -> dedup path as before.
+                    continualGatheringPolicy =
+                        PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+                    // v1.19.15: pre-allocated candidate slots — speeds up the
+                    // relay-only retry pc (a fresh connection reuses pooled
+                    // allocations instead of gathering from zero).
+                    iceCandidatePoolSize = 4
+                    // v1.19.15: after a jitter spike the audio receive buffer
+                    // re-accelerates to real-time pace quickly — less of the
+                    // stretched "robotic" sound for seconds after a glitch.
+                    // (Display-only effect on the receiving side; harmless here.)
+                    audioJitterBufferFastAccelerate = true
                 }
                 pc = factory!!.createPeerConnection(config, pcObserver)
                     ?: error("createPeerConnection returned null")

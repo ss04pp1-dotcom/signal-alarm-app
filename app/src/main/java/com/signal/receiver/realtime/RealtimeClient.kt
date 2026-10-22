@@ -340,6 +340,20 @@ class RealtimeClient(private val context: Context) {
                     iceTransportsType = if (forceRelay)
                         PeerConnection.IceTransportsType.RELAY
                     else PeerConnection.IceTransportsType.ALL
+                    // v1.19.15 SMOOTHNESS (same trio as the kid engine): keep
+                    // gathering candidates all session — when THIS phone's
+                    // network changes mid-session, fresh candidates trickle to
+                    // the session doc and the kid applies them (its
+                    // onRemoteCandidate is dedup-protected), so ICE can switch
+                    // to a working pair instead of the session dying. The
+                    // receiving side is where the jitter-buffer setting
+                    // actually bites: after a network hiccup the audio
+                    // re-accelerates to real-time quickly instead of sounding
+                    // stretched/robotic for seconds.
+                    continualGatheringPolicy =
+                        PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+                    iceCandidatePoolSize = 4
+                    audioJitterBufferFastAccelerate = true
                 }
                 pc = factory!!.createPeerConnection(config, newPcObserver(epoch))
                     ?: error("createPeerConnection returned null")
