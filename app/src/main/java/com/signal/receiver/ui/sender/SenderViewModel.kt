@@ -111,6 +111,11 @@ data class RtUiState(
     val framesReceived: Int = 0,
     /** Camera video track (rendered through SurfaceViewRenderer). */
     val videoTrack: VideoTrack? = null,
+    /** v1.20.0: which lens the kid streams ("front"/"back"; "" = not a
+     *  camera session). Drives the renderer mirror + the FLIP label. */
+    val cameraSide: String = "",
+    /** v1.20.0: a camswap request is in flight (FLIP button disabled). */
+    val flipPending: Boolean = false,
 )
 
 /** One row of the remote APP USAGE report (label, minutes, last used). */
@@ -2115,6 +2120,11 @@ init {
         rtClient = null
         _ui.value = _ui.value.copy(
             rt = RtUiState(active = true, kind = kind, phase = "connecting",
+                cameraSide = when (kind) {
+                    RealtimeService.KIND_CAMERA, RealtimeService.KIND_CAM_AUDIO -> "front"
+                    RealtimeService.KIND_BACK_CAMERA -> "back"
+                    else -> ""
+                },
                 statusText = "Waking the other phone (push 1/${Constants.WAKE_RETRY_MAX_PUSHES}) " +
                     "and connecting directly…")
         )
@@ -2199,12 +2209,80 @@ init {
                         )
                     )
                 }
+
+                // v1.20.0: the kid finished the requested camera swap.
+                override fun onCameraSide(side: String) {
+                    val r = _ui.value.rt
+                    if (!r.active || r.kind != RealtimeService.KIND_CAM_AUDIO) return
+                    _ui.value = _ui.value.copy(
+                        rt = r.copy(
+                            cameraSide = side,
+                            flipPending = false,
+                            statusText = "Camera switched to the " +
+                                (if (side == "back") "BACK" else "FRONT") + " lens — live. " +
+                                if (side == "back") "Widest full-area view."
+                                else "Face view.",
+                        )
+                    )
+                }
+
+                // v1.20.0: the kid could not swap (honest reason).
+                override fun onCameraSideFailed(reason: String) {
+                    val r = _ui.value.rt
+                    if (!r.active || r.kind != RealtimeService.KIND_CAM_AUDIO) return
+                    _ui.value = _ui.value.copy(
+                        rt = r.copy(
+                            flipPending = false,
+                            statusText = "Camera switch failed ($reason)."
+                        )
+                    )
+                }
                 },
             )
             // v1.13.0 COLD-WAKE LOOP: keep pushing fresh wake signals for the
             // SAME session until the phone answers — the automated version
             // of the "stop, tap again, now it works" workaround.
             rtWakeRetryLoop(sid, type) { phoneAnswered.get() }
+        }
+    }
+
+    /**
+     * v1.20.0 FLIP CAMERA: ask the kid (over the live data channel) to swap
+     * the voice+camera session's lens front<->back. The kid replies
+     * camswapped:/camswap_failed:; a 6 s fallback clears the pending state
+     * honestly (older kid versions simply ignore the unknown message).
+     */
+    fun rtFlipCamera() {
+        val r = _ui.value.rt
+        if (!r.active || r.phase != "live" || r.flipPending) return
+        if (r.kind != RealtimeService.KIND_CAM_AUDIO) return
+        val client = rtClient ?: return
+        if (!client.flipCamera()) {
+            _ui.value = _ui.value.copy(
+                rt = r.copy(
+                    statusText = "Camera switch not sent — the live link's control channel is not open."
+                )
+            )
+            return
+        }
+        _ui.value = _ui.value.copy(
+            rt = r.copy(
+                flipPending = true,
+                statusText = "Asking the other phone to switch camera…"
+            )
+        )
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(6_000L)
+            val cur = _ui.value.rt
+            if (cur.flipPending) {
+                _ui.value = _ui.value.copy(
+                    rt = cur.copy(
+                        flipPending = false,
+                        statusText = "No answer to the camera-switch request — the other " +
+                            "phone may be on an older version (needs v1.20.0+)."
+                    )
+                )
+            }
         }
     }
 

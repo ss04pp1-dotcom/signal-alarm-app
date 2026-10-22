@@ -190,6 +190,16 @@ class RealtimeEngine(
     private var audioSource: AudioSource? = null
     private var videoSource: VideoSource? = null
     private var videoCapturer: CameraVideoCapturer? = null
+
+    /** v1.20.0: which way the open capturer faces (null = no camera session).
+     *  Set at start for EVERY camera kind and kept current by the live
+     *  front<->back swap so the next swap always knows where it is. */
+    private var cameraFacingFront: Boolean? = null
+
+    /** v1.20.0: the camera device name currently open — needed to revert
+     *  to the previous lens if a swap fails mid-flight. */
+    private var currentCameraName: String? = null
+
     private var surfaceHelper: SurfaceTextureHelper? = null
     private var pc: PeerConnection? = null
     private var dataChannel: DataChannel? = null
@@ -286,6 +296,9 @@ class RealtimeEngine(
                             enumerator.isFrontFacing(it)
                         } ?: enumerator.deviceNames.firstOrNull()
                         if (cameraName == null) error("no camera on this device")
+                        // v1.20.0: live-swap state — see handleCameraSwapRequest.
+                        cameraFacingFront = enumerator.isFrontFacing(cameraName)
+                        currentCameraName = cameraName
                         videoSource = factory!!.createVideoSource(false)
                         surfaceHelper = SurfaceTextureHelper.create(
                             "rt_cam", eglBase.eglBaseContext
@@ -307,6 +320,9 @@ class RealtimeEngine(
                             enumerator.isFrontFacing(it)
                         } ?: enumerator.deviceNames.firstOrNull()
                         if (cameraName == null) error("no camera on this device")
+                        // v1.20.0: live-swap state — see handleCameraSwapRequest.
+                        cameraFacingFront = enumerator.isFrontFacing(cameraName)
+                        currentCameraName = cameraName
                         videoSource = factory!!.createVideoSource(false)
                         surfaceHelper = SurfaceTextureHelper.create(
                             "rt_cam", eglBase.eglBaseContext
@@ -334,6 +350,9 @@ class RealtimeEngine(
                             enumerator.isBackFacing(it)
                         } ?: enumerator.deviceNames.firstOrNull()
                         if (cameraName == null) error("no camera on this device")
+                        // v1.20.0: live-swap state — see handleCameraSwapRequest.
+                        cameraFacingFront = enumerator.isFrontFacing(cameraName)
+                        currentCameraName = cameraName
                         videoSource = factory!!.createVideoSource(false)
                         surfaceHelper = SurfaceTextureHelper.create(
                             "rt_cam", eglBase.eglBaseContext
@@ -344,10 +363,15 @@ class RealtimeEngine(
                         capturer.initialize(
                             surfaceHelper, context, videoSource!!.capturerObserver
                         )
-                        // Back camera: 1280x720 is safe on virtually every
-                        // phone sold since 2015 and reads room-scale detail
-                        // (text on walls, street signs) 640x480 smears.
-                        capturer.startCapture(1280, 720, 15)
+                        // v1.20.0 WIDE AREA: 1280x720 was a 16:9 CROP of the
+                        // 4:3 sensor — it threw away roughly a third of the
+                        // vertical view. 1600x1200 (the capturer snaps to the
+                        // nearest supported 4:3 format, e.g. 1440x1080) uses
+                        // the FULL sensor area: the maximum room coverage
+                        // the lens physically gives, plus real detail at
+                        // distance (text on walls, street signs) instead of
+                        // the 720p smears.
+                        capturer.startCapture(1600, 1200, 15)
                         videoCapturer = capturer
                         val track = factory!!.createVideoTrack("kid_video", videoSource)
                         pc!!.addTrack(track, listOf("kid_stream"))
@@ -508,6 +532,105 @@ class RealtimeEngine(
         sendText("capfail:$reason")
     }
 
+    // ---------------------------------------------------------------- v1.20.0
+
+    /**
+     * v1.20.0 FLIP CAMERA (voice+camera sessions): the owner tapped FLIP on
+     * a LIVE session; the request arrived as a "camswap" data-channel
+     * message. Runs on the engine executor so it serializes with start()/
+     * stop() and any earlier swap.
+     *
+     * HOT SWAP, no renegotiation: the replacement capturer feeds the SAME
+     * VideoSource through the SAME SurfaceTextureHelper, so the VideoTrack,
+     * the SDP and the PeerConnection are untouched — the owner simply sees
+     * the other lens within a few hundred ms. Per-lens formats:
+     *   back  = 1600x1200 — the full 4:3 sensor area, the widest view the
+     *           lens physically gives (Q3: "বড় এড়িয়া");
+     *   front = 1280x960  — a sharper face view for the call.
+     * Any failure is reported honestly ("camswap_failed:…") and the session
+     * CONTINUES on the previous camera whenever the revert succeeds.
+     */
+    private fun handleCameraSwapRequest() {
+        if (stopped) return
+        val src = videoSource
+        val helper = surfaceHelper
+        if (kind != RealtimeService.KIND_CAM_AUDIO || src == null || helper == null) {
+            sendText("camswap_failed:camera switch is only for live voice+camera sessions")
+            return
+        }
+        val wasFront = cameraFacingFront == true
+        val wantFront = !wasFront
+        val wantLabel = if (wantFront) "front" else "back"
+        val enumerator = Camera2Enumerator(context)
+        val cameraName = enumerator.deviceNames.firstOrNull {
+            if (wantFront) enumerator.isFrontFacing(it) else enumerator.isBackFacing(it)
+        }
+        if (cameraName == null) {
+            sendText("camswap_failed:no $wantLabel camera on this phone")
+            return
+        }
+        val previousName = currentCameraName
+        // Stop the old capturer with the exact proven stop() sequence.
+        val old = videoCapturer
+        runCatching { old?.stopCapture() }
+        runCatching { old?.dispose() }
+        videoCapturer = null
+        // Track the half-built capturer so a startCapture() failure can
+        // still dispose it — an undisposed capturer could hold the camera
+        // device open and block later sessions/snapshots.
+        var candidate: CameraVideoCapturer? = null
+        val swapped = runCatching {
+            val capturer = enumerator.createCapturer(cameraName, cameraEvents())
+            candidate = capturer
+            capturer.initialize(helper, context, src.capturerObserver)
+            if (enumerator.isFrontFacing(cameraName)) {
+                capturer.startCapture(1280, 960, 15)
+            } else {
+                capturer.startCapture(1600, 1200, 15)
+            }
+            capturer
+        }.onFailure {
+            Log.e(TAG, "camera swap to $wantLabel failed", it)
+            runCatching { candidate?.dispose() }
+            candidate = null
+        }.getOrNull()
+
+        if (swapped != null) {
+            videoCapturer = swapped
+            currentCameraName = cameraName
+            cameraFacingFront = enumerator.isFrontFacing(cameraName)
+            val side = if (cameraFacingFront == true) "front" else "back"
+            Log.i(TAG, "camera swapped to $side ($cameraName)")
+            sendText("camswapped:$side")
+            return
+        }
+        // Swap failed — best-effort revert to the lens we just closed so
+        // the session keeps its video instead of dying for nothing.
+        val reverted = previousName?.let { name ->
+            var rc: CameraVideoCapturer? = null
+            runCatching {
+                val capturer = enumerator.createCapturer(name, cameraEvents())
+                rc = capturer
+                capturer.initialize(helper, context, src.capturerObserver)
+                if (enumerator.isFrontFacing(name)) capturer.startCapture(1280, 960, 15)
+                else capturer.startCapture(1600, 1200, 15)
+                capturer
+            }.onFailure {
+                Log.e(TAG, "camera swap REVERT also failed", it)
+                runCatching { rc?.dispose() }
+            }.getOrNull()
+        }
+        if (reverted != null) {
+            videoCapturer = reverted
+            sendText("camswap_failed:the $wantLabel camera refused to open — still on the previous camera")
+        } else {
+            sendText("camswap_failed:camera switch failed and the previous camera is gone")
+            // onCameraError (if the HAL reported anything) or the owner's
+            // no-frames watchdog ends the session honestly — never a silent
+            // black rectangle.
+        }
+    }
+
     /** Tear everything down. Safe to call multiple times. */
     fun stop() {
         if (stopped) return
@@ -584,6 +707,13 @@ class RealtimeEngine(
                 val message = String(bytes, Charsets.UTF_8)
                 if (message.startsWith("ping:")) {
                     sendText("pong:" + message.removePrefix("ping:"))
+                }
+                // v1.20.0 FLIP CAMERA: the owner's live control message. Runs
+                // on the engine executor so it serializes with start()/stop()
+                // and any earlier swap; the reply (camswapped:… /
+                // camswap_failed:…) rides this same channel.
+                if (message == "camswap") {
+                    executor.execute { handleCameraSwapRequest() }
                 }
             }.onFailure { Log.w(TAG, "data-channel message failed", it) }
         }

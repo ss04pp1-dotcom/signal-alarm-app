@@ -67,6 +67,17 @@ class RealtimeClient(private val context: Context) {
          * Default no-op so existing listeners keep compiling.
          */
         fun onPairInfo(info: String) {}
+
+        /**
+         * v1.20.0: the kid performed the requested camera swap — side is
+         * "front" or "back". The owner un-mirrors the renderer for the back
+         * lens (real-world text must not flip) and updates the FLIP label.
+         * Default no-op so existing listeners keep compiling.
+         */
+        fun onCameraSide(side: String) {}
+
+        /** v1.20.0: the kid could not swap (honest reason string). */
+        fun onCameraSideFailed(reason: String) {}
     }
 
     companion object {
@@ -600,6 +611,19 @@ class RealtimeClient(private val context: Context) {
                         }
                         return
                     }
+                    if (message.startsWith("camswapped:")) {
+                        // v1.20.0: the kid finished the requested front<->back
+                        // swap. Old owners never send "camswap" so they never
+                        // see this; new owners get it within ~300 ms of the tap.
+                        val side = message.removePrefix("camswapped:").take(10)
+                        listener?.onCameraSide(side)
+                        return
+                    }
+                    if (message.startsWith("camswap_failed:")) {
+                        val reason = message.removePrefix("camswap_failed:").take(140)
+                        listener?.onCameraSideFailed(reason)
+                        return
+                    }
                     if (message.startsWith("pong:")) {
                         val sentAt = message.removePrefix("pong:").toLongOrNull() ?: return
                         if (!gotRtt) {
@@ -626,6 +650,26 @@ class RealtimeClient(private val context: Context) {
                 }
             }.onFailure { Log.w(TAG, "owner DC message failed", it) }
         }
+    }
+
+    /**
+     * v1.20.0 FLIP CAMERA: ask the kid to switch its live voice+camera
+     * lens front<->back. The request and the reply ride the session's own
+     * data channel (the kid ignores unknown messages on older versions —
+     * the caller's timeout covers that honestly). Returns false when the
+     * control channel is not open (not live yet).
+     */
+    fun flipCamera(): Boolean {
+        val dc = dataChannel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        return runCatching {
+            dc.send(
+                DataChannel.Buffer(
+                    ByteBuffer.wrap("camswap".toByteArray(Charsets.UTF_8)),
+                    false,
+                )
+            )
+        }.isSuccess
     }
 
     private fun sendPing() {

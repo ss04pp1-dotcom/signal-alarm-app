@@ -1076,7 +1076,12 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 // v1.9.0: the BACK camera is a real-world view —
                                 // mirroring it (the selfie default) would flip text
                                 // and signage left-right. Front modes keep the mirror.
-                                val mirror = state.rt.kind != RealtimeService.KIND_BACK_CAMERA
+                                // v1.20.0: the mirror now follows the LIVE lens, not
+                                // the kind — a voice+camera session flipped to the
+                                // back lens mid-session must un-mirror immediately.
+                                val mirror = state.rt.cameraSide.ifBlank {
+                                    if (state.rt.kind == RealtimeService.KIND_BACK_CAMERA) "back" else "front"
+                                } == "front"
                                 AndroidView(
                                     factory = { ctx ->
                                         SurfaceViewRenderer(ctx).apply {
@@ -1098,6 +1103,11 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                             runCatching { track.addSink(renderer) }
                                             sinkTrack.value = track
                                         }
+                                        // v1.20.0: a mid-session FLIP to the back
+                                        // lens un-mirrors the live view (real-world
+                                        // text stays readable); back to front
+                                        // re-mirrors it like a selfie call.
+                                        runCatching { renderer.setMirror(mirror) }
                                     },
                                     modifier = Modifier.fillMaxWidth().height(320.dp),
                                 )
@@ -1112,6 +1122,34 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                // v1.20.0 FLIP CAMERA: front <-> back, live, for the
+                                // voice+camera session — rides the session's own
+                                // data channel; the kid hot-swaps the capturer and
+                                // replies, so the button re-enables on the answer.
+                                if (state.rt.kind == RealtimeService.KIND_CAM_AUDIO &&
+                                    state.rt.phase == "live"
+                                ) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    OutlinedButton(
+                                        onClick = { viewModel.rtFlipCamera() },
+                                        enabled = !state.rt.flipPending,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            if (state.rt.flipPending) "SWITCHING CAMERA…"
+                                            else "FLIP CAMERA — now " +
+                                                (if (state.rt.cameraSide == "back") "BACK" else "FRONT"),
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                    Text(
+                                        "Switch the live lens front <-> back any time — " +
+                                            "the back lens streams the widest full-area view (1600x1200).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             } else {
                                 Text(
                                     state.rt.statusText.ifBlank { "Waiting for the camera track…" },
