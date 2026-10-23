@@ -307,13 +307,14 @@ object Constants {
      * send time (some ISPs block *.vercel.app; the Firestore write itself is
      * unaffected).
      *
-     * INVARIANT: must stay BELOW [DEDUP_WINDOW_MS] (30 min). A signal younger
-     * than this window can never re-fire spuriously, because the ID of every
-     * signal this phone already processed is guaranteed to still be sitting
-     * in the dedupe store. Raise one without the other and an old alarm
-     * could ring twice.
+     * v1.21.4 (audit F1): the old CATCHUP_SCAN_MS (25 min) age bound was
+     * removed in v1.19.3 for clock-skew tolerance and its constant is now
+     * deleted. Re-fire safety no longer comes from an age window — it comes
+     * from the TERMINAL-STATUS skip (stopped/failed/expired/delivered — see
+     * SignalsListener.isTerminalForDispatch) plus the 30-min dedupe store.
+     * "delivered" being terminal is what stops a successfully executed
+     * signal (whose doc lives 24 h) from re-firing every dedupe expiry.
      */
-    const val CATCHUP_SCAN_MS = 25 * 60 * 1000L
     /** In-memory throttle: several wake paths can fire within seconds of each
      *  other (alarm + FCM + activity resume) — one query per 4 min is plenty. */
     const val CATCHUP_MIN_INTERVAL_MS = 4 * 60 * 1000L

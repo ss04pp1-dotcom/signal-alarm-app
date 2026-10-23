@@ -132,6 +132,15 @@ class RealtimeClient(private val context: Context) {
      *  per client — a relay-retry rebuild can fire CONNECTED twice. */
     @Volatile private var screenWatchdogStarted = false
 
+    /** v1.21.4 (audit M10): the SCTP data channel reached OPEN at least
+     *  once. In CHECK mode the ping (and its pong watchdog) only arm on
+     *  DC-open — a middlebox that keeps RTP alive but drops SCTP left the
+     *  check hanging on "CHECKING…" until the kid's 10-min cap. */
+    @Volatile private var dcOpened = false
+
+    /** v1.21.4 (audit M10): the CHECK-mode data-channel-open watchdog. */
+    private var dcWatchdog: Job? = null
+
     /** v1.14.0: the offer string we last answered. A DIFFERENT string means
      *  the kid rebuilt its engine (relay-only retry) — we rebuild our side.
      *  Set synchronously in the collector; only that coroutine writes it. */
@@ -539,6 +548,10 @@ class RealtimeClient(private val context: Context) {
                         if (kind == RealtimeService.KIND_SCREEN ||
                             kind == RealtimeService.KIND_SCREEN_AUDIO
                         ) startScreenFramesWatchdog()
+                        // v1.21.4 (audit M10): in CHECK mode, also verify
+                        // the DATA CHANNEL actually opens — see
+                        // startDcOpenWatchdog().
+                        if (kind == RealtimeService.KIND_CHECK) startDcOpenWatchdog()
                     }
                     PeerConnection.PeerConnectionState.FAILED -> {
                         if (!stopped && !gotRtt) {
@@ -608,6 +621,11 @@ class RealtimeClient(private val context: Context) {
         override fun onBufferedAmountChange(previousAmount: Long) {}
         override fun onStateChange() {
             if (dataChannel?.state() == DataChannel.State.OPEN) {
+                // v1.21.4 (audit M10): record the open + retire the
+                // CHECK-mode watchdog that guards against a channel that
+                // never opens.
+                dcOpened = true
+                dcWatchdog?.cancel()
                 // For the check: ping as soon as the channel opens.
                 if (kind == RealtimeService.KIND_CHECK) sendPing()
             }
@@ -978,6 +996,32 @@ class RealtimeClient(private val context: Context) {
     }
 
     /**
+     * v1.21.4 (audit M10): CHECK-mode data-channel watchdog. The ping (and
+     * its 10 s pong watchdog) arm only from dcObserver.onStateChange when
+     * the SCTP channel OPENS, and the connect deadline is cancelled at
+     * CONNECTED — so a session that reaches CONNECTED while a middlebox
+     * silently drops SCTP had NO remaining watchdog: "CHECKING…" until the
+     * kid's 10-minute cap. If the channel is not open 15 s after CONNECTED,
+     * fail honestly instead of hanging.
+     */
+    private fun startDcOpenWatchdog() {
+        if (dcOpened || stopped) return
+        dcWatchdog?.cancel()
+        dcWatchdog = scope.launch {
+            delay(15_000L)
+            if (stopped || dcOpened || kind != RealtimeService.KIND_CHECK) return@launch
+            // Still CONNECTED with no data channel — voice/video RTP paths
+            // may still work, but the CHECK needs the channel. Fail it.
+            listener?.onPhase(
+                "failed",
+                "Connected, but the data channel never opened — a network " +
+                    "middlebox blocked it. Voice/video calls may still work.",
+            )
+            stop(byOwner = false)
+        }
+    }
+
+    /**
      * v1.17.3 (audit F1): connected-but-no-SCREEN-frames watchdog — the
      * data-channel twin of [startNoFramesWatchdog]. The kid's screen pump
      * (v1.20.3) sends one JPEG roughly every 550 ms, so if CONNECTED and
@@ -1064,6 +1108,8 @@ class RealtimeClient(private val context: Context) {
             runCatching { RtAudioRoute.restore(context) }
             routedAudio = false
         }
+        dcWatchdog?.cancel()
+        dcWatchdog = null
         executor.execute {
             runCatching { dataChannel?.close() }
             runCatching { pc?.close() }

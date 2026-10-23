@@ -97,7 +97,10 @@ function check(name, cond, detail = '') {
     `got ${res.status} ${JSON.stringify(body)}`);
 }
 
-// --- 5. Nonexistent signalId -> 404 (REAL OAuth + REAL Firestore read) ---
+// --- 5. Unauthenticated send -> 401 (the endpoint is fully authenticated
+//     since v1.18.0 — a Bearer ID token whose email matches OWNER_EMAIL is
+//     required before ANY Firestore work; this probe deliberately holds no
+//     token, mirroring the CI curl probe which accepts 401 or 404). ---
 {
   const t0 = Date.now();
   const res = await worker.fetch(new Request(BASE + '/api/send', {
@@ -107,12 +110,13 @@ function check(name, cond, detail = '') {
   }), env);
   const body = await res.json();
   const ms = Date.now() - t0;
-  check('POST unknown signalId returns 404 Signal not found (real OAuth + Firestore REST)',
-    res.status === 404 && body.error === 'Signal not found',
+  check('POST without a Bearer token returns 401 unauthorized',
+    res.status === 401 && typeof body.error === 'string' && body.error.startsWith('unauthorized'),
     `got ${res.status} ${JSON.stringify(body)}`);
-  console.log(`        (round-trip incl. OAuth token mint: ${ms} ms)`);
+  console.log(`        (round-trip: ${ms} ms)`);
 
-  // --- 6. Second call hits the cached token: must be much faster, same result ---
+  // --- 6. Second call behaves identically (no token was ever minted for
+  //        unauthenticated callers — the 401 path is cheap and stable). ---
   const t1 = Date.now();
   const res2 = await worker.fetch(new Request(BASE + '/api/send', {
     method: 'POST',
@@ -121,10 +125,10 @@ function check(name, cond, detail = '') {
   }), env);
   const body2 = await res2.json();
   const ms2 = Date.now() - t1;
-  check('Second call reuses cached OAuth token (same 404 result)',
-    res2.status === 404 && body2.error === 'Signal not found',
+  check('Second unauthenticated call returns the same 401',
+    res2.status === 401 && typeof body2.error === 'string' && body2.error.startsWith('unauthorized'),
     `got ${res2.status} ${JSON.stringify(body2)}`);
-  console.log(`        (round-trip with cached token: ${ms2} ms)`);
+  console.log(`        (round-trip: ${ms2} ms)`);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -908,7 +908,7 @@ init {
 
             result.onSuccess { signalId ->
                 _ui.value = _ui.value.copy(sending = false, resultText = "Signal sent. Waiting ${duration}s for audio to be recorded..." + unlinkedTargetNote())
-                observeAudioResult(signalId)
+                observeAudioResult(signalId, duration)
             }.onFailure { t ->
                 _ui.value = _ui.value.copy(sending = false, isError = true, isRecordingAudio = false, resultText = "Failed to send signal: ${t.message}")
             }
@@ -1168,10 +1168,37 @@ init {
     }
 
     private fun observeScreenshotResult(signalId: String) {
-        // GATE FIX: both collectors die together (see observeSnapshotResult).
+        // v1.21.4 (audit M9): gate-per-attempt — the snapshot pattern. The
+        // old version's 45 s ceiling checked the SHARED isTakingScreenshot
+        // flag, so a re-tap while a capture was pending let the OLD timer
+        // clobber the NEW attempt with "No screenshot arrived" and (when
+        // the flag was false) exit WITHOUT cancelling its gate — the old
+        // doc listeners stayed attached until the ViewModel died.
         val gate = Job()
+        screenshotGate?.cancel() // a re-tap instantly retires the old attempt
+        screenshotGate = gate
+        activeScreenshotSignalId = signalId
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun stale() = activeScreenshotSignalId != signalId
+
+        fun finish(text: String?, error: Boolean, wipe: Boolean) {
+            if (finished.getAndSet(true)) return
+            if (stale()) {
+                gate.cancel() // a newer attempt owns the UI now
+                return
+            }
+            _ui.value = _ui.value.copy(isTakingScreenshot = false, isError = error)
+            if (text != null) _ui.value = _ui.value.copy(resultText = text)
+            if (wipe) wipeCloudPayload {
+                app.firestoreRepository.clearSignalScreenshotField(signalId)
+            }
+            gate.cancel()
+        }
+
         viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalScreenshot(signalId).collect { base64 ->
+                if (stale()) return@collect
                 if (base64 != null) {
                     // Decode (encrypted or legacy-plain), keep ONE local copy
                     // on THIS phone, then wipe the cloud copy.
@@ -1182,39 +1209,30 @@ init {
                     if (bytes != null) {
                         _ui.value = _ui.value.copy(
                             screenshotBase64 = toPlainBase64(bytes),
-                            isTakingScreenshot = false,
-                            resultText = "Screenshot received — saved on this phone (cloud copy deleted)."
                         )
-                        wipeCloudPayload {
-                            app.firestoreRepository.clearSignalScreenshotField(signalId)
-                        }
+                        finish(
+                            "Screenshot received — saved on this phone (cloud copy deleted).",
+                            error = false, wipe = true,
+                        )
                     } else {
-                        _ui.value = _ui.value.copy(
-                            isTakingScreenshot = false,
-                            isError = true,
-                            resultText = "Screenshot received but could not be decoded."
+                        finish(
+                            "Screenshot received but could not be decoded.",
+                            error = true, wipe = true,
                         )
                     }
-                    gate.cancel()
                 }
             }
         }
         // Watch the signal status so a failure on the receiver (e.g. the
         // accessibility service is turned off there) resets the waiting state
         // and tells the user exactly what went wrong. v1.6.1: the doc's
-        // failReason is read too, so the message shows the REAL cause
-        // (screen was off / rate limit / upload timeout / accessibility off)
-        // instead of one generic guess.
+        // failReason is read too, so the message shows the REAL cause.
         viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalStatusWithReason(signalId)
                 .collect { (status, reason) ->
+                    if (stale()) return@collect
                     if (status == SignalStatus.failed) {
-                        _ui.value = _ui.value.copy(
-                            isTakingScreenshot = false,
-                            isError = true,
-                            resultText = screenshotFailureText(reason),
-                        )
-                        gate.cancel()
+                        finish(screenshotFailureText(reason), error = true, wipe = false)
                     }
                 }
         }
@@ -1223,15 +1241,11 @@ init {
         // message instead of an endless "Waiting for screenshot..." spinner.
         viewModelScope.launch(gate) {
             kotlinx.coroutines.delay(SCREENSHOT_WAIT_TIMEOUT_MS)
-            if (_ui.value.isTakingScreenshot) {
-                _ui.value = _ui.value.copy(
-                    isTakingScreenshot = false,
-                    isError = true,
-                    resultText = "No screenshot arrived — the receiver phone may be " +
-                        "offline or its app was closed. Try again.",
-                )
-                gate.cancel()
-            }
+            finish(
+                "No screenshot arrived — the receiver phone may be " +
+                    "offline or its app was closed. Try again.",
+                error = true, wipe = false,
+            )
         }
     }
 
@@ -1271,17 +1285,50 @@ init {
         "overlay_permission_missing" ->
             "Audio failed — enable 'Display over other apps' for the app on the " +
                 "receiver phone."
+        "audio_busy" ->
+            // v1.21.4 (audit M5): the kid now reports this honestly instead
+            // of silently ignoring the second command.
+            "Audio failed — another recording was still running on the receiver " +
+                "phone. Wait a moment and try again."
+        "audio_service_killed" ->
+            // v1.21.4 (audit B9): the kid's service was killed mid-recording.
+            "The receiver's recording was cut short — its phone killed the " +
+                "recording service. Try again."
         "audio_launch_failed", "audio_service_start_failed", "audio_recording_failed" ->
             "Audio failed to record on the receiver phone. Try again."
         else ->
             "Audio recording failed on the receiver — check its microphone permission."
     }
 
-    private fun observeAudioResult(signalId: String) {
-        // GATE FIX: both collectors die together (see observeSnapshotResult).
+    private fun observeAudioResult(signalId: String, durationSec: Int) {
+        // v1.21.4 (audit M7+M9): gate-per-attempt + a HARD CEILING scaled to
+        // the requested duration. Audio was the LAST capture observer with
+        // no ceiling at all: a kid phone that never answered (offline /
+        // force-closed) left the owner on "RECORDING…" forever — nothing in
+        // the pipeline ever writes a terminal status for the never-picked-up
+        // case. Ceiling = duration + 60 s upload margin.
         val gate = Job()
+        audioGate?.cancel() // a re-tap instantly retires the old attempt
+        audioGate = gate
+        activeAudioSignalId = signalId
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun stale() = activeAudioSignalId != signalId
+
+        fun finish(text: String?, error: Boolean) {
+            if (finished.getAndSet(true)) return
+            if (stale()) {
+                gate.cancel() // a newer attempt owns the UI now
+                return
+            }
+            _ui.value = _ui.value.copy(isRecordingAudio = false, isError = error)
+            if (text != null) _ui.value = _ui.value.copy(resultText = text)
+            gate.cancel()
+        }
+
         viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalAudio(signalId).collect { base64 ->
+                if (stale()) return@collect
                 if (base64 != null) {
                     // OWNER PRIVACY: decode (encrypted or legacy-plain), keep
                     // ONE local copy on THIS phone, then wipe the cloud copy.
@@ -1292,20 +1339,17 @@ init {
                     if (bytes != null) {
                         _ui.value = _ui.value.copy(
                             audioBase64 = toPlainBase64(bytes),
-                            isRecordingAudio = false,
-                            resultText = "Audio received — saved on this phone (cloud copy deleted)."
+                        )
+                        finish(
+                            "Audio received — saved on this phone (cloud copy deleted).",
+                            error = false,
                         )
                         wipeCloudPayload {
                             app.firestoreRepository.clearSignalAudioField(signalId)
                         }
                     } else {
-                        _ui.value = _ui.value.copy(
-                            isRecordingAudio = false,
-                            isError = true,
-                            resultText = "Audio received but could not be decoded."
-                        )
+                        finish("Audio received but could not be decoded.", error = true)
                     }
-                    gate.cancel()
                 }
             }
         }
@@ -1314,17 +1358,20 @@ init {
             // blocked in background) instead of one generic message.
             app.firestoreRepository.observeSignalStatusWithReason(signalId)
                 .collect { (status, reason) ->
+                    if (stale()) return@collect
                     if (status == SignalStatus.failed || status == SignalStatus.expired) {
-                        if (_ui.value.isRecordingAudio) {
-                            _ui.value = _ui.value.copy(
-                                isRecordingAudio = false,
-                                isError = true,
-                                resultText = audioFailureText(reason),
-                            )
-                        }
-                        gate.cancel()
+                        finish(audioFailureText(reason), error = true)
                     }
                 }
+        }
+        // v1.21.4 (audit M7): the hard ceiling.
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(durationSec * 1000L + 60_000L)
+            finish(
+                "No audio arrived — the receiver phone may be offline or its " +
+                    "app was closed. Try again.",
+                error = true,
+            )
         }
     }
 
@@ -1349,6 +1396,20 @@ init {
     /** v1.19.7: the gate of the CURRENT snapshot attempt — cancelled the
      *  instant a newer attempt starts (retires all its listeners). */
     private var snapshotGate: Job? = null
+
+    /** v1.21.4 (audit M9): the screenshot attempt that currently owns the
+     *  UI + its gate — the same re-tap protection the snapshot path has
+     *  had since v1.19.7. The old version shared ONE implicit gate, so a
+     *  re-tap let the OLD attempt's 45 s timer clobber the NEW attempt
+     *  with a false "No screenshot arrived" and leaked the old listeners. */
+    private var activeScreenshotSignalId: String? = null
+    private var screenshotGate: Job? = null
+
+    /** v1.21.4 (audit M7+M9): the audio attempt that currently owns the
+     *  UI + its gate. Audio was the last capture observer without BOTH
+     *  re-tap protection and a hard wait ceiling. */
+    private var activeAudioSignalId: String? = null
+    private var audioGate: Job? = null
 
     private fun toPlainBase64(bytes: ByteArray): String =
         android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
@@ -1399,6 +1460,51 @@ init {
     private val livePickedUp = mutableSetOf<String>()
     /** Doc-key dedupe "{sid}:{seq}" — seq numbers restart per retry signal. */
     private val liveSeenDocs = mutableSetOf<String>()
+
+    /**
+     * v1.21.4 (audit M8): LIVE chunk reorder buffer, one per active stream.
+     * Chunks upload in PARALLEL on the kid side (Semaphore 2-3) and arrive
+     * in Firestore snapshot order = doc-id LEXICOGRAPHIC — "{sid}__c10"
+     * sorts BEFORE "{sid}__c9" — so from seq 10 onward the raw arrival
+     * order swapped 2 s audio segments (garbled playback) and jittered
+     * video frames. This buffer emits strictly in seq order; after a 3 s
+     * stall with the next seq still missing it SKIPS the hole (one short
+     * gap beats every later segment playing out of order forever).
+     */
+    private class ChunkReorderer(private val stallMs: Long = 3_000L) {
+        private val lock = Any()
+        private val pending = java.util.TreeMap<Int, Pair<String, String>>()
+        private var nextSeq = -1
+        private var lastEmitAt = 0L
+
+        fun offer(seq: Int, kind: String, data: String): List<Triple<Int, String, String>> {
+            val out = mutableListOf<Triple<Int, String, String>>()
+            val now = System.currentTimeMillis()
+            synchronized(lock) {
+                if (nextSeq < 0) nextSeq = seq // first chunk defines the base
+                if (seq >= nextSeq) pending[seq] = kind to data
+                drainLocked(now, out)
+                if (pending.isNotEmpty() && now - lastEmitAt >= stallMs) {
+                    // The next expected seq never landed (lost upload or
+                    // Firestore lag) — skip forward to the lowest pending.
+                    nextSeq = pending.firstKey()
+                    drainLocked(now, out)
+                }
+            }
+            return out
+        }
+
+        private fun drainLocked(now: Long, out: MutableList<Triple<Int, String, String>>) {
+            while (true) {
+                val e = pending.firstEntry() ?: break
+                if (e.key != nextSeq) break
+                out.add(Triple(e.key, e.value.first, e.value.second))
+                pending.remove(e.key)
+                nextSeq++
+                lastEmitAt = now
+            }
+        }
+    }
     /** v1.19.10: idle-finish watchdog — restarted on every chunk doc that
      *  lands; when it fires, data was flowing and has gone silent → the
      *  stream finished (max length) or the phone went offline. */
@@ -1625,65 +1731,80 @@ init {
 
     private fun startLiveCollectorFor(signalId: String, kind: String) {
         liveCollectors += viewModelScope.launch {
+            // v1.21.4 (audit M8): per-signal reorder buffer — chunks feed
+            // through it so playback/rendering sees strictly seq-ordered
+            // data regardless of parallel-upload completion order.
+            val reorderer = ChunkReorderer()
             app.firestoreRepository.observeLiveChunks(
                 signalId,
                 onChunk = { seq, chunkKind, data ->
                     // Dedupe by sid+seq — seq restarts on every retry signal.
                     if (!liveSeenDocs.add("$signalId:$seq")) return@observeLiveChunks
-                    // v1.19.10 idle-finish watchdog: every landing chunk
-                    // pushes it back. Chunk cadence is 1.2-2 s, so 45 s of
-                    // total silence means the stream hit its max length or
-                    // the phone went offline — close the session as finished
-                    // instead of leaving a stale "streaming..." card forever.
-                    liveIdleJob?.cancel()
-                    liveIdleJob = viewModelScope.launch {
-                        delay(Constants.LIVE_IDLE_FINISH_MS)
-                        val st = _ui.value.live
-                        if (st.active && st.phase == "live") {
-                            _ui.value = _ui.value.copy(
-                                resultText = "Live broadcast finished — the " +
-                                    "phone stopped sending (max length reached " +
-                                    "or it went offline mid-stream).",
-                            )
-                            endLiveStreamLocally(false)
-                        }
+                    for ((oseq, okind, odata) in reorderer.offer(seq, chunkKind, data)) {
+                        handleLiveChunk(signalId, oseq, okind, odata)
                     }
-                    // Chunks are encrypted in the cloud (owner-only privacy)
-                    // — decode here, then hand PLAIN base64 to the existing
-                    // playback / frame-render paths.
-                    val plainBytes = PayloadCrypto.decodePayload(data)
-                        ?: return@observeLiveChunks
-                    if (chunkKind == "video" || chunkKind == "screen") {
-                        // Same encrypted-frame pipeline for camera and screen.
-                        _ui.value = _ui.value.copy(
-                            live = _ui.value.live.copy(
-                                videoFrames = _ui.value.live.videoFrames + 1,
-                                latestFrameBase64 = toPlainBase64(plainBytes),
-                                phase = "live",
-                                statusText = "",
-                            )
-                        )
-                    } else {
-                        // WAV in, raw PCM out; playback stays gapless even
-                        // against an older receiver that still sends 5 s chunks.
-                        // (audioChunksPlayed stays owned by pumpLiveAudio —
-                        // counted when PLAYED, not when merely received.)
-                        val pcm = wavToPcm(plainBytes) ?: return@observeLiveChunks
-                        synchronized(livePcmLock) { livePcmQueue.addLast(pcm) }
-                        pumpLiveAudio()
-                        _ui.value = _ui.value.copy(
-                            live = _ui.value.live.copy(
-                                phase = "live",
-                                statusText = "",
-                            )
-                        )
-                    }
-                    // Consume server-side too (keeps Firestore storage clean).
-                    app.firestoreRepository.deleteLiveChunk(signalId, seq)
                 },
                 onError = { },
             ).collect { /* events arrive via onChunk */ }
         }
+    }
+
+    /**
+     * v1.21.4 (audit M8): the per-chunk body, extracted so the reorder
+     * buffer can feed it strictly in seq order (the old body ran directly
+     * on arrival order — see ChunkReorderer for why that garbled audio).
+     */
+    private fun handleLiveChunk(signalId: String, seq: Int, chunkKind: String, data: String) {
+        // v1.19.10 idle-finish watchdog: every landing chunk
+        // pushes it back. Chunk cadence is 1.2-2 s, so 45 s of
+        // total silence means the stream hit its max length or
+        // the phone went offline — close the session as finished
+        // instead of leaving a stale "streaming..." card forever.
+        liveIdleJob?.cancel()
+        liveIdleJob = viewModelScope.launch {
+            delay(Constants.LIVE_IDLE_FINISH_MS)
+            val st = _ui.value.live
+            if (st.active && st.phase == "live") {
+                _ui.value = _ui.value.copy(
+                    resultText = "Live broadcast finished — the " +
+                        "phone stopped sending (max length reached " +
+                        "or it went offline mid-stream).",
+                )
+                endLiveStreamLocally(false)
+            }
+        }
+        // Chunks are encrypted in the cloud (owner-only privacy)
+        // — decode here, then hand PLAIN base64 to the existing
+        // playback / frame-render paths.
+        val plainBytes = PayloadCrypto.decodePayload(data)
+            ?: return
+        if (chunkKind == "video" || chunkKind == "screen") {
+            // Same encrypted-frame pipeline for camera and screen.
+            _ui.value = _ui.value.copy(
+                live = _ui.value.live.copy(
+                    videoFrames = _ui.value.live.videoFrames + 1,
+                    latestFrameBase64 = toPlainBase64(plainBytes),
+                    phase = "live",
+                    statusText = "",
+                )
+            )
+        } else {
+            // WAV in, raw PCM out; playback stays gapless even
+            // against an older receiver that still sends 5 s chunks.
+            // (audioChunksPlayed stays owned by pumpLiveAudio —
+            // counted when PLAYED, not when merely received.)
+            val pcm = wavToPcm(plainBytes) ?: return
+            synchronized(livePcmLock) { livePcmQueue.addLast(pcm) }
+            pumpLiveAudio()
+            _ui.value = _ui.value.copy(
+                live = _ui.value.live.copy(
+                    phase = "live",
+                    statusText = "",
+                )
+            )
+        }
+        // Consume server-side too (keeps Firestore storage clean).
+        app.firestoreRepository.deleteLiveChunk(signalId, seq)
     }
 
     /**
@@ -3883,7 +4004,15 @@ init {
                 targetDeviceId = _ui.value.targetDeviceId,
             )
         }
-        return sent != null && sent.isSuccess
+        if (sent == null || sent.isFailure) {
+            // v1.21.4 (audit): the wake send failed — the kid will NEVER
+            // answer, so the freshly-created session doc is garbage. The
+            // TTL cron sweeps signals and LIVE sessions but never-started
+            // rt_sessions docs used to linger for 2 h. Delete it now.
+            runCatching { RealtimeSignaling.deleteSession(sessionId) }
+            return false
+        }
+        return true
     }
 
     override fun onCleared() {

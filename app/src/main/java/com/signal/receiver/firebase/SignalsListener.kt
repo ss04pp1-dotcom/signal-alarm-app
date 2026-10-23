@@ -2,6 +2,7 @@ package com.signal.receiver.firebase
 
 import android.util.Log
 import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -78,6 +79,32 @@ object SignalsListener {
     @Volatile private var lastCatchUpAt = 0L
     @Volatile private var poked = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * v1.21.4 (audit F1): doc ids this listener instance already dispatched.
+     * WHY: after a Firestore watch-stream reset (resume-token break — a
+     * known SDK behavior after prolonged disconnects) the SAME listener can
+     * re-deliver pre-existing docs as DocumentChange.Type.ADDED. The
+     * ProcessedSignalsStore dedupe only remembers 30 min, so without this
+     * set a reset could replay hours of history at once (every alarm
+     * re-ringing in a burst). Bounded like the dedupe ring.
+     */
+    private val seenIds = LinkedHashSet<String>()
+    private const val SEEN_MAX_N = 300
+
+    /**
+     * v1.21.4 (audit F1): statuses that must NEVER be (re-)dispatched by a
+     * delivery path. "delivered" joined the terminal set because a
+     * successfully executed signal's doc lives on for 24 h (SIGNAL_TTL_MS)
+     * while the dedupe window is only 30 min (DEDUP_WINDOW_MS) — catch-up
+     * re-read the doc every ~15 min and re-executed the alarm / lock /
+     * capture roughly every 30-45 min for up to 24 h. "sent" (and the
+     * worker's "pushed") stay dispatchable on purpose: those are the
+     * missed-signal recovery cases catch-up exists for.
+     */
+    private fun isTerminalForDispatch(status: String?): Boolean =
+        status == "stopped" || status == "failed" || status == "expired" ||
+            status == "delivered"
 
     /** v1.19.14: wake a sleeping reattach delay — see DENIED_BACKOFF_MAX_MS.
      *  Safe to call any time, from any thread; one call shortens one wait. */
@@ -168,6 +195,16 @@ object SignalsListener {
         for (change in snapshot.documentChanges) {
             if (change.type != DocumentChange.Type.ADDED) continue
             val doc = change.document
+            // v1.21.4 (audit F1): a watch-stream reset re-delivers existing
+            // docs as ADDED — filter terminal docs (a delivered/failed/
+            // stopped signal must never re-fire) and anything this listener
+            // instance already dispatched (seenIds), so a reset is a no-op.
+            val status = (doc.data[Constants.FS_FIELD_STATUS] as? String)?.lowercase()
+            if (isTerminalForDispatch(status)) continue
+            synchronized(seenIds) {
+                if (!seenIds.add(doc.id)) continue
+                while (seenIds.size > SEEN_MAX_N) seenIds.remove(seenIds.first())
+            }
             val signal = parse(doc.id, doc.data) ?: continue
             if (signal.isExpired()) {
                 Log.i(TAG, "Fallback signal ${signal.signalId} expired — ignored")
@@ -202,12 +239,19 @@ object SignalsListener {
      * instead of never.
      *
      * SAFETY (why this can never re-fire an already-run signal):
-     *  - Only signals younger than CATCHUP_SCAN_MS (25 min) are considered;
-     *    the dedupe store keeps processed IDs for 30 min (DEDUP_WINDOW_MS),
-     *    so anything this phone already ran is still remembered and skipped.
-     *    25 < 30 BY DESIGN — see the invariant note on CATCHUP_SCAN_MS.
-     *  - Signals in a terminal state (stopped / failed / expired) are
-     *    skipped outright — a stopped alarm must never ring again.
+     *  - v1.21.4 (audit F1): signals already in a terminal state for
+     *    dispatch — stopped / failed / expired / DELIVERED — are skipped
+     *    outright. "delivered" is the load-bearing part: a successful
+     *    execution leaves the doc alive for 24 h (SIGNAL_TTL_MS) while the
+     *    dedupe store only remembers 30 min (DEDUP_WINDOW_MS), so before
+     *    this fix every delivered one-shot command (alarm / lock_now /
+     *    message / snapshot …) re-fired roughly every 30-45 min for up to
+     *    24 h. "sent" / "pushed" stay dispatchable — those are the missed
+     *    signals this catch-up exists to recover.
+     *  - account_link docs that outlived their apply (the kid deletes the
+     *    doc on success; the delete can fail offline) are skipped while
+     *    this phone already holds a healthy linked session — a stale link
+     *    doc must not re-apply credentials over a working session.
      *  - Signals past the 24 h TTL are skipped, same as the FCM path.
      *  - Double delivery with FCM or the live listener is impossible:
      *    everything funnels through SignalHandler's mutex-protected dedupe.
@@ -231,7 +275,13 @@ object SignalsListener {
                 .limit(Constants.CATCHUP_QUERY_LIMIT)
                 .get()
                 .await()
-        }.getOrNull() ?: return  // offline / Firestore hiccup — next wake retries
+        }.getOrNull() ?: run {
+            // v1.21.4 (audit B5): the throttle slot is only consumed by a
+            // SUCCESSFUL query — an offline moment must not burn the next
+            // 4 minutes of missed-signal recovery.
+            synchronized(this) { lastCatchUpAt = 0L }
+            return
+        }
         for (doc in snapshot.documents) {
             // getData() is @Nullable (the doc can vanish between the query
             // snapshot and the read — e.g. the report-wipe cleanup), so
@@ -243,11 +293,23 @@ object SignalsListener {
             // assumed this phone's clock matches the owner's. On a skewed
             // clock (hours off — seen in the wild) the very first doc broke
             // the loop and catch-up NEVER delivered anything. The scan is
-            // already bounded by CATCHUP_QUERY_LIMIT (15 docs), dedupe and
-            // the terminal-status check below gate delivery, so scanning on
-            // is safe and skew-tolerant.
+            // bounded by CATCHUP_QUERY_LIMIT (15 docs) instead, and delivery
+            // is gated by the TTL check above + the terminal-status check
+            // below (v1.21.4: delivered counts as terminal) + the dedupe
+            // store — all clock-skew tolerant.
             val status = (data[Constants.FS_FIELD_STATUS] as? String)?.lowercase()
-            if (status == "stopped" || status == "failed" || status == "expired") continue
+            if (isTerminalForDispatch(status)) continue
+            // v1.21.4 (audit F1): a leftover account_link doc (the kid
+            // deletes it after a successful apply — the delete can fail
+            // offline) must not re-apply credentials over a HEALTHY linked
+            // session. Real re-links (password change → dead session →
+            // anonymous fallback) still process: those phones are NOT
+            // linked, and the real-time FCM/listener paths deliver fresh
+            // links regardless of this catch-up skip.
+            if (signal.type == SignalType.account_link && isLinkedSession()) {
+                Log.i(TAG, "Catch-up skipping stale account_link ${signal.signalId} — already linked")
+                continue
+            }
             // v1.10.7: realtime wake signals are only useful while the owner
             // is still waiting. v1.19.3: the skip is now CLOCK-FREE — the
             // old wall-clock comparison discarded every rt_ wake on a
@@ -272,6 +334,12 @@ object SignalsListener {
             }
         }
     }
+
+    /** True when this phone currently holds a non-anonymous (account or
+     *  paired) session — cheap local check, used by the account_link skip. */
+    private fun isLinkedSession(): Boolean = runCatching {
+        FirebaseAuth.getInstance().currentUser?.isAnonymous == false
+    }.getOrDefault(false)
 
     /** Current deviceId from settings ("" while registration hasn't run). */
     private suspend fun currentDeviceId(app: SignalApp): String = try {

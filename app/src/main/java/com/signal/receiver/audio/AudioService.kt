@@ -21,6 +21,7 @@ import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -29,7 +30,28 @@ import java.io.File
 class AudioService : LifecycleService() {
     private val TAG = "AudioService"
     private var recorder: MediaRecorder? = null
-    private var isRecording = false
+
+    /** v1.21.4 (audit B3): read+written from the main thread AND the IO
+     *  recording coroutine — volatile closes the visibility hole that let
+     *  a second start command pass the guard and race the first teardown. */
+    @Volatile private var isRecording = false
+
+    /**
+     * v1.21.4 (audit M5 + B3): covers the WHOLE command lifetime — recorder
+     * setup, the recording window AND the upload tail. The old flag only
+     * covered the recording window, so a second command arriving during the
+     * upload passed the guard, started recording #2, and was then killed by
+     * the first job's trailing stopSelf(). Set synchronously in
+     * onStartCommand (no dispatch race), cleared only in the job's finally.
+     */
+    @Volatile private var busy = false
+
+    /** v1.21.4 (audit B9): the signal whose capture is in flight — so a
+     *  system-initiated onDestroy can report an honest failure instead of
+     *  leaving the owner's card waiting forever. */
+    @Volatile private var currentSignalId: String? = null
+
+    private var recordJob: Job? = null
     private lateinit var tempFile: File
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -89,7 +111,40 @@ class AudioService : LifecycleService() {
         }
 
         acquireWakeLock(durationSec)
-        startRecording(signalId, durationSec)
+
+        // v1.21.4 (audit M5): honest busy-guard. A second record command
+        // arriving while one is running (or uploading) used to be SILENTLY
+        // ignored — the owner's card sat on "RECORDING…" until their own
+        // timeout. Mirror of CameraService's camera_busy honesty.
+        if (busy) {
+            reportFailure(signalId, "audio_busy")
+            return START_NOT_STICKY
+        }
+        busy = true
+
+        // v1.21.4 (audit F3): a one-shot recording REPLACES a running LIVE
+        // audio broadcast / realtime mic session on the same microphone —
+        // two readers on one mic deliver silence to both (the audio
+        // equivalent of the camera-war unbindAll() fight). Same replacement
+        // semantics the owner's STOP button would have produced; the settle
+        // delay below gives the dying client a moment to release the mic.
+        val hadLiveAudio = com.signal.receiver.live.LiveStreamService.instance != null
+        val hadRtMic = com.signal.receiver.realtime.RealtimeService.instance != null
+        runCatching { com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("audio") }
+        runCatching { com.signal.receiver.realtime.RealtimeService.stopIfRunningKindUses("mic") }
+
+        currentSignalId = signalId
+        recordJob = lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                startRecording(
+                    signalId, durationSec,
+                    settleMs = if (hadLiveAudio || hadRtMic) 1_000L else 0L,
+                )
+            } finally {
+                busy = false
+                currentSignalId = null
+            }
+        }
 
         return START_NOT_STICKY
     }
@@ -119,8 +174,12 @@ class AudioService : LifecycleService() {
         stopSelf()
     }
 
-    private fun startRecording(signalId: String, durationSec: Int) {
-        if (isRecording) return
+    private suspend fun startRecording(signalId: String, durationSec: Int, settleMs: Long = 0L) {
+        if (settleMs > 0L) {
+            // v1.21.4 (audit F3): let the just-replaced live/RT mic client
+            // finish releasing the microphone before MediaRecorder opens it.
+            delay(settleMs)
+        }
 
         tempFile = File(cacheDir, "record_${System.currentTimeMillis()}.3gp")
 
@@ -143,10 +202,8 @@ class AudioService : LifecycleService() {
             isRecording = true
 
             // Record for the owner-chosen duration, then upload.
-            lifecycleScope.launch(Dispatchers.IO) {
-                delay(durationSec * 1000L)
-                stopAndUpload(signalId)
-            }
+            delay(durationSec * 1000L)
+            stopAndUpload(signalId)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start recording", e)
             releaseRecorderSafely()
@@ -267,9 +324,38 @@ class AudioService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        recordJob?.cancel()
         if (isRecording) {
+            // v1.21.4 (audit B9): the system destroyed the service
+            // mid-recording (FGS kill / battery saver) — the owner's card
+            // would otherwise wait forever. Salvage the partial file if it
+            // holds usable audio (uploaded on the app-level scope, which
+            // survives this service), otherwise report the kill honestly.
             isRecording = false
             releaseRecorderSafely()
+            val sid = currentSignalId
+            val f = if (::tempFile.isInitialized) tempFile else null
+            val usable = sid != null && f != null && f.exists() && f.length() > 2048
+            if (sid != null) {
+                if (usable && f != null) {
+                    val app = SignalApp.get(this)
+                    app.appScope.launch {
+                        runCatching {
+                            val bytes = f.readBytes()
+                            if (bytes.isNotEmpty()) {
+                                app.firestoreRepository.updateSignalAudio(
+                                    sid, Base64.encodeToString(bytes, Base64.DEFAULT)
+                                )
+                            }
+                            f.delete()
+                        }.onFailure {
+                            runCatching { app.firestoreRepository.markSignalFailed(sid, "audio_service_killed") }
+                        }
+                    }
+                } else {
+                    reportFailure(sid, "audio_service_killed")
+                }
+            }
         }
         releaseWakeLock()
         super.onDestroy()

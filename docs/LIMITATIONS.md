@@ -22,8 +22,9 @@ receiver device.
 
 If the device is powered off, no software on the device can run. Alarms will
 queue at FCM and may be delivered when the device boots back up — but only
-within FCM's TTL (capped at 24h by the Cloud Function). After TTL expires,
-the message is dropped.
+within FCM's TTL (capped at 24 h by the push backends; the Worker's TTL
+cron also deletes signal docs older than 26 h). After TTL expires, the
+message is dropped.
 
 ## 3. Do Not Disturb (DND)
 
@@ -68,7 +69,8 @@ Google's FCM documentation explicitly states:
   FCM may be deferred until the next maintenance window.
 - If the device is offline for > FCM TTL, the message is dropped.
 
-The Cloud Function sets TTL to 24h. If you need stronger guarantees, use a
+The push backends set the FCM TTL to 24 h (and the Worker's TTL cron
+deletes signal docs after 26 h). If you need stronger guarantees, use a
 server-side keep-alive or a real-time protocol (e.g. MQTT over WebSocket,
 which would require the app to maintain a foreground service at all times —
 the trade-off there is battery cost).
@@ -132,18 +134,23 @@ NOT trigger any alarm.
 ## 12. Duplicate FCM delivery
 
 FCM occasionally delivers the same message twice (e.g. under retry paths).
-The app de-duplicates within a 5-minute window (see `ProcessedSignalsStore`).
-If the same `signalId` arrives twice within 5 minutes, only the first is
-processed. If it arrives after 5 minutes, it will fire a second time —
-this is by design, because the dedupe window is intentionally short to
-bound memory.
+The app de-duplicates within a 30-minute window (see `ProcessedSignalsStore`)
+AND — since v1.21.4 — every delivery path (FCM, fallback listener, catch-up)
+skips signals already in a terminal state (`delivered` / `failed` /
+`stopped` / `expired`), so a successfully executed command can no longer
+re-fire after the dedupe window expires. A signal that was never picked up
+stays re-deliverable by design — that is the missed-signal recovery.
 
-## 13. Cloud Function failures
+## 13. Push-backend failures
 
-If the Cloud Function fails (e.g. FCM returns an unregistered token error),
-the signal's status in Firestore will be set to `failed`. The receiver
-won't know it failed — the signal never arrived. The user should check
-`firebase functions:log` for diagnosis.
+The push backends (Cloudflare Worker primary, Vercel backup) never write
+`failed` for a push-channel error — a dead FCM token is self-healed (the
+token is cleared, the signal stays `sent` and the receiver's catch-up
+delivers it on its next wake). A signal is only marked `failed`/`expired`
+by the Worker when the target DEVICE DOC itself is missing
+(`device_not_found`). Diagnosis lives in the GitHub Actions deploy logs
+and the Worker's Cloudflare dashboard (the legacy Cloud Function in
+`functions/src/index.js` is RETIRED since v1.19.2 — do not deploy it).
 
 ## 14. Local history is capped
 
@@ -158,45 +165,47 @@ device this is sandboxed, but if you're worried about physical access,
 enable file-based encryption (default on modern Android). The app does not
 add an additional encryption layer.
 
-## 16. Security model — honest boundaries (v1.17.4 audit)
+## 16. Security model — honest boundaries (v1.21.4)
 
 **What is protected, and from whom.** Media payloads (audio / photos /
 screenshots / live chunks / reports) are AES-GCM encrypted in transit and
 at rest in Firestore (`PayloadCrypto`), and the owner's app deletes the
-cloud copy as soon as it has saved its local copy. The threat this DOES
-defend against: a breach of the Firestore database (backup leak, mis-scoped
-rules, a compromised project) — the attacker gets ciphertext only.
+cloud copy as soon as it has saved its local copy. Since v1.21.0 every
+device encrypts under its OWN server-managed key (`enc3`, stored in
+`config/media_key_{did}` — unreachable by Firestore rules); the owner
+phone holds all keys, a kid phone only its own. The threat this DOES
+defend against: a breach of the Firestore database (backup leak,
+mis-scoped rules, a compromised project) — the attacker gets ciphertext
+only — and one compromised kid phone reading another device's payloads.
 
-**What is NOT protected.** The AES key is derived from a constant compiled
-into the app. Anyone who decompiles the APK can extract it and decrypt any
-payload they ALSO obtained (see above — they cannot use it to reach into
-Firestore by itself). This is a documented trade-off: both phones in a
-deployment authenticate ANONYMOUSLY, so there is no per-user secret the two
-sides could share that an attacker with the APK would not also have. A real
-fix needs either (a) an owner passphrase entered on both phones, or
-(b) a server-held key behind real accounts — both are architectural
-changes, not patches. Do not treat captured media as safe against the
-holder of the kid APK itself.
+**What is NOT protected.** The holder of a genuine kid APK (or a rooted
+phone that extracts its session) can read THAT device's own payloads as
+they arrive; command metadata (title/type) in the signals collection is
+listable by kid sessions (that is what keeps the fallback listener and
+catch-up delivery paths working) — payload secrecy is enforced by the
+per-device keys, not by list denial. App Check (Play Integrity) raises
+the wall against scripted clients once enforced, but a rooted device can
+attempt to hook it. Do not treat captured media as safe against the
+holder of the kid phone itself.
 
-**Firestore rules are auth-only by design.** `request.auth.uid != null`
-gates every collection. Within ONE deployment's Firebase project, every
-signed-in client (i.e., every phone with either APK of that deployment)
-can read/write the project's documents — that is literally how the app
-works (owner phone reads what kid phone writes). An attacker needs the
-project's `google-services.json` (embedded in the APK) to sign in. Hardening
-options, in increasing order of effort:
-  1. **Firebase App Check** (Play Integrity provider) — blocks clients that
-     are not the genuine app binary; sideloaded APKs need debug attestation.
-  2. Per-deployment shared secret required on every write (rules check a
-     field against a console-locked config doc).
-  3. Real accounts (email/password on the owner phone) + `ownerUid`-scoped
-     rules — the proper fix, requires the pairing/migration work.
+**Firestore rules are role-scoped (v1.18.0/v1.21.0).** One shared owner
+account (email match on `isOwner()`, kid-role tokens rejected since
+v1.21.4), paired kid sessions bounded to their OWN device/signal/chunk
+docs (`isKid()` + `did` claim, identity fields frozen), `config/*`
+blocked for every client. Anonymous users have no access at all. The
+remaining accepted residuals: kid sessions may LIST signal metadata;
+`rt_sessions` signaling docs are shared-writable by kids (no media, 2 h
+TTL); per-isolate rate limits on the Worker are best-effort. See
+`docs/SECURITY.md` for the full rollout order (rules → `RULES_KID_READY`
+→ App Check → `ENFORCE_APP_CHECK`).
 
 **TURN credential fetch retries.** On a network that blocks the Cloudflare
-credential endpoint, a cold session start can spend up to ~13.6 s in the
-3-attempt fetch before falling back (cached/owner-shared credentials make
-this a once-per-10-hours worst case). This is deliberate: relay capability
-is what makes same-WiFi / symmetric-NAT sessions work at all.
+credential endpoint, a cold session start can spend up to ~25 s in the
+3-attempt fetch (coroutine cancellation cannot interrupt a blocking
+HttpURLConnection — 2 x 4 s timeouts per attempt) before falling back
+(cached/owner-shared credentials make this a once-per-10-hours worst
+case). This is deliberate: relay capability is what makes same-WiFi /
+symmetric-NAT sessions work at all.
 
 ## 17. Chinese-ROM battery managers (MIUI / ColorOS / OriginOS)
 

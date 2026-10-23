@@ -510,3 +510,77 @@ describe('v1.21.0 kid sessions — rt_sessions + config', () => {
     await assertFails(kidDb().doc(doc).set({ keyB64: 'AAA', keyId: 'x#1' }));
   });
 });
+
+describe('v1.21.4 (audit F2) — kid token that ALSO carries the owner email claim', () => {
+  // The securetoken backend copies the shared account's EMAIL claim into
+  // custom-token sessions minted for that uid (documented in the Worker's
+  // v1.21.2 /api/send fix). isOwner() must reject such tokens on the ROLE
+  // claim — otherwise every paired kid phone becomes a FULL owner in
+  // Firestore the moment RULES_KID_READY flips, voiding the whole
+  // kid-bounding model. This is the exact scenario the pre-v1.21.4 rules
+  // could not see.
+  function kidWithOwnerEmailDb(did) {
+    return testEnv
+      .authenticatedContext('uid-kid-email', {
+        email: OWNER_EMAIL,
+        role: 'kid',
+        did: did || 'dev_kid1',
+      })
+      .firestore();
+  }
+
+  const kidDevice = {
+    deviceId: 'dev_kid1',
+    deviceName: 'KidPhone',
+    fcmToken: 'tok_kid',
+    ownerUid: 'uid-owner',
+    platform: 'android',
+    appVersion: '1.21.4',
+    appType: 'kid',
+    pairAnonUid: 'uid-kid-old',
+    accountLinked: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    lastSeen: new Date(),
+  };
+
+  it('is NOT an owner: cannot LIST devices', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(kidDevice));
+    await assertFails(kidWithOwnerEmailDb().collection('devices').get());
+  });
+
+  it('is NOT an owner: cannot CREATE or DELETE a device doc', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(kidDevice));
+    await assertFails(
+      kidWithOwnerEmailDb().collection('devices').doc('dev_new')
+        .set({ ...kidDevice, deviceId: 'dev_new' })
+    );
+    await assertFails(kidWithOwnerEmailDb().collection('devices').doc('dev_kid1').delete());
+  });
+
+  it('is NOT an owner: cannot CREATE an owner-shaped command signal', async () => {
+    await assertFails(
+      kidWithOwnerEmailDb().collection('signals').doc('sig_evil')
+        .set({ ...validSignal, signalId: 'sig_evil' })
+    );
+  });
+
+  it('is NOT an owner: cannot CREATE or DELETE rt_sessions', async () => {
+    await assertFails(
+      kidWithOwnerEmailDb().collection('rt_sessions').doc('sess_evil')
+        .set({ kind: 'check', status: 'pending' })
+    );
+  });
+
+  it('STILL works as a normal kid on its OWN docs (delivery unaffected)', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(kidDevice));
+    const db = kidWithOwnerEmailDb();
+    await assertSucceeds(db.collection('devices').doc('dev_kid1').get());
+    await assertSucceeds(
+      db.collection('devices').doc('dev_kid1')
+        .set({ lastSeen: new Date() }, { merge: true })
+    );
+    // And it still cannot touch ANOTHER device's doc.
+    await assertFails(db.collection('devices').doc('dev_other').get());
+  });
+});

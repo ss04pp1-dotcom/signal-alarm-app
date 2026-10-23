@@ -43,10 +43,22 @@ service cloud.firestore {
 
     // The ONE shared account that owns this deployment.
     function isOwner() {
+      // v1.21.4 (audit F2): the role guard is LOAD-BEARING. A custom-token
+      // kid session minted for the shared account's uid can carry the
+      // account's EMAIL claim (the securetoken backend copies it from the
+      // user record) — without this guard every paired kid phone would
+      // satisfy isOwner() the moment RULES_KID_READY flips, voiding the
+      // entire kid-bounding model (full read/write on every device doc,
+      // every signal, every rt_session).
+      // NOTE: token.<claim> access on a token WITHOUT that claim raises a
+      // rules ERROR (not null), which would deny the legitimate OWNER too —
+      // so the guard reads the claim through Map.get() with a safe default,
+      // never through direct property access.
       return request.auth != null
         && request.auth.token.email != null
         && request.auth.token.email != ''
-        && request.auth.token.email == '__OWNER_EMAIL__';
+        && request.auth.token.email == '__OWNER_EMAIL__'
+        && request.auth.token.get('role', '') != 'kid';
     }
 
     // v1.21.0: a paired kid session (custom token from /api/pair/token).

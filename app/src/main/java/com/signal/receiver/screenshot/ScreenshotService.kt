@@ -229,16 +229,26 @@ class ScreenshotService : AccessibilityService() {
                 true,
             )
         }
-        var quality = 70
-        var out: ByteArray
-        do {
-            val bos = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, bos)
-            out = bos.toByteArray()
-            quality -= 10
-        } while (out.size > MAX_RAW_BYTES && quality >= 30)
-        if (bitmap !== source) bitmap.recycle()
-        Base64.encodeToString(out, Base64.DEFAULT)
+        try {
+            var quality = 70
+            var out: ByteArray
+            do {
+                val bos = ByteArrayOutputStream()
+                bitmap.compress(Bitmap.CompressFormat.JPEG, quality, bos)
+                out = bos.toByteArray()
+                quality -= 10
+            } while (out.size > MAX_RAW_BYTES && quality >= 30)
+            Base64.encodeToString(out, Base64.DEFAULT)
+        } finally {
+            // v1.21.4 (audit B6): recycle BOTH bitmaps. The old code only
+            // recycled the scaled copy — the full-res software bitmap from
+            // toSoftwareBitmap (a 1080x2400 screen ≈ 10 MB of native memory)
+            // was left to the GC on every one-shot capture (up to 3 attempts
+            // per command ≈ 30 MB of churn). The live path already did this
+            // right (compressForLive); this makes the one-shot path match.
+            if (bitmap !== source) bitmap.recycle()
+            source.recycle()
+        }
     } catch (t: Throwable) {
         Log.e(TAG, "Screenshot compression failed", t)
         null

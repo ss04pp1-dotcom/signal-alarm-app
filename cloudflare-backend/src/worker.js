@@ -625,9 +625,22 @@ async function handleTurn(request, env) {
   // would lose the TURN relay and silently regress to STUN-only.
   const kidOk = verdict.role === 'kid' && !!verdict.did;
   const ownerOk = verdict.email &&
-    String(verdict.email).toLowerCase() === String(env.OWNER_EMAIL).toLowerCase();
+    String(verdict.email).toLowerCase() === String(env.OWNER_EMAIL).toLowerCase() &&
+    // v1.21.4 (audit F2): kid sessions never count as the owner here — a
+    // swapped kid token can carry the account's email claim (see /api/send
+    // and /api/key). kidOk above is the only legitimate kid entry; both
+    // paths grant the same TURN credentials anyway, this is consistency +
+    // defense in depth.
+    verdict.role !== 'kid';
   if (!ownerOk && !kidOk) {
     return json({ error: 'forbidden: not the owner account' }, 403);
+  }
+  // v1.21.4 (audit H): App Check is verified on /api/turn as well —
+  // SECURITY.md already promised it ("a minted ID token alone no longer
+  // gets TURN credentials") but this route never actually checked the
+  // header. Verified when present, required once ENFORCE_APP_CHECK='1'.
+  if (!(await appCheckOk(request, env))) {
+    return json({ error: 'app_check_failed' }, 403);
   }
   const identity = kidOk ? 'did:' + verdict.did : 'id:' + verdict.email;
   if (!allowRequest('turn/' + identity, TURN_LIMIT, SEND_WINDOW_MS)) {
@@ -750,7 +763,16 @@ async function pairIdentity(request, env) {
   if (!verdict.ok || !verdict.uid) {
     return { error: json({ error: 'unauthorized: ' + (verdict.reason || 'no_uid') }, 401) };
   }
-  return { sa, uid: verdict.uid };
+  // v1.21.4 (audits F4/M11): surface role/did/email so route handlers can
+  // bind decisions to WHO is calling (account session vs paired kid vs
+  // anonymous), not just to a valid uid.
+  return {
+    sa,
+    uid: verdict.uid,
+    role: verdict.role || null,
+    did: verdict.did || null,
+    email: verdict.email || null,
+  };
 }
 
 /** Valid timestamp string (RFC3339) or null. */
@@ -824,6 +846,26 @@ async function handlePairRegister(request, env) {
     const pid = id.sa.project_id;
     const path = 'devices/' + encodeURIComponent(deviceId);
     const existing = await fsGetDoc(pid, token, path);
+    // v1.21.4 (audit M11): KID-SESSION SELF-HEAL. Under the v1.21.0 rules
+    // the devices CREATE is owner-only, so when the owner deletes a paired
+    // kid's doc from "Manage devices" the kid's heartbeat could NEVER
+    // re-create it (the v1.19.1 fallback below only fired for anonymous
+    // sessions) — the phone went permanently invisible: every send ended
+    // "device_not_found" and only a full reinstall could recover it. A
+    // paired kid session (role:'kid' custom token, same uid as the account)
+    // may now re-register — but ONLY its OWN did, and ONLY when the doc is
+    // actually missing (an existing doc is refreshed by the rules-allowed
+    // direct UPDATE; a worker register would race it and reset identity).
+    // The doc is written in its PAIRED state (see the fields override
+    // below) so the pairing bindings survive the round-trip.
+    if (id.role === 'kid') {
+      if (id.did !== deviceId) {
+        return json({ error: 'forbidden: kid session may only register its own device' }, 403);
+      }
+      if (existing) {
+        return json({ error: 'device_exists' }, 409);
+      }
+    }
     // v1.19.11 REBIND MARKER: true when this registration takes over a
     // STALE LINKED doc (the self-healing rebind path). The doc then carries
     // `rebindAt` so the OWNER app can show a warning card ("this device was
@@ -895,6 +937,17 @@ async function handlePairRegister(request, env) {
       linkedEmail: { stringValue: '' },
       linkedAt: { nullValue: null },
     };
+    // v1.21.4 (audit M11): a kid-session self-heal writes the doc in its
+    // PAIRED state — the phone just recovered from an owner-side delete,
+    // not from a reinstall; un-pairing it here would lock it out of every
+    // kid-scoped rule (its live session IS the paired kid token).
+    // pairAnonUid = id.uid is correct: the custom token keeps the account
+    // uid, so a later /api/pair/poll binding still matches this session.
+    if (id.role === 'kid') {
+      fields.accountLinked = { booleanValue: true };
+      fields.linkedEmail = { stringValue: env.OWNER_EMAIL || '' };
+      fields.linkedAt = { timestampValue: nowIso };
+    }
     if (appType) fields.appType = { stringValue: appType };
     if (perm) {
       const pf = {};
@@ -1060,6 +1113,21 @@ async function handlePairToken(request, env) {
   }
   const id = await pairIdentity(request, env); // any valid project token (anonymous or account)
   if (id.error) return id.error;
+  // v1.21.4 (audit F4): BIND THE MINT TO THE ACCOUNT SESSION. pairIdentity
+  // accepts ANY valid project token — including anonymous ones that anyone
+  // holding the Firebase API key (baked into every APK) can mint. The
+  // checks below prove the DEVICE is linkable (exists, appType kid,
+  // accountLinked) but never proved the CALLER is the account that linked
+  // it: anyone knowing a deviceId could mint a kid token for that device
+  // and then rewrite its fcmToken (hijacking or DoS-ing its push channel)
+  // or inject chunks into its streams. The v1.21.1 comment assumed
+  // "accountLinked implies the account uid is calling" — this makes it
+  // TRUE instead of assumed. Only the shared owner account session (the
+  // one /api/pair/poll delivered the credentials to) may swap a phone.
+  if (id.role === 'kid' || !id.email ||
+      String(id.email).toLowerCase() !== String(env.OWNER_EMAIL || '').toLowerCase()) {
+    return json({ error: 'forbidden: only the owner account session may pair this device' }, 403);
+  }
   if (!allowRequest('pairtoken/' + id.uid, PAIR_TOKEN_LIMIT, SEND_WINDOW_MS)) {
     return json({ error: 'rate_limited' }, 429);
   }
@@ -1201,7 +1269,15 @@ async function handleKey(request, env) {
   if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
 
   const ownerOk = verdict.email &&
-    String(verdict.email).toLowerCase() === String(env.OWNER_EMAIL).toLowerCase();
+    String(verdict.email).toLowerCase() === String(env.OWNER_EMAIL).toLowerCase() &&
+    // v1.21.4 (audit F2): a custom-token session for the shared account's
+    // uid CAN carry the account's email claim (the securetoken backend
+    // copies it from the user record) — without this role guard a paired
+    // kid session passed the owner check and could fetch did=all, i.e.
+    // EVERY device's media key, defeating the per-device key model.
+    // kidOk below remains the only legitimate kid entry; a kid may only
+    // ever ask for its OWN did (enforced further down).
+    verdict.role !== 'kid';
   const kidOk = verdict.role === 'kid' && !!verdict.did;
   if (!ownerOk && !kidOk) return json({ error: 'forbidden' }, 403);
 

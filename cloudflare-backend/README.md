@@ -1,10 +1,10 @@
 # Cloudflare Worker push backend
 
 Drop-in replacement for `vercel-backend/api/send.js` — same request, same
-responses, same signal-status semantics. No app update needed: after
-deploying, paste the Worker URL into the OWNER app's
-**Settings → Backend URL** field and every signal push goes through
-Cloudflare instead of Vercel.
+responses, same signal-status semantics. The backend URLs are FIXED in the
+app since v1.10.5 (Constants.kt — no Settings field anywhere): the app
+fires BOTH backends per signal, the Worker primary and Vercel as backup.
+This README covers deploying/operating the Worker itself.
 
 ## Why a second backend?
 
@@ -46,18 +46,16 @@ variables → Actions → New repository secret):
 | `CLOUDFLARE_API_TOKEN` | Cloudflare dashboard → My Profile (top right) → **API Tokens** → Create Token → use the **"Edit Cloudflare Workers" template** → Continue → Create Token → copy |
 | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare dashboard → **Workers & Pages** → right sidebar **Account ID** (32 hex characters) |
 
-That's it. The Firebase `SERVICE_ACCOUNT` JSON is optional as a secret —
-when it is not set, the workflow automatically extracts the key already
-embedded in `vercel-backend/api/send.js` (the repo is private) and binds
-it. To provide it explicitly instead, add a third secret `SERVICE_ACCOUNT`
-containing the whole JSON (Firebase console → Project settings → Service
-accounts → Generate new private key).
-
-Then: **Actions tab → "Deploy Cloudflare Worker" → Run workflow** (first
-run), and every future push under `cloudflare-backend/` redeploys
-automatically. The workflow also smoke-tests the deployed URL and expects
-`404 {"error":"Signal not found"}` — proof that the Worker is alive and
-talking to Firebase.
+The `SERVICE_ACCOUNT` secret is REQUIRED — the deploy workflow
+**hard-fails without it** (since 2026-10-19 the old key that used to be
+embedded in `vercel-backend/api/send.js` was removed from the repo and
+disabled at Google after GitHub secret scanning flagged it). Add it as a
+GitHub secret containing the whole JSON (Firebase console → Project
+settings → Service accounts → Generate new private key), together with
+`OWNER_EMAIL` (the shared owner account's email). The workflow also
+auto-creates and binds the TURN key pair and smoke-tests the deployed
+URL — the probe accepts `401` (unauthenticated) or `404` (authenticated
+but unknown signal), either proving the Worker is alive.
 
 ### Option B — manual deploy (from this folder, Node 18+)
 
@@ -75,17 +73,17 @@ talking to Firebase.
 
 ### After either option
 
-1. Copy the deployed URL (Actions log or wrangler output), e.g.
-   `https://signal-alarm-push.<your-subdomain>.workers.dev`
-2. **Owner app** → Settings → Push Backend → Primary API endpoint URL →
-   `https://signal-alarm-push.<your-subdomain>.workers.dev/api/send`
-   (any path works — the Worker is path-agnostic — but keeping `/api/send`
-   matches the app's display logic). Since app v1.10.4 BOTH this Worker and
-   the default Vercel backend fire per signal.
-3. **Test** (any machine):
+1. The deployed URL (Actions log or wrangler output), e.g.
+   `https://signal-alarm-push.<your-subdomain>.workers.dev`, is used by
+   the app as the fixed primary push endpoint (`…/api/send` — any path
+   works, the Worker is path-agnostic). Since v1.10.4 BOTH this Worker and
+   the default Vercel backend fire per signal; nothing is pasted anywhere.
+2. **Test** (any machine):
 
    ```bash
-   # should print {"error":"Signal not found"} — proves the Worker is alive
+   # should print 401 {"error":"unauthorized: missing_token"} — the
+   # endpoint is fully authenticated (v1.18.0+), so this only proves the
+   # Worker is alive; the CI probe accepts 401 or 404 for the same reason.
    curl -X POST https://signal-alarm-push.<your-subdomain>.workers.dev/api/send \
         -H "Content-Type: application/json" -d '{"signalId":"probe-test"}'
    ```
@@ -103,15 +101,14 @@ npx wrangler dev   # http://127.0.0.1:8787
 
 ## Security notes
 
-- `SERVICE_ACCOUNT` is a Wrangler **secret** — it is NOT stored in this
-  repo (unlike the Vercel copy, which embeds the key in `send.js`; that
-  file predates this cleanup — treat the key as sensitive, rotate it if
-  the repo ever goes public).
+- `SERVICE_ACCOUNT` + `OWNER_EMAIL` are Wrangler/GitHub **secrets** —
+  neither is stored in this repo (the Vercel copy's embedded key was
+  removed 2026-10-19 and the key itself disabled at Google; the dead key
+  remains in git history, which is one reason the repo must stay private).
 - The key grants Firestore read/write + FCM send for the whole Firebase
-  project. Repo is **private** — keep it that way while keys are inside.
+  project. Repo is **private** — keep it that way.
 - The Worker does not log the FCM token or message bodies.
-- Endpoint is unauthenticated (same as the Vercel one): it only accepts a
-  `signalId` of an existing signal doc and can only push to the device
-  that signal already targets. Rate-limit consideration: free Workers
-  tier handles 100k req/day; if abuse ever matters, add a shared-secret
-  header check (`env.SHARED_SECRET`) in `worker.js`.
+- Every route is AUTHENTICATED (v1.18.0+): a valid Firebase ID token whose
+  email matches `OWNER_EMAIL` (with kid-role sessions rejected since
+  v1.21.2/v1.21.4), plus per-identity rate limits and App Check
+  (verified when present, required after `ENFORCE_APP_CHECK='1'`).

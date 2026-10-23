@@ -66,7 +66,14 @@ class FirestoreRepository(
         val listener = fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    close(error)
+                    // v1.21.4 (audit M6): close NORMALLY, not with the
+                    // error — every owner-side collector collected these
+                    // flows without a catch, so a PERMANENT Firestore error
+                    // (rules change, quota) crashed the whole app. The UI's
+                    // per-feature wait ceilings own the "never answered"
+                    // messaging; a dead listener just goes quiet.
+                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
+                    close()
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
@@ -247,8 +254,24 @@ class FirestoreRepository(
             // Cloudflare Worker pairing channel (service-account write,
             // anonymous ID token verified server-side) so the owner still
             // sees the device in Manage devices and can LINK it.
+            //
+            // v1.21.4 (audit M11): a PAIRED kid session (role:'kid' custom
+            // token) is ALSO denied the direct devices CREATE by the rules
+            // (create is owner-only) — after the owner deletes its doc from
+            // "Manage devices" the heartbeat could never re-create it, and
+            // the phone went permanently invisible (every send ended
+            // "device_not_found"). Kid sessions now route through the same
+            // Worker channel, which re-creates the doc in its PAIRED state.
+            // Account sessions (the owner phone) are intentionally NOT
+            // routed here: their direct write failing means something
+            // transient, and the worker path would wrongly re-stamp the
+            // pairing identity fields.
             val anonymous = auth.currentUser?.isAnonymous != false // null or anonymous
-            if (anonymous) {
+            val kidRole = if (anonymous) false else runCatching {
+                auth.currentUser?.getIdToken(false)?.await()
+                    ?.claims?.get("role") == "kid"
+            }.getOrDefault(false)
+            if (anonymous || kidRole) {
                 val viaWorker = com.signal.receiver.firebase.PairLinkClient.register(
                     com.signal.receiver.SignalApp.get(), data
                 )
@@ -591,7 +614,14 @@ class FirestoreRepository(
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    close(error)
+                    // v1.21.4 (audit M6): close NORMALLY, not with the
+                    // error — every owner-side collector collected these
+                    // flows without a catch, so a PERMANENT Firestore error
+                    // (rules change, quota) crashed the whole app. The UI's
+                    // per-feature wait ceilings own the "never answered"
+                    // messaging; a dead listener just goes quiet.
+                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
+                    close()
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
@@ -618,7 +648,14 @@ class FirestoreRepository(
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    close(error)
+                    // v1.21.4 (audit M6): close NORMALLY, not with the
+                    // error — every owner-side collector collected these
+                    // flows without a catch, so a PERMANENT Firestore error
+                    // (rules change, quota) crashed the whole app. The UI's
+                    // per-feature wait ceilings own the "never answered"
+                    // messaging; a dead listener just goes quiet.
+                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
+                    close()
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
@@ -656,7 +693,14 @@ class FirestoreRepository(
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    close(error)
+                    // v1.21.4 (audit M6): close NORMALLY, not with the
+                    // error — every owner-side collector collected these
+                    // flows without a catch, so a PERMANENT Firestore error
+                    // (rules change, quota) crashed the whole app. The UI's
+                    // per-feature wait ceilings own the "never answered"
+                    // messaging; a dead listener just goes quiet.
+                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
+                    close()
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
@@ -714,7 +758,14 @@ class FirestoreRepository(
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    close(error)
+                    // v1.21.4 (audit M6): close NORMALLY, not with the
+                    // error — every owner-side collector collected these
+                    // flows without a catch, so a PERMANENT Firestore error
+                    // (rules change, quota) crashed the whole app. The UI's
+                    // per-feature wait ceilings own the "never answered"
+                    // messaging; a dead listener just goes quiet.
+                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
+                    close()
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
@@ -764,7 +815,14 @@ class FirestoreRepository(
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    close(error)
+                    // v1.21.4 (audit M6): close NORMALLY, not with the
+                    // error — every owner-side collector collected these
+                    // flows without a catch, so a PERMANENT Firestore error
+                    // (rules change, quota) crashed the whole app. The UI's
+                    // per-feature wait ceilings own the "never answered"
+                    // messaging; a dead listener just goes quiet.
+                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
+                    close()
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
@@ -797,7 +855,14 @@ class FirestoreRepository(
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    close(error)
+                    // v1.21.4 (audit M6): close NORMALLY, not with the
+                    // error — every owner-side collector collected these
+                    // flows without a catch, so a PERMANENT Firestore error
+                    // (rules change, quota) crashed the whole app. The UI's
+                    // per-feature wait ceilings own the "never answered"
+                    // messaging; a dead listener just goes quiet.
+                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
+                    close()
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
@@ -1079,7 +1144,14 @@ class FirestoreRepository(
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    close(error)
+                    // v1.21.4 (audit M6): close NORMALLY, not with the
+                    // error — every owner-side collector collected these
+                    // flows without a catch, so a PERMANENT Firestore error
+                    // (rules change, quota) crashed the whole app. The UI's
+                    // per-feature wait ceilings own the "never answered"
+                    // messaging; a dead listener just goes quiet.
+                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
+                    close()
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
@@ -1114,7 +1186,14 @@ class FirestoreRepository(
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    close(error)
+                    // v1.21.4 (audit M6): close NORMALLY, not with the
+                    // error — every owner-side collector collected these
+                    // flows without a catch, so a PERMANENT Firestore error
+                    // (rules change, quota) crashed the whole app. The UI's
+                    // per-feature wait ceilings own the "never answered"
+                    // messaging; a dead listener just goes quiet.
+                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
+                    close()
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
@@ -1148,7 +1227,14 @@ class FirestoreRepository(
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    close(error)
+                    // v1.21.4 (audit M6): close NORMALLY, not with the
+                    // error — every owner-side collector collected these
+                    // flows without a catch, so a PERMANENT Firestore error
+                    // (rules change, quota) crashed the whole app. The UI's
+                    // per-feature wait ceilings own the "never answered"
+                    // messaging; a dead listener just goes quiet.
+                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
+                    close()
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
@@ -1186,7 +1272,14 @@ class FirestoreRepository(
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    close(error)
+                    // v1.21.4 (audit M6): close NORMALLY, not with the
+                    // error — every owner-side collector collected these
+                    // flows without a catch, so a PERMANENT Firestore error
+                    // (rules change, quota) crashed the whole app. The UI's
+                    // per-feature wait ceilings own the "never answered"
+                    // messaging; a dead listener just goes quiet.
+                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
+                    close()
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
@@ -1221,7 +1314,14 @@ class FirestoreRepository(
         val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    close(error)
+                    // v1.21.4 (audit M6): close NORMALLY, not with the
+                    // error — every owner-side collector collected these
+                    // flows without a catch, so a PERMANENT Firestore error
+                    // (rules change, quota) crashed the whole app. The UI's
+                    // per-feature wait ceilings own the "never answered"
+                    // messaging; a dead listener just goes quiet.
+                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
+                    close()
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {

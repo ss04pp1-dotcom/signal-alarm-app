@@ -69,7 +69,10 @@ async function verifyCaller(req) {
   try {
     const decoded = await auth.verifyIdToken(token);
     if (!decoded.email) return { ok: false, reason: 'no_email_claim' };
-    return { ok: true, email: decoded.email };
+    // v1.21.4 (audit F2): surface the role claim so the kid-session
+    // rejection below can fire (custom-token sessions can carry the
+    // account's email claim — email match alone is not an owner proof).
+    return { ok: true, email: decoded.email, role: decoded.role || null };
   } catch (e) {
     return { ok: false, reason: 'invalid_token: ' + (e && e.message) };
   }
@@ -109,6 +112,14 @@ export default async function handler(req, res) {
     }
     if (String(verdict.email).toLowerCase() !== String(ownerEmail).toLowerCase()) {
       return res.status(403).json({ error: 'forbidden: not the owner account' });
+    }
+    // v1.21.4 (audit F2 — mirrors the Worker's v1.21.2 /api/send fix):
+    // a custom-token kid session for the shared account's uid CAN carry
+    // the account's email claim (the securetoken backend copies it from
+    // the user record), which makes the email check above pass. Kid
+    // sessions must never trigger the owner-only push channel.
+    if (verdict.role === 'kid') {
+      return res.status(403).json({ error: 'forbidden: kid session' });
     }
     const identity = 'id:' + verdict.email;
     if (!allowRequest('send/' + identity, SEND_LIMIT, SEND_WINDOW_MS)) {

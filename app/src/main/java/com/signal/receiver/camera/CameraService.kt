@@ -135,14 +135,36 @@ class CameraService : LifecycleService() {
             return START_NOT_STICKY
         }
 
+        // v1.21.4 (audit F3): a snapshot REPLACES a running LIVE video
+        // broadcast / realtime camera session. ProcessCameraProvider is a
+        // process-wide singleton: this service's captureCompressed() calls
+        // unbindAll() (killing the stream's binding mid-flight) and the
+        // stream's own teardown calls unbindAll() back (killing the
+        // snapshot's ladder) — the camera war made BOTH fail. The owner
+        // asked for the NEW capture, so the old user of the camera steps
+        // aside — exactly what the owner's STOP button would have done.
+        val hadLiveVideo = com.signal.receiver.live.LiveStreamService.instance != null
+        val hadRtCamera = com.signal.receiver.realtime.RealtimeService.instance != null
+        runCatching { com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("video") }
+        runCatching { com.signal.receiver.realtime.RealtimeService.stopIfRunningKindUses("camera") }
+
         acquireWakeLock()
         captureActive.value = true
-        captureJob = lifecycleScope.launch { captureAndUpload(signalId) }
+        captureJob = lifecycleScope.launch {
+            captureAndUpload(signalId, settleMs = if (hadLiveVideo || hadRtCamera) 1_200L else 0L)
+        }
         return START_NOT_STICKY
     }
 
-    private suspend fun captureAndUpload(signalId: String) {
+    private suspend fun captureAndUpload(signalId: String, settleMs: Long = 0L) {
         try {
+            if (settleMs > 0L) {
+                // v1.21.4 (audit F3): let the just-replaced live/RT camera
+                // client finish its unbind before our ladder binds — the
+                // HAL refuses two clients and the first bind attempt is the
+                // one that used to die in the war.
+                delay(settleMs)
+            }
             val pm = getSystemService<PowerManager>()
             val screenWasOff = pm?.isInteractive != true
             val app = SignalApp.get(this)

@@ -1,5 +1,6 @@
 package com.signal.receiver.realtime
 
+import android.util.Log
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -139,7 +140,12 @@ object RealtimeSignaling {
     fun observe(sessionId: String): Flow<RtSession?> = callbackFlow {
         val listener = doc(sessionId).addSnapshotListener { snapshot, error ->
             if (error != null) {
-                close(error)
+                // v1.21.4 (audit M6): close NORMALLY, not with the error —
+                // the owner-side collectors had no catch, so a permanent
+                // Firestore error crashed the app instead of just ending
+                // the (already dead) observation.
+                Log.w("RealtimeSignaling", "Session observer failed: ${error.message}")
+                close()
                 return@addSnapshotListener
             }
             if (snapshot != null && snapshot.exists()) {

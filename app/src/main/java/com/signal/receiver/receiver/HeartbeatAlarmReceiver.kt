@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * AlarmManager-driven presence heartbeat.
@@ -38,6 +39,13 @@ import kotlinx.coroutines.launch
 class HeartbeatAlarmReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
+        // v1.21.4 (audit M12): re-arm the NEXT alarm FIRST, before any work.
+        // The old order armed it in the finally of the tick — if the process
+        // died mid-tick (an OEM killer is perfectly happy to do that while
+        // presenceTick blocks minutes on the unlinked-phone pairing poll),
+        // the exact-alarm chain broke until the next process start and only
+        // the WorkManager backup kept the phone alive.
+        HeartbeatScheduler.scheduleNext(context)
         val pending = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
@@ -45,10 +53,22 @@ class HeartbeatAlarmReceiver : BroadcastReceiver() {
                 // presenceTick (not plain heartbeat): self-heals a failed
                 // first registration so new devices eventually show up in
                 // the owner's picker even if nobody opens this app.
-                runCatching { app.presenceTick() }
-                    .onFailure { Log.w(TAG, "Alarm presence tick failed: ${it.message}") }
+                //
+                // v1.21.4 (audit M12): HARD CEILING on how long this
+                // broadcast is held. goAsync() only buys ~10 s of extra
+                // process priority by contract; presenceTick can block for
+                // minutes on the pairing poll path (LinkApplyService apply
+                // waits up to 170 s), risking ANR / "broadcast timed out"
+                // and — worse — killing the process WITH the alarm chain
+                // only half-armed. The heavy link-apply itself runs in its
+                // OWN foreground service (LinkApplyService), so cutting the
+                // tick here never aborts an in-flight apply; whatever is
+                // interrupted is idempotent and retries on the next tick.
+                withTimeoutOrNull(55_000L) {
+                    runCatching { app.presenceTick() }
+                        .onFailure { Log.w(TAG, "Alarm presence tick failed: ${it.message}") }
+                }
             } finally {
-                HeartbeatScheduler.scheduleNext(context)
                 pending.finish()
             }
         }

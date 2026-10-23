@@ -75,6 +75,19 @@ class ProcessedSignalsStore(private val context: Context) {
     }
 
     private suspend fun persist() = withContext(Dispatchers.IO) {
-        file.writeText(json.encodeToString(Envelope(entries.toList())))
+        // v1.21.4 (audit B8): atomic tmp+rename — a crash mid-writeText used
+        // to leave a truncated JSON that load() silently swallowed, wiping
+        // the dedupe history (the next catch-up could then re-execute a
+        // whole batch of non-terminal signals at once).
+        val payload = json.encodeToString(Envelope(entries.toList()))
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        tmp.writeText(payload)
+        if (!tmp.renameTo(file)) {
+            // Some ROMs refuse rename-over-existing — delete + retry once,
+            // and if even that fails, write directly (old behavior) rather
+            // than losing the dedupe state entirely.
+            file.delete()
+            if (!tmp.renameTo(file)) file.writeText(payload)
+        }
     }
 }
