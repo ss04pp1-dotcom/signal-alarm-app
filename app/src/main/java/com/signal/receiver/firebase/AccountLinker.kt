@@ -226,6 +226,19 @@ object AccountLinker {
         //    Manage-devices list; the next heartbeat re-confirms it anyway)
         //    and refresh presence under the new (account) session.
         runCatching { repo.markDeviceLinked(creds.first) }
+        // v1.21.1 (rollout sequencing): this phone now holds the shared
+        // ACCOUNT session again. If it had already paired as a kid — e.g. it
+        // swapped its anonymous pre-link session before this link arrived,
+        // or this is a RE-LINK after a password change — the local paired
+        // flag is now STALE: PairingGate would see paired=true and never
+        // re-pair, leaving the kid phone on the owner-power account session
+        // forever. Resetting here lets the next presence tick re-pair from
+        // the account uid (the same uid the Worker mints from, so every
+        // pairing binding stays intact).
+        if (com.signal.receiver.util.AppMode.KID) {
+            runCatching { app.settingsStore.setPaired(false) }
+                .onFailure { Log.w(TAG, "paired-flag reset failed: ${it.message}") }
+        }
         runCatching { app.presenceTick() }
         // v1.19.14 (audit L2): the signals fallback listener may be deep in
         // a PERMISSION_DENIED backoff from the unlinked days — poke it

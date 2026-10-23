@@ -1,0 +1,60 @@
+name: Rollout Status (v1.21.1)
+
+# =============================================================================
+# Operator's pane of glass for the docs/SECURITY.md step-3/step-4 rollout.
+# Manual only (workflow_dispatch) — read-only against the project except one
+# idempotent App Check registration attempt. Never runs on push: it exists
+# purely to answer "where are we in the rollout?" at any moment.
+#
+# Outputs (in the run log + step summary):
+#   1. devices         — appVersion, appType, accountLinked, pairedAt (the
+#                        fix-1 session-swap stamp), pairAppCheck, lastSeen
+#   2. rollout_watch   — the Worker's did=all App Check heartbeat
+#   3. App Check       — Play Integrity registration + verify authority
+#   4. Worker flags    — /api/pair/token 503 (gate OFF) vs 401 (ON)
+#   5. VERDICT         — which SECURITY.md step is next
+#
+# Secrets: SERVICE_ACCOUNT (the same one the Worker holds).
+# =============================================================================
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rollout-status
+
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+
+      - name: Write service account
+        env:
+          SERVICE_ACCOUNT: ${{ secrets.SERVICE_ACCOUNT }}
+        run: |
+          if [ -z "$SERVICE_ACCOUNT" ]; then
+            echo "::error::SERVICE_ACCOUNT secret not set."; exit 1;
+          fi
+          printf '%s' "$SERVICE_ACCOUNT" > /tmp/sa.json
+
+      - name: Rollout status + legacy census
+        run: |
+          {
+            node scripts/rollout-status.mjs /tmp/sa.json
+            node scripts/count-legacy-payloads.mjs /tmp/sa.json
+          } 2>&1 | tee /tmp/status.log
+
+      - name: Summary
+        run: |
+          echo '### Rollout Status' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/status.log >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

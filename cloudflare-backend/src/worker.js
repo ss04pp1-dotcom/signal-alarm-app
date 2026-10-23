@@ -1024,9 +1024,33 @@ async function handlePairToken(request, env) {
     // Owner / full phones never downgrade themselves; a "full" device id
     // minted here would hand an owner session kid-scoped power for nothing.
     if (device.appType !== 'kid') return json({ error: 'not_a_kid_device' }, 403);
+    // v1.21.1 (rollout sequencing): mint ONLY for linked devices. A
+    // fresh-install kid phone still on its ANONYMOUS pre-link session
+    // would otherwise swap that session for a kid token minted from the
+    // ANON uid; when the account_link then arrives, the apply replaces it
+    // with the shared account session and the stale local paired flag
+    // would keep that phone on the owner-power session forever. Requiring
+    // accountLinked makes every mint happen from the ACCOUNT uid (same
+    // uid as the swap keeps the pairing bindings intact).
+    if (device.accountLinked !== true) return json({ error: 'not_linked' }, 403);
     // Same uid in, same uid out — the swap keeps every pairing binding
     // (pairAnonUid, devices doc ownerUid) intact.
     const jwt = await mintCustomToken(id.sa, id.uid, { role: 'kid', did: deviceId });
+    // v1.21.1: best-effort operator-visible stamp (the lastPollAt pattern)
+    // so the rollout can be VERIFIED from the devices collection — pairedAt
+    // on the doc = this phone really did swap its session for the kid
+    // token. pairAppCheck records whether the minting call carried a
+    // VERIFIED App Check header (the ENFORCE_APP_CHECK pre-flight signal).
+    // A failed stamp never fails the mint.
+    fsPatchFields(pid, token, 'devices/' + encodeURIComponent(deviceId), {
+      pairedAt: { timestampValue: new Date().toISOString() },
+      pairAppCheck: {
+        stringValue: request.headers.get('x-firebase-appcheck')
+          ? 'header-verified'
+          : 'no-header',
+      },
+    }).catch(() => {});
+    console.log('pair/token: minted kid token for', deviceId, '(uid', id.uid + ')');
     return json({ token: jwt }, 200);
   } catch (error) {
     console.error('pair/token error:', error && error.message);
@@ -1159,6 +1183,20 @@ async function handleKey(request, env) {
       for (const d of devices) {
         keys[d.id] = await getOrCreateMediaKey(pid, token, d.id);
       }
+      // v1.21.1: rollout observability (docs/SECURITY.md step 3.4
+      // pre-flight). The owner phone calls did=all on every presence tick,
+      // which makes this the natural App Check heartbeat: record whether
+      // this call carried a VERIFIED X-Firebase-AppCheck header. Read by
+      // scripts/rollout-status.mjs; the operator flips ENFORCE_APP_CHECK
+      // only while this shows header-verified. Best-effort only.
+      fsPatchFields(pid, token, 'config/rollout_watch', {
+        keyAllAt: { timestampValue: new Date().toISOString() },
+        keyAllAppCheck: {
+          stringValue: request.headers.get('x-firebase-appcheck')
+            ? 'header-verified'
+            : 'no-header',
+        },
+      }).catch(() => {});
       return json({ keys }, 200);
     }
     const did = kidOk ? verdict.did : (wantDid || '');
