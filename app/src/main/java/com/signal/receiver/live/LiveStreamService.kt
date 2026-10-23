@@ -274,6 +274,27 @@ class LiveStreamService : LifecycleService() {
                 }
             )
         }
+        // v1.21.5 (audit N5+N2): a LIVE stream ALSO replaces a running
+        // ONE-SHOT capture (CameraService snapshot / AudioService recording)
+        // on the same surface — the v1.21.4 guard was one-directional, so
+        // LIVE VIDEO starting mid-snapshot re-ignited the camera war it was
+        // built to end. The displaced one-shot reports an honest "replaced"
+        // failure for its own signal. [settleMs] below then gives the dying
+        // client a moment to release the mic/camera (the audio path had NO
+        // settle at all — first chunk could be silence or
+        // live_audio_init_failed on strict HALs).
+        var stoppedOneShot = false
+        if (kind == KIND_AUDIO) {
+            runCatching {
+                if (com.signal.receiver.audio.AudioService.stopIfRunning()) stoppedOneShot = true
+            }
+        }
+        if (kind == KIND_VIDEO) {
+            runCatching {
+                if (com.signal.receiver.camera.CameraService.stopIfRunning()) stoppedOneShot = true
+            }
+        }
+        val settleMs = if (stoppedOneShot) 1_000L else 0L
         // v1.10.8: a pending post-stream warm-hold is replaced by the new
         // stream too (the async OLD finally may schedule one a moment
         // later — its own isActive guard keeps it from stopping us).
@@ -302,16 +323,28 @@ class LiveStreamService : LifecycleService() {
         // suspend (delay) between frames so the thread stays responsive.
         streamJob = if (kind == KIND_AUDIO) {
             lifecycleScope.launch(Dispatchers.IO) {
-                runStream(signalId, kind, myGen, this)
+                runStream(signalId, kind, myGen, this, settleMs)
             }
         } else {
-            lifecycleScope.launch { runStream(signalId, kind, myGen, this) }
+            lifecycleScope.launch { runStream(signalId, kind, myGen, this, settleMs) }
         }
         return START_NOT_STICKY
     }
 
-    private suspend fun runStream(signalId: String, kind: String, myGen: Int, scope: CoroutineScope) {
+    private suspend fun runStream(
+        signalId: String,
+        kind: String,
+        myGen: Int,
+        scope: CoroutineScope,
+        settleMs: Long = 0L,
+    ) {
         try {
+            if (settleMs > 0L) {
+                // v1.21.5 (audit N2/N5): the just-replaced one-shot / realtime
+                // client releases the mic/camera asynchronously — give it a
+                // moment before AudioRecord / the camera ladder opens.
+                delay(settleMs)
+            }
             // [scope] = the launching coroutine's scope — passed down so the
             // stream loops can check isActive (a plain suspend member
             // function has NO CoroutineScope receiver of its own).

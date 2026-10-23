@@ -20,6 +20,7 @@ import com.signal.receiver.R
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.ForegroundGate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -51,12 +52,36 @@ class AudioService : LifecycleService() {
      *  leaving the owner's card waiting forever. */
     @Volatile private var currentSignalId: String? = null
 
+    /** v1.21.5: set by stopForReplacement so the onDestroy salvage reports
+     *  the REAL reason (a newer mic command replaced this recording), not a
+     *  generic "service killed". */
+    @Volatile private var replacedByNewerCommand = false
+
     private var recordJob: Job? = null
     private lateinit var tempFile: File
     private var wakeLock: PowerManager.WakeLock? = null
 
     private companion object {
         const val NOTIF_ID = 2002
+
+        /** v1.21.5: the RUNNING instance, so RealtimeService /
+         *  LiveStreamService can replace a one-shot recording the same way
+         *  AudioService replaces them (audit N5 — the v1.21.4 conflict guard
+         *  was one-directional: a realtime mic session starting mid-recording
+         *  put two readers on one mic = silence to both). */
+        @Volatile private var instance: AudioService? = null
+            private set
+
+        /** v1.21.5: stop a running one-shot recording because a NEWER command
+         *  needs the microphone. The B9 salvage in onDestroy uploads the
+         *  partial file (or reports the replacement honestly). Returns true
+         *  when something was stopped. */
+        fun stopIfRunning(): Boolean {
+            val svc = instance ?: return false
+            if (!svc.busy) return false
+            svc.stopForReplacement()
+            return true
+        }
     }
 
     override fun onCreate() {
@@ -134,6 +159,7 @@ class AudioService : LifecycleService() {
         runCatching { com.signal.receiver.realtime.RealtimeService.stopIfRunningKindUses("mic") }
 
         currentSignalId = signalId
+        instance = this
         recordJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 startRecording(
@@ -204,6 +230,16 @@ class AudioService : LifecycleService() {
             // Record for the owner-chosen duration, then upload.
             delay(durationSec * 1000L)
             stopAndUpload(signalId)
+        } catch (ce: CancellationException) {
+            // v1.21.5: the service is being destroyed (replacement stop by a
+            // newer mic command, or a system kill) — onDestroy's B9 salvage
+            // owns the honest reporting + partial upload. The old generic
+            // catch mislabeled this as "audio_recording_failed" (the
+            // recording itself had NOT failed — the upload window was cut)
+            // and raced the salvage's status writes.
+            Log.i(TAG, "Recording cancelled (service destroyed) — salvage in onDestroy")
+            releaseRecorderSafely()
+            isRecording = false
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start recording", e)
             releaseRecorderSafely()
@@ -273,14 +309,21 @@ class AudioService : LifecycleService() {
     }
 
     /** Persist a failed upload so [com.signal.receiver.audio.PendingAudioWorker]
-     *  can retry it when connectivity returns. */
+     *  can retry it when connectivity returns. v1.21.5: the queue file is
+     *  ENCRYPTED at rest (Keystore-wrapped AES-GCM — see PendingAudioCrypto);
+     *  a Keystore/disk refusal falls back to the old plaintext write — a
+     *  queued copy beats a lost recording. */
     private fun queueForRetry(signalId: String, base64: String) {
         runCatching {
             val dir = File(filesDir, Constants.DIR_PENDING_AUDIO)
             if (!dir.exists()) dir.mkdirs()
-            File(dir, "$signalId.b64").writeText(base64)
+            val f = File(dir, "$signalId.b64")
+            val ok = PendingAudioCrypto.writeEncrypted(
+                f, base64.toByteArray(Charsets.UTF_8)
+            )
+            if (!ok) f.writeText(base64)
             PendingAudioWorker.enqueue(this)
-            Log.w(TAG, "Audio upload queued for retry ($signalId)")
+            Log.w(TAG, "Audio upload queued for retry ($signalId, encrypted=$ok)")
         }.onFailure { Log.e(TAG, "Could not queue audio for retry", it) }
     }
 
@@ -323,7 +366,16 @@ class AudioService : LifecycleService() {
         wakeLock = null
     }
 
+    /** v1.21.5: the owner asked for a NEWER mic command — this recording
+     *  steps aside. stopSelf() triggers onDestroy, whose B9 salvage uploads
+     *  the partial file (or reports an honest replacement reason). */
+    private fun stopForReplacement() {
+        replacedByNewerCommand = true
+        stopSelf()
+    }
+
     override fun onDestroy() {
+        instance = null
         recordJob?.cancel()
         if (isRecording) {
             // v1.21.4 (audit B9): the system destroyed the service
@@ -337,6 +389,9 @@ class AudioService : LifecycleService() {
             val f = if (::tempFile.isInitialized) tempFile else null
             val usable = sid != null && f != null && f.exists() && f.length() > 2048
             if (sid != null) {
+                val reason =
+                    if (replacedByNewerCommand) "audio_replaced_by_newer_command"
+                    else "audio_service_killed"
                 if (usable && f != null) {
                     val app = SignalApp.get(this)
                     app.appScope.launch {
@@ -349,11 +404,25 @@ class AudioService : LifecycleService() {
                             }
                             f.delete()
                         }.onFailure {
-                            runCatching { app.firestoreRepository.markSignalFailed(sid, "audio_service_killed") }
+                            runCatching { app.firestoreRepository.markSignalFailed(sid, reason) }
                         }
                     }
                 } else {
-                    reportFailure(sid, "audio_service_killed")
+                    reportFailure(sid, reason)
+                }
+            }
+        } else if (busy && currentSignalId != null) {
+            // v1.21.5: destroyed during the UPLOAD TAIL (recording finished,
+            // upload in flight — e.g. a replacement stop or an FGS kill). The
+            // recording itself SUCCEEDED, so queue the temp file for the
+            // worker instead of leaving the owner's card to its wait ceiling.
+            val sid = currentSignalId
+            val f = if (::tempFile.isInitialized) tempFile else null
+            if (sid != null && f != null && f.exists() && f.length() > 0) {
+                runCatching {
+                    val base64 = Base64.encodeToString(f.readBytes(), Base64.DEFAULT)
+                    queueForRetry(sid, base64)
+                    f.delete()
                 }
             }
         }

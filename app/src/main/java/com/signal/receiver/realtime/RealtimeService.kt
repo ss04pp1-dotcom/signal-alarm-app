@@ -271,14 +271,29 @@ class RealtimeService : LifecycleService() {
         // the new session with a confusing "camera did not start" while the
         // old stream kept burning battery in the background. The LIVE
         // service does the mirror-image check when IT starts.
+        //
+        // v1.21.5 (audit N5): the guard now ALSO replaces a running ONE-SHOT
+        // capture (CameraService snapshot / AudioService recording) on the
+        // same surface. The v1.21.4 guard was one-directional — a realtime
+        // camera session starting mid-snapshot put CameraX (the snapshot
+        // ladder) and Camera2 (WebRTC's capturer) on the same lens, and both
+        // failed; same for two readers on one mic. The displaced service
+        // reports an honest "replaced" failure for its own signal.
+        var stoppedOneShot = false
         if (kindUsesMic(kind)) {
             runCatching {
                 com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("audio")
+            }
+            runCatching {
+                if (com.signal.receiver.audio.AudioService.stopIfRunning()) stoppedOneShot = true
             }
         }
         if (kindUsesCamera(kind)) {
             runCatching {
                 com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("video")
+            }
+            runCatching {
+                if (com.signal.receiver.camera.CameraService.stopIfRunning()) stoppedOneShot = true
             }
         }
         if (kindUsesScreen(kind)) {
@@ -301,6 +316,14 @@ class RealtimeService : LifecycleService() {
         val myGen = generation.incrementAndGet()
         sessionJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
+                if (stoppedOneShot) {
+                    // v1.21.5 (audit N5): let the displaced one-shot capture
+                    // finish releasing its camera/mic (stop → onDestroy →
+                    // cancel is asynchronous) before WebRTC's capturer opens
+                    // the same device — mirrors the settle the one-shot
+                    // services give US when they replace a running session.
+                    delay(1_200L)
+                }
                 runSession(sessionId, kind)
             } catch (ce: CancellationException) {
                 Log.i(TAG, "realtime session ended: ${ce.message}")

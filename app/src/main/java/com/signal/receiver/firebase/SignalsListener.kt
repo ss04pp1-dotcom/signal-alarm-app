@@ -216,6 +216,15 @@ object SignalsListener {
                 Log.i(TAG, "Fallback signal ${signal.signalId} expired — ignored")
                 continue
             }
+            // v1.21.5 (audit N1): same account_link guard catchUp has since
+            // v1.21.4 — a watch-stream reset re-delivering a leftover link doc
+            // (apply succeeded, its delete still queued offline) must not
+            // re-apply credentials over a HEALTHY linked session. Real
+            // re-links still process: those phones are NOT linked.
+            if (signal.type == SignalType.account_link && isLinkedSession()) {
+                Log.i(TAG, "Fallback skipping stale account_link ${signal.signalId} — already linked")
+                continue
+            }
             Log.i(TAG, "Fallback delivery of ${signal.type} signal ${signal.signalId}")
             scope.launch {
                 runCatching { SignalHandler.handle(app, signal) }
@@ -266,13 +275,16 @@ object SignalsListener {
      */
     suspend fun catchUp(app: SignalApp) {
         val now = System.currentTimeMillis()
+        // v1.21.5 (audit N5): the blank-deviceId check runs BEFORE the
+        // throttle slot is consumed — the pre-registration minutes of a
+        // fresh install used to burn the 4-min slot on every wake.
+        val deviceId = currentDeviceId(app)
+        if (deviceId.isBlank()) return
         // Throttle: alarm + FCM + resume can all fire within seconds.
         synchronized(this) {
             if (now - lastCatchUpAt < Constants.CATCHUP_MIN_INTERVAL_MS) return
             lastCatchUpAt = now
         }
-        val deviceId = currentDeviceId(app)
-        if (deviceId.isBlank()) return
         val snapshot = runCatching {
             FirebaseFirestore.getInstance()
                 .collection(Constants.FS_COLLECTION_SIGNALS)

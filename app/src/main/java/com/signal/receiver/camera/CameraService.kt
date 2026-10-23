@@ -80,6 +80,29 @@ class CameraService : LifecycleService() {
          * possibly-too-short delay).
          */
         val captureActive = MutableStateFlow(false)
+
+        /** v1.21.5: the RUNNING instance, so RealtimeService /
+         *  LiveStreamService can replace a one-shot snapshot the same way
+         *  CameraService replaces them (audit N5 — the v1.21.4 conflict
+         *  guard was one-directional: starting a realtime camera session
+         *  mid-snapshot re-ignited the two-clients-one-camera war). */
+        @Volatile private var instance: CameraService? = null
+            private set
+
+        /** v1.21.5: true when a one-shot capture is actually in flight —
+         *  checked by [stopIfRunning] callers to size their settle delay. */
+        val isCapturing: Boolean get() = instance?.captureJob?.isActive == true
+
+        /** v1.21.5: stop a running one-shot snapshot because a NEWER command
+         *  (realtime camera / live video) needs the camera. Reports an honest
+         *  failure for the displaced signal so the owner's card does not sit
+         *  on its wait ceiling. Returns true when something was stopped. */
+        fun stopIfRunning(): Boolean {
+            val svc = instance ?: return false
+            if (svc.captureJob?.isActive != true) return false
+            svc.stopForReplacement()
+            return true
+        }
     }
 
     /**
@@ -93,6 +116,23 @@ class CameraService : LifecycleService() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var captureJob: Job? = null
+
+    /** v1.21.5: the signal whose capture is in flight — so a replacement
+     *  stop (RealtimeService / LiveStreamService taking the camera over)
+     *  can report an honest failure instead of leaving the owner's card on
+     *  its wait ceiling. */
+    @Volatile private var activeSignalId: String? = null
+
+    /** v1.21.5: the owner asked for a NEWER camera command — this capture
+     *  steps aside (the same semantics the owner's STOP button would have
+     *  produced for the OLD signal). Photos already uploaded stay (the
+     *  owner's listener shows them progressively); the missing completion
+     *  marker is replaced by an honest failure write. */
+    private fun stopForReplacement() {
+        val sid = activeSignalId
+        if (sid != null) reportFailure(sid, "camera_replaced_by_newer_command")
+        stopSelfClean()
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -134,6 +174,8 @@ class CameraService : LifecycleService() {
             reportFailure(signalId, "camera_busy")
             return START_NOT_STICKY
         }
+        instance = this
+        activeSignalId = signalId
 
         // v1.21.4 (audit F3): a snapshot REPLACES a running LIVE video
         // broadcast / realtime camera session. ProcessCameraProvider is a
@@ -493,7 +535,7 @@ class CameraService : LifecycleService() {
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::CameraService",
-        ).apply { acquire(150_000L) /* 2.5 min cap — covers v1.19.7 per-lens retry ladders + dim-wake */ }
+        ).apply { acquire(200_000L) /* ~3.3 min cap — covers the v1.19.7 per-lens ladders + the v1.21.5 dim-wake worst case (~44 s) + upload joins */ }
     }
 
     private fun releaseWakeLock() {
@@ -507,6 +549,7 @@ class CameraService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        instance = null
         captureJob?.cancel()
         runCatching { cameraLifecycle.destroy() }
         releaseWakeLock()

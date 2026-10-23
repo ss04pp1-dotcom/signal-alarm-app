@@ -34,11 +34,14 @@ object OwnerMediaStore {
     private fun file(ctx: Context, name: String): File = File(dir(ctx), name)
 
     // --- save (always REPLACES = only the latest is ever kept) ---
+    // v1.21.5: every save returns whether it SUCCEEDED — the caller must
+    // not wipe the cloud copy of a media item that never landed on disk
+    // (disk-full / IO error used to destroy the only remaining version).
 
-    fun saveAudio(ctx: Context, bytes: ByteArray) = write(ctx, AUDIO, bytes)
-    fun saveFront(ctx: Context, bytes: ByteArray) = write(ctx, FRONT, bytes)
-    fun saveBack(ctx: Context, bytes: ByteArray) = write(ctx, BACK, bytes)
-    fun saveScreenshot(ctx: Context, bytes: ByteArray) = write(ctx, SHOT, bytes)
+    fun saveAudio(ctx: Context, bytes: ByteArray): Boolean = write(ctx, AUDIO, bytes)
+    fun saveFront(ctx: Context, bytes: ByteArray): Boolean = write(ctx, FRONT, bytes)
+    fun saveBack(ctx: Context, bytes: ByteArray): Boolean = write(ctx, BACK, bytes)
+    fun saveScreenshot(ctx: Context, bytes: ByteArray): Boolean = write(ctx, SHOT, bytes)
 
     // --- explicit clears (a NEW capture request deletes the previous one) ---
 
@@ -58,18 +61,20 @@ object OwnerMediaStore {
 
     // --- internals ---
 
-    private fun write(ctx: Context, name: String, bytes: ByteArray) {
-        runCatching {
-            val target = file(ctx, name)
-            val tmp = File(target.parentFile, "$name.tmp")
-            tmp.writeBytes(bytes)
-            if (!tmp.renameTo(target)) {
-                // rename over an existing file can fail on some filesystems
-                target.delete()
-                if (!tmp.renameTo(target)) tmp.delete()
-            }
+    private fun write(ctx: Context, name: String, bytes: ByteArray): Boolean = runCatching {
+        val target = file(ctx, name)
+        val tmp = File(target.parentFile, "$name.tmp")
+        tmp.writeBytes(bytes)
+        if (!tmp.renameTo(target)) {
+            // rename over an existing file can fail on some filesystems
+            target.delete()
+            if (!tmp.renameTo(target)) tmp.delete()
         }
-    }
+        // v1.21.5: success is verified by the file's PRESENCE and SIZE —
+        // a failed rename chain (both attempts refused) must report false
+        // so the caller keeps the cloud copy.
+        target.exists() && target.length() == bytes.size.toLong()
+    }.getOrDefault(false)
 
     private fun read(ctx: Context, name: String): String? = runCatching {
         val f = file(ctx, name)

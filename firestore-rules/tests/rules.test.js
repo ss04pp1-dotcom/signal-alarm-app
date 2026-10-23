@@ -341,6 +341,25 @@ describe('v1.21.0 kid sessions — devices', () => {
     );
   });
 
+  // v1.21.5: the kid update branch validates field TYPES/SIZES exactly like
+  // the owner branch — a compromised kid must not be able to write
+  // non-string / oversized garbage into its own doc (self-DoS of /api/send).
+  it('kid CANNOT write a non-string fcmToken into its own doc (v1.21.5 field validation)', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(kidDevice));
+    await assertFails(
+      kidDb().collection('devices').doc('dev_kid1')
+        .set({ fcmToken: 12345 }, { merge: true })
+    );
+  });
+
+  it('kid CANNOT write an oversized deviceName into its own doc (v1.21.5 field validation)', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(kidDevice));
+    await assertFails(
+      kidDb().collection('devices').doc('dev_kid1')
+        .set({ deviceName: 'x'.repeat(500) }, { merge: true })
+    );
+  });
+
   it('kid CANNOT change ownerUid (re-link to another account)', async () => {
     await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(kidDevice));
     await assertFails(

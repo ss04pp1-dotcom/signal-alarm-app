@@ -92,6 +92,11 @@ service cloud.firestore {
       // must END UP unchanged, so a compromised kid phone can never re-link
       // its doc to another account, re-brand itself as an owner device, or
       // forge the Worker pairing bindings (pairAnonUid / accountLinked).
+      // v1.21.5: the kid branch now validates fcmToken / deviceName TYPES and
+      // SIZES exactly like the owner branch above — a compromised kid could
+      // previously write non-string/oversized garbage into ITS OWN doc
+      // (breaking /api/send for that device = self-DoS, and contradicting
+      // the header's field-shape guarantees).
       allow update: if (isOwner()
           && request.resource.data.deviceId is string
           && request.resource.data.deviceId == deviceId
@@ -103,6 +108,10 @@ service cloud.firestore {
           && deviceId == myDid()
           && request.resource.data.deviceId is string
           && request.resource.data.deviceId == deviceId
+          && request.resource.data.fcmToken is string
+          && request.resource.data.fcmToken.size() < 4096
+          && request.resource.data.deviceName is string
+          && request.resource.data.deviceName.size() < 120
           && request.resource.data.ownerUid == resource.data.ownerUid
           && request.resource.data.appType == resource.data.appType
           && request.resource.data.pairAnonUid == resource.data.pairAnonUid

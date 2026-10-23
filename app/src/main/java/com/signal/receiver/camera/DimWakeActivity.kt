@@ -67,6 +67,9 @@ class DimWakeActivity : ComponentActivity() {
         // on the capture flag still ends it the moment the capture is done.
         // v1.19.8: the caller picks WHICH flag to watch (snapshot camera
         // vs live stream) via the "watch" extra.
+        // v1.21.5 (audit N8): 30 s -> 60 s — the worst-case dim-wake ladder
+        // is 2 lenses x (settles + 2x10 s shot timeouts) = ~44 s, so the old
+        // cap could darken the display before the second lens finished.
         val watchLive = intent?.getStringExtra(EXTRA_WATCH) == WATCH_LIVE
         val activeFlow = if (watchLive) {
             com.signal.receiver.live.LiveStreamService.captureActive
@@ -74,7 +77,7 @@ class DimWakeActivity : ComponentActivity() {
             CameraService.captureActive
         }
         lifecycleScope.launch {
-            withTimeoutOrNull(30_000L) {
+            withTimeoutOrNull(60_000L) {
                 activeFlow.first { !it }
             }
             finish()

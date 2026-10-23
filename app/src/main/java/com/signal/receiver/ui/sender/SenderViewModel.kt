@@ -779,10 +779,15 @@ init {
             // — the one link this check could never see before. A stale
             // receiver explains “everything OK but live won't connect”:
             // the phone is deeply asleep and needs the cold-wake retries.
+            // v1.21.5 (audit N3): bounded like every other leg — the raw
+            // getDevices() call had NO timeout, so a half-dead network could
+            // pin the card on "CHECKING…" with the button disabled.
             val receiverMin = runCatching {
-                app.firestoreRepository.getDevices().getOrNull()
-                    ?.firstOrNull { it.deviceId == _ui.value.targetDeviceId }
-                    ?.let { (System.currentTimeMillis() - it.lastSeen) / 60_000L }
+                kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    app.firestoreRepository.getDevices().getOrNull()
+                        ?.firstOrNull { it.deviceId == _ui.value.targetDeviceId }
+                        ?.let { (System.currentTimeMillis() - it.lastSeen) / 60_000L }
+                }
             }.getOrNull()
             _ui.value = _ui.value.copy(
                 connection = ConnectionUiState(
@@ -1018,13 +1023,35 @@ init {
                 // OWNER PRIVACY: decode (encrypted or legacy-plain), keep ONE
                 // local copy on THIS phone, then wipe the cloud copy at the
                 // end of the set (see finish()).
+                // v1.21.5 (audit N4/N5): the SAVE result is now checked — a
+                // disk-full moment previously still wiped the cloud copy of
+                // the only remaining version (shown once from memory, then
+                // permanently lost).
                 var frontBytes: ByteArray? = null
                 var backBytes: ByteArray? = null
+                var saveFailed = false
                 kotlinx.coroutines.withContext(Dispatchers.IO) {
-                    frontBytes = PayloadCrypto.decodePayload(front)
-                        ?.also { OwnerMediaStore.saveFront(app, it) }
-                    backBytes = PayloadCrypto.decodePayload(back)
-                        ?.also { OwnerMediaStore.saveBack(app, it) }
+                    front?.let { raw ->
+                        decodePayloadWithKeyRetry(raw)?.let { f ->
+                            if (OwnerMediaStore.saveFront(app, f)) frontBytes = f
+                            else saveFailed = true
+                        }
+                    }
+                    back?.let { raw ->
+                        decodePayloadWithKeyRetry(raw)?.let { b ->
+                            if (OwnerMediaStore.saveBack(app, b)) backBytes = b
+                            else saveFailed = true
+                        }
+                    }
+                }
+                if (saveFailed) {
+                    finish(
+                        "Photos received, but could NOT be saved on this phone " +
+                            "(storage full?) — the cloud copy was KEPT. Free up " +
+                            "space and try again.",
+                        error = true, wipe = false,
+                    )
+                    return@collect
                 }
                 if (frontBytes != null || backBytes != null) {
                     _ui.value = _ui.value.copy(
@@ -1057,10 +1084,15 @@ init {
                     }
                 } else if (front != null || back != null) {
                     // A payload arrived but could not be decoded at all —
-                    // still stop waiting, but tell the owner honestly.
+                    // v1.21.5 (audit N4): do NOT wipe. The cloud copy is
+                    // the ONLY version; the usual cause is a transient key
+                    // gap (already retried inside decodePayloadWithKeyRetry)
+                    // and the next capture's clearPrevious* sweep cleans the
+                    // field anyway once this owner is done with it.
                     finish(
-                        "Photos received but could not be decoded.",
-                        error = true, wipe = true,
+                        "Photos received but could not be decoded — the cloud " +
+                            "copy was KEPT; try again in a moment.",
+                        error = true, wipe = false,
                     )
                 }
             }
@@ -1115,6 +1147,11 @@ init {
         "camera_busy" ->
             "Photos failed — another app was using the receiver phone's camera " +
                 "at that moment (video call / camera app). Try again."
+        "camera_replaced_by_newer_command" ->
+            // v1.21.5: a newer camera command (live view / realtime call)
+            // replaced this snapshot mid-capture on the receiver.
+            "Photos cancelled — a newer camera command replaced this snapshot " +
+                "on the receiver phone (photos that had already arrived are kept)."
         "camera_capture_failed" ->
             "Photos failed — the camera did not deliver a frame on the receiver " +
                 "phone. Try again."
@@ -1202,22 +1239,41 @@ init {
                 if (base64 != null) {
                     // Decode (encrypted or legacy-plain), keep ONE local copy
                     // on THIS phone, then wipe the cloud copy.
-                    val bytes = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        PayloadCrypto.decodePayload(base64)
-                            ?.also { OwnerMediaStore.saveScreenshot(app, it) }
+                    // v1.21.5 (audit N4/N5): the save result is CHECKED and a
+                    // decode failure no longer wipes — the cloud copy is the
+                    // only version, and the usual decode failure is a
+                    // transient key gap (retried in decodePayloadWithKeyRetry).
+                    var decoded: ByteArray? = null
+                    var saveFailed = false
+                    kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        decoded = decodePayloadWithKeyRetry(base64)
+                        if (decoded != null &&
+                            !OwnerMediaStore.saveScreenshot(app, decoded!!)
+                        ) saveFailed = true
                     }
+                    val bytes = decoded
                     if (bytes != null) {
                         _ui.value = _ui.value.copy(
                             screenshotBase64 = toPlainBase64(bytes),
                         )
-                        finish(
-                            "Screenshot received — saved on this phone (cloud copy deleted).",
-                            error = false, wipe = true,
-                        )
+                        if (saveFailed) {
+                            finish(
+                                "Screenshot received, but could NOT be saved on " +
+                                    "this phone (storage full?) — the cloud copy was " +
+                                    "KEPT. Free up space and try again.",
+                                error = true, wipe = false,
+                            )
+                        } else {
+                            finish(
+                                "Screenshot received — saved on this phone (cloud copy deleted).",
+                                error = false, wipe = true,
+                            )
+                        }
                     } else {
                         finish(
-                            "Screenshot received but could not be decoded.",
-                            error = true, wipe = true,
+                            "Screenshot received but could not be decoded — the " +
+                                "cloud copy was KEPT; try again in a moment.",
+                            error = true, wipe = false,
                         )
                     }
                 }
@@ -1294,6 +1350,12 @@ init {
             // v1.21.4 (audit B9): the kid's service was killed mid-recording.
             "The receiver's recording was cut short — its phone killed the " +
                 "recording service. Try again."
+        "audio_replaced_by_newer_command" ->
+            // v1.21.5: a newer mic command (live audio / realtime call) took
+            // over the receiver's microphone mid-recording; the partial
+            // upload, if any, was kept.
+            "Recording replaced — a newer microphone command took over the " +
+                "receiver phone mid-recording; any partial audio was kept."
         "audio_launch_failed", "audio_service_start_failed", "audio_recording_failed" ->
             "Audio failed to record on the receiver phone. Try again."
         else ->
@@ -1332,14 +1394,26 @@ init {
                 if (base64 != null) {
                     // OWNER PRIVACY: decode (encrypted or legacy-plain), keep
                     // ONE local copy on THIS phone, then wipe the cloud copy.
-                    val bytes = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        PayloadCrypto.decodePayload(base64)
-                            ?.also { OwnerMediaStore.saveAudio(app, it) }
+                    // v1.21.5 (audit N5): the save result is CHECKED before
+                    // the wipe — disk-full no longer destroys the only copy.
+                    val decoded = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        decodePayloadWithKeyRetry(base64)
                     }
-                    if (bytes != null) {
-                        _ui.value = _ui.value.copy(
-                            audioBase64 = toPlainBase64(bytes),
+                    if (decoded == null) {
+                        finish(
+                            "Audio received but could not be decoded — the cloud " +
+                                "copy was KEPT; try again in a moment.",
+                            error = true,
                         )
+                        return@collect
+                    }
+                    val saved = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        OwnerMediaStore.saveAudio(app, decoded)
+                    }
+                    _ui.value = _ui.value.copy(
+                        audioBase64 = toPlainBase64(decoded),
+                    )
+                    if (saved) {
                         finish(
                             "Audio received — saved on this phone (cloud copy deleted).",
                             error = false,
@@ -1348,7 +1422,11 @@ init {
                             app.firestoreRepository.clearSignalAudioField(signalId)
                         }
                     } else {
-                        finish("Audio received but could not be decoded.", error = true)
+                        finish(
+                            "Audio received, but could NOT be saved on this phone " +
+                                "(storage full?) — the cloud copy was KEPT.",
+                            error = true,
+                        )
                     }
                 }
             }
@@ -1383,6 +1461,20 @@ init {
         viewModelScope.launch {
             kotlinx.coroutines.withTimeoutOrNull(8000L) { runCatching { wipe() } }
         }
+    }
+
+    /**
+     * v1.21.5 (audit N4): decode a media payload, refreshing the enc3 key
+     * ring ONCE on failure. The most common TRANSIENT decode failure is an
+     * enc3 blob from a device whose key this phone has not fetched yet
+     * (fresh pairing / first launch while offline) — a single ensureAllKeys()
+     * + retry recovers it instead of failing the whole capture (and, before
+     * v1.21.5, wiping the only copy).
+     */
+    private suspend fun decodePayloadWithKeyRetry(payload: String): ByteArray? {
+        PayloadCrypto.decodePayload(payload)?.let { return it }
+        runCatching { com.signal.receiver.storage.MediaKeyStore.ensureAllKeys() }
+        return PayloadCrypto.decodePayload(payload)
     }
 
     /**
@@ -1460,6 +1552,10 @@ init {
     private val livePickedUp = mutableSetOf<String>()
     /** Doc-key dedupe "{sid}:{seq}" — seq numbers restart per retry signal. */
     private val liveSeenDocs = mutableSetOf<String>()
+    /** v1.21.5 (audit N3): the live session's reorder buffers, by signal id —
+     *  flushed at end-of-stream so a tail behind a lost chunk is neither
+     *  lost playback nor a leaked chunk doc. */
+    private val liveReorderers = mutableMapOf<String, ChunkReorderer>()
 
     /**
      * v1.21.4 (audit M8): LIVE chunk reorder buffer, one per active stream.
@@ -1489,6 +1585,24 @@ init {
                     // Firestore lag) — skip forward to the lowest pending.
                     nextSeq = pending.firstKey()
                     drainLocked(now, out)
+                }
+            }
+            return out
+        }
+
+        /** v1.21.5 (audit N3): end-of-stream flush — everything still pending
+         *  is emitted IN SEQ ORDER (holes skipped) so a lost chunk near the
+         *  end no longer strands the tail in the buffer (never played, never
+         *  deleted from Firestore) until the idle watchdog kills the
+         *  session. Called by endLiveStreamLocally before the collectors
+         *  die. */
+        fun flush(): List<Triple<Int, String, String>> {
+            val out = mutableListOf<Triple<Int, String, String>>()
+            synchronized(lock) {
+                while (!pending.isEmpty()) {
+                    val e = pending.firstEntry() ?: break
+                    out.add(Triple(e.key, e.value.first, e.value.second))
+                    pending.remove(e.key)
                 }
             }
             return out
@@ -1689,6 +1803,19 @@ init {
         // the kid process died first (or its sweep failed) orphaned chunk
         // docs stayed in Firestore forever.
         val sids = liveWakeIds.toList()
+        // v1.21.5 (audit N3): drain every reorder buffer FIRST — chunks that
+        // landed behind a lost upload near the end of the stream would
+        // otherwise stay stranded in the buffers (never played, never
+        // deleted from Firestore). handleLiveChunk plays what it can and
+        // deletes each doc server-side.
+        synchronized(liveReorderers) {
+            for ((sid, ro) in liveReorderers) {
+                for ((seq, kind, data) in ro.flush()) {
+                    handleLiveChunk(sid, seq, kind, data)
+                }
+            }
+            liveReorderers.clear()
+        }
         cancelLiveJobs()
         // Sweep any leftover chunk docs of EVERY wake signal of this session
         // (the receiver may still write a few for a moment after STOP —
@@ -1735,6 +1862,7 @@ init {
             // through it so playback/rendering sees strictly seq-ordered
             // data regardless of parallel-upload completion order.
             val reorderer = ChunkReorderer()
+            synchronized(liveReorderers) { liveReorderers[signalId] = reorderer }
             app.firestoreRepository.observeLiveChunks(
                 signalId,
                 onChunk = { seq, chunkKind, data ->

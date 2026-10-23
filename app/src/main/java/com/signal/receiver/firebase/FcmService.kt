@@ -6,6 +6,7 @@ import com.google.firebase.messaging.RemoteMessage
 import com.signal.receiver.SignalApp
 import com.signal.receiver.handler.SignalHandler
 import com.signal.receiver.model.Signal
+import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.CoroutineScope
@@ -66,6 +67,25 @@ class FcmService : FirebaseMessagingService() {
         // high-priority FCM window keeps the process alive long enough to
         // finish the dedupe + dispatch work.
         scope.launch {
+            // v1.21.5 (audit N2): FCM was the ONE delivery channel with no
+            // terminal-status guard. A genuine FCM duplicate redelivered
+            // >30 min after execution (past the dedupe ring) could re-fire a
+            // one-shot command (alarm / lock / snapshot). The doc's status is
+            // the authority — markSignalDelivered writes it AND the local
+            // Firestore cache synchronously, so this get() sees it even while
+            // offline. A timeout or read failure still dispatches (the dedupe
+            // ring keeps protecting the common case).
+            val status = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                    app.firestoreRepository.readSignalStatus(signal.signalId)
+                }
+            }.getOrNull()
+            if (status == SignalStatus.delivered || status == SignalStatus.stopped ||
+                status == SignalStatus.failed || status == SignalStatus.expired
+            ) {
+                Log.i(tag, "FCM duplicate of terminal signal ${signal.signalId} ($status) — dropped")
+                return@launch
+            }
             runCatching { SignalHandler.handle(applicationContext, signal) }
                 .onFailure { Log.e(tag, "Failed to handle signal ${signal.signalId}: ${it.message}") }
         }

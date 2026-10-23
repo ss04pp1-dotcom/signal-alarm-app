@@ -43,7 +43,13 @@ class PendingAudioWorker(
         var remaining = 0
         for (f in files) {
             val signalId = f.name.removeSuffix(".b64")
-            val base64 = runCatching { f.readText() }.getOrNull()
+            // v1.21.5: queue files are ENCRYPTED at rest (PendingAudioCrypto);
+            // entries written by pre-v1.21.5 builds fall back to the legacy
+            // plaintext read so an update never strands them.
+            val base64 = runCatching {
+                PendingAudioCrypto.readDecrypted(f)?.toString(Charsets.UTF_8)
+                    ?: f.readText()
+            }.getOrNull()
             if (base64.isNullOrBlank()) {
                 // Corrupt queue entry — drop it rather than retry forever.
                 runCatching { f.delete() }

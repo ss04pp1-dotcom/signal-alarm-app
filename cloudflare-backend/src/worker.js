@@ -947,8 +947,15 @@ async function handlePairRegister(request, env) {
       fields.accountLinked = { booleanValue: true };
       fields.linkedEmail = { stringValue: env.OWNER_EMAIL || '' };
       fields.linkedAt = { timestampValue: nowIso };
+      // v1.21.5: appType is SERVER-DECIDED on the kid self-heal — a client
+      // could otherwise stamp 'full' on its own doc (cosmetic spoofing in
+      // the owner's device list, plus a self-lockout: a later
+      // /api/pair/token mint would 403 not_a_kid_device after session loss).
+      fields.appType = { stringValue: 'kid' };
     }
-    if (appType) fields.appType = { stringValue: appType };
+    // Client-supplied appType only for NON-kid registrations — the kid
+    // self-heal branch above forces 'kid' and must not be overwritten.
+    if (appType && id.role !== 'kid') fields.appType = { stringValue: appType };
     if (perm) {
       const pf = {};
       for (const [k, v] of Object.entries(perm)) pf[k] = { booleanValue: v };

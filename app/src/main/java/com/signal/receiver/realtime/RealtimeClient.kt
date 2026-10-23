@@ -96,6 +96,19 @@ class RealtimeClient(private val context: Context) {
     private val eglBase = EglBase.create()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val appliedCandidates = ConcurrentHashMap.newKeySet<String>()
+
+    /** v1.21.5 (audit N1): submit a task to the client executor WITHOUT the
+     *  RejectedExecutionException risk. The doc collector runs on
+     *  Dispatchers.IO and only suspends at await points — a snapshot
+     *  processed concurrently with teardown() (executor.shutdown() runs
+     *  BEFORE scope.cancel() takes effect on the collector) could hit
+     *  execute() after shutdown; the REE then propagated out of the collect
+     *  lambda into a SupervisorJob scope with no handler = app crash at
+     *  session end. Every collector-path submit goes through here. */
+    private fun submitToExecutor(task: () -> Unit) {
+        runCatching { executor.execute(task) }
+            .onFailure { Log.w(TAG, "executor rejected task (teardown race): ${it.message}") }
+    }
     /** v1.20.3: kid candidates that arrived before remoteDescription was
      *  applied on the current pc — flushed on onSetSuccess so early trickle
      *  candidates are never lost. */
@@ -280,7 +293,7 @@ class RealtimeClient(private val context: Context) {
                 session.kidCandidates.forEach { c ->
                     val p = pc
                     if (p != null && remoteDescriptionSet && appliedCandidates.add(c)) {
-                        executor.execute {
+                        submitToExecutor {
                             runCatching {
                                 RealtimeEngine.stringToCandidate(c)
                                     ?.let { p.addIceCandidate(it) }
@@ -295,9 +308,9 @@ class RealtimeClient(private val context: Context) {
                         // doc snapshot, possibly forever). Re-check INSIDE the
                         // task, serialized with the flush: by the time this
                         // runs, either apply it directly or genuinely queue it.
-                        executor.execute {
+                        submitToExecutor {
                             val cur = pc
-                            if (cur == null) return@execute
+                            if (cur == null) return@submitToExecutor
                             if (remoteDescriptionSet) {
                                 if (appliedCandidates.add(c)) {
                                     RealtimeEngine.stringToCandidate(c)?.let { cand ->
@@ -339,8 +352,8 @@ class RealtimeClient(private val context: Context) {
     // ---------------------------------------------------------------- pc
 
     private fun createPcAndAnswer(sessionId: String, offerSdp: String, forceRelay: Boolean) {
-        executor.execute {
-            if (stopped) return@execute
+        submitToExecutor {
+            if (stopped) return@submitToExecutor
             runCatching {
                 // v1.14.0 REBUILD: a NEW offer means the kid replaced its
                 // engine (relay-only retry). Invalidate the old observer and
@@ -373,6 +386,12 @@ class RealtimeClient(private val context: Context) {
                 // relay-retry pc starts a fresh watchdog window when connected.
                 screenWatchdogStarted = false
                 gotDataChannelFrame = false
+                // v1.21.5 (audit N3): dcOpened too — after a relay-retry
+                // rebuild in CHECK mode the old flag kept
+                // startDcOpenWatchdog() a no-op for the NEW pc, so a
+                // second-generation blocked-SCTP session hung on "live"
+                // until the kid's 10-min cap.
+                dcOpened = false
 
                 if (factory == null) {
                     PeerConnectionFactory.initialize(
@@ -1017,6 +1036,16 @@ class RealtimeClient(private val context: Context) {
                 "Connected, but the data channel never opened — a network " +
                     "middlebox blocked it. Voice/video calls may still work.",
             )
+            // v1.21.5 (audit N4): write the failure to the session doc too —
+            // this was the ONE owner-side failure path that never told the
+            // kid (which then burned its relay retry and stayed hot until the
+            // 10-min cap). appScope write survives this client's teardown.
+            val sid = sessionId
+            if (sid != null) {
+                SignalApp.get(context).appScope.launch {
+                    runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                }
+            }
             stop(byOwner = false)
         }
     }
@@ -1118,7 +1147,19 @@ class RealtimeClient(private val context: Context) {
             runCatching { surfaceHelper?.dispose() }
             runCatching { factory?.dispose() }
             runCatching { audioModule?.release() }
-            runCatching { eglBase.release() }
+            // v1.21.5 (audit N6): DELAY the shared EGL context release. The
+            // UI's SurfaceViewRenderer was created with THIS eglContext and
+            // is released at the NEXT recomposition — the old immediate
+            // release usually won that race (renderer released AFTER its
+            // shared context was destroyed → rare native crash at session
+            // end). Two seconds comfortably covers a recomposition frame.
+            Thread {
+                try {
+                    Thread.sleep(2_000L)
+                } catch (_: InterruptedException) {
+                }
+                runCatching { eglBase.release() }
+            }.apply { isDaemon = true }.start()
         }
         scope.cancel()
         executor.shutdown()

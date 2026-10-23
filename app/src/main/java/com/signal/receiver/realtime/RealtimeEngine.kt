@@ -455,6 +455,13 @@ class RealtimeEngine(
 
     /** Owner's SDP answer arrived from the session doc. */
     fun onRemoteAnswer(answerSdp: String) {
+        // v1.21.5 (audit N2): the caller (doc collector) can deliver this
+        // AFTER a relay-retry already called stop() on this engine — the
+        // executor is shut down and a bare execute() threw
+        // RejectedExecutionException straight into the collector coroutine,
+        // killing the whole session as "crashed". Guarded: a late answer for
+        // a dead engine is a no-op.
+        runCatching {
         executor.execute {
             val p = pc ?: return@execute
             runCatching {
@@ -491,10 +498,15 @@ class RealtimeEngine(
                 listener.onStateChanged("failed")
             }
         }
+        }.onFailure { Log.w(TAG, "onRemoteAnswer rejected (engine stopped): ${it.message}") }
     }
 
     /** One owner ICE candidate arrived from the session doc. */
     fun onRemoteCandidate(candidateString: String) {
+        // v1.21.5 (audit N2): same shutdown-race guard as onRemoteAnswer —
+        // a candidate landing in the dead.stop() → currentEngine.set(eng2)
+        // window used to throw REE into the collector and kill the session.
+        runCatching {
         executor.execute {
             val p = pc
             if (p == null || !remoteDescriptionSet) {
@@ -507,6 +519,7 @@ class RealtimeEngine(
             val candidate = stringToCandidate(candidateString) ?: return@execute
             runCatching { p.addIceCandidate(candidate) }
         }
+        }.onFailure { Log.w(TAG, "onRemoteCandidate rejected (engine stopped): ${it.message}") }
     }
 
     /**
