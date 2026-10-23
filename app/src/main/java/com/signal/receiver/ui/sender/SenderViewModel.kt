@@ -1473,7 +1473,7 @@ init {
      */
     private suspend fun decodePayloadWithKeyRetry(payload: String): ByteArray? {
         PayloadCrypto.decodePayload(payload)?.let { return it }
-        runCatching { com.signal.receiver.storage.MediaKeyStore.ensureAllKeys() }
+        runCatching { app.mediaKeyStore.ensureAllKeys() }
         return PayloadCrypto.decodePayload(payload)
     }
 

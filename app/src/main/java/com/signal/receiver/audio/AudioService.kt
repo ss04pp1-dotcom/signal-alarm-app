@@ -61,7 +61,7 @@ class AudioService : LifecycleService() {
     private lateinit var tempFile: File
     private var wakeLock: PowerManager.WakeLock? = null
 
-    private companion object {
+    companion object {
         const val NOTIF_ID = 2002
 
         /** v1.21.5: the RUNNING instance, so RealtimeService /
