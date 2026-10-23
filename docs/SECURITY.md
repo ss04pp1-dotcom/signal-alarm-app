@@ -130,6 +130,14 @@ makes the owner's own old recordings/photos permanently unreadable.
   appType=="kid" only, same uid), `/api/key` (per-device, atomic create,
   kid scope forced to its own did), `/api/turn` kid acceptance,
   `verifyIdToken` surfaces role/did, `appCheckOk` helper.
+- v1.21.2 (pre-flip audit fix, worker-only): `/api/turn` verifies with
+  `requireEmail:false` — the v1.21.0 kid branch was unreachable behind the
+  email-claim requirement (a kid ID token without an email claim was 403'd
+  before `kidOk` could run; realtime would have lost the TURN relay after
+  the swap). `/api/send` now also hard-rejects `role:"kid"` tokens, which
+  can otherwise pass the owner-email check when the custom-token session
+  inherits the shared account's email claim. No APK change — deploy is the
+  normal Worker push.
 - Rules: `isKid()/myDid()` branches; `config/*` denied to all clients;
   signals list stays open to kid sessions (delivery-path compatibility),
   payload secrecy via per-device keys; rt_sessions read/update open to

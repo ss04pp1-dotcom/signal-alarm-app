@@ -31,6 +31,16 @@
  *     after every phone runs v1.21.0+.
  *   • /api/turn additionally accepts paired kid sessions (role:'kid' + did);
  *     /api/send stays owner-email-only (only the owner app ever calls it).
+ *   • v1.21.2: /api/turn now verifies with requireEmail:false. The v1.21.0
+ *     kid-acceptance branch was UNREACHABLE as written: verifyIdToken
+ *     defaulted to requiring an email claim, so a kid ID token WITHOUT one
+ *     (custom-token sessions may omit it) was 403'd as 'no_email_claim'
+ *     BEFORE the role/did branch could run — realtime would have silently
+ *     lost its TURN relay after the RULES_KID_READY swap. Now verification
+ *     only checks signature/issuer/audience/expiry; the ownerOk/kidOk gate
+ *     below decides identity. /api/send additionally hard-rejects kid
+ *     sessions (a kid token that DOES carry the shared account's email
+ *     must not pass the owner-email check on the push trigger).
  *
  * v1.18.0 SECURITY (audit S5 + S6):
  *   • /api/send and /api/turn now REQUIRE a Firebase ID token
@@ -591,7 +601,13 @@ async function handleTurn(request, env) {
   // v1.18.0 (audit S5): verify the caller. v1.19.11: the grace window is
   // GONE — every caller without a valid token is refused (both phones run
   // v1.19.10+, which always sends the Bearer token).
-  const verdict = await verifyIdToken(request, sa).catch((e) => ({
+  // v1.21.2: requireEmail:false — a paired kid session's ID token may carry
+  // no email claim (custom-token sessions are not guaranteed one), and the
+  // email requirement used to 403 those tokens HERE, before the kidOk
+  // branch below could accept them. Realtime would have silently regressed
+  // to STUN-only on carrier NATs after the pairing swap. Identity is still
+  // decided strictly below: owner email match OR { role:'kid', did }.
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
     ok: false,
     reason: 'verify_error: ' + (e && e.message),
   }));
@@ -1415,6 +1431,16 @@ export default {
       }
       if (String(verdict.email).toLowerCase() !== String(env.OWNER_EMAIL).toLowerCase()) {
         return json({ error: 'forbidden: not the owner account' }, 403);
+      }
+      // v1.21.2: kid sessions must NEVER use the owner-only push trigger.
+      // A custom-token session for the shared account's uid CAN carry the
+      // account's email claim (the securetoken backend copies it from the
+      // user record), which would make the email check above pass — so the
+      // role claim is the authoritative rejection here. Only the owner app
+      // (full flavor) ever calls /api/send; a swapped kid phone has no
+      // legitimate use for it.
+      if (verdict.role === 'kid') {
+        return json({ error: 'forbidden: kid session' }, 403);
       }
       const identity = 'id:' + verdict.email;
       if (!allowRequest('send/' + identity, SEND_LIMIT, SEND_WINDOW_MS)) {

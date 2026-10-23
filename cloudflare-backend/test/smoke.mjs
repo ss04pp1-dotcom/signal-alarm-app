@@ -149,15 +149,20 @@ console.log(`\n${pass} passed, ${fail} failed`);
     `got ${res.status} ${JSON.stringify(body)}`);
 }
 
-// --- 9. /api/turn with fake creds -> 502 upstream failure, never 200/500-send ---
+// --- 9. /api/turn configured but UNAUTHENTICATED -> 403 at the auth gate ---
+// (v1.18.0 moved the ID-token check BEFORE the Cloudflare TURN call, so a
+// caller with no Bearer token never reaches the upstream; the old
+// expectation of 502 predates that gate. v1.21.2 keeps the same order with
+// requireEmail:false — signature/iss/aud/exp verified, identity decided by
+// the ownerOk/kidOk gate — so the unauthenticated response is unchanged.)
 {
   const res = await worker.fetch(new Request(BASE + '/api/turn', {
     method: 'GET',
     headers: { 'X-Turn-Client': 'signal-alarm' },
   }), { ...env, TURN_KEY_ID: 'fake-key', CF_API_TOKEN: 'fake-token' });
   const body = await res.json();
-  check('GET /api/turn with bad creds returns 502 turn_generate_failed',
-    res.status === 502 && String(body.error || '').startsWith('turn_generate_failed'),
+  check('GET /api/turn configured but no Bearer returns 403 unauthorized',
+    res.status === 403 && String(body.error || '').startsWith('unauthorized'),
     `got ${res.status} ${JSON.stringify(body)}`);
 }
 
