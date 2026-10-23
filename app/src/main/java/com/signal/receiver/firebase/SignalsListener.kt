@@ -201,10 +201,16 @@ object SignalsListener {
             // instance already dispatched (seenIds), so a reset is a no-op.
             val status = (doc.data[Constants.FS_FIELD_STATUS] as? String)?.lowercase()
             if (isTerminalForDispatch(status)) continue
-            synchronized(seenIds) {
-                if (!seenIds.add(doc.id)) continue
-                while (seenIds.size > SEEN_MAX_N) seenIds.remove(seenIds.first())
+            // (K2: no non-local `continue` inside the synchronized lambda —
+            // compute the verdict inside, act on it outside.)
+            val alreadySeen = synchronized(seenIds) {
+                val added = seenIds.add(doc.id)
+                if (added) {
+                    while (seenIds.size > SEEN_MAX_N) seenIds.remove(seenIds.first())
+                }
+                !added
             }
+            if (alreadySeen) continue
             val signal = parse(doc.id, doc.data) ?: continue
             if (signal.isExpired()) {
                 Log.i(TAG, "Fallback signal ${signal.signalId} expired — ignored")
