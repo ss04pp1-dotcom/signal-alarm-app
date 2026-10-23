@@ -5,7 +5,6 @@ import android.content.Context
 import android.util.Log
 import androidx.work.Configuration
 import androidx.work.WorkManager
-import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
 import com.signal.receiver.alarm.AlarmEngine
 import com.signal.receiver.alarm.AlarmService
@@ -89,13 +88,19 @@ class SignalApp : Application(), Configuration.Provider {
         // verifies them (observation mode now, required after the
         // ENFORCE_APP_CHECK flip). No user action ever — see docs/SECURITY.md.
         runCatching {
-            com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
-                .installAppCheckProviderFactory(
-                    // App Check 18.0.0 (BOM 33.3.0) renamed the class in
-                    // 17.0.0: PlayIntegrityAppCheckProviderFactory.
-                    if (BuildConfig.DEBUG) DebugAppCheckProviderFactory.getInstance()
-                    else PlayIntegrityAppCheckProviderFactory.getInstance(),
-                )
+            if (BuildConfig.DEBUG) {
+                // The debug factory is debugImplementation-only — loaded
+                // REFLECTIVELY so the release compile never needs the class
+                // (and the release APK never contains it).
+                val cls = Class.forName("com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory")
+                val factory = cls.getMethod("getInstance").invoke(null)
+                    as com.google.firebase.appcheck.AppCheckProviderFactory
+                com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
+                    .installAppCheckProviderFactory(factory)
+            } else {
+                com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
+                    .installAppCheckProviderFactory(PlayIntegrityAppCheckProviderFactory.getInstance())
+            }
         }.onFailure { Log.w(TAG, "App Check init deferred: ${it.message}") }
 
         // Storage first (no Firebase dep).
