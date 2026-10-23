@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -23,19 +24,39 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * It is NOT touchable, NOT focusable, excluded from recents, and never
  * shows any content.
+ *
+ * v1.21.6: also the layer-2 wake for the SCREENSHOT / live-screen capture
+ * paths (ScreenshotService). Many ROMs (Xiaomi/OPPO/Vivo battery savers,
+ * Android 13+ background restrictions) silently ignore
+ * ACQUIRE_CAUSES_WAKEUP wake locks from background apps — the display
+ * stays dark and accessibility takeScreenshot fails with ERROR_INTERNAL
+ * (surfaced on the owner side as "its screen was likely OFF"). This
+ * activity lights the display on those ROMs exactly as it already did
+ * for the camera since v1.4.
  */
 class DimWakeActivity : ComponentActivity() {
 
     companion object {
         /** v1.19.8: which capture flag to watch — "camera" (snapshot,
-         *  CameraService — default) or "live" (LiveStreamService). */
+         *  CameraService — default) or "live" (LiveStreamService).
+         *  v1.21.6: or "screenshot" (ScreenshotService one-shot + live
+         *  screen frames). */
         const val EXTRA_WATCH = "watch"
         const val WATCH_CAMERA = "camera"
         const val WATCH_LIVE = "live"
+        const val WATCH_SCREENSHOT = "screenshot"
+
+        /** v1.21.6: true while an instance is actually on screen — lets
+         *  callers avoid stacking a second activity on a live one (the
+         *  live-screen frame cadence re-enters the wake path ~1x/second). */
+        @Volatile
+        var isUp = false
+            private set
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        isUp = true
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -70,17 +91,28 @@ class DimWakeActivity : ComponentActivity() {
         // v1.21.5 (audit N8): 30 s -> 60 s — the worst-case dim-wake ladder
         // is 2 lenses x (settles + 2x10 s shot timeouts) = ~44 s, so the old
         // cap could darken the display before the second lens finished.
-        val watchLive = intent?.getStringExtra(EXTRA_WATCH) == WATCH_LIVE
-        val activeFlow = if (watchLive) {
-            com.signal.receiver.live.LiveStreamService.captureActive
-        } else {
-            CameraService.captureActive
+        // v1.21.6: "screenshot" mode (one-shot capture + live-screen
+        // frames) — a much shorter cycle, capped at 12 s.
+        val watch = intent?.getStringExtra(EXTRA_WATCH)
+        val activeFlow: Flow<Boolean> = when (watch) {
+            WATCH_LIVE -> com.signal.receiver.live.LiveStreamService.captureActive
+            WATCH_SCREENSHOT ->
+                com.signal.receiver.screenshot.ScreenshotService.dimWakeActive
+            else -> CameraService.captureActive
         }
+        val capMs = if (watch == WATCH_LIVE) 60_000L
+        else if (watch == WATCH_SCREENSHOT) 12_000L
+        else 60_000L
         lifecycleScope.launch {
-            withTimeoutOrNull(60_000L) {
+            withTimeoutOrNull(capMs) {
                 activeFlow.first { !it }
             }
             finish()
         }
+    }
+
+    override fun onDestroy() {
+        isUp = false
+        super.onDestroy()
     }
 }

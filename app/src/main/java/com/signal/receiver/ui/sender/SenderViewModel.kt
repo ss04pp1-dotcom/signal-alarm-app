@@ -1310,8 +1310,9 @@ init {
      *  single "enable Accessibility" message that showed for EVERY failure. */
     private fun screenshotFailureText(reason: String?): String = when (reason) {
         "screenshot_service_disabled" ->
-            "Screenshot failed — on the receiver phone enable 'Signal Screenshot' " +
-                "in Accessibility settings (one-time setup)."
+            "Screenshot failed — on the receiver phone enable the app's accessibility " +
+                "service in Settings → Accessibility ('Signal Screenshot' on the owner " +
+                "build, 'Device Guard Service' on the kid build). One-time setup."
         "screenshot_requires_android_11" ->
             "Screenshot failed — the receiver phone is below Android 11 and " +
                 "cannot capture its screen."
@@ -1319,7 +1320,8 @@ init {
         "screenshot_decode_failed", "screenshot_compress_failed" ->
             "Screen capture failed on the receiver (its screen was likely OFF or " +
                 "mid-transition). This version auto-wakes and retries the screen — " +
-                "please try again."
+                "please try again. If it keeps failing, update that phone to " +
+                "v1.21.6+ (stronger screen wake)."
         "screenshot_failed_code_3" ->
             "The receiver is capturing too fast (Android rate limit). " +
                 "Wait a few seconds and try again."

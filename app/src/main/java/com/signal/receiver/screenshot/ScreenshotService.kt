@@ -16,8 +16,10 @@ import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import androidx.core.content.ContextCompat
 import com.signal.receiver.SignalApp
+import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
@@ -100,6 +102,9 @@ class ScreenshotService : AccessibilityService() {
                 ContextCompat.getMainExecutor(this),
                 object : TakeScreenshotCallback {
                     override fun onSuccess(result: ScreenshotResult) {
+                        // v1.21.6: frame grabbed — the layer-2 dim wake can
+                        // release the display right away.
+                        dimWakeActive.value = false
                         val bitmap = toSoftwareBitmap(result)
                         if (bitmap == null) {
                             Log.e(TAG, "Screenshot decode failed")
@@ -153,6 +158,7 @@ class ScreenshotService : AccessibilityService() {
                             )
                         } else {
                             Log.e(TAG, "takeScreenshot failed with code $errorCode (final)")
+                            dimWakeActive.value = false
                             reportFailure(appContext, signalId, "screenshot_failed_code_$errorCode")
                         }
                     }
@@ -170,9 +176,20 @@ class ScreenshotService : AccessibilityService() {
      * lights the display (accessibility takeScreenshot cannot capture a
      * screen that is off) and we give it a moment to actually come up
      * before capturing.
+     *
+     * v1.21.6: TWO-LAYER wake ladder. Many ROMs (Xiaomi/OPPO/Vivo battery
+     * savers, Android 13+ background restrictions) silently IGNORE
+     * ACQUIRE_CAUSES_WAKEUP wake locks from background apps — the display
+     * stays dark and takeScreenshot fails with ERROR_INTERNAL (surfaced on
+     * the owner side as "its screen was likely OFF"). When (and only when)
+     * the wake lock fails OR the display is still dark after the settle
+     * delay, we launch the 1px [DimWakeActivity] (turnScreenOn + near-zero
+     * brightness) — the same layer-2 the stealth-camera path has used
+     * since v1.4, proven to light the display where wake locks are ignored.
      */
-    @Suppress("DEPRECATION") // SCREEN wake locks are deprecated but remain the
-    // only way for a service to light the display — and they still work.
+    @Suppress("DEPRECATION") // SCREEN wake locks are deprecated but remain
+    // one way for a service to light the display; DimWakeActivity is the
+    // other, stronger one.
     private fun withScreenAwake(then: () -> Unit) {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (pm == null || pm.isInteractive) {
@@ -187,12 +204,48 @@ class ScreenshotService : AccessibilityService() {
             wakeLock.acquire(5_000L) // hard safety auto-release
             true
         }.getOrDefault(false)
+        if (woke) {
+            mainHandler.postDelayed({
+                // Layer 2: the lock was granted but the display may STILL be
+                // dark (the ROM ignored it). If so, wake via the activity.
+                if (pm.isInteractive) {
+                    Log.i(TAG, "Display was off — woke it via wake lock")
+                    then()
+                } else {
+                    wakeWithDimActivity(then)
+                }
+            }, SCREEN_WAKE_SETTLE_MS)
+        } else {
+            wakeWithDimActivity(then)
+        }
+    }
+
+    /**
+     * v1.21.6 layer-2 wake: the near-black 1px activity that reliably turns
+     * the display ON (setShowWhenLocked + setTurnScreenOn) even on ROMs that
+     * ignore background wake locks. Skips the launch when an instance is
+     * already up (the live-screen frame cadence re-enters the wake path
+     * ~1x/second) and never blocks [then] — a failed/blocked launch falls
+     * through to an immediate capture attempt exactly like the old behavior.
+     */
+    private fun wakeWithDimActivity(then: () -> Unit) {
+        val alreadyUp = DimWakeActivity.isUp
+        val launched = alreadyUp || runCatching {
+            dimWakeActive.value = true
+            startActivity(
+                Intent(applicationContext, DimWakeActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra(DimWakeActivity.EXTRA_WATCH, DimWakeActivity.WATCH_SCREENSHOT)
+                },
+            )
+            true
+        }.getOrDefault(false)
         Log.i(
             TAG,
-            if (woke) "Display was off — woke it for capture"
-            else "Display was off and wake failed — capturing anyway",
+            if (launched) "Wake lock insufficient — waking display via DimWakeActivity"
+            else "DimWake launch failed — capturing anyway (pre-v1.21.6 behavior)",
         )
-        mainHandler.postDelayed(then, if (woke) SCREEN_WAKE_SETTLE_MS else 0L)
+        mainHandler.postDelayed(then, if (launched) DIM_WAKE_SETTLE_MS else 0L)
     }
 
     /**
@@ -292,6 +345,9 @@ class ScreenshotService : AccessibilityService() {
                 ContextCompat.getMainExecutor(this),
                 object : TakeScreenshotCallback {
                     override fun onSuccess(result: ScreenshotResult) {
+                        // v1.21.6: frame grabbed — the dim wake can release
+                        // the display right away.
+                        dimWakeActive.value = false
                         // Closes the hardware buffer in all paths.
                         val software = toSoftwareBitmap(result)
                         if (software == null) {
@@ -392,7 +448,18 @@ class ScreenshotService : AccessibilityService() {
         private const val MAX_CAPTURE_ATTEMPTS = 3
         private const val CAPTURE_RETRY_DELAY_MS = 800L
         private const val SCREEN_WAKE_SETTLE_MS = 900L
+
+        /** v1.21.6: settle time for the layer-2 DimWakeActivity wake. */
+        private const val DIM_WAKE_SETTLE_MS = 1_800L
         private val mainHandler = Handler(Looper.getMainLooper())
+
+        /**
+         * v1.21.6: live flag for the layer-2 dim wake — the screenshot-mode
+         * [DimWakeActivity] watches this and finishes itself as soon as the
+         * frame has been grabbed (or the hard 12 s safety cap fires), so the
+         * display goes dark again promptly instead of staying lit.
+         */
+        val dimWakeActive = MutableStateFlow(false)
 
         @Volatile
         private var instance: ScreenshotService? = null
