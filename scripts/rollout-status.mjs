@@ -188,50 +188,23 @@ async function main() {
       '/apps/' + encodeURIComponent(APP_ID) + '/playIntegrityConfig',
     { headers: { Authorization: 'Bearer ' + token } }
   );
-  let registered = false;
   if (piRes.ok) {
     const cfg = await piRes.json();
-    registered = !!(cfg && cfg.name && String(cfg.name).includes('playIntegrityConfig'));
+    const registered = !!(cfg && cfg.name && String(cfg.name).includes('playIntegrityConfig'));
     console.log(registered
       ? 'Play Integrity : REGISTERED (' + cfg.name + ')'
       : 'Play Integrity : not registered (empty config)');
   } else {
-    console.log('Play Integrity : query failed HTTP ' + piRes.status);
+    console.log('Play Integrity : cannot read via this service account (HTTP ' + piRes.status + ') —');
+    console.log('                 registration state is confirmed EMPIRICALLY by rollout_watch');
+    console.log('                 (keyAllAppCheck=header-verified) after the console step in');
+    console.log('                 docs/SECURITY.md 3.3.');
   }
-  if (!registered) {
-    // One idempotent registration attempt — the REST equivalent of the
-    // console step in docs/SECURITY.md 3.3. Harmless if it fails: the
-    // operator does it by hand in the Firebase console instead.
-    const gen = await fetch(
-      'https://firebaseappcheck.googleapis.com/v1/projects/' + encodeURIComponent(PID) +
-        '/apps/' + encodeURIComponent(APP_ID) + ':generatePlayIntegrityConfig',
-      { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: '{}' }
-    );
-    if (gen.ok) {
-      console.log('Play Integrity : REGISTERED NOW via generatePlayIntegrityConfig (HTTP ' + gen.status + ')');
-    } else {
-      const body = await gen.text();
-      console.log('Play Integrity : auto-register failed HTTP ' + gen.status + ' — do it in the console (App Check -> Apps -> Register). ' + body.slice(0, 160));
-    }
-  }
-  // verifyAppCheckToken authority probe — the Worker's appCheckOk calls the
-  // same API; a 403 here means every PRESENT header would be rejected as
-  // unverified (locking /api/key + /api/pair/token) once phones start
-  // sending headers. 400 (invalid token argument) = authority OK.
-  const vRes = await fetch(
-    'https://firebaseappcheck.googleapis.com/v1/projects/' + encodeURIComponent(PID) + ':verifyAppCheckToken',
-    {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ appCheckToken: 'ci-probe-not-a-real-token' }),
-    }
-  );
-  const vBody = await vRes.text();
-  if (vRes.status === 403 || /permission_denied/i.test(vBody)) {
-    console.log('verify authority: MISSING (403) — grant this service account the Firebase App Check Admin role, or every presented App Check header would 403.');
-  } else {
-    console.log('verify authority: OK (probe returned HTTP ' + vRes.status + ', expected 400 for a garbage token)');
-  }
+  // NOTE (v1.21.1): the Worker verifies App Check tokens LOCALLY against the
+  // public JWKS (https://firebaseappcheck.googleapis.com/v1/jwks) — the same
+  // public Google keys the Admin SDK uses. No IAM role is needed; the old
+  // verifyAppCheckToken REST call is gone (this service account got 403 on
+  // it, which would have rejected every PRESENT header as unverified).
 
   // ---- 4. Worker flag probes ------------------------------------------------
   console.log('\n=== 4. Worker flag probes (unauthenticated) ===');

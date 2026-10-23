@@ -42,3 +42,7 @@ crons = ["*/30 * * * *"]
 [vars]
 RULES_KID_READY = ""
 ENFORCE_APP_CHECK = ""
+# v1.21.1: public project number (also embedded in every APK). Used by the
+# Worker's LOCAL App Check JWKS verification to bind tokens to this project
+# (iss/aud check) — see src/worker.js appCheckOk. Public value, not a secret.
+PROJECT_NUMBER = "1042705255107"

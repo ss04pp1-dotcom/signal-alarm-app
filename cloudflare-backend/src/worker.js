@@ -903,40 +903,81 @@ async function handlePairRegister(request, env) {
 }
 
 // ---------------------------------------------------------------------------
-// v1.21.0 — App Check verification (observation mode / ENFORCE_APP_CHECK)
+// v1.21.1 — App Check verification (observation mode / ENFORCE_APP_CHECK)
 // ---------------------------------------------------------------------------
 // The Android app attaches "X-Firebase-AppCheck: <token>" to its Worker calls
 // (Play Integrity on release builds). Verification rules:
-//   header PRESENT  -> verified against the App Check REST API; invalid = 403.
+//   header PRESENT  -> verified LOCALLY against Firebase's PUBLIC App Check
+//                      JWKS (https://firebaseappcheck.googleapis.com/v1/jwks —
+//                      the same public Google keys the Admin SDK verifies
+//                      with). Invalid signature/claims = 403.
 //   header ABSENT   -> allowed, EXCEPT when env.ENFORCE_APP_CHECK === '1'
 //                      (the post-rollout switch — flip it only after every
 //                      phone runs v1.21.0+, else old versions get locked out).
-// alreadyConsumed is logged, not failed: the two real phones cannot come
-// close to replay abuse, and a false positive there would break a working
-// phone for no security gain.
+// v1.21.1 REWRITE: the v1.21.0 version called the verifyAppCheckToken REST
+// API, which needs an IAM role this service account does NOT hold (403) —
+// every PRESENT header would have been rejected as unverified, 403-ing
+// /api/pair/token and /api/key the moment phones started sending tokens.
+// Local JWKS verification needs no permission at all; "already consumed"
+// no longer applies (a property of the REST call, not of the token).
 
-async function appCheckOk(request, env, pid, oauthToken) {
+let appCheckKeySet = null;
+let appCheckKeySetAt = 0;
+const APPCHECK_KEYS_TTL_MS = 60 * 60 * 1000; // 1 h
+
+async function appCheckKeys() {
+  if (appCheckKeySet && Date.now() - appCheckKeySetAt < APPCHECK_KEYS_TTL_MS) {
+    return appCheckKeySet;
+  }
+  const res = await fetch('https://firebaseappcheck.googleapis.com/v1/jwks');
+  if (!res.ok) throw new Error('jwks_failed: ' + res.status);
+  const set = await res.json();
+  if (!set || !Array.isArray(set.keys) || set.keys.length === 0) {
+    throw new Error('jwks_failed: no keys');
+  }
+  appCheckKeySet = set;
+  appCheckKeySetAt = Date.now();
+  return set;
+}
+
+async function appCheckOk(request, env) {
   const appToken = request.headers.get('x-firebase-appcheck');
   if (!appToken) return env.ENFORCE_APP_CHECK !== '1';
   try {
-    const res = await fetch(
-      'https://firebaseappcheck.googleapis.com/v1/projects/' +
-        encodeURIComponent(pid) + ':verifyAppCheckToken',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer ' + oauthToken,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ appCheckToken: appToken }),
-      }
-    );
-    if (!res.ok) return false;
-    const out = await res.json();
-    if (out && out.alreadyConsumed) {
-      console.warn('appcheck: token already consumed (allowed)');
+    const parts = appToken.split('.');
+    if (parts.length !== 3) return false;
+    const header = JSON.parse(new TextDecoder().decode(b64UrlToBytes(parts[0])));
+    const payload = JSON.parse(new TextDecoder().decode(b64UrlToBytes(parts[1])));
+    if (header.alg !== 'RS256') return false;
+    const now = Math.floor(Date.now() / 1000);
+    if (typeof payload.exp === 'number' && payload.exp < now - 30) return false;
+    // Project binding: iss must be this project's App Check issuer, aud the
+    // project number. PROJECT_NUMBER is a [vars] entry (public value — it
+    // is embedded in every APK anyway). A missing var degrades to
+    // signature+exp only (still a Google-signed App Check token).
+    const pn = env.PROJECT_NUMBER || '';
+    if (pn) {
+      if (payload.iss !== 'https://firebaseappcheck.googleapis.com/' + pn) return false;
+      if (String(payload.aud) !== pn) return false;
     }
-    return !!(out && out.appCheckToken);
+    let set = await appCheckKeys();
+    let jwk = set.keys.find((k) => k.kid === header.kid);
+    if (!jwk) {
+      // kid rotation: one forced refetch, then give up.
+      appCheckKeySet = null;
+      set = await appCheckKeys();
+      jwk = set.keys.find((k) => k.kid === header.kid);
+    }
+    if (!jwk) return false;
+    const key = await crypto.subtle.importKey(
+      'jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+    const ok = await crypto.subtle.verify(
+      'RSASSA-PKCS1-v1_5',
+      key,
+      b64UrlToBytes(parts[2]),
+      new TextEncoder().encode(parts[0] + '.' + parts[1])
+    );
+    return ok;
   } catch (e) {
     console.warn('appcheck verify error:', e && e.message);
     return false;
@@ -1016,7 +1057,7 @@ async function handlePairToken(request, env) {
   try {
     const token = await getAccessToken(id.sa);
     const pid = id.sa.project_id;
-    if (!(await appCheckOk(request, env, pid, token))) {
+    if (!(await appCheckOk(request, env))) {
       return json({ error: 'app_check_failed' }, 403);
     }
     const device = await fsGetDoc(pid, token, 'devices/' + encodeURIComponent(deviceId));
@@ -1165,7 +1206,7 @@ async function handleKey(request, env) {
   try {
     const token = await getAccessToken(sa);
     const pid = sa.project_id;
-    if (!(await appCheckOk(request, env, pid, token))) {
+    if (!(await appCheckOk(request, env))) {
       return json({ error: 'app_check_failed' }, 403);
     }
     const identity = kidOk ? 'did:' + verdict.did : 'id:' + verdict.email;

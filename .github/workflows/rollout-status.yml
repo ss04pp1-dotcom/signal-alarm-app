@@ -47,6 +47,7 @@ jobs:
 
       - name: Rollout status + legacy census
         run: |
+          set -o pipefail
           {
             node scripts/rollout-status.mjs /tmp/sa.json
             node scripts/count-legacy-payloads.mjs /tmp/sa.json

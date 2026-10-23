@@ -20,8 +20,8 @@
  */
 'use strict';
 
-const fs = require('fs');
-const crypto = require('crypto');
+import fs from 'fs';
+import crypto from 'crypto';
 
 const saPath = process.argv[2];
 if (!saPath) {
