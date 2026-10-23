@@ -111,6 +111,18 @@ class DimWakeActivity : ComponentActivity() {
         }
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // v1.21.8: some ROMs reset window attributes when a showWhenLocked
+        // window is attached over the keyguard — the near-zero brightness
+        // override set in onCreate never takes effect and the panel comes
+        // up at the user's full brightness. Re-assert the darkest level at
+        // attach time; on well-behaved ROMs this is a harmless no-op.
+        window.attributes = window.attributes.apply {
+            screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
+        }
+    }
+
     override fun onDestroy() {
         isUp = false
         super.onDestroy()

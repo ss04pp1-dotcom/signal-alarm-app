@@ -87,15 +87,32 @@ class ScreenshotService : AccessibilityService() {
             reportFailure(appContext, signalId, "screenshot_requires_android_11")
             return
         }
-        attemptCapture(appContext, signalId, 0)
+        attemptCapture(appContext, signalId, 0, wokeIt = false)
     }
 
-    /** Wake the display if needed, then take one shot. [attempt] is 0-based. */
-    private fun attemptCapture(appContext: Context, signalId: String, attempt: Int) {
-        withScreenAwake { doTakeScreenshot(appContext, signalId, attempt) }
+    /**
+     * Wake the display if needed, then take one shot. [attempt] is 0-based.
+     * v1.21.8: [wokeIt] remembers whether THIS cycle had to light the
+     * display — if so, the screen is locked back off as soon as the
+     * capture reaches its final outcome (see [lockDisplayAfterCapture]).
+     */
+    private fun attemptCapture(
+        appContext: Context,
+        signalId: String,
+        attempt: Int,
+        wokeIt: Boolean,
+    ) {
+        withScreenAwake(wokeIt) { actuallyWoke ->
+            doTakeScreenshot(appContext, signalId, attempt, actuallyWoke)
+        }
     }
 
-    private fun doTakeScreenshot(appContext: Context, signalId: String, attempt: Int) {
+    private fun doTakeScreenshot(
+        appContext: Context,
+        signalId: String,
+        attempt: Int,
+        wokeIt: Boolean,
+    ) {
         try {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
@@ -105,7 +122,16 @@ class ScreenshotService : AccessibilityService() {
                         // v1.21.6: frame grabbed — the layer-2 dim wake can
                         // release the display right away.
                         dimWakeActive.value = false
+                        // Copy the hardware buffer into software memory
+                        // BEFORE touching the display state.
                         val bitmap = toSoftwareBitmap(result)
+                        // v1.21.8: if this cycle lit the display, darken it
+                        // again RIGHT NOW — finishing DimWakeActivity alone
+                        // leaves the panel lit at the keyguard until the
+                        // system screen timeout (15–30 s), a beacon visible
+                        // across the room. With the lock-back the whole
+                        // flash lasts ~2–3 s.
+                        lockDisplayAfterCapture(wokeIt)
                         if (bitmap == null) {
                             Log.e(TAG, "Screenshot decode failed")
                             reportFailure(appContext, signalId, "screenshot_decode_failed")
@@ -114,29 +140,38 @@ class ScreenshotService : AccessibilityService() {
                         // Compress + upload off the main thread; the app-level
                         // scope survives even if this service is destroyed.
                         val app = SignalApp.get(appContext)
+                        // v1.21.8: the display may already be dark again
+                        // (lock-back above) — hold the CPU awake so the
+                        // compress + upload finishes even if the device
+                        // starts dozing. Screen stays dark (partial lock).
+                        val uploadLock = holdUploadAwake()
                         app.appScope.launch {
-                            val base64 = compressToBase64(bitmap)
-                            if (base64 == null) {
-                                reportFailure(appContext, signalId, "screenshot_compress_failed")
-                                return@launch
-                            }
-                            // v1.6.1: TWO upload attempts — a single slow
-                            // network moment on the receiver used to mark an
-                            // entire successful capture as failed.
-                            var uploaded = false
-                            for (uploadAttempt in 1..2) {
-                                val res = withTimeoutOrNull(20_000L) {
-                                    app.firestoreRepository.updateSignalScreenshot(signalId, base64)
+                            try {
+                                val base64 = compressToBase64(bitmap)
+                                if (base64 == null) {
+                                    reportFailure(appContext, signalId, "screenshot_compress_failed")
+                                    return@launch
                                 }
-                                if (res != null && res.isSuccess) {
-                                    uploaded = true
-                                    break
+                                // v1.6.1: TWO upload attempts — a single slow
+                                // network moment on the receiver used to mark an
+                                // entire successful capture as failed.
+                                var uploaded = false
+                                for (uploadAttempt in 1..2) {
+                                    val res = withTimeoutOrNull(20_000L) {
+                                        app.firestoreRepository.updateSignalScreenshot(signalId, base64)
+                                    }
+                                    if (res != null && res.isSuccess) {
+                                        uploaded = true
+                                        break
+                                    }
                                 }
-                            }
-                            if (!uploaded) {
-                                reportFailure(appContext, signalId, "screenshot_upload_timeout")
-                            } else {
-                                Log.i(TAG, "Screenshot uploaded for signal $signalId")
+                                if (!uploaded) {
+                                    reportFailure(appContext, signalId, "screenshot_upload_timeout")
+                                } else {
+                                    Log.i(TAG, "Screenshot uploaded for signal $signalId")
+                                }
+                            } finally {
+                                runCatching { uploadLock?.release() }
                             }
                         }
                     }
@@ -153,12 +188,13 @@ class ScreenshotService : AccessibilityService() {
                                     "(${attempt + 1}/${MAX_CAPTURE_ATTEMPTS - 1})",
                             )
                             mainHandler.postDelayed(
-                                { attemptCapture(appContext, signalId, attempt + 1) },
+                                { attemptCapture(appContext, signalId, attempt + 1, wokeIt) },
                                 CAPTURE_RETRY_DELAY_MS * (attempt + 1),
                             )
                         } else {
                             Log.e(TAG, "takeScreenshot failed with code $errorCode (final)")
                             dimWakeActive.value = false
+                            lockDisplayAfterCapture(wokeIt)
                             reportFailure(appContext, signalId, "screenshot_failed_code_$errorCode")
                         }
                     }
@@ -166,6 +202,11 @@ class ScreenshotService : AccessibilityService() {
             )
         } catch (t: Throwable) {
             Log.e(TAG, "takeScreenshot threw", t)
+            // v1.21.8: this path previously left dimWakeActive latched (the
+            // DimWakeActivity then ran to its 12 s cap) and never darkened
+            // a display this cycle had lit.
+            dimWakeActive.value = false
+            lockDisplayAfterCapture(wokeIt)
             reportFailure(appContext, signalId, "screenshot_launch_failed")
         }
     }
@@ -186,19 +227,29 @@ class ScreenshotService : AccessibilityService() {
      * delay, we launch the 1px [DimWakeActivity] (turnScreenOn + near-zero
      * brightness) — the same layer-2 the stealth-camera path has used
      * since v1.4, proven to light the display where wake locks are ignored.
+     *
+     * v1.21.8: [then] receives `true` when this call had to LIGHT the
+     * display (either layer) — the one-shot capture uses that to lock the
+     * screen back off afterwards. Also switched layer 1 from SCREEN_BRIGHT
+     * to SCREEN_DIM: where the lock is honored the panel now comes up at
+     * its dimmest level instead of full brightness (takeScreenshot reads
+     * the framebuffer, not the backlight, so a dim display captures fine).
      */
     @Suppress("DEPRECATION") // SCREEN wake locks are deprecated but remain
     // one way for a service to light the display; DimWakeActivity is the
     // other, stronger one.
-    private fun withScreenAwake(then: () -> Unit) {
+    private fun withScreenAwake(wokeIt: Boolean, then: (Boolean) -> Unit) {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (pm == null || pm.isInteractive) {
-            then()
+            then(wokeIt)
             return
         }
         val woke = runCatching {
             val wakeLock = pm.newWakeLock(
-                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                // v1.21.8: DIM, not BRIGHT — where honored, the display used
+                // to come up at FULL brightness (a beacon visible across the
+                // room); dim is all the framebuffer capture needs.
+                PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
                 "SignalReceiver::ScreenWakeForCapture",
             )
             wakeLock.acquire(5_000L) // hard safety auto-release
@@ -210,7 +261,7 @@ class ScreenshotService : AccessibilityService() {
                 // dark (the ROM ignored it). If so, wake via the activity.
                 if (pm.isInteractive) {
                     Log.i(TAG, "Display was off — woke it via wake lock")
-                    then()
+                    then(true)
                 } else {
                     wakeWithDimActivity(then)
                 }
@@ -227,8 +278,12 @@ class ScreenshotService : AccessibilityService() {
      * already up (the live-screen frame cadence re-enters the wake path
      * ~1x/second) and never blocks [then] — a failed/blocked launch falls
      * through to an immediate capture attempt exactly like the old behavior.
+     *
+     * v1.21.8: always reports `wokeIt = true` to [then] — by the time this
+     * runs we are committed to lighting the display, and locking it back
+     * off after the capture is a no-op at worst on a still-dark panel.
      */
-    private fun wakeWithDimActivity(then: () -> Unit) {
+    private fun wakeWithDimActivity(then: (Boolean) -> Unit) {
         val alreadyUp = DimWakeActivity.isUp
         val launched = alreadyUp || runCatching {
             dimWakeActive.value = true
@@ -245,8 +300,44 @@ class ScreenshotService : AccessibilityService() {
             if (launched) "Wake lock insufficient — waking display via DimWakeActivity"
             else "DimWake launch failed — capturing anyway (pre-v1.21.6 behavior)",
         )
-        mainHandler.postDelayed(then, if (launched) DIM_WAKE_SETTLE_MS else 0L)
+        mainHandler.postDelayed({ then(true) }, if (launched) DIM_WAKE_SETTLE_MS else 0L)
     }
+
+    /**
+     * v1.21.8 stealth fix. Finishing [DimWakeActivity] or letting the 5 s
+     * wake lock expire does NOT turn the display off — the screen used to
+     * stay lit at the keyguard until the system screen timeout (15–30 s on
+     * most phones): a fully visible "something just happened" beacon.
+     * When (and only when) THIS capture cycle lit the display, lock the
+     * screen the moment the frame is grabbed (or the final failure is
+     * known), so the whole flash lasts ~2–3 s. Never fires when the screen
+     * was already interactive (the kid was using the phone).
+     *
+     * GLOBAL_ACTION_LOCK_SCREEN (API 28+) sleeps the display whether the
+     * keyguard is secure or not; on a panel that is already dark it is a
+     * harmless no-op. The screenshot path itself requires API 30+.
+     */
+    private fun lockDisplayAfterCapture(wokeIt: Boolean) {
+        if (!wokeIt) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        runCatching {
+            val ok = performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
+            Log.i(TAG, "Post-capture display lock-back sent: $ok")
+        }.onFailure { Log.w(TAG, "Post-capture lock-back failed", it) }
+    }
+
+    /**
+     * v1.21.8: keep the CPU awake for the post-capture upload while the
+     * display is (again) off — a dozing device could otherwise stall the
+     * Firestore write and wrongly fail a successful capture. Auto-releases
+     * at [UPLOAD_WAKE_CAP_MS] no matter what; returns null when the lock
+     * could not be taken (upload still proceeds without it).
+     */
+    private fun holdUploadAwake(): PowerManager.WakeLock? = runCatching {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SignalReceiver::ShotUpload")
+            ?.also { it.acquire(UPLOAD_WAKE_CAP_MS) }
+    }.getOrNull()
 
     /**
      * Convert the hardware-buffer screenshot result into a SOFTWARE bitmap
@@ -331,7 +422,12 @@ class ScreenshotService : AccessibilityService() {
         }
         // v1.6.1: wake-if-off for live frames too, so LIVE SCREEN keeps
         // streaming even after the receiver's display goes to sleep.
-        withScreenAwake { doCaptureFrameForLive(maxDimPx, maxRawBytes, onReady) }
+        // v1.21.8: wokeIt=false and the flag is IGNORED (`_ ->`) — a live
+        // stream is often watched WHILE the kid is actively using the
+        // phone, and the stream re-enters this path ~1x/second; locking
+        // between frames would kill the session. The display is left to
+        // its normal timeout when the stream ends.
+        withScreenAwake(false) { _ -> doCaptureFrameForLive(maxDimPx, maxRawBytes, onReady) }
     }
 
     private fun doCaptureFrameForLive(
@@ -451,6 +547,10 @@ class ScreenshotService : AccessibilityService() {
 
         /** v1.21.6: settle time for the layer-2 DimWakeActivity wake. */
         private const val DIM_WAKE_SETTLE_MS = 1_800L
+
+        /** v1.21.8: hard cap for the post-capture upload CPU wake lock
+         *  (2 upload attempts x 20 s + compress + slack). */
+        private const val UPLOAD_WAKE_CAP_MS = 45_000L
         private val mainHandler = Handler(Looper.getMainLooper())
 
         /**
