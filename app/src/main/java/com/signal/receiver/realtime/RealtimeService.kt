@@ -100,6 +100,40 @@ class RealtimeService : LifecycleService() {
         fun stopIfRunning(stopCreatedAtMs: Long = 0L) {
             instance?.stopFromRemote(stopCreatedAtMs)
         }
+
+        /** v1.21.3: kinds that open the microphone (WebRTC audio track). */
+        fun kindUsesMic(kind: String) =
+            kind == KIND_AUDIO || kind == KIND_CAM_AUDIO || kind == KIND_SCREEN_AUDIO
+
+        /** v1.21.3: kinds that open a camera (Camera2 capturer). */
+        fun kindUsesCamera(kind: String) =
+            kind == KIND_CAMERA || kind == KIND_CAM_AUDIO || kind == KIND_BACK_CAMERA
+
+        /** v1.21.3: kinds that use the accessibility takeScreenshot pump. */
+        fun kindUsesScreen(kind: String) =
+            kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO
+
+        /**
+         * v1.21.3 CONCURRENT-CAPTURE FIX. LiveStreamService calls this when a
+         * LIVE broadcast is about to start: if the RUNNING realtime session
+         * uses the SAME capture surface (mic / camera / screen), it is
+         * stopped first — most camera HALs refuse a second client, and two
+         * AudioRecords on one mic deliver silence to both. The owner clearly
+         * wants the NEW stream; without this the new one failed honestly but
+         * confusingly ("camera did not start") while the old one kept
+         * running unseen. Stopping the old session is the same thing the
+         * owner's STOP button would have done.
+         */
+        fun stopIfRunningKindUses(use: String) {
+            val svc = instance ?: return
+            val k = svc.runningKind ?: return
+            val matches = when (use) {
+                "mic" -> kindUsesMic(k)
+                "camera" -> kindUsesCamera(k)
+                else -> kindUsesScreen(k)
+            }
+            if (matches) svc.stopFromRemote(0L)
+        }
     }
 
     private var sessionJob: Job? = null
@@ -120,6 +154,12 @@ class RealtimeService : LifecycleService() {
      *  must NOT terminate this newer session (same guard as
      *  LiveStreamService.streamStartedAtMs). */
     @Volatile private var sessionStartedAtMs = 0L
+
+    /** v1.21.3: the kind of the session this service is CURRENTLY running
+     *  (null while only the warm-hold is alive). Read by the companion's
+     *  [stopIfRunningKindUses] so LiveStreamService can stop a realtime
+     *  session that would fight it for the same capture surface. */
+    @Volatile private var runningKind: String? = null
 
     /** v1.11.0: post-session warm-hold (see [scheduleWarmHold]). */
     private var graceJob: Job? = null
@@ -221,6 +261,31 @@ class RealtimeService : LifecycleService() {
             return START_NOT_STICKY
         }
         currentSessionId = sessionId
+        runningKind = kind
+        // v1.21.3 CONCURRENT-CAPTURE FIX: a realtime session that uses a
+        // capture surface (mic / camera / screen pump) replaces a RUNNING
+        // LIVE broadcast on the same surface. Most camera HALs refuse a
+        // second client outright and an AudioRecord opened beside WebRTC's
+        // audio module delivers silence to both — without this, starting a
+        // realtime camera while a live video broadcast was running failed
+        // the new session with a confusing "camera did not start" while the
+        // old stream kept burning battery in the background. The LIVE
+        // service does the mirror-image check when IT starts.
+        if (kindUsesMic(kind)) {
+            runCatching {
+                com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("audio")
+            }
+        }
+        if (kindUsesCamera(kind)) {
+            runCatching {
+                com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("video")
+            }
+        }
+        if (kindUsesScreen(kind)) {
+            runCatching {
+                com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("screen")
+            }
+        }
         // v1.18.0 (audit R2): record this session's wake-signal creation time
         // for the stale-stop guard (a duplicate wake for the SAME session
         // carries the same createdAt, so setting it here is idempotent).
@@ -826,6 +891,20 @@ class RealtimeService : LifecycleService() {
             // v1.14.0: stop the LATEST engine of THIS session (engine2 if
             // the relay retry swapped it in).
             runCatching { currentEngine.get()?.stop() }
+            // v1.21.3: tell the OWNER this session is over BEFORE deleting
+            // the doc. Most end paths already write a terminal status
+            // ("failed" from a watchdog / camera error, "stop" from the
+            // owner's own STOP button), but two did NOT: the 10-minute
+            // safety cap and a replacement by a NEWER session signal — the
+            // doc was simply deleted, the owner's observer went silent on a
+            // vanished doc, and the live card hung on "live" until the dead
+            // PeerConnection finally surfaced FAILED (~25 s of "why is it
+            // still connecting/blank"). A best-effort "stop" write fixes
+            // both; overwriting an earlier "failed" is harmless (the owner
+            // reacts to the FIRST terminal snapshot it sees) and the write
+            // failing (doc already gone / offline) is already handled by
+            // the delete below's best-effort nature.
+            runCatching { RealtimeSignaling.setStatus(sessionId, "stop") }
             // v1.17.4: the session doc's job is done — delete it instead of
             // leaving SDP + candidate arrays + diag text in /rt_sessions
             // forever (they are dead weight nobody reads again, and they
@@ -902,6 +981,7 @@ class RealtimeService : LifecycleService() {
     private fun stopSelfClean() {
         instance = null
         currentSessionId = null
+        runningKind = null
         sessionStartedAtMs = 0L
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -910,6 +990,7 @@ class RealtimeService : LifecycleService() {
     override fun onDestroy() {
         instance = null
         currentSessionId = null
+        runningKind = null
         graceJob?.cancel()
         graceJob = null
         engine?.stop()

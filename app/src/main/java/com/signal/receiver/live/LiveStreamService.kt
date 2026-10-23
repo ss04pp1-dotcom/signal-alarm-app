@@ -126,6 +126,20 @@ class LiveStreamService : LifecycleService() {
         fun stopIfRunning(stopCreatedAtMs: Long = 0L) {
             instance?.stopFromRemote(stopCreatedAtMs)
         }
+
+        /**
+         * v1.21.3 CONCURRENT-CAPTURE FIX. RealtimeService calls this when a
+         * realtime (WebRTC) session is about to start: if a LIVE broadcast
+         * of the SAME surface ([kindOfUse] = "audio" | "video" | "screen")
+         * is running, it is stopped first — the camera HAL refuses a second
+         * client, and two readers on one mic deliver silence to both. The
+         * owner asked for the NEW stream, so the old one stepping aside is
+         * exactly what the STOP button would have done.
+         */
+        fun stopIfRunningKindUses(kindOfUse: String) {
+            val svc = instance ?: return
+            if (svc.currentKind == kindOfUse) svc.stopFromRemote(0L)
+        }
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -242,6 +256,24 @@ class LiveStreamService : LifecycleService() {
 
         // One stream at a time: a previous stream (if any) is replaced.
         stopStreamInternally()
+        // v1.21.3 CONCURRENT-CAPTURE FIX: a LIVE broadcast also replaces a
+        // RUNNING realtime (WebRTC) session that uses the same capture
+        // surface — most camera HALs refuse a second client outright, and
+        // an AudioRecord opened beside WebRTC's audio module delivers
+        // silence to both. Without this, starting LIVE video while a
+        // realtime camera session was running made the new stream die with
+        // a confusing "camera could not start" while the old session kept
+        // streaming unseen. RealtimeService does the mirror-image check
+        // when IT starts.
+        runCatching {
+            com.signal.receiver.realtime.RealtimeService.stopIfRunningKindUses(
+                when (kind) {
+                    KIND_AUDIO -> "mic"
+                    KIND_VIDEO -> "camera"
+                    else -> "screen"
+                }
+            )
+        }
         // v1.10.8: a pending post-stream warm-hold is replaced by the new
         // stream too (the async OLD finally may schedule one a moment
         // later — its own isActive guard keeps it from stopping us).
