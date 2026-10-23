@@ -50,13 +50,31 @@ class SignalHistoryStore(private val context: Context) {
         runCatching {
             val raw = file.takeIf { it.exists() }?.readText() ?: return@runCatching
             val env = json.decodeFromString<Envelope>(raw)
-            _history.value = env.items.sortedByDescending { it.receivedAt }
+            // v1.21.7 (History crash fix): the on-disk file may ALREADY
+            // hold duplicate signalIds — a signal re-delivered after the
+            // 30-min dedupe window (FCM retry, Firestore watch-stream
+            // reset re-adding non-terminal docs, catch-up re-scan, or the
+            // pre-v1.21.4 B8 dedupe-file wipe) used to be APPENDED TWICE.
+            // HistoryScreen's LazyColumn keys rows by signalId, so the
+            // moment the list rendered Compose threw
+            // "Key was already used" and the app crashed on EVERY History
+            // open. Heal the poisoned file at load: keep only the NEWEST
+            // copy of each id.
+            _history.value = env.items
+                .sortedByDescending { it.receivedAt }
+                .distinctBy { it.signalId }
         }
     }
 
     suspend fun append(signal: Signal) = ioMutex.withLock {
         withContext(Dispatchers.IO) {
             val list = _history.value.toMutableList()
+            // v1.21.7 (History crash fix): a re-delivery of an
+            // ALREADY-RECORDED signal used to prepend a DUPLICATE signalId
+            // (see load()) — crashing the History tab with "Key was already
+            // used". Same logical signal = same row: replace it and bump
+            // to the top instead of adding a second copy.
+            list.removeAll { it.signalId == signal.signalId }
             list.add(0, signal)
             // Cap to N most-recent entries to bound file size.
             while (list.size > Constants.DEDUP_KEEP_N) list.removeAt(list.lastIndex)

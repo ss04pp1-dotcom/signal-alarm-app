@@ -51,7 +51,12 @@ fun HistoryScreen(viewModel: HistoryViewModel = viewModel()) {
         }
 
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(items, key = { it.signalId }) { signal -> SignalItem(signal) }
+            // v1.21.7: defensive second layer — the history store now
+            // dedupes on load AND append, but a crash here costs the whole
+            // app, so never hand LazyColumn a duplicate key even if a
+            // poisoned file somehow slips through.
+            val unique = items.distinctBy { it.signalId }
+            items(unique, key = { it.signalId }) { signal -> SignalItem(signal) }
         }
     }
 }
