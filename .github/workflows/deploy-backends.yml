@@ -143,8 +143,10 @@ jobs:
             echo "::error::SERVICE_ACCOUNT secret not set (the full service-account JSON on one line)."; exit 1
           fi
 
+      # v1.21.1: Node 22 — wrangler 4.x (pinned by the committed lockfile)
+      # requires >=22; on Node 20 every deploy/secret-put refuses to run.
       - uses: actions/setup-node@v4
-        with: { node-version: '20' }
+        with: { node-version: '22' }
 
       - name: Deploy Worker
         working-directory: cloudflare-backend
