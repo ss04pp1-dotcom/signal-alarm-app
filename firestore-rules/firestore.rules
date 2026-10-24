@@ -34,18 +34,37 @@ rules_version = '2';
 //     secrecy across devices is enforced by PER-DEVICE enc3 media keys
 //     instead: a compromised kid phone can list other devices' docs but can
 //     never decrypt their media (it only holds its own device's key).
-//   • rt_sessions signaling docs are small, carry no media, live 2 h;
-//     paired kids may read/update them (their WebRTC session writes through
-//     the same doc) and DELETE them at session end (the kid service's own
-//     finally-block cleanup, v1.17.4). Creation stays owner-only.
+//   • rt_sessions signaling docs are small, carry no media, live 2 h.
+//     Since v1.22.3 (audit H1) kid access to them is BOUND to the session's
+//     targetDid with the owner-owned fields frozen — the pre-H1 shared-
+//     writable residual is CLOSED in this file.
 //
-// RULES_VERSION: kid-aware-4
+// RULES_VERSION: kid-aware-5
 // v1.22.5 (audit R4): the version line above is machine-checked by
 // firestore-rules/check_rules_version.mjs on every rules change and
 // stamped into every deployment (see the "Deploy Backends" workflow),
 // so the Firebase console always shows exactly which rules revision is
 // live. History: kid-aware-1 = v1.21.0 rollout, kid-aware-2 = v1.21.1,
-// kid-aware-3 = v1.21.4 (audit F2 role guard), kid-aware-4 = v1.22.5.
+// kid-aware-3 = v1.21.4 (audit F2 role guard), kid-aware-4 = v1.22.5,
+// kid-aware-5 = v1.22.9 (rules audit B1: the devices kid-update identity
+// freeze switches from field-by-field EQUALITY to diff().affectedKeys() —
+// equality ERRORS when a doc simply lacks a field, so a phone whose doc
+// predates the pairing channel (no pairAnonUid, direct-registered under
+// the old shared-account model) was denied EVERY heartbeat update after
+// the kid-token swap, and the worker self-heal refused it too: permanent
+// lastSeen/fcmToken freeze. diff() treats absent-and-staying-absent as
+// unchanged while still denying every add/remove/change of the identity
+// fields. The freeze also now covers pairedAt / linkedEmail / linkedAt,
+// which were never kid-writable in the first place.)
+//
+// DEPLOYMENT GAP (v1.22.9 rules audit, IMPORTANT): CI rules deploys die
+// on firebaserules 403 — the SERVICE_ACCOUNT lacks the Firebase Rules API
+// permission (roles/firebaserules.admin). The rules live in production
+// were last deployed MANUALLY (console paste) around v1.21.5 = kid-aware-3
+// and pre-date the v1.21.10 kid-delete change and the v1.22.3 H1 binding.
+// Until the SA gets the role (or the file is console-pasted again), the
+// fixes in THIS file are not live. See docs/SECURITY.md "Deployed rules
+// state".
 // =============================================================================
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -121,10 +140,25 @@ service cloud.firestore {
           && request.resource.data.fcmToken.size() < 4096
           && request.resource.data.deviceName is string
           && request.resource.data.deviceName.size() < 120
-          && request.resource.data.ownerUid == resource.data.ownerUid
-          && request.resource.data.appType == resource.data.appType
-          && request.resource.data.pairAnonUid == resource.data.pairAnonUid
-          && request.resource.data.accountLinked == resource.data.accountLinked);
+          // v1.22.9 (rules audit B1): the identity freeze now uses
+          // diff().affectedKeys() instead of field-by-field equality.
+          // Equality ERRORS when the doc simply lacks a field
+          // (resource.data.<missing> raises), so a phone whose doc
+          // predates the pairing channel (direct-registered under the
+          // shared account session, NO pairAnonUid) was denied EVERY
+          // heartbeat update after the kid-token swap, and the worker
+          // self-heal refused it too (device_exists): permanent
+          // lastSeen/fcmToken freeze (owner sees the phone offline
+          // forever). diff() treats "absent and staying absent" as
+          // unchanged (allowed) while still denying every add, remove
+          // or value change of the identity fields — a compromised kid
+          // can still never re-link, re-brand, or forge pairing state,
+          // and now also cannot spoof pairedAt/linkedEmail/linkedAt
+          // (worker-stamped rollout markers).
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(
+            ['ownerUid', 'appType', 'pairAnonUid', 'accountLinked',
+             'pairedAt', 'linkedEmail', 'linkedAt']
+          ));
       allow delete: if isOwner();
     }
 

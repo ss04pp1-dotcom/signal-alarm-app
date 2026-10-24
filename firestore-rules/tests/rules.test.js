@@ -388,6 +388,52 @@ describe('v1.21.0 kid sessions — devices', () => {
     );
   });
 
+  // v1.22.9 (rules audit B1): a doc that predates the pairing channel —
+  // direct-registered while the phone still held the shared ACCOUNT session
+  // — carries NO pairAnonUid. The old equality freeze ERRORS on the missing
+  // field (resource.data.<absent> raises), which denied EVERY kid update on
+  // such a doc after the token swap: permanent heartbeat deadlock (lastSeen
+  // frozen, fcmToken never rotatable, worker self-heal 409'd). The freeze
+  // now uses diff().affectedKeys(): absent-and-staying-absent = allowed,
+  // any add/remove/change of an identity field = denied.
+  const { pairAnonUid: _legacy, ...legacyKidDevice } = kidDevice;
+
+  it('kid can UPDATE its own LEGACY doc (no pairAnonUid) — heartbeat keeps working (B1 regression)', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(legacyKidDevice));
+    await assertSucceeds(
+      kidDb().collection('devices').doc('dev_kid1')
+        .set({ lastSeen: new Date(), fcmToken: 'tok_kid_rotated', batt: 55 }, { merge: true })
+    );
+  });
+
+  it('kid CANNOT ADD a forged pairAnonUid to its LEGACY doc (only the Worker may heal it)', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(legacyKidDevice));
+    await assertFails(
+      kidDb().collection('devices').doc('dev_kid1')
+        .set({ pairAnonUid: 'forged-binding' }, { merge: true })
+    );
+  });
+
+  it('kid CANNOT change ownerUid on its LEGACY doc either (identity freeze still applies)', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(legacyKidDevice));
+    await assertFails(
+      kidDb().collection('devices').doc('dev_kid1')
+        .set({ ownerUid: 'uid-attacker' }, { merge: true })
+    );
+  });
+
+  it('kid CANNOT spoof the worker-stamped rollout markers (pairedAt / linkedEmail)', async () => {
+    await assertSucceeds(ownerDb().collection('devices').doc('dev_kid1').set(kidDevice));
+    await assertFails(
+      kidDb().collection('devices').doc('dev_kid1')
+        .set({ pairedAt: new Date() }, { merge: true })
+    );
+    await assertFails(
+      kidDb().collection('devices').doc('dev_kid1')
+        .set({ linkedEmail: 'attacker@example.com' }, { merge: true })
+    );
+  });
+
   it('kid CANNOT GET, CREATE or DELETE any device doc; CANNOT LIST devices', async () => {
     await assertSucceeds(ownerDb().collection('devices').doc('dev_test1').set(validDevice));
     const db = kidDb();

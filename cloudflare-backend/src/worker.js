@@ -901,12 +901,31 @@ async function handlePairRegister(request, env) {
     // direct UPDATE; a worker register would race it and reset identity).
     // The doc is written in its PAIRED state (see the fields override
     // below) so the pairing bindings survive the round-trip.
+    //
+    // v1.22.9 (rules audit B1) IDENTITY HEAL: one more existing-doc case
+    // is now accepted — a doc that predates the pairing channel (direct-
+    // registered while the phone still held the shared ACCOUNT session)
+    // carries NO pairAnonUid, and the rules' kid-update freeze compares
+    // identity fields by EQUALITY, which ERRORS on a missing key. After
+    // such a phone swaps for the kid token, every direct heartbeat update
+    // is denied (rules error, not a clean mismatch), and the old blanket
+    // 409 here was its last stop: lastSeen froze (owner sees the phone
+    // offline forever), fcmToken could never rotate. Heal it: accept the
+    // registration and stamp the missing identity fields (below). Safe
+    // because the caller's did claim already matched the doc id above and
+    // a kid token is only ever minted from the owner account session.
+    let kidHeal = false;
     if (id.role === 'kid') {
       if (id.did !== deviceId) {
         return json({ error: 'forbidden: kid session may only register its own device' }, 403);
       }
       if (existing) {
-        return json({ error: 'device_exists' }, 409);
+        if (existing.pairAnonUid === undefined) {
+          console.log('pair/register: identity-healing legacy kid doc', deviceId);
+          kidHeal = true;
+        } else {
+          return json({ error: 'device_exists' }, 409);
+        }
       }
     }
     // v1.19.11 REBIND MARKER: true when this registration takes over a
@@ -937,7 +956,12 @@ async function handlePairRegister(request, env) {
     // linkPublicKey, accountLinked=false) — the phone becomes linkable
     // again with zero manual steps. The owner-side Link button + password
     // re-auth remains the only way credentials ever leave this project.
-    if (existing && existing.accountLinked === true) {
+    // v1.22.9 (rules audit B1): the identity-heal path skips the linked-doc
+    // guard — the doc being healed IS the caller's own (did checked) and its
+    // lastSeen may still be fresh (the swap just happened), but the direct
+    // heartbeat is what is BROKEN here; refusing with device_linked would
+    // make the deadlock permanent.
+    if (existing && existing.accountLinked === true && !kidHeal) {
       const seenMs = existing.lastSeen ? Date.parse(existing.lastSeen) : NaN;
       const stale = !Number.isFinite(seenMs) || Date.now() - seenMs >= PAIR_REBIND_STALE_MS;
       if (!stale) {
@@ -1217,14 +1241,26 @@ async function handlePairToken(request, env) {
     // token. pairAppCheck records whether the minting call carried a
     // VERIFIED App Check header (the ENFORCE_APP_CHECK pre-flight signal).
     // A failed stamp never fails the mint.
-    fsPatchFields(pid, token, 'devices/' + encodeURIComponent(deviceId), {
+    // v1.22.9 (rules audit B1): the stamp also carries the pairing identity
+    // when the doc predates the pairing channel (no pairAnonUid — direct-
+    // registered under the old shared-account model). The rules' kid-update
+    // freeze ERRORS on the missing field, so a swapped phone with a legacy
+    // doc would be denied every heartbeat from the first tick; stamping
+    // here (server write bypasses rules) makes the swap safe BEFORE the
+    // phone ever needs the heal path in /api/pair/register. Docs that
+    // already carry pairAnonUid are untouched.
+    const mintStamp = {
       pairedAt: { timestampValue: new Date().toISOString() },
       pairAppCheck: {
         stringValue: request.headers.get('x-firebase-appcheck')
           ? 'header-verified'
           : 'no-header',
       },
-    }).catch(() => {});
+    };
+    if (device.pairAnonUid === undefined) {
+      mintStamp.pairAnonUid = { stringValue: id.uid };
+    }
+    fsPatchFields(pid, token, 'devices/' + encodeURIComponent(deviceId), mintStamp).catch(() => {});
     console.log('pair/token: minted kid token for', deviceId, '(uid', id.uid + ')');
     return json({ token: jwt }, 200);
   } catch (error) {

@@ -1,5 +1,47 @@
 # Security Rollout Guide (v1.21.0)
 
+## Deployed rules state (v1.22.9 rules audit — READ FIRST)
+
+The rules live in production are **NOT the file in this repo**. Timeline,
+verified from the failed CI runs and the console contents:
+
+- Every CI rules deploy (`Deploy Backends` → `deploy_rules=true`) has
+  FAILED with `firebaserules.googleapis.com ... 403 The caller does not
+  have permission` — the `SERVICE_ACCOUNT` GitHub secret lacks the
+  Firebase Rules API permission.
+- The production rules were therefore last deployed **manually (console
+  paste) around v1.21.5** = `kid-aware-3`. They pre-date:
+  - v1.21.10 — kid may DELETE its own `rt_sessions` doc at session end
+    (deployed rules say owner-only → kid cleanup is silently denied, docs
+    linger until the 2 h TTL sweep — cosmetic, not a lockout);
+  - v1.22.3 (audit H1) — the **rt_sessions device binding**. Under the
+    deployed rules ANY paired kid can still read/overwrite ANY session
+    doc (answer substitution = the owner's viewer connects to the WRONG
+    phone; candidate injection; SDP/ICE = other phones' IP leak). With a
+    single kid phone this is latent; the moment a second kid pairs it is
+    a real monitoring-evasion hole;
+  - v1.22.9 (rules audit B1) — the `diff()`-based devices identity
+    freeze (legacy docs without `pairAnonUid` currently deadlock the
+    kid heartbeat; the Worker-side heal in v1.22.9 mitigates it without
+    a rules deploy).
+- How to close the gap (either one):
+  1. **Grant the role, deploy from CI (recommended, durable):** GCP
+     console → IAM → find the service account used by the Worker →
+     grant **`Firebase Rules Admin`** (`roles/firebaserules.admin`) →
+     GitHub → Actions → "Deploy Backends" → Run workflow with
+     `deploy_rules=true`. The workflow stamps
+     `DEPLOYED_RULES_VERSION` into the file so the console always shows
+     what is live.
+  2. **Console paste:** generate the substituted file
+     (`sed "s/__OWNER_EMAIL__/<owner email>/g" firestore-rules/firestore.rules`)
+     and paste it into Firebase console → Firestore → Rules. Add the
+     `DEPLOYED_RULES_VERSION` footer comment manually for traceability.
+- The app is fully functional under the older deployed rules (they are
+  strictly more permissive for kid sessions) — this is a security-drift
+  gap, not an outage.
+
+---
+
 This release closes the four architectural gaps agreed for the app. All four
 ship together, in **observation mode** — nothing is enforced anywhere until
 the operator flips the flags in the order below.
@@ -150,8 +192,10 @@ makes the owner's own old recordings/photos permanently unreadable.
   normal Worker push.
 - Rules: `isKid()/myDid()` branches; `config/*` denied to all clients;
   signals list stays open to kid sessions (delivery-path compatibility),
-  payload secrecy via per-device keys; rt_sessions read/update open to
-  kids (small signaling docs, no media, 2 h TTL — documented residual).
+  payload secrecy via per-device keys; rt_sessions kid access is bound to
+  the session's `targetDid` with owner-owned fields frozen since v1.22.3
+  (audit H1 — NOTE: this binding is in the repo rules only until the
+  rules deploy gap above is closed).
 
 ## Threat-model summary (after full rollout)
 
@@ -164,7 +208,9 @@ makes the owner's own old recordings/photos permanently unreadable.
 | APK decompiled | Static enc1 key inside the binary | No keys in the APK at all after the fix-4 removal |
 
 Documented residuals (accepted): kid sessions can LIST signals (metadata of
-other devices' commands is visible — not their media); rt_sessions signaling
-docs are shared-writable by paired kids (no media inside, 2 h TTL); App
-Check is a high wall, not a mathematical one (rooted devices can attempt
-hooking — the per-device keys still bound the damage).
+other devices' commands is visible — not their media; payload secrecy is the
+per-device enc3 keys); App Check is a high wall, not a mathematical one
+(rooted devices can attempt hooking — the per-device keys still bound the
+damage). The rt_sessions shared-writability residual was CLOSED by the
+v1.22.3 audit H1 binding — in the repo rules; see "Deployed rules state"
+at the top for the production gap and how to close it.

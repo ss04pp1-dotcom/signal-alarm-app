@@ -860,23 +860,24 @@ class FirestoreRepository(
     // collection with ids "{streamSignalId}__c{seq}" — no new index needed
     // (single-field equality query).
     //
-    // v1.19.9 HYBRID SHAPE. The chunk-aware rules fix from v1.19.3 was
-    // NEVER deployed: the CI service account lacks firebaserules permission
-    // (every "Deploy Backends" dispatch with deploy_rules=true died on
-    // firebaserules 403), so the rules live in production are still the
-    // v1.18.0 lock — whose create branch accepts ONLY the signal shape
-    // (signalId == docId + targetDeviceId + type + status as bounded
-    // strings). Every chunk create has been PERMISSION_DENIED since that
-    // lock went live: live audio / video / screen AND file downloads all
-    // wrote ZERO chunks and the owner sat on "starting the stream..."
-    // forever. This shape satisfies BOTH generations:
-    //   (a) the DEPLOYED v1.18.0 create branch via the signal-shape fields
-    //       (signalId == the chunk doc's own id, targetDeviceId is the
-    //       "live:"-prefixed stream id — never a real device id, so chunk
-    //       docs stay out of every device-targeted query: catch-up scan,
-    //       History list, clear-previous sweeps);
-    //   (b) the fixed chunk branch (liveStreamId / kind / data) whenever
-    //       the rules deploy eventually lands.
+    // v1.19.9 HYBRID SHAPE (v1.22.9 rules audit: deploy-state corrected).
+    // Production history: the v1.18.0 lock denied every chunk create, then
+    // a chunk-aware generation was console-pasted around v1.21.5 (kid-aware-3)
+    // which is what runs today; CI deploys still cannot ship rules (the
+    // SERVICE_ACCOUNT lacks firebaserules permission — every dispatch with
+    // deploy_rules=true dies on a 403). The hybrid shape below therefore
+    // remains MANDATORY under every generation past and future: it carries
+    // BOTH field sets, and each rules branch checks only its own set —
+    // extra fields are always allowed by Firestore rules.
+    //   (a) the signal-shape fields pass the owner-session create branch
+    //       of ANY deployed generation (signalId == the chunk doc's own
+    //       id, targetDeviceId is the "live:"-prefixed stream id — never
+    //       a real device id, so chunk docs stay out of every device-
+    //       targeted query: catch-up scan, History list, clear-previous
+    //       sweeps);
+    //   (b) the chunk-shape fields (liveStreamId / kind / data / did) pass
+    //       the kid-session chunkForKid() branch of v1.21.0+ rules and the
+    //       owner chunk branch of any future deploy.
     // SignalsListener.parse also ignores type "live_chunk" (unknown wire
     // type -> null), so even a direct doc scan can never dispatch a chunk
     // as a command.
