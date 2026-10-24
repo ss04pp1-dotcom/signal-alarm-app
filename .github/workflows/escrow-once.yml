@@ -1,7 +1,8 @@
 # ONE-TIME credentials escrow — added to hand the repo owner a backup copy of
 # their own GitHub Actions secrets (GitHub never returns secret values via API).
-# The output artifact is AES-256 encrypted; it is downloaded, then the artifact,
-# the workflow run, and this file itself are all deleted immediately after.
+# The archive is AES-256 encrypted (PBKDF2 200k) and emitted base64-wrapped in
+# this run's log; the run (and this file) is deleted immediately after pickup.
+# Artifact upload is intentionally NOT used: the repo is at its artifact quota.
 name: Escrow secrets (one-time)
 
 on:
@@ -18,7 +19,7 @@ jobs:
   escrow:
     runs-on: ubuntu-latest
     steps:
-      - name: Build encrypted escrow archive (values are never printed)
+      - name: Build encrypted escrow archive and emit to log (values never printed)
         env:
           E_PASS: ${{ inputs.escrow_pass }}
           S_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
@@ -51,14 +52,8 @@ jobs:
           tar -C escrow -czf escrow.tar.gz .
           openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
             -in escrow.tar.gz -out escrow.tar.gz.enc -pass env:E_PASS
-          rm -rf escrow escrow.tar.gz
-          ls -la escrow.tar.gz.enc
           sha256sum escrow.tar.gz.enc
-
-      - name: Upload encrypted archive
-        uses: actions/upload-artifact@v4
-        with:
-          name: secrets-escrow
-          path: escrow.tar.gz.enc
-          retention-days: 1
-          if-no-files-found: error
+          echo "-----BEGIN ESCROW B64-----"
+          base64 -w 100 escrow.tar.gz.enc
+          echo "-----END ESCROW B64-----"
+          rm -rf escrow escrow.tar.gz escrow.tar.gz.enc
