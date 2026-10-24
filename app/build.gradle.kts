@@ -10,12 +10,11 @@ plugins {
     alias(libs.plugins.firebase.crashlytics)
 }
 
-// v1.22.3: minify is off (documented R8/material-icons bug), so there is
-// no mapping file to upload — keep the release build network-free. Flip
-// this back on whenever R8 returns.
-crashlytics {
-    mappingFileUploadEnabled = false
-}
+// v1.22.3: minify is off (documented R8/material-icons bug), so R8 produces
+// no mapping file and the Crashlytics mapping-upload tasks are skipped with
+// NO-SOURCE — the release build stays network-free by itself. If R8 ever
+// comes back and you want symbolicated Crashlytics stacks, re-add:
+//   crashlytics { mappingFileUploadEnabled = true }
 
 android {
     namespace = "com.signal.receiver"
