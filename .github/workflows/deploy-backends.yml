@@ -108,6 +108,11 @@ jobs:
         with: { node-version: '20' }
       - uses: actions/setup-java@v4
         with: { distribution: 'temurin', java-version: '17' }
+      - name: Rules version gate (audit R4)
+        run: |
+          V="$(node firestore-rules/check_rules_version.mjs firestore-rules/firestore.rules)" || exit 1
+          echo "RULES_VERSION=$V" >> "$GITHUB_ENV"
+          echo "rules version: $V"
       - name: Run rules unit tests (Firestore emulator)
         working-directory: firestore-rules/tests
         run: |
@@ -117,7 +122,7 @@ jobs:
       - name: Summary
         run: |
           echo "### Firestore rules tests" >> "$GITHUB_STEP_SUMMARY"
-          echo "PASS — owner granted, attacker/anonymous/unauthenticated denied (commit ${GITHUB_SHA::7})" >> "$GITHUB_STEP_SUMMARY"
+          echo "PASS — owner granted, attacker/anonymous/unauthenticated denied (rules $RULES_VERSION, commit ${GITHUB_SHA::7})" >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
   # Cloudflare Worker — push + TURN backend
@@ -368,6 +373,15 @@ jobs:
           if grep -q '__OWNER_EMAIL__' /tmp/rules.deploy; then
             echo "::error::Placeholder substitution failed."; exit 1
           fi
+          # v1.22.5 (audit R4): pre-deploy versioning — fail fast when the
+          # rules file carries no RULES_VERSION marker, then stamp the
+          # version + source commit + timestamp into the deployed file so
+          # the Firebase console always shows exactly what is live.
+          RULES_VERSION="$(node firestore-rules/check_rules_version.mjs /tmp/rules.deploy)" || exit 1
+          printf '\n// DEPLOYED_RULES_VERSION: %s · source %s · deployed %s\n' \
+            "$RULES_VERSION" "$GITHUB_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> /tmp/rules.deploy
+          echo "RULES_VERSION=$RULES_VERSION" >> "$GITHUB_ENV"
+          echo "rules version: $RULES_VERSION"
           cp /tmp/rules.deploy firestore-rules/firestore.rules
           echo "rules prepared for owner: $OWNER_EMAIL"
 
@@ -411,5 +425,6 @@ jobs:
             echo "functions deploy: IMPOSSIBLE without billing (no card) — TTL cleanup lives in the Worker cron since v1.19.2; the retired functions/ folder was removed in v1.22.3 (docs + git history remain the reference)"
             echo "legacy onSignalCreated: ${{ steps.legacy_delete.outputs.deleted == 'true' && 'deleted' || 'kept (harmless — receiver dedup hides the duplicate push)' }}"
             echo "rules: ${{ github.event.inputs.deploy_rules == 'true' && 'LOCKED rules deployed' || 'skipped (run again with deploy_rules=true after every phone is signed in / linked)' }}"
+            echo "rules version: ${RULES_VERSION:-n/a} (audit R4 — stamped into the deployed file)"
             echo "Verification: watch the Worker logs (Cron 'every 30 minutes') for 'TTL cleanup:' lines. Phones must still send/receive after the rules change (that is the live test)."
           } >> "$GITHUB_STEP_SUMMARY"

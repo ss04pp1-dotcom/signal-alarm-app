@@ -38,6 +38,14 @@ rules_version = '2';
 //     paired kids may read/update them (their WebRTC session writes through
 //     the same doc) and DELETE them at session end (the kid service's own
 //     finally-block cleanup, v1.17.4). Creation stays owner-only.
+//
+// RULES_VERSION: kid-aware-4
+// v1.22.5 (audit R4): the version line above is machine-checked by
+// firestore-rules/check_rules_version.mjs on every rules change and
+// stamped into every deployment (see the "Deploy Backends" workflow),
+// so the Firebase console always shows exactly which rules revision is
+// live. History: kid-aware-1 = v1.21.0 rollout, kid-aware-2 = v1.21.1,
+// kid-aware-3 = v1.21.4 (audit F2 role guard), kid-aware-4 = v1.22.5.
 // =============================================================================
 service cloud.firestore {
   match /databases/{database}/documents {
