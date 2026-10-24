@@ -66,18 +66,26 @@ fun HomeScreen(
         viewModel.refresh()
     }
 
-    LaunchedEffect(Unit) {
-        val perms = mutableListOf(
-            Manifest.permission.CAMERA,
-            Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        LaunchedEffect(state.loaded, state.onboardingDone) {
+            // v1.22.3 (audit H12): the runtime permission prompt used to fire
+            // on EVERY Home composition — even long after onboarding finished,
+            // re-prompting (or re-dinging the system "denied" state) on every
+            // app open. Now it waits for the REAL DataStore state (loaded —
+            // the all-false default must not fire it) and only runs while
+            // onboarding is still in progress; afterwards the user's choice
+            // (grant OR deny) is respected.
+            if (!state.loaded || state.onboardingDone) return@LaunchedEffect
+            val perms = mutableListOf(
+                Manifest.permission.CAMERA,
+                Manifest.permission.RECORD_AUDIO,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                perms.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            permissionLauncher.launch(perms.toTypedArray())
         }
-        permissionLauncher.launch(perms.toTypedArray())
-    }
 
 
     Column(

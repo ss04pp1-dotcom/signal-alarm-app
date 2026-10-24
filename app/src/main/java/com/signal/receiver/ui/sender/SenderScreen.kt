@@ -494,12 +494,9 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     
                     if (state.backImageBase64 != null) {
                         Text("Back Camera:")
-                        // Decode once per image (remember-cached) — the old code
-                        // re-decoded on EVERY recomposition on the main thread,
-                        // causing jank and OOM crashes with two photos + a map.
-                        val bitmap = remember(state.backImageBase64) {
-                            decodeBase64Bitmap(state.backImageBase64)
-                        }
+                        // v1.22.3 (audit H11): async decode — see
+                        // [decodedStillBitmap].
+                        val bitmap = decodedStillBitmap(state.backImageBase64)
                         if (bitmap != null) {
                             Image(bitmap = bitmap.asImageBitmap(), contentDescription = "Back Camera", modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
                         }
@@ -507,9 +504,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     
                     if (state.frontImageBase64 != null) {
                         Text("Front Camera:")
-                        val bitmap = remember(state.frontImageBase64) {
-                            decodeBase64Bitmap(state.frontImageBase64)
-                        }
+                        val bitmap = decodedStillBitmap(state.frontImageBase64)
                         if (bitmap != null) {
                             Image(bitmap = bitmap.asImageBitmap(), contentDescription = "Front Camera", modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
                         }
@@ -542,9 +537,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    val bitmap = remember(state.screenshotBase64) {
-                        decodeBase64Bitmap(state.screenshotBase64)
-                    }
+                    val bitmap = decodedStillBitmap(state.screenshotBase64)
                     if (bitmap != null) {
                         Image(
                             bitmap = bitmap.asImageBitmap(),
@@ -776,17 +769,27 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                             color = Amber, fontWeight = FontWeight.SemiBold
                         )
                         Spacer(modifier = Modifier.height(8.dp))
-                        if (state.live.latestFrameBase64 != null) {
+                        // v1.22.3 (audit H10): live frames arrive on their OWN
+                        // StateFlow, collected by THIS preview only — the old
+                        // per-frame SenderUiState copy recomposed the entire
+                        // screen at the stream cadence just to paint one image.
+                        val liveFrame by viewModel.liveFrame.collectAsState()
+                        if (liveFrame.bytes != null) {
                             // Decode OFF the main thread — at the faster v1.6.0
                             // cadence a main-thread decode could jank the UI.
                             // produceState auto-cancels a stale decode when the
                             // next frame lands while one is still running.
                             val frameBitmap by produceState<android.graphics.Bitmap?>(
                                 initialValue = null,
-                                state.live.latestFrameBase64,
+                                liveFrame.seq,
                             ) {
                                 value = withContext(Dispatchers.Default) {
-                                    decodeBase64Bitmap(state.live.latestFrameBase64)
+                                    val bytes = liveFrame.bytes
+                                    if (bytes != null && bytes.isNotEmpty()) {
+                                        runCatching {
+                                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                        }.getOrNull()
+                                    } else null
                                 }
                             }
                             if (frameBitmap != null) {
@@ -801,7 +804,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                             Spacer(modifier = Modifier.height(8.dp))
                         }
                         Text(
-                            "Frames received: ${state.live.videoFrames}",
+                            "Frames received: ${liveFrame.seq}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1006,21 +1009,23 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     Spacer(modifier = Modifier.height(8.dp))
                     when (state.rt.kind) {
                         RealtimeService.KIND_SCREEN, RealtimeService.KIND_SCREEN_AUDIO -> {
-                            if (state.rt.frameBytes != null || state.rt.frameBase64 != null) {
+                            // v1.22.3 (audit H10): realtime frames arrive on
+                            // their OWN StateFlow, collected by THIS preview
+                            // only — no more per-frame whole-screen
+                            // recompositions (the recomposition storm).
+                            val rtFrame by viewModel.rtFrame.collectAsState()
+                            if (rtFrame.bytes != null) {
                                 val rtFrameBitmap by produceState<android.graphics.Bitmap?>(
                                     initialValue = null,
-                                    state.rt.framesReceived,
-                                    state.rt.frameBase64,
+                                    rtFrame.seq,
                                 ) {
                                     val decoded = withContext(Dispatchers.Default) {
-                                        val bytes = state.rt.frameBytes
+                                        val bytes = rtFrame.bytes
                                         if (bytes != null && bytes.isNotEmpty()) {
                                             runCatching {
                                                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                                             }.getOrNull()
-                                        } else {
-                                            decodeBase64Bitmap(state.rt.frameBase64)
-                                        }
+                                        } else null
                                     }
                                     if (decoded != null) value = decoded
                                 }
@@ -1032,7 +1037,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     )
                                 }
                                 Text(
-                                    "Frames received: ${state.rt.framesReceived}",
+                                    "Frames received: ${rtFrame.seq}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1897,7 +1902,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     } else {
                         // ---- the arrived preview: photo / video frame / audio art ----
                         if (pk.photoBase64 != null) {
-                            val peekBitmap = remember(pk.photoBase64) { decodeBase64Bitmap(pk.photoBase64) }
+                            val peekBitmap = decodedStillBitmap(pk.photoBase64)
                             if (peekBitmap != null) {
                                 Image(
                                     bitmap = peekBitmap.asImageBitmap(),
@@ -2798,8 +2803,25 @@ private fun OutlinedButtonCompact(
     }
 }
 
-/** Safe one-time base64 → Bitmap decode (null on any failure — never crashes
- *  composition with a bad payload). */
+/**
+ * v1.22.3 (audit H11): async still-image decode. The snapshot / screenshot
+ * / peek photos used remember{} decodes ON THE MAIN THREAD — 100-300 ms of
+ * jank per photo (the live frame paths had already moved to
+ * produceState + Dispatchers.Default in v1.6.0). Same pattern here,
+ * shared by every still-image site: decode off the main thread, keep the
+ * last bitmap until the new one is ready (no flash of empty card), and
+ * auto-cancel a stale decode when the payload changes.
+ */
+@Composable
+private fun decodedStillBitmap(base64: String?): android.graphics.Bitmap? {
+    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, base64) {
+        if (base64 != null) {
+            value = withContext(Dispatchers.Default) { decodeBase64Bitmap(base64) }
+        }
+    }
+    return bitmap
+}
+
 private fun decodeBase64Bitmap(base64: String?): android.graphics.Bitmap? {
     if (base64 == null) return null
     return runCatching {

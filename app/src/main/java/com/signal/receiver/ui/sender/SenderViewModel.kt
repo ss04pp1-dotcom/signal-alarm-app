@@ -79,8 +79,9 @@ data class LiveStreamUiState(
     val kind: String = "audio",          // LiveStreamService.KIND_AUDIO / KIND_VIDEO / KIND_SCREEN
     val signalId: String = "",
     val audioChunksPlayed: Int = 0,
-    val videoFrames: Int = 0,
-    val latestFrameBase64: String? = null,
+    // v1.22.3 (audit H10): videoFrames + latestFrameBase64 MOVED OUT (they
+    // changed on EVERY frame) — frames now ride [SenderViewModel.liveFrame];
+    // the "Frames received" readout reads that flow's seq.
     val lastAudioBase64: String? = null,
     // v1.10.8: live delivery feedback so the owner SEES what is happening
     // instead of staring at "Waiting for the first frame…" forever:
@@ -107,12 +108,12 @@ data class RtUiState(
     val kind: String = "",             // audio | camera | screen
     val phase: String = "",            // connecting | live | stopped | failed
     val statusText: String = "",
-    /** Screen frames (JPEG base64) — displayed exactly like the LIVE feed. */
-    val frameBase64: String? = null,
-    /** v1.20.3: raw JPEG bytes of the latest realtime screen frame — decoded
-     *  directly to Bitmap in the UI without a Base64 encode/decode round-trip. */
-    val frameBytes: ByteArray? = null,
-    val framesReceived: Int = 0,
+    // v1.22.3 (audit H10): frameBase64 / frameBytes / framesReceived MOVED
+    // OUT of this state — every incoming frame used to copy the whole
+    // ~50-field SenderUiState and re-emit it, recomposing the ENTIRE
+    // 2930-line SenderScreen at the frame cadence just to paint one image.
+    // Frames now ride [SenderViewModel.rtFrame]; this state keeps only the
+    // low-frequency session facts.
     /** Camera video track (rendered through SurfaceViewRenderer). */
     val videoTrack: VideoTrack? = null,
     /** v1.20.0: which lens the kid streams ("front"/"back"; "" = not a
@@ -309,11 +310,43 @@ data class SenderUiState(
     val speakerOn: Boolean = true,
 )
 
+/**
+ * v1.22.3 (audit H10): one live VIDEO/SCREEN frame payload — lives OUTSIDE
+ * [SenderUiState] on purpose. Frames arrive at the stream cadence (up to a
+ * few per second on control/screen sessions); routing them through the
+ * ~50-field main state copied + re-emitted the WHOLE state per frame and
+ * recomposed the entire 2930-line SenderScreen just to paint one image.
+ * Only the tiny preview composables collect these flows now.
+ */
+data class RtFramePayload(
+    /** Raw JPEG bytes of the latest frame (null = none yet). */
+    val bytes: ByteArray? = null,
+    /** Monotonic frame counter (the produceState decode key + the
+     * "Frames received" readout). */
+    val seq: Int = 0,
+)
+
 class SenderViewModel(
     private val app: SignalApp = SignalApp.get(),
 ) : ViewModel() {
     private val _ui = MutableStateFlow(SenderUiState())
     val ui: StateFlow<SenderUiState> = _ui
+
+    /** v1.22.3 (audit H10): REALTIME screen/control frames — see
+     *  [RtFramePayload]. Collected only by the realtime preview. */
+    private val _rtFrame = MutableStateFlow(RtFramePayload())
+    val rtFrame: StateFlow<RtFramePayload> = _rtFrame
+
+    /** v1.22.3 (audit H10): LIVE (chunked) video/screen frames — the same
+     *  storm fix, for the v1.6.0-style live broadcasts. */
+    private val _liveFrame = MutableStateFlow(RtFramePayload())
+    val liveFrame: StateFlow<RtFramePayload> = _liveFrame
+
+    /** v1.22.3 (audit H10): drop the current realtime frame (session
+     *  end/reset — the preview must not keep painting a dead session). */
+    private fun clearRtFrame() {
+        _rtFrame.value = RtFramePayload()
+    }
 
     /** v1.19.14 (audit M2): true once the owner picks a target in the
      *  picker — after that the one-time auto-select in [applyDevices]
@@ -1914,11 +1947,18 @@ init {
         val plainBytes = PayloadCrypto.decodePayload(data)
             ?: return
         if (chunkKind == "video" || chunkKind == "screen") {
-            // Same encrypted-frame pipeline for camera and screen.
+            // v1.22.3 (audit H10): the frame payload AND its counter ride
+            // their OWN StateFlow — the old per-frame SenderUiState copy
+            // recomposed the whole screen at the stream cadence. The main
+            // state keeps only the once-per-session facts (the copy below
+            // is idempotent: after the first frame it produces an EQUAL
+            // state and StateFlow suppresses the re-emission).
+            _liveFrame.value = RtFramePayload(
+                bytes = plainBytes,
+                seq = _liveFrame.value.seq + 1,
+            )
             _ui.value = _ui.value.copy(
                 live = _ui.value.live.copy(
-                    videoFrames = _ui.value.live.videoFrames + 1,
-                    latestFrameBase64 = toPlainBase64(plainBytes),
                     phase = "live",
                     statusText = "",
                 )
@@ -2386,6 +2426,8 @@ init {
         }
         rtClient?.stop(byOwner = false)
         rtClient = null
+        // v1.22.3 (audit H10): a fresh session starts with a clean frame.
+        clearRtFrame()
         _ui.value = _ui.value.copy(
             rt = RtUiState(active = true, kind = kind, phase = "connecting",
                 cameraSide = when (kind) {
@@ -2399,6 +2441,7 @@ init {
         viewModelScope.launch {
             val sid = newRtSessionId()
             if (!rtSetupOk(sid, kind, type)) {
+                clearRtFrame()
                 _ui.value = _ui.value.copy(
                     rt = RtUiState(active = false, checkText = _ui.value.rt.checkText,
                         checkOk = _ui.value.rt.checkOk)
@@ -2439,33 +2482,44 @@ init {
                                         statusText = "Direct connection live — this is REALTIME ($label).",
                                     )
                                 )
-                                "stopped" -> cur.copy(
-                                    rt = RtUiState(checkOk = r.checkOk, checkText = r.checkText)
-                                        .let { it.copy(statusText = "") }
-                                )
-                                "failed" -> cur.copy(
-                                    rt = RtUiState(
-                                        checkOk = r.checkOk, checkText = r.checkText,
-                                    ),
-                                    resultText = message.ifBlank { "Realtime $label failed." },
-                                    isError = true,
-                                )
+                                "stopped" -> {
+                                    clearRtFrame()
+                                    cur.copy(
+                                        rt = RtUiState(checkOk = r.checkOk, checkText = r.checkText)
+                                            .let { it.copy(statusText = "") }
+                                    )
+                                }
+                                "failed" -> {
+                                    clearRtFrame()
+                                    cur.copy(
+                                        rt = RtUiState(
+                                            checkOk = r.checkOk, checkText = r.checkText,
+                                        ),
+                                        resultText = message.ifBlank { "Realtime $label failed." },
+                                        isError = true,
+                                    )
+                                }
                                 else -> cur
                             }
                         }
                     }
 
                 override fun onFrame(jpeg: ByteArray) {
+                    // v1.22.3 (audit H10): frames ride their OWN StateFlow —
+                    // no more per-frame copies of the whole SenderUiState
+                    // (the recomposition storm behind a laggy UI while a
+                    // realtime session ran). The phase promotion below runs
+                    // only ONCE per session (idempotent copy → equal state →
+                    // StateFlow suppresses the re-emission).
+                    if (!_ui.value.rt.active) return
+                    _rtFrame.value = RtFramePayload(
+                        bytes = jpeg,
+                        seq = _rtFrame.value.seq + 1,
+                    )
                     _ui.update { cur ->
                         val r = cur.rt
-                        if (!r.active) return@update cur
-                        cur.copy(
-                            rt = r.copy(
-                                frameBytes = jpeg,
-                                framesReceived = r.framesReceived + 1,
-                                phase = "live",
-                            )
-                        )
+                        if (!r.active || r.phase == "live") cur
+                        else cur.copy(rt = r.copy(phase = "live"))
                     }
                 }
 
@@ -3564,6 +3618,36 @@ init {
         val fileLock = Any()
         val chunks = sortedMapOf<Int, ByteArray>()
 
+        // v1.22.3 (audit H8): the decode used to runBlocking() INSIDE the
+        // Firestore event-thread callback — one slow decrypt stalled EVERY
+        // other snapshot delivery in the process (a big download on a slow
+        // phone = ANR territory). Raw chunks now ride a channel to a
+        // dedicated IO consumer; the Firestore thread only enqueues.
+        // UNLIMITED is bounded in practice by FILE_DOWNLOAD_MAX_CHUNKS — the
+        // same data the decoded map holds anyway.
+        val decodePipe = kotlinx.coroutines.channels.Channel<Pair<Int, String>>(
+            kotlinx.coroutines.channels.Channel.UNLIMITED
+        )
+        viewModelScope.launch(gate + Dispatchers.IO) {
+            for (msg in decodePipe) {
+                val plain = PayloadCrypto.decodePayload(msg.second)
+                if (plain == null) continue
+                val dup = synchronized(fileLock) {
+                    if (chunks.containsKey(msg.first)) true
+                    else { chunks[msg.first] = plain; false }
+                }
+                if (dup) continue
+                _ui.value = _ui.value.copy(
+                    fileDownload = _ui.value.fileDownload.copy(
+                        bytesReceived = _ui.value.fileDownload.bytesReceived + plain.size,
+                        statusText = "Streaming…",
+                    ),
+                )
+                // Consume server-side (keeps Firestore storage clean).
+                app.firestoreRepository.deleteLiveChunk(signalId, msg.first)
+            }
+        }
+
         viewModelScope.launch(gate) {
             app.firestoreRepository.observeLiveChunks(
                 signalId,
@@ -3572,18 +3656,7 @@ init {
                     synchronized(fileLock) {
                         if (chunks.containsKey(seq)) return@observeLiveChunks
                     }
-                    val plain = kotlinx.coroutines.runBlocking(Dispatchers.IO) {
-                        PayloadCrypto.decodePayload(data)
-                    } ?: return@observeLiveChunks
-                    synchronized(fileLock) { chunks[seq] = plain }
-                    _ui.value = _ui.value.copy(
-                        fileDownload = _ui.value.fileDownload.copy(
-                            bytesReceived = _ui.value.fileDownload.bytesReceived + plain.size,
-                            statusText = "Streaming…",
-                        ),
-                    )
-                    // Consume server-side (keeps Firestore storage clean).
-                    app.firestoreRepository.deleteLiveChunk(signalId, seq)
+                    decodePipe.trySend(seq to data)
                 },
             ).collect { }
         }
@@ -3622,7 +3695,14 @@ init {
                     if (!settled || expected.any { it == null } || expected.isEmpty()) {
                         null
                     } else {
-                        val assembled = expected.filterNotNull().reduce { acc, b -> acc + b }
+                        // v1.22.3 (audit H9): the old reduce { acc + b } copied
+                        // the whole prefix once per chunk — a 20 MB / 40-chunk
+                        // download churned ~400 MB of allocations. Stream the
+                        // parts into ONE pre-sized buffer instead.
+                        val parts = expected.filterNotNull()
+                        val bos = java.io.ByteArrayOutputStream(parts.sumOf { it.size })
+                        for (b in parts) bos.write(b)
+                        val assembled = bos.toByteArray()
                         if (size in 1..assembled.size.toLong() * 2) {
                             saveDownloadedFile(name.ifBlank { "download" }, assembled)
                         } else null
@@ -3781,6 +3861,29 @@ init {
         val peekLock = Any()
         val chunks = sortedMapOf<Int, ByteArray>()
 
+        // v1.22.3 (audit H8): same channel hop as collectFileChunks — the
+        // decode must never runBlocking() the Firestore event thread.
+        val decodePipe = kotlinx.coroutines.channels.Channel<Pair<Int, String>>(
+            kotlinx.coroutines.channels.Channel.UNLIMITED
+        )
+        viewModelScope.launch(gate + Dispatchers.IO) {
+            for (msg in decodePipe) {
+                val plain = PayloadCrypto.decodePayload(msg.second)
+                if (plain == null) continue
+                val dup = synchronized(peekLock) {
+                    if (chunks.containsKey(msg.first)) true
+                    else { chunks[msg.first] = plain; false }
+                }
+                if (dup) continue
+                _ui.value = _ui.value.copy(
+                    filePeek = _ui.value.filePeek.copy(
+                        statusText = "Streaming…",
+                    ),
+                )
+                app.firestoreRepository.deleteLiveChunk(signalId, msg.first)
+            }
+        }
+
         viewModelScope.launch(gate) {
             app.firestoreRepository.observeLiveChunks(
                 signalId,
@@ -3789,16 +3892,7 @@ init {
                     synchronized(peekLock) {
                         if (chunks.containsKey(seq)) return@observeLiveChunks
                     }
-                    val plain = kotlinx.coroutines.runBlocking(Dispatchers.IO) {
-                        PayloadCrypto.decodePayload(data)
-                    } ?: return@observeLiveChunks
-                    synchronized(peekLock) { chunks[seq] = plain }
-                    _ui.value = _ui.value.copy(
-                        filePeek = _ui.value.filePeek.copy(
-                            statusText = "Streaming…",
-                        ),
-                    )
-                    app.firestoreRepository.deleteLiveChunk(signalId, seq)
+                    decodePipe.trySend(seq to data)
                 },
             ).collect { }
         }
@@ -3868,7 +3962,14 @@ init {
                         (0 until done.chunks).map { chunks[it] }
                     }
                     if (!settled || expected.any { it == null } || expected.isEmpty()) null
-                    else expected.filterNotNull().reduce { acc, b -> acc + b }
+                    else {
+                        // v1.22.3 (audit H9): pre-sized ByteArrayOutputStream
+                        // instead of the O(n^2) reduce { acc + b }.
+                        val parts = expected.filterNotNull()
+                        val bos = java.io.ByteArrayOutputStream(parts.sumOf { it.size })
+                        for (b in parts) bos.write(b)
+                        bos.toByteArray()
+                    }
                 }
 
                 if (assembled != null && done.size in 1..assembled.size.toLong() * 2) {
