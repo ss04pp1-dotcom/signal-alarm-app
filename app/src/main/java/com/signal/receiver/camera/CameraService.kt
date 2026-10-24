@@ -71,8 +71,8 @@ class CameraService : LifecycleService() {
         private const val CHANNEL_ID = "camera_capture"
         private const val PROVIDER_TIMEOUT_MS = 15_000L
         private const val SHOT_TIMEOUT_MS = 10_000L
-        private const val MAX_DIM_PX = 1280
-        private const val MAX_RAW_BYTES = 260_000
+        private const val MAX_DIM_PX = 1600
+        private const val MAX_RAW_BYTES = 330_000
 
         /**
          * Live flag so [DimWakeActivity] knows when the capture is finished
@@ -406,7 +406,15 @@ class CameraService : LifecycleService() {
         try {
             cameraProvider.unbindAll()
             val imageCapture = ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                // v1.21.9: MAXIMIZE_QUALITY — engage the vendor's full
+                // still-pipeline (HDR / noise reduction / multi-frame) that
+                // MINIMIZE_LATENCY skipped for a few hundred ms of speed.
+                // Latency is irrelevant here (no preview to keep smooth);
+                // the 10 s per-shot timeout and the retry ladder absorb the
+                // extra 1-3 s an HDR shot can take, and the dim-wake worst
+                // case is unchanged (it is built from timeouts, not from
+                // successful-shot durations).
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .build()
             cameraProvider.bindToLifecycle(cameraLifecycle, cameraSelector, imageCapture)
 
@@ -446,12 +454,18 @@ class CameraService : LifecycleService() {
     }
 
     /**
-     * Decode + downscale to max 1280px, rotate by the sensor's rotationDegrees
+     * Decode + downscale to max 1600px (v1.21.9: was 1280 — 56% more
+     * delivered pixels; a 12 MP sensor shot now arrives at 1600x1200
+     * instead of 1280x960), rotate by the sensor's rotationDegrees
      * (v1.17.4: BitmapFactory ignores EXIF/rotation metadata, and the
      * recompress below DROPS it — on sensors mounted 90/270° every photo
      * arrived sideways at the owner), then JPEG-encode with a quality loop
-     * that keeps the RAW output under ~260 KB (≈350 KB after Base64), so two
-     * photos + the status field always fit inside Firestore's 1 MiB doc limit.
+     * that keeps the RAW output under ~330 KB (≈440 KB after Base64).
+     *
+     * Doc-limit math (v1.21.9): TWO photos + the signal fields must fit
+     * Firestore's 1 MiB document limit: 2 × 440 KB = 880 KB + ~2 KB of
+     * fields + the enc3 crypto prefix ≈ 885 KB — a ~160 KB safety margin.
+     * (Old budget: 2 × 347 KB ≈ 700 KB.)
      */
     private fun compressToBase64(jpegBytes: ByteArray, rotationDegrees: Int = 0): String? {
         return try {
@@ -469,7 +483,7 @@ class CameraService : LifecycleService() {
                 if (rotated != null && rotated !== upright) upright.recycle()
                 rotated ?: upright
             } else upright
-            var quality = 65
+            var quality = 80
             var out: ByteArray
             do {
                 val bos = ByteArrayOutputStream()
