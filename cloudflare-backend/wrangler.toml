@@ -46,3 +46,14 @@ ENFORCE_APP_CHECK = ""
 # Worker's LOCAL App Check JWKS verification to bind tokens to this project
 # (iss/aud check) — see src/worker.js appCheckOk. Public value, not a secret.
 PROJECT_NUMBER = "1042705255107"
+
+# v1.22.5 (audit) — OPTIONAL cross-isolate rate-limit KV namespace.
+# Without this binding the Worker still enforces the per-isolate sliding
+# window from v1.18.0 (behavior unchanged); with it, rate limits become
+# GLOBAL across all isolates (see the two-layer limiter in src/worker.js).
+# Enable once (from cloudflare-backend/):
+#   npx wrangler kv namespace create RATE_LIMIT_KV
+#   -> paste the printed id below, uncomment, redeploy (`npx wrangler deploy`)
+# [[kv_namespaces]]
+# binding = "RATE_LIMIT_KV"
+# id = "<printed-by-wrangler-kv-namespace-create>"

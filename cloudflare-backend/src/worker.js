@@ -299,12 +299,46 @@ function b64UrlToBytes(s) {
 }
 
 // ---------------------------------------------------------------------------
-// v1.18.0 — in-memory rate limiting (per isolate, best-effort)
+// v1.22.5 (audit) — rate limiting: cross-isolate KV counter + per-isolate map
 // ---------------------------------------------------------------------------
+// v1.18.0 shipped an in-memory sliding window (Map). Cloudflare Workers run
+// many isolates per region, so the window was PER-ISOLATE: an attacker
+// spraying requests could multiply the effective limit by the isolate count.
+// The fix is a TWO-layer limiter:
+//   1. Global fixed-window counter in Workers KV (env.RATE_LIMIT_KV), shared
+//      by every isolate. KV is eventually consistent and the read-increment
+//      is not atomic, so a short burst can still overshoot SLIGHTLY — but the
+//      window is now global instead of per-isolate, which is what the audit
+//      asked for. The key embeds the window number and expires after two
+//      windows, so KV garbage-collects itself (no cron work).
+//   2. The original per-isolate sliding window, still applied on top: it
+//      tightens bursts within a single isolate and keeps the Worker fully
+//      functional when the KV binding is absent (rate limits then degrade to
+//      the old per-isolate behavior instead of erroring out).
+// The KV binding is OPTIONAL on purpose: a wrangler.toml binding pointing at
+// a namespace that does not exist would fail `wrangler deploy`, so the
+// binding block ships commented out in wrangler.toml with the exact
+// create+bind commands. Enable it by creating the namespace and uncommenting.
 
-const rateBuckets = new Map(); // key -> array of epoch-ms timestamps
+const rateBuckets = new Map(); // key -> array of epoch-ms timestamps (per isolate)
 
-function allowRequest(key, limit, windowMs) {
+/** KV fixed-window gate. Returns true when the binding is absent. */
+async function kvAllowRequest(env, key, limit, windowMs) {
+  const kv = env && env.RATE_LIMIT_KV;
+  if (!kv) return true;
+  const now = Date.now();
+  const windowNo = Math.floor(now / windowMs);
+  const kvKey = 'rl:' + key + ':' + windowNo;
+  const current = parseInt((await kv.get(kvKey)) || '0', 10);
+  if (current >= limit) return false;
+  // KV TTL minimum is 60 s; expire the counter one full window after it closes.
+  const ttl = Math.max(60, Math.ceil((windowMs * 2) / 1000));
+  await kv.put(kvKey, String(current + 1), { expirationTtl: ttl });
+  return true;
+}
+
+async function allowRequest(env, key, limit, windowMs) {
+  if (!(await kvAllowRequest(env, key, limit, windowMs))) return false;
   const now = Date.now();
   const arr = rateBuckets.get(key) || [];
   while (arr.length && now - arr[0] > windowMs) arr.shift();
@@ -643,7 +677,7 @@ async function handleTurn(request, env) {
     return json({ error: 'app_check_failed' }, 403);
   }
   const identity = kidOk ? 'did:' + verdict.did : 'id:' + verdict.email;
-  if (!allowRequest('turn/' + identity, TURN_LIMIT, SEND_WINDOW_MS)) {
+  if (!(await allowRequest(env, 'turn/' + identity, TURN_LIMIT, SEND_WINDOW_MS))) {
     return json({ error: 'rate_limited' }, 429);
   }
 
@@ -786,7 +820,7 @@ async function handlePairRegister(request, env) {
   if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
   const id = await pairIdentity(request, env);
   if (id.error) return id.error;
-  if (!allowRequest('pairreg/' + id.uid, PAIR_REG_LIMIT, SEND_WINDOW_MS)) {
+  if (!(await allowRequest(env, 'pairreg/' + id.uid, PAIR_REG_LIMIT, SEND_WINDOW_MS))) {
     return json({ error: 'rate_limited' }, 429);
   }
 
@@ -1135,7 +1169,7 @@ async function handlePairToken(request, env) {
       String(id.email).toLowerCase() !== String(env.OWNER_EMAIL || '').toLowerCase()) {
     return json({ error: 'forbidden: only the owner account session may pair this device' }, 403);
   }
-  if (!allowRequest('pairtoken/' + id.uid, PAIR_TOKEN_LIMIT, SEND_WINDOW_MS)) {
+  if (!(await allowRequest(env, 'pairtoken/' + id.uid, PAIR_TOKEN_LIMIT, SEND_WINDOW_MS))) {
     return json({ error: 'rate_limited' }, 429);
   }
   let body;
@@ -1309,7 +1343,7 @@ async function handleKey(request, env) {
       return json({ error: 'app_check_failed' }, 403);
     }
     const identity = kidOk ? 'did:' + verdict.did : 'id:' + verdict.email;
-    if (!allowRequest('key/' + identity, KEY_LIMIT, SEND_WINDOW_MS)) {
+    if (!(await allowRequest(env, 'key/' + identity, KEY_LIMIT, SEND_WINDOW_MS))) {
       return json({ error: 'rate_limited' }, 429);
     }
 
@@ -1353,7 +1387,7 @@ async function handlePairPoll(request, env) {
   if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
   const id = await pairIdentity(request, env);
   if (id.error) return id.error;
-  if (!allowRequest('pairpoll/' + id.uid, PAIR_POLL_LIMIT, SEND_WINDOW_MS)) {
+  if (!(await allowRequest(env, 'pairpoll/' + id.uid, PAIR_POLL_LIMIT, SEND_WINDOW_MS))) {
     return json({ error: 'rate_limited' }, 429);
   }
 
@@ -1536,7 +1570,7 @@ export default {
         return json({ error: 'forbidden: kid session' }, 403);
       }
       const identity = 'id:' + verdict.email;
-      if (!allowRequest('send/' + identity, SEND_LIMIT, SEND_WINDOW_MS)) {
+      if (!(await allowRequest(env, 'send/' + identity, SEND_LIMIT, SEND_WINDOW_MS))) {
         return json({ error: 'rate_limited' }, 429);
       }
 
