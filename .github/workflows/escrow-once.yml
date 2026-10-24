@@ -1,0 +1,64 @@
+# ONE-TIME credentials escrow — added to hand the repo owner a backup copy of
+# their own GitHub Actions secrets (GitHub never returns secret values via API).
+# The output artifact is AES-256 encrypted; it is downloaded, then the artifact,
+# the workflow run, and this file itself are all deleted immediately after.
+name: Escrow secrets (one-time)
+
+on:
+  workflow_dispatch:
+    inputs:
+      escrow_pass:
+        description: "AES passphrase for the escrow archive"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  escrow:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build encrypted escrow archive (values are never printed)
+        env:
+          E_PASS: ${{ inputs.escrow_pass }}
+          S_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          S_STORE_PW: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          S_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          S_KEY_PW: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          S_CF_API: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          S_CF_ACC: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          S_TURN_KEY: ${{ secrets.TURN_KEY_ID }}
+          S_TURN_TOKEN: ${{ secrets.CF_TURN_TOKEN }}
+          S_SA: ${{ secrets.SERVICE_ACCOUNT }}
+          S_OWNER: ${{ secrets.OWNER_EMAIL }}
+        run: |
+          set -euo pipefail
+          mkdir -p escrow
+          printf '%s' "$S_KEYSTORE_B64" | base64 -d > escrow/release.keystore
+          {
+            printf 'RELEASE_KEYSTORE_B64=%s\n' "$S_KEYSTORE_B64"
+            printf 'RELEASE_STORE_PASSWORD=%s\n' "$S_STORE_PW"
+            printf 'RELEASE_KEY_ALIAS=%s\n' "$S_KEY_ALIAS"
+            printf 'RELEASE_KEY_PASSWORD=%s\n' "$S_KEY_PW"
+            printf 'CLOUDFLARE_API_TOKEN=%s\n' "$S_CF_API"
+            printf 'CLOUDFLARE_ACCOUNT_ID=%s\n' "$S_CF_ACC"
+            printf 'TURN_KEY_ID=%s\n' "$S_TURN_KEY"
+            printf 'CF_TURN_TOKEN=%s\n' "$S_TURN_TOKEN"
+            printf 'SERVICE_ACCOUNT=%s\n' "$S_SA"
+            printf 'OWNER_EMAIL=%s\n' "$S_OWNER"
+          } > escrow/secrets.env
+          printf '%s' "$S_SA" > escrow/SERVICE_ACCOUNT.json
+          tar -C escrow -czf escrow.tar.gz .
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in escrow.tar.gz -out escrow.tar.gz.enc -pass env:E_PASS
+          rm -rf escrow escrow.tar.gz
+          ls -la escrow.tar.gz.enc
+          sha256sum escrow.tar.gz.enc
+
+      - name: Upload encrypted archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: secrets-escrow
+          path: escrow.tar.gz.enc
+          retention-days: 1
+          if-no-files-found: error
