@@ -53,7 +53,7 @@ class SettingsStore(private val context: Context) {
         val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
         // v1.21.0 security hardening: kid-session pairing marker.
         val PAIRED = booleanPreferencesKey("kid_paired")
-        val LAST_SIGNAL_AT = intPreferencesKey("last_signal_at") // not actually used; keep optional
+        // v1.22.3 (audit LOW): dead key removed — nothing ever wrote it.
         // v1.19.11 DEVICE LABELS: owner-chosen display names for devices
         // (deviceId -> human label, e.g. "Sold phone"). Stored ONLY on THIS
         // phone — the raw deviceId never appears in the picker once a label
@@ -81,7 +81,9 @@ class SettingsStore(private val context: Context) {
             fullscreenMessageEnabled = p[Keys.FULLSCREEN_MESSAGE_ENABLED] ?: true,
             defaultBehavior = SignalType.fromWire(p[Keys.DEFAULT_BEHAVIOR]) ?: SignalType.both,
             onboardingDone = p[Keys.ONBOARDING_DONE] ?: false,
-            lastSignalAt = p[Keys.LAST_SIGNAL_AT]?.toLong() ?: 0L,
+            // v1.22.3 (audit LOW): lastSignalAt removed — dead since it was
+            // never written; the Home screen's "last signal" readout reads
+            // the history store (HomeViewModel), not settings.
         )
     }
 
@@ -187,7 +189,6 @@ data class AppSettings(
     val fullscreenMessageEnabled: Boolean,
     val defaultBehavior: SignalType,
     val onboardingDone: Boolean,
-    val lastSignalAt: Long = 0L,
     val mediaKeyB64: String = "",
     val accountEmail: String = "",
     /** v1.21.0: true once this kid phone swapped its session for the

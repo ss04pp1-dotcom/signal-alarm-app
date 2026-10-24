@@ -156,7 +156,10 @@ class AlarmService : LifecycleService() {
         // Run audio + vibration.
         lifecycleScope.launch {
             val settings = settingsStore.data.first()
-            audio.start(settings.alarmSoundUri.ifBlank { null })
+            // v1.22.3 (audit correctness): the persisted Alarm Volume setting
+            // is finally APPLIED (it used to be ignored — every alarm forced
+            // MAX regardless of the Settings slider).
+            audio.start(settings.alarmSoundUri.ifBlank { null }, settings.alarmVolume)
             vibration.start(settings.vibrationEnabled)
         }
         _running.value = true

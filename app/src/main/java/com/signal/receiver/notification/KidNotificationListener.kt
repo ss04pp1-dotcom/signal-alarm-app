@@ -91,6 +91,9 @@ class KidNotificationListener : NotificationListenerService() {
         /** v1.17.4: serializes every read against every write. */
         private val ioLock = Any()
 
+        /** v1.22.3 (audit privacy): Keystore alias wrapping this buffer. */
+        private const val BUFFER_KEY_ALIAS = "notif_buffer_wrap"
+
         /** Packages whose notifications are pure system noise. */
         val SKIP_PKGS = setOf("com.android.systemui")
 
@@ -119,16 +122,27 @@ class KidNotificationListener : NotificationListenerService() {
                     .filter { it.ts >= cutoff }
                     .takeLast(Constants.NOTIF_BUFFER_MAX)
                 runCatching {
-                    // Atomic write: a concurrent reader (or a crash mid-write)
-                    // can never observe a torn file.
                     val target = file(context)
-                    val tmp = File(target.parentFile, target.name + ".tmp")
-                    tmp.writeText(json.encodeToString(Envelope(capped)))
-                    if (!tmp.renameTo(target)) {
-                        // Rename can fail across odd filesystems — fall back to
-                        // the direct write (lock still protects readers).
-                        target.writeText(json.encodeToString(Envelope(capped)))
-                        runCatching { tmp.delete() }
+                    val payload =
+                        json.encodeToString(Envelope(capped)).toByteArray(Charsets.UTF_8)
+                    // v1.22.3 (audit privacy): the buffer holds WhatsApp /
+                    // Messenger preview text — SENSITIVE. It is now ENCRYPTED
+                    // at rest (Keystore-wrapped AES-GCM — the same
+                    // PendingAudioCrypto protection the audio queue has had
+                    // since v1.21.5; the encrypted write is itself atomic
+                    // tmp+rename). A Keystore/disk refusal falls back to the
+                    // old atomic plaintext write — a readable buffer beats a
+                    // lost one.
+                    if (!com.signal.receiver.audio.PendingAudioCrypto.writeEncrypted(
+                            target, payload, BUFFER_KEY_ALIAS
+                        )
+                    ) {
+                        val tmp = File(target.parentFile, target.name + ".tmp")
+                        tmp.writeText(json.encodeToString(Envelope(capped)))
+                        if (!tmp.renameTo(target)) {
+                            target.writeText(json.encodeToString(Envelope(capped)))
+                            runCatching { tmp.delete() }
+                        }
                     }
                 }.onFailure { Log.w(TAG, "buffer write failed: ${it.message}") }
             }
@@ -142,7 +156,15 @@ class KidNotificationListener : NotificationListenerService() {
         private fun readLocked(context: Context): List<Entry> = runCatching {
             val f = file(context)
             if (!f.exists()) return emptyList()
-            json.decodeFromString<Envelope>(f.readText()).items
+            // v1.22.3 (audit privacy): decrypt the encrypted buffer; null =
+            // legacy plaintext file (pre-v1.22.3) or unreadable — the legacy
+            // plain read then applies (same fallback policy as the audio
+            // queue). A genuinely corrupt encrypted file parses to nothing,
+            // exactly like the old corrupt-JSON behavior (empty report).
+            val plain = com.signal.receiver.audio.PendingAudioCrypto
+                .readDecrypted(f, BUFFER_KEY_ALIAS)
+                ?: f.readText()
+            json.decodeFromString<Envelope>(plain).items
         }.getOrDefault(emptyList())
     }
 }

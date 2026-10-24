@@ -896,8 +896,16 @@ class RealtimeEngine(
                 }
                 PeerConnection.PeerConnectionState.FAILED ->
                     listener.onStateChanged("failed")
-                PeerConnection.PeerConnectionState.CLOSED ->
-                    listener.onStateChanged("closed")
+                PeerConnection.PeerConnectionState.CLOSED -> {
+                    // v1.22.3 (audit M): a CLOSED pc means the link is over —
+                    // but our OWN stop() also closes the pc (relay-retry swap,
+                    // session end), and that self-inflicted echo must not be
+                    // reported as "the owner hung up" (the service ends the
+                    // whole session on it). stop() sets this flag BEFORE the
+                    // teardown closes the pc, so the echo is always suppressed
+                    // and only a CLOSED on a LIVE engine is delivered.
+                    if (!stopped) listener.onStateChanged("closed")
+                }
                 else -> Unit
             }
         }

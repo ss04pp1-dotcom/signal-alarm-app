@@ -408,7 +408,7 @@ jobs:
           {
             echo "### Firebase"
             echo "Project: $PID · commit ${GITHUB_SHA::7}"
-            echo "functions deploy: IMPOSSIBLE without billing (no card) — TTL cleanup lives in the Worker cron since v1.19.2; functions/ kept for reference only"
+            echo "functions deploy: IMPOSSIBLE without billing (no card) — TTL cleanup lives in the Worker cron since v1.19.2; the retired functions/ folder was removed in v1.22.3 (docs + git history remain the reference)"
             echo "legacy onSignalCreated: ${{ steps.legacy_delete.outputs.deleted == 'true' && 'deleted' || 'kept (harmless — receiver dedup hides the duplicate push)' }}"
             echo "rules: ${{ github.event.inputs.deploy_rules == 'true' && 'LOCKED rules deployed' || 'skipped (run again with deploy_rules=true after every phone is signed in / linked)' }}"
             echo "Verification: watch the Worker logs (Cron 'every 30 minutes') for 'TTL cleanup:' lines. Phones must still send/receive after the rules change (that is the live test)."

@@ -62,7 +62,12 @@ fun AccountScreen(onDone: () -> Unit) {
     val scope = rememberCoroutineScope()
 
     var email by rememberSaveable { mutableStateOf("") }
-    var password by rememberSaveable { mutableStateOf("") }
+    // v1.22.3 (audit security): the password must NOT be rememberSaveable —
+    // saveable state lands in the saved-instance-state bundle, which
+    // bug-report dumps (and some OEM backup paths) can capture in plain
+    // text. Plain remember keeps it in memory only (SenderScreen already
+    // made this exact change for the link password).
+    var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }

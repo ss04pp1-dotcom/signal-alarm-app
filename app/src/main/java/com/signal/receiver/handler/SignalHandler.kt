@@ -500,6 +500,17 @@ object SignalHandler {
                                 "Realtime wake ${signal.signalId}: session $sessionId is " +
                                     "already '${sessRead.status}' — the owner gave up, not starting"
                             )
+                            // v1.22.3 (audit correctness): close the SIGNAL doc
+                            // too — this early return used to leave it
+                            // status=sent forever, so the owner's per-signal
+                            // watcher sat on "waiting…" until the 24 h TTL
+                            // sweep. The wake WAS processed (correctly
+                            // declined) — delivered is the honest terminal.
+                            runCatching {
+                                app.firestoreRepository.markSignalDelivered(signal.signalId)
+                            }.onFailure {
+                                Log.w(TAG, "Could not mark delivered: ${it.message}")
+                            }
                             return
                         }
                     RealtimeSignaling.SessionDocStatus.Missing -> {
@@ -508,6 +519,13 @@ object SignalHandler {
                             "Realtime wake ${signal.signalId}: session $sessionId doc is " +
                                 "gone — the session already ended and was cleaned up, not starting"
                         )
+                        // v1.22.3 (audit correctness): same terminal-status fix
+                        // as the Found-dead branch above.
+                        runCatching {
+                            app.firestoreRepository.markSignalDelivered(signal.signalId)
+                        }.onFailure {
+                            Log.w(TAG, "Could not mark delivered: ${it.message}")
+                        }
                         return
                     }
                     // Unknown (offline read) / null (read call itself threw):

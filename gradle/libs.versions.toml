@@ -52,6 +52,11 @@ firebase-auth-ktx = { group = "com.google.firebase", name = "firebase-auth-ktx" 
 firebase-installations-ktx = { group = "com.google.firebase", name = "firebase-installations-ktx" }
 firebase-appcheck-playintegrity = { group = "com.google.firebase", name = "firebase-appcheck-playintegrity" }
 firebase-appcheck-debug = { group = "com.google.firebase", name = "firebase-appcheck-debug" }
+# v1.22.3 (audit LOW): the Crashlytics SDK — the plugin was declared since
+# v1.21 but never applied, so a project that lives on field-debugging had
+# NO production crash reporting. Alias is crashlytics-sdk (not
+# firebase-crashlytics) to avoid any catalog collision with the plugin id.
+crashlytics-sdk = { group = "com.google.firebase", name = "firebase-crashlytics" }
 
 androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "workManager" }
 

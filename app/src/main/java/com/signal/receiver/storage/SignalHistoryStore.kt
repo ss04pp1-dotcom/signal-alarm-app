@@ -79,7 +79,20 @@ class SignalHistoryStore(private val context: Context) {
             // Cap to N most-recent entries to bound file size.
             while (list.size > Constants.DEDUP_KEEP_N) list.removeAt(list.lastIndex)
             _history.value = list
-            file.writeText(json.encodeToString(Envelope(list)))
+            // v1.22.3 (audit correctness — the ProcessedSignalsStore B8 fix,
+            // applied here): atomic tmp+rename. A crash mid-writeText used to
+            // leave a truncated JSON that load() silently swallowed — wiping
+            // the ENTIRE local history (the file became unreadable junk).
+            val payload = json.encodeToString(Envelope(list))
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(payload)
+            if (!tmp.renameTo(file)) {
+                // Some ROMs refuse rename-over-existing — delete + retry
+                // once, then fall back to a direct write rather than losing
+                // the history entirely.
+                file.delete()
+                if (!tmp.renameTo(file)) file.writeText(payload)
+            }
         }
     }
 

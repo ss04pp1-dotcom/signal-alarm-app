@@ -31,6 +31,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -53,6 +54,31 @@ import android.content.IntentFilter
 import androidx.core.content.ContextCompat
 
 class AlarmActivity : ComponentActivity() {
+
+    // v1.22.3 (audit correctness): this activity is singleInstance, so a
+    // SECOND alarm arriving while the screen is already up is delivered
+    // through onNewIntent — which was never overridden: the new alarm's
+    // title / message were dropped and the screen kept showing the OLD
+    // content. The content is now observable state that BOTH entry points
+    // refresh.
+    private val alarmTitle = mutableStateOf("Urgent Alert")
+    private val alarmMessage = mutableStateOf("")
+    private val alarmType = mutableStateOf("alarm")
+    private val alarmIsTest = mutableStateOf(false)
+
+    private fun applyAlarmIntent(intent: Intent?) {
+        alarmTitle.value = intent?.getStringExtra(Constants.EXTRA_TITLE) ?: "Urgent Alert"
+        alarmMessage.value = intent?.getStringExtra(Constants.EXTRA_MESSAGE) ?: ""
+        alarmType.value = intent?.getStringExtra(Constants.EXTRA_SIGNAL_TYPE) ?: "alarm"
+        alarmIsTest.value = intent?.getBooleanExtra(Constants.EXTRA_TEST, false) ?: false
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // singleInstance re-delivery — refresh the on-screen alarm.
+        setIntent(intent)
+        applyAlarmIntent(intent)
+    }
 
     private val stopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -90,18 +116,15 @@ class AlarmActivity : ComponentActivity() {
             )
         }
 
-        val title = intent?.getStringExtra(Constants.EXTRA_TITLE) ?: "Urgent Alert"
-        val message = intent?.getStringExtra(Constants.EXTRA_MESSAGE) ?: ""
-        val type = intent?.getStringExtra(Constants.EXTRA_SIGNAL_TYPE) ?: "alarm"
-        val isTest = intent?.getBooleanExtra(Constants.EXTRA_TEST, false) ?: false
+        applyAlarmIntent(intent)
 
         setContent {
             EmergencyTheme {
                 AlarmScreen(
-                    title = title,
-                    message = message,
-                    type = type,
-                    isTest = isTest,
+                    title = alarmTitle.value,
+                    message = alarmMessage.value,
+                    type = alarmType.value,
+                    isTest = alarmIsTest.value,
                     onStop = { stopAlarmAndFinish() },
                     onSnooze = { snoozeAndFinish() },
                 )

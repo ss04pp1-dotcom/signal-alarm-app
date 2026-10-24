@@ -107,7 +107,7 @@ class MediaKeyStore(
             }
         }
 
-        val fetched = fetchKeys(ifNone = null, wantAll = false, did = deviceId)
+        val fetched = fetchKeys(wantAll = false, did = deviceId)
         fetched.keys[deviceId]?.let { own ->
             PayloadCrypto.setPrimaryServerKey(own.keyId, own.raw)
             persistToCache(fetched.keys)
@@ -121,7 +121,7 @@ class MediaKeyStore(
      * Safe to call repeatedly; a no-op while offline (next tick retries).
      */
     suspend fun ensureAllKeys(): Result<Boolean> = runCatching {
-        val fresh = fetchKeys(ifNone = null, wantAll = true, did = null)
+        val fresh = fetchKeys(wantAll = true, did = null)
         val cached = loadFromCache() ?: emptyMap()
         val merged = cached + fresh.keys
         // Also keep THIS phone's own primary from the merged set.
@@ -207,7 +207,7 @@ class MediaKeyStore(
      * did=all (owner) -> { keys: { did: {keyId, key} } }
      * did=<deviceId>   -> { keyId, key }  (normalized into a one-entry map)
      */
-    private suspend fun fetchKeys(ifNone: Nothing?, wantAll: Boolean, did: String?): FetchedKeys =
+    private suspend fun fetchKeys(wantAll: Boolean, did: String?): FetchedKeys =
         withContext(Dispatchers.IO) {
             val url = URL(
                 if (wantAll) "${Constants.PUSH_BASE_URL}/api/key?did=all"

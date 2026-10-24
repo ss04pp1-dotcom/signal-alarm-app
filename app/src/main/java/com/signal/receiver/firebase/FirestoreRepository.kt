@@ -490,7 +490,7 @@ class FirestoreRepository(
             val doc = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
                 .get().await()
             doc.getString("payload")?.takeIf { it.isNotBlank() } to doc.getString("senderUid")
-        }.getOrNull(null to null)
+        }.getOrNull() ?: (null to null)
 
     /**
      * v1.19.4 — owner-side LINK watcher probe. Reads a signal doc's
@@ -991,12 +991,21 @@ class FirestoreRepository(
                     onError(error)
                     return@addSnapshotListener
                 }
-                snapshot?.documents?.forEach { doc ->
-                    val seq = (doc.get("seq") as? Long)?.toInt() ?: return@forEach
-                    val kind = doc.getString("kind") ?: return@forEach
-                    val data = doc.getString("data") ?: return@forEach
-                    onChunk(seq, kind, data)
-                }
+                // v1.22.3 (audit perf): deliver only the docs that CHANGED —
+                // the old `snapshot.documents` re-emitted EVERY chunk doc on
+                // EVERY snapshot (O(n^2) delivery over a stream's lifetime;
+                // the ViewModels had to dedup their way around it). Listener
+                // (re)attachment still delivers all existing docs as ADDED,
+                // which keeps reconnect behavior identical.
+                snapshot?.documentChanges
+                    ?.filter { it.type == com.google.firebase.firestore.DocumentChange.Type.ADDED }
+                    ?.forEach { docChange ->
+                        val doc = docChange.document
+                        val seq = (doc.get("seq") as? Long)?.toInt() ?: return@forEach
+                        val kind = doc.getString("kind") ?: return@forEach
+                        val data = doc.getString("data") ?: return@forEach
+                        onChunk(seq, kind, data)
+                    }
             }
         awaitClose { reg.remove() }
     }

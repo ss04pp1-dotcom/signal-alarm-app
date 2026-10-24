@@ -644,6 +644,25 @@ class RealtimeService : LifecycleService() {
                                     RealtimeSignaling.setStatus(sessionId, "live")
                                 }
                             }
+                            // v1.22.3 (audit M): the OWNER's side closed the
+                            // pc (STOP tapped / owner app killed / link gone
+                            // for good). The kid used to IGNORE CLOSED — the
+                            // mic/camera stayed hot on a dead link until the
+                            // 10-minute session cap burned them off. Only a
+                            // CLOSED after a real CONNECTED counts (a CLOSED
+                            // before any connect is ICE death — "failed" owns
+                            // that), and superseded engines never deliver it
+                            // (the engine suppresses its own stop() echo).
+                            "closed" -> {
+                                if (everConnected.get()) {
+                                    Log.i(
+                                        TAG,
+                                        "owner closed the pc — ending session now " +
+                                            "(mic/camera off instead of hot until the 10-min cap)"
+                                    )
+                                    sessionScope.cancel("owner closed the pc")
+                                }
+                            }
                             "failed" -> {
                                 val dead = currentEngine.get()
                                 val retryServers = relayServersNow()

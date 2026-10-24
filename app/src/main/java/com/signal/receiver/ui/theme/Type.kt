@@ -1,8 +1,6 @@
 package com.signal.receiver.ui.theme
 
 import androidx.compose.material3.Typography
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
@@ -22,16 +20,5 @@ val AppTypography = Typography(
     labelLarge = base.labelLarge.copy(fontWeight = FontWeight.SemiBold),
 )
 
-// Used by the alarm screen.
-val AlarmTitleStyle = TextStyle(
-    fontFamily = FontFamily.SansSerif,
-    fontWeight = FontWeight.Black,
-    fontSize = 28.sp,
-    letterSpacing = 4.sp,
-)
-val AlarmMessageStyle = TextStyle(
-    fontFamily = FontFamily.SansSerif,
-    fontWeight = FontWeight.Medium,
-    fontSize = 22.sp,
-    lineHeight = 28.sp,
-)
+// v1.22.3 (audit LOW): AlarmTitleStyle / AlarmMessageStyle removed — dead
+// code with zero call sites (AlarmScreen styles its text inline).

@@ -272,6 +272,14 @@ class CameraService : LifecycleService() {
                 }
             }
             var frontUploaded = false
+            // v1.22.3 (audit M): release the camera NOW — every lens capture
+            // (including the dim-wake retries above) is done, and the uploads
+            // below never need the camera. captureCompressed never unbinds
+            // after its shot, so the kid's own camera apps used to stay
+            // BLOCKED for the whole upload phase (up to ~2 min of retries on
+            // a flaky link) long after both photos existed.
+            runCatching { provider?.unbindAll() }
+                .onFailure { Log.w(TAG, "camera unbind after capture failed: ${it.message}") }
             val frontUploadJob = front?.let { photo ->
                 app.appScope.launch {
                     frontUploaded = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo)

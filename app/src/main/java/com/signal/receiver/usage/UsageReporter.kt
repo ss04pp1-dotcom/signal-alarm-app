@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit
 object UsageReporter {
 
     private const val TOP_N = 20
+    private const val TAG = "UsageReporter"
 
     /** Foreground seconds per package + last time it was in the foreground. */
     private data class Usage(
@@ -38,6 +39,12 @@ object UsageReporter {
     /**
      * Build the last-24 h usage report as a JSON string, or null when the
      * usage-events query fails (permission revoked mid-run, ROM quirk).
+     *
+     * v1.22.3 (audit LOW): an EMPTY report ("[]") now means "genuinely no
+     * usage" only — if ZERO events came back while usage access is not
+     * actually granted (revoked mid-run: queryEvents does not throw, it
+     * just returns nothing), we return null so the handler reports an
+     * honest usage_report_failed instead of a misleading "no apps used".
      */
     fun build24hReport(context: Context): String? {
         val usm = context.getSystemService(Context.USAGE_STATS_SERVICE)
@@ -86,7 +93,20 @@ object UsageReporter {
             addInterval(perPackage, lastPackage, lastStart, end)
         }
 
-        if (perPackage.isEmpty()) return JSONArray().toString()
+        if (perPackage.isEmpty()) {
+            // v1.22.3 (audit LOW): the empty-report ambiguity fix — see the
+            // function doc. Zero events + revoked access = silent permission
+            // failure (queryEvents does not throw, it returns nothing);
+            // only zero events WITH access granted is an honest "no usage".
+            if (!hasUsageAccess(context)) {
+                android.util.Log.w(
+                    TAG,
+                    "usage query returned nothing and usage access is revoked — reporting failure"
+                )
+                return null
+            }
+            return JSONArray().toString()
+        }
 
         // Sort by screen time, keep the top N, resolve friendly labels.
         val pm = context.packageManager
@@ -126,4 +146,22 @@ object UsageReporter {
         u.foregroundMs += ms
         u.lastUsedMs = u.lastUsedMs.coerceAtLeast(end)
     }
+
+    /**
+     * v1.22.3 (audit LOW): the REAL usage-access state (AppOps), checked at
+     * report time — the handler's gate can pass and the special access can
+     * be revoked a moment later (or queryEvents can silently return nothing
+     * on some ROMs with access off). Mirrors PermissionManager's check.
+     */
+    private fun hasUsageAccess(context: Context): Boolean =
+        runCatching {
+            val appOps = context.getSystemService(Context.APP_OPS_SERVICE)
+                as? android.app.AppOpsManager ?: return false
+            val mode = appOps.unsafeCheckOpNoThrow(
+                android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                android.os.Process.myUid(),
+                context.packageName,
+            )
+            mode == android.app.AppOpsManager.MODE_ALLOWED
+        }.getOrDefault(false)
 }

@@ -23,21 +23,27 @@ import javax.crypto.spec.GCMParameterSpec
  * pre-v1.21.5 builds are plaintext — [readDecrypted] returns null for those
  * and the caller falls back to a legacy plaintext read, so an update never
  * strands old queue entries.
+ *
+ * v1.22.3 (audit privacy): generalized with a [keyAlias] parameter so the
+ * SAME protection wraps two more at-rest secrets — the kid notification
+ * buffer (WhatsApp/Messenger preview text) and the account-link RSA private
+ * key. The DEFAULT alias stays "pending_audio_wrap": existing queued files
+ * were encrypted with that exact Keystore key and must stay readable.
  */
 object PendingAudioCrypto {
     private const val KS_ALIAS = "pending_audio_wrap"
     private const val GCM_TAG_BITS = 128
     private const val IV_LEN = 12
 
-    private fun key(): SecretKey? = runCatching {
+    private fun key(alias: String): SecretKey? = runCatching {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(KS_ALIAS, null) as? SecretKey)?.let { return it }
+        (ks.getKey(alias, null) as? SecretKey)?.let { return it }
         val kg = KeyGenerator.getInstance(
             KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore"
         )
         kg.init(
             KeyGenParameterSpec.Builder(
-                KS_ALIAS,
+                alias,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -51,8 +57,8 @@ object PendingAudioCrypto {
     /** Atomic encrypted write (tmp + rename). False when the Keystore or the
      *  disk refused — the caller then falls back to the old plaintext write
      *  (a queued copy beats a lost recording). */
-    fun writeEncrypted(file: File, plain: ByteArray): Boolean = runCatching {
-        val k = key() ?: return false
+    fun writeEncrypted(file: File, plain: ByteArray, keyAlias: String = KS_ALIAS): Boolean = runCatching {
+        val k = key(keyAlias) ?: return false
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, k)
         val blob = c.iv + c.doFinal(plain)
@@ -70,10 +76,10 @@ object PendingAudioCrypto {
 
     /** Decrypt a queue file; null when unreadable OR written by an older
      *  plaintext-format build (the caller falls back to a plain read). */
-    fun readDecrypted(file: File): ByteArray? = runCatching {
+    fun readDecrypted(file: File, keyAlias: String = KS_ALIAS): ByteArray? = runCatching {
         val raw = file.readBytes()
         if (raw.size <= IV_LEN) return null
-        val k = key() ?: return null
+        val k = key(keyAlias) ?: return null
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(
             Cipher.DECRYPT_MODE, k,

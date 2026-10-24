@@ -736,7 +736,7 @@ const PAIR_POLL_LIMIT = 90;  // per 5 min per uid (client polls ~every 45 s)
 // failed re-serves 5 minutes apart, so 10 serves = ~50 min of retry
 // runway per send; the 24 h TTL remains the final backstop.
 const PAIR_SERVE_MAX = 10;
-const pairServeCounts = new Map(); // signalId -> serves (per isolate)
+const pairServeCounts = new Map(); // signalId -> { n: serves, at: epoch ms } (per isolate)
 // v1.19.5: a linked device doc whose lastSeen is older than this may be
 // REBOUND by a fresh anonymous registration (self-healing reinstall /
 // cleared-data / revoked-session recovery). A linked phone that is alive
@@ -1419,7 +1419,7 @@ async function handlePairPoll(request, env) {
     }
     if (!best) return json({ pending: false }, 200);
 
-    const serves = (pairServeCounts.get(best.id) || 0) + 1;
+    const serves = ((pairServeCounts.get(best.id) || { n: 0 }).n) + 1;
     if (serves > PAIR_SERVE_MAX) {
       // Consumed too many times without the doc being deleted — the link
       // keeps failing client-side (e.g. password rotated between send and
@@ -1433,7 +1433,17 @@ async function handlePairPoll(request, env) {
       });
       return json({ pending: false, reason: 'serve_limit' }, 200);
     }
-    pairServeCounts.set(best.id, serves);
+    pairServeCounts.set(best.id, { n: serves, at: now });
+    // v1.22.3 (audit): opportunistic cleanup — a CONSUMED link (the kid
+    // deletes its doc) used to leave its counter in this map for the
+    // isolate's whole lifetime; a long-lived isolate grew it without bound.
+    // Same hygiene the rateBuckets map already had. 6 h comfortably outlives
+    // the ~50-min serve window and stays under the 24 h signal TTL.
+    if (pairServeCounts.size > 64) {
+      for (const [k, v] of pairServeCounts) {
+        if (now - v.at > 6 * 60 * 60 * 1000) pairServeCounts.delete(k);
+      }
+    }
     return json({ signalId: best.id, payload: best.payload, serve: serves }, 200);
   } catch (error) {
     console.error('pair/poll error:', error && error.message);

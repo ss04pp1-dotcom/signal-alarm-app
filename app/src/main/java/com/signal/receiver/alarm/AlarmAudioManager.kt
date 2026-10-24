@@ -31,10 +31,9 @@ import com.signal.receiver.util.Constants
  *
  * KNOWN LIMITATIONS (documented in docs/LIMITATIONS.md):
  *
- * - On devices where the user has manually set the alarm stream volume to 0,
- *   no audio will play. We do NOT raise the alarm volume silently; the user
- *   must use the Settings → Alarm Volume slider, which calls
- *   AudioManager.setStreamVolume(STREAM_ALARM, …).
+ * - v1.22.3: the alarm stream volume is set from the owner's persisted
+ *   Alarm Volume setting on every alarm (default 100% = the old forced-MAX
+ *   behavior). A setting of 0% is honored as a deliberately silent alarm.
  * - On devices running a vendor ROM that silently kills background services,
  *   playback may stop. Battery optimization exemption + DND access reduce but
  *   do not eliminate this.
@@ -54,11 +53,19 @@ class AlarmAudioManager(
     private var toneGenerator: ToneGenerator? = null
     @Volatile private var running = false
 
-    /** Begin playing the alarm sound on a loop. Idempotent — calling twice is safe. */
-    fun start(preferredUri: String? = null) {
+    /** Begin playing the alarm sound on a loop. Idempotent — calling twice is safe.
+     *
+     *  v1.22.3 (audit correctness): [volumePercent] (0..100) is the OWNER'S
+     *  persisted Alarm Volume setting — it used to be ignored completely:
+     *  every alarm forced the stream to MAX and the Settings slider wrote a
+     *  dead value while this class's own doc claimed the slider worked. The
+     *  volume is now applied per alarm; the default keeps the old MAX
+     *  behavior for callers that pass nothing.
+     */
+    fun start(preferredUri: String? = null, volumePercent: Int = 100) {
         try {
             stopInternal()
-            ensureAlarmStreamVolumeUp()
+            applyAlarmStreamVolume(volumePercent)
             val uri = resolveAlarmUri(preferredUri)
             if (uri != null) {
                 val attrs = AudioAttributes.Builder()
@@ -107,17 +114,20 @@ class AlarmAudioManager(
     }
 
     /**
-     * Force the alarm stream to maximum volume so it acts like a "Find My Device" alarm.
-     * Even if the phone is on silent or volume is lowered, it will ring at full volume.
+     * v1.22.3 (audit correctness): set the alarm stream volume from the
+     * owner's persisted Alarm Volume setting (0..100) instead of blindly
+     * forcing MAX — the Settings slider was dead until now. A value ≥ 100
+     * still forces MAX (the old "Find My Device" behavior).
      */
-    private fun ensureAlarmStreamVolumeUp() {
+    private fun applyAlarmStreamVolume(volumePercent: Int) {
         val am = audioManager
         val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
         if (max > 0) {
+            val target = ((max * volumePercent.coerceIn(0, 100)) / 100).coerceIn(0, max)
             runCatching {
                 am.setStreamVolume(
                     AudioManager.STREAM_ALARM,
-                    max, // Force to MAX volume
+                    target,
                     0, // no UI flag (silent)
                 )
             }

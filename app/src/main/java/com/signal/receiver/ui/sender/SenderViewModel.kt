@@ -1548,10 +1548,35 @@ init {
 
     private var trackingJob: Job? = null
 
+    /** v1.22.3 (audit correctness): the device the ACTIVE tracking session
+     *  started on. A target switch mid-tracking used to ORPHAN the old
+     *  phone — it kept streaming location (and with the v1.22.3 session cap,
+     *  burning GPS for a full hour) while the eventual location_stop went
+     *  to the NEW target, which was never streaming. */
+    private var trackingDeviceId: String? = null
+
     fun startTracking() {
         if (ui.value.targetDeviceId.isBlank()) return
+        // v1.22.3: stop a previous session on ITS device before starting the
+        // new one — never orphan a streaming phone.
+        val previous = trackingDeviceId
+        if (previous != null && previous != ui.value.targetDeviceId && ui.value.trackingActive) {
+            viewModelScope.launch {
+                runCatching {
+                    app.firestoreRepository.sendSignal(
+                        title = "Stop location tracking",
+                        message = "",
+                        type = com.signal.receiver.model.SignalType.location_stop,
+                        targetDeviceId = previous,
+                    )
+                }.onFailure {
+                    android.util.Log.w("SenderViewModel", "stop-previous-tracking send failed: ${it.message}")
+                }
+            }
+        }
         setType(SignalType.location_start)
         send()
+        trackingDeviceId = ui.value.targetDeviceId
 
         // Replace any previous location listener (no stacking).
         trackingJob?.cancel()
@@ -1568,9 +1593,26 @@ init {
     }
 
     fun stopTracking() {
-        if (ui.value.targetDeviceId.isBlank()) return
-        setType(SignalType.location_stop)
-        send()
+        // v1.22.3 (audit correctness): the STOP must reach the device the
+        // ACTIVE session runs on — not whatever is selected right now.
+        val activeOn = trackingDeviceId
+        val current = ui.value.targetDeviceId
+        if (activeOn != null && activeOn != current) {
+            viewModelScope.launch {
+                runCatching {
+                    app.firestoreRepository.sendSignal(
+                        title = "Stop location tracking",
+                        message = "",
+                        type = com.signal.receiver.model.SignalType.location_stop,
+                        targetDeviceId = activeOn,
+                    )
+                }
+            }
+        } else if (current.isNotBlank()) {
+            setType(SignalType.location_stop)
+            send()
+        }
+        trackingDeviceId = null
         trackingJob?.cancel()
         trackingJob = null
         _ui.value = _ui.value.copy(trackingActive = false, targetLat = null, targetLng = null)

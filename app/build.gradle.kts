@@ -4,6 +4,17 @@ plugins {
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.google.services)
+    // v1.22.3 (audit LOW): Crashlytics — declared in the toml since v1.21
+    // but never applied, so production crash reporting never existed. A
+    // project that does this much field-debugging on kid phones needs it.
+    alias(libs.plugins.firebase.crashlytics)
+}
+
+// v1.22.3: minify is off (documented R8/material-icons bug), so there is
+// no mapping file to upload — keep the release build network-free. Flip
+// this back on whenever R8 returns.
+crashlytics {
+    mappingFileUploadEnabled = false
 }
 
 android {
@@ -14,8 +25,8 @@ android {
         applicationId = "com.self.signalalarm"
         minSdk = 26          // Android 8.0+ for notification channels + foreground service
         targetSdk = 34       // Android 14 for new foreground service types
-        versionCode = 81
-        versionName = "1.22.2"
+        versionCode = 82
+        versionName = "1.22.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -198,6 +209,8 @@ dependencies {
     // builds (debug factory via debugImplementation below). No console
     // setup needed for observation mode; see docs/SECURITY.md.
     implementation(libs.firebase.appcheck.playintegrity)
+    // v1.22.3 (audit LOW): Crashlytics SDK — see the plugins block note.
+    implementation(libs.crashlytics.sdk)
 
     // WorkManager (token refresh + retry)
     implementation(libs.androidx.work.runtime.ktx)

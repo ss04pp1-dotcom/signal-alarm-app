@@ -51,9 +51,12 @@ import kotlinx.coroutines.delay
  *
  * SECURITY NOTES
  * ==============
- *  - The private key lives only in app-private storage (filesDir) and is
- *     KEPT after linking so the owner can re-link (e.g. after a password
- *     change revokes the kid's session).
+ *  - v1.22.3: the private key is ENCRYPTED at rest (Keystore-wrapped
+ *    AES-GCM) in app-private storage (filesDir). It is KEPT after linking
+ *    so the owner can re-link (e.g. after a password change revokes the
+ *    kid's session). A Keystore wipe means the key is lost and the phone
+ *    must be re-paired — accepted (same policy as the encrypted
+ *    pending-audio queue).
  *  - The credential doc is RSA-2048/OAEP ciphertext; Firestore observers
  *     (still possible under the old open rules) learn nothing.
  *  - The doc is deleted the moment it is consumed, and its payload field is
@@ -66,6 +69,10 @@ object AccountLinker {
     private const val TAG = "AccountLinker"
     private const val KEY_BITS = 2048
     private const val PRIVATE_KEY_FILE = "account_link_key.pk8"
+
+    /** v1.22.3 (audit security): Keystore alias wrapping the private key
+     *  file at rest (see [publicKeyForRegistration]). */
+    private const val LINK_KEY_WRAP_ALIAS = "account_link_key_wrap"
 
     /** v1.19.4: sign-in attempts inside ONE apply (serve) — transient-heal. */
     private const val SIGN_IN_ATTEMPTS = 3
@@ -86,13 +93,35 @@ object AccountLinker {
      * The public key (base64 X.509) this phone should publish in its device
      * doc. Generates the keypair on first use. Returns null only if key
      * generation failed (never in practice — logged).
+     *
+     * v1.22.3 (audit security): the private key file is now ENCRYPTED at
+     * rest (Keystore-wrapped AES-GCM via PendingAudioCrypto) — it used to
+     * sit as plaintext base64 PKCS#8 in filesDir FOREVER, and whoever holds
+     * the phone (or a raw filesystem copy) could read it. A legacy plaintext
+     * file is transparently migrated on first read. If the Keystore ever
+     * refuses, the old plaintext behavior is kept (a working link beats a
+     * lost key).
      */
     fun publicKeyForRegistration(context: Context): String? {
         cachedPublicKeyB64?.let { return it }
         return runCatching {
             val file = privateKeyFile(context)
             if (file.isFile) {
-                val pair = loadPrivateKey(String(file.readBytes()))
+                val decrypted = com.signal.receiver.audio.PendingAudioCrypto
+                    .readDecrypted(file, LINK_KEY_WRAP_ALIAS)
+                val pk8: ByteArray = if (decrypted != null) {
+                    decrypted
+                } else {
+                    // Legacy plaintext (pre-v1.22.3) — read it, then migrate
+                    // it to encrypted-at-rest in place (best-effort).
+                    val legacy = file.readBytes()
+                    runCatching {
+                        com.signal.receiver.audio.PendingAudioCrypto
+                            .writeEncrypted(file, legacy, LINK_KEY_WRAP_ALIAS)
+                    }
+                    legacy
+                }
+                val pair = loadPrivateKey(String(pk8))
                 val pubB64 = Base64.getEncoder().encodeToString(pair.publicKey.encoded)
                 cachedPublicKeyB64 = pubB64
                 return pubB64
@@ -102,7 +131,15 @@ object AccountLinker {
             }.generateKeyPair()
             // Store ONLY the private half (PKCS#8, base64) — the public half
             // is re-derived from it (CRT parameters) whenever it is needed.
-            file.writeBytes(Base64.getEncoder().encodeToString(fresh.private.encoded).toByteArray())
+            // v1.22.3: encrypted at rest (see the function doc).
+            val pk8 = Base64.getEncoder().encodeToString(fresh.private.encoded)
+                .toByteArray(Charsets.UTF_8)
+            if (!com.signal.receiver.audio.PendingAudioCrypto.writeEncrypted(
+                    file, pk8, LINK_KEY_WRAP_ALIAS
+                )
+            ) {
+                file.writeBytes(pk8)
+            }
             val pubB64 = Base64.getEncoder().encodeToString(fresh.public.encoded)
             cachedPublicKeyB64 = pubB64
             pubB64
