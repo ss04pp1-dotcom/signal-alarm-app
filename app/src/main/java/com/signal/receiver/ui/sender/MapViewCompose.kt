@@ -14,13 +14,24 @@ import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 
-object GoogleHybrid : OnlineTileSourceBase(
-    "GoogleHybrid",
-    0, 20, 256, ".png",
-    arrayOf("https://mt1.google.com/vt/lyrs=y")
+object EsriWorldImagery : OnlineTileSourceBase(
+    // v1.22.5 (audit LOW): replaced the old GoogleHybrid source, which
+    // scraped Google's unofficial mt1.google.com endpoint — a ToS violation
+    // that breaks without warning when Google throttles it. Esri World
+    // Imagery is the standard free satellite tileset for osmdroid.
+    "EsriWorldImagery",
+    0, 19, 256, "",
+    arrayOf(
+        "https://server.arcgisonline.com/ArcGIS/rest/services/" +
+            "World_Imagery/MapServer/tile/{z}/{y}/{x}"
+    ),
+    "Esri, Maxar, Earthstar Geographics"
 ) {
     override fun getTileURLString(pMapTileIndex: Long): String {
-        return getBaseUrl() + "&x=" + MapTileIndex.getX(pMapTileIndex) + "&y=" + MapTileIndex.getY(pMapTileIndex) + "&z=" + MapTileIndex.getZoom(pMapTileIndex)
+        return getBaseUrl()
+            .replace("{z}", MapTileIndex.getZoom(pMapTileIndex).toString())
+            .replace("{x}", MapTileIndex.getX(pMapTileIndex).toString())
+            .replace("{y}", MapTileIndex.getY(pMapTileIndex).toString())
     }
 }
 
@@ -58,7 +69,7 @@ fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
 
     val mapView = remember {
         MapView(context).apply {
-            setTileSource(GoogleHybrid)
+            setTileSource(EsriWorldImagery)
             setMultiTouchControls(true)
             controller.setZoom(17.0)
         }
