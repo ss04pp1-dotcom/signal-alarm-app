@@ -1,0 +1,336 @@
+package com.signal.receiver.ui.sender
+
+import com.signal.receiver.util.PayloadCrypto
+
+// =============================================================================
+// v1.22.7 (audit H10 part 3 — god-file split): the ViewModel's remaining
+// PURE helpers moved out as top-level functions — payload decoders (usage /
+// calls+SMS / notifications / file listings), reason → human-text failure
+// mappers, small formatters, and the two self-contained stream/file helper
+// classes (ChunkReorderer, DoneMarker/DecodedListing types). Bodies are
+// VERBATIM moves; only the visibility changed from private-member to
+// internal-top-level so the same-package call sites in SenderViewModel
+// resolve unchanged (same technique as SenderVmParsers.kt in v1.22.5).
+// Still IN the class on purpose: wavToPcm (writes liveSampleRate),
+// saveDownloadedFile (uses app.contentResolver), unlinkedTargetNote and
+// every observer/collector coroutine (they read/write ViewModel state).
+// =============================================================================
+
+/**
+ * v1.21.4 (audit M8): LIVE chunk reorder buffer, one per active stream.
+ * Chunks upload in PARALLEL on the kid side (Semaphore 2-3) and arrive
+ * in Firestore snapshot order = doc-id LEXICOGRAPHIC — "{sid}__c10"
+ * sorts BEFORE "{sid}__c9" — so from seq 10 onward the raw arrival
+ * order swapped 2 s audio segments (garbled playback) and jittered
+ * video frames. This buffer emits strictly in seq order; after a 3 s
+ * stall with the next seq still missing it SKIPS the hole (one short
+ * gap beats every later segment playing out of order forever).
+ */
+internal class ChunkReorderer(private val stallMs: Long = 3_000L) {
+    private val lock = Any()
+    private val pending = java.util.TreeMap<Int, Pair<String, String>>()
+    private var nextSeq = -1
+    private var lastEmitAt = 0L
+
+    fun offer(seq: Int, kind: String, data: String): List<Triple<Int, String, String>> {
+        val out = mutableListOf<Triple<Int, String, String>>()
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            if (nextSeq < 0) nextSeq = seq // first chunk defines the base
+            if (seq >= nextSeq) pending[seq] = kind to data
+            drainLocked(now, out)
+            if (pending.isNotEmpty() && now - lastEmitAt >= stallMs) {
+                // The next expected seq never landed (lost upload or
+                // Firestore lag) — skip forward to the lowest pending.
+                nextSeq = pending.firstKey()
+                drainLocked(now, out)
+            }
+        }
+        return out
+    }
+
+    /** v1.21.5 (audit N3): end-of-stream flush — everything still pending
+     *  is emitted IN SEQ ORDER (holes skipped) so a lost chunk near the
+     *  end no longer strands the tail in the buffer (never played, never
+     *  deleted from Firestore) until the idle watchdog kills the
+     *  session. Called by endLiveStreamLocally before the collectors
+     *  die. */
+    fun flush(): List<Triple<Int, String, String>> {
+        val out = mutableListOf<Triple<Int, String, String>>()
+        synchronized(lock) {
+            while (!pending.isEmpty()) {
+                val e = pending.firstEntry() ?: break
+                out.add(Triple(e.key, e.value.first, e.value.second))
+                pending.remove(e.key)
+            }
+        }
+        return out
+    }
+
+    private fun drainLocked(now: Long, out: MutableList<Triple<Int, String, String>>) {
+        while (true) {
+            val e = pending.firstEntry() ?: break
+            if (e.key != nextSeq) break
+            out.add(Triple(e.key, e.value.first, e.value.second))
+            pending.remove(e.key)
+            nextSeq++
+            lastEmitAt = now
+        }
+    }
+}
+
+/** v1.10.7: human "when" for a recovered report. */
+internal fun formatReportAge(deliveredAtMs: Long, createdAtMs: Long): String {
+    val t = if (deliveredAtMs > 0) deliveredAtMs else createdAtMs
+    if (t <= 0) return "from a previous request"
+    val min = (System.currentTimeMillis() - t) / 60_000L
+    return when {
+        min < 1 -> "that just landed"
+        min < 60 -> "from $min min ago"
+        min % 60 == 0L -> "from ${min / 60} h ago"
+        else -> "from ${min / 60} h ${min % 60} min ago"
+    }
+}
+
+/** Encrypted payload -> ordered app-usage rows (null = undecodable). */
+internal fun decodeUsageReport(payload: String): List<UsageAppEntry>? = runCatching {
+    val bytes = PayloadCrypto.decodePayload(payload) ?: return null
+    val arr = org.json.JSONArray(String(bytes, Charsets.UTF_8))
+    List(arr.length()) { i ->
+        val o = arr.getJSONObject(i)
+        UsageAppEntry(
+            app = o.optString("app"),
+            pkg = o.optString("pkg"),
+            minutes = o.optLong("min"),
+            lastUsedMs = o.optLong("last"),
+        )
+    }
+}.getOrNull()
+
+/** Reason-aware failure text for the APP USAGE request. */
+internal fun usageFailureText(reason: String?): String = when (reason) {
+    "usage_access_missing" ->
+        "App usage failed — on the OTHER phone open Settings, search \"Usage " +
+            "access\" (Special app access), and allow it for this app. One time only."
+    "usage_report_failed" ->
+        "The other phone could not read its usage data. Try again."
+    else ->
+        "App usage request failed on the other phone."
+}
+
+/** Reason-aware failure text for the remote LOCK. */
+internal fun lockFailureText(reason: String?): String = when (reason) {
+    "device_admin_missing" ->
+        "Lock failed — on the OTHER phone open this app's Setup screen and " +
+            "activate the \"Protection Against Removal\" card (device admin) first."
+    "lock_failed" ->
+        "The other phone refused the lock command. Try again."
+    else ->
+        "Lock command failed on the other phone."
+}
+
+/** Encrypted payload -> (calls, sms) rows (null = undecodable). */
+internal fun decodeCallsSmsReport(payload: String): Pair<List<CallEntry>, List<SmsEntry>>? =
+    runCatching {
+        val bytes = PayloadCrypto.decodePayload(payload) ?: return null
+        val o = org.json.JSONObject(String(bytes, Charsets.UTF_8))
+        val calls = ArrayList<CallEntry>()
+        val arr = o.optJSONArray("calls")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val c = arr.getJSONObject(i)
+                calls.add(
+                    CallEntry(
+                        number = c.optString("n"),
+                        name = c.optString("name"),
+                        ts = c.optLong("ts"),
+                        durSec = c.optLong("dur"),
+                        type = c.optString("type"),
+                    )
+                )
+            }
+        }
+        val sms = ArrayList<SmsEntry>()
+        val sarr = o.optJSONArray("sms")
+        if (sarr != null) {
+            for (i in 0 until sarr.length()) {
+                val s = sarr.getJSONObject(i)
+                sms.add(
+                    SmsEntry(
+                        address = s.optString("a"),
+                        body = s.optString("b"),
+                        ts = s.optLong("ts"),
+                        box = s.optString("box"),
+                    )
+                )
+            }
+        }
+        calls to sms
+    }.getOrNull()
+
+/** Reason-aware failure text for the CALLS + SMS request. */
+internal fun callsSmsFailureText(reason: String?): String = when (reason) {
+    "callsms_permission_missing" ->
+        "Calls + SMS failed — on the OTHER phone open this app's Setup screen " +
+            "and grant the \"Calls & SMS\" card (Allow both permissions). One time only."
+    "callsms_report_failed" ->
+        "The other phone could not read its calls/SMS. Try again."
+    else ->
+        "Calls + SMS request failed on the other phone."
+}
+
+/** Encrypted payload -> notification rows, newest first (null = undecodable). */
+internal fun decodeNotifReport(payload: String): List<NotifEntry>? = runCatching {
+    val bytes = PayloadCrypto.decodePayload(payload) ?: return null
+    val arr = org.json.JSONArray(String(bytes, Charsets.UTF_8))
+    List(arr.length()) { i ->
+        val o = arr.getJSONObject(i)
+        NotifEntry(
+            app = o.optString("app"),
+            pkg = o.optString("pkg"),
+            title = o.optString("title"),
+            text = o.optString("text"),
+            ts = o.optLong("ts"),
+        )
+    }
+}.getOrNull()
+
+/** Reason-aware failure text for the NOTIFICATIONS request. */
+internal fun notifFailureText(reason: String?): String = when (reason) {
+    "notif_listener_disabled" ->
+        "Notification report failed — on the OTHER phone open Settings, search " +
+            "\"Notification access\", and allow it for this app. One time only."
+    "notif_report_failed" ->
+        "The other phone could not read its notification buffer. Try again."
+    else ->
+        "Notification report request failed on the other phone."
+}
+
+/** "1:23" / "0:07" — shared by the seeking status and the slider labels. */
+internal fun formatPosMs(ms: Long): String {
+    val total = (ms.coerceAtLeast(0L) / 1000L)
+    return "${total / 60}:${(total % 60).toString().padStart(2, '0')}"
+}
+
+/**
+ * v1.17.0: the peek done-marker JSON, parsed once in
+ * SenderViewModel.collectPeekChunks. kind/durMs/w/h/posMs are absent on old
+ * kids — the opt defaults keep those answers byte-compatible with v1.16.0.
+ */
+internal data class DoneMarker(
+    val name: String,
+    val size: Long,
+    val chunks: Int,
+    val kind: String,
+    val durMs: Long,
+    val w: Int,
+    val h: Int,
+    val posMs: Long,
+)
+
+/** Decrypt + parse a file listing payload. */
+internal data class DecodedListing(
+    val path: String, val root: String,
+    val total: Int, val truncated: Boolean,
+    val entries: List<FileEntry>,
+)
+
+internal fun decodeFileList(payload: String): DecodedListing? = runCatching {
+    val bytes = PayloadCrypto.decodePayload(payload) ?: return null
+    val o = org.json.JSONObject(String(bytes, Charsets.UTF_8))
+    val arr = o.optJSONArray("entries") ?: return null
+    val entries = ArrayList<FileEntry>(arr.length())
+    val dirPath = o.optString("path")
+    for (i in 0 until arr.length()) {
+        val e = arr.getJSONObject(i)
+        val name = e.optString("n")
+        if (name.isBlank()) continue
+        entries.add(
+            FileEntry(
+                name = name,
+                path = if (dirPath.endsWith("/")) "$dirPath$name" else "$dirPath/$name",
+                isDir = e.optBoolean("d"),
+                size = e.optLong("s"),
+                lastModified = e.optLong("m"),
+            )
+        )
+    }
+    DecodedListing(
+        path = dirPath,
+        root = o.optString("root"),
+        total = o.optInt("total", entries.size),
+        truncated = o.optBoolean("truncated"),
+        entries = entries,
+    )
+}.getOrNull()
+
+/** Reason-aware failure text for the FILE MANAGER. */
+internal fun fileFailureText(reason: String?): String = when (reason) {
+    "file_access_missing" ->
+        "File manager failed — on the OTHER phone open this app, Setup, " +
+            "item \"10. All Files Access\", and allow it (Settings → Apps → " +
+            "Device Guard → Permissions → Files and media → Allow management " +
+            "of all files). One time only."
+    "file_path_rejected" ->
+        "That path was rejected on the other phone. Go back and reopen the folder."
+    "file_read_failed" ->
+        "The other phone could not read that file (moved or protected). Try again."
+    "file_too_large" ->
+        "That file is larger than 20 MB — the download cap. Open it from a " +
+            "smaller copy if you need it."
+    "file_upload_failed" ->
+        "The other phone lost its connection while streaming the file. Try again."
+    "file_browse_failed" ->
+        "The other phone could not read that folder (permission revoked or " +
+            "folder deleted). Try again."
+    "overlay_permission_missing" ->
+        "File manager failed — on the OTHER phone enable \"Display over other " +
+            "apps\" for this app (Setup item 0.2)."
+    "image_unsupported" ->
+        "That format is not previewable yet (HEIC etc.) — use DOWNLOAD for " +
+            "this file."
+    "image_decode_failed" ->
+        "The other phone could not decode that image (corrupted or an " +
+            "unreadable format). Try DOWNLOAD instead."
+    "media_read_failed" ->
+        "The other phone could not read that media file (corrupt container " +
+            "or an unsupported codec). Try DOWNLOAD instead."
+    "file_peek_launch_failed", "file_service_start_failed" ->
+        "Could not start the preview on the other phone. Try again."
+    else ->
+        "File manager request failed on the other phone."
+}
+
+/** Rough mime guess so gallery/file apps preview the download nicely. */
+internal fun guessMimeType(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+    "jpg", "jpeg" -> "image/jpeg"
+    "png" -> "image/png"
+    "gif" -> "image/gif"
+    "webp" -> "image/webp"
+    "bmp" -> "image/bmp"
+    "heic" -> "image/heic"
+    "mp4" -> "video/mp4"
+    "3gp" -> "video/3gpp"
+    "mkv" -> "video/x-matroska"
+    "webm" -> "video/webm"
+    "mp3" -> "audio/mpeg"
+    "m4a" -> "audio/mp4"
+    "aac" -> "audio/aac"
+    "wav" -> "audio/wav"
+    "amr" -> "audio/amr"
+    "ogg" -> "audio/ogg"
+    "pdf" -> "application/pdf"
+    "txt" -> "text/plain"
+    "json" -> "application/json"
+    "doc" -> "application/msword"
+    "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    "xls" -> "application/vnd.ms-excel"
+    "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    "zip" -> "application/zip"
+    "apk" -> "application/vnd.android.package-archive"
+    else -> "application/octet-stream"
+}
+
+/** Fresh short session id (no dashes — friendly to Firestore doc ids). */
+internal fun newRtSessionId(): String =
+    java.util.UUID.randomUUID().toString().replace("-", "").take(20)

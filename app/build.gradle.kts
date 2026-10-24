@@ -10,14 +10,12 @@ plugins {
     alias(libs.plugins.firebase.crashlytics)
 }
 
-// v1.22.3: minify was off until v1.22.5, so R8 produced no mapping file
-// and the Crashlytics mapping-upload tasks were skipped with NO-SOURCE
-// (the release build stayed network-free). v1.22.5 turns minify ON, which
-// re-activates those upload tasks — but the repo has NO FIREBASE_TOKEN
-// secret, so an upload attempt would fail the release build. The tasks are
-// disabled below: Crashlytics still receives crash reports, just with
-// R8-obfuscated (un-symbolicated) stacks. To get symbolicated stacks, add
-// a FIREBASE_TOKEN secret and remove the onlyIf { false } block.
+// v1.22.7: minify is OFF again (see the release buildType note), so R8
+// produces no mapping file and the Crashlytics mapping-upload tasks are
+// skipped with NO-SOURCE — the release build stays network-free by itself.
+// The onlyIf { false } belt-and-braces block at the bottom of this file
+// stays in place so a future minify flip cannot break CI. With minify off,
+// Crashlytics stacks arrive UN-obfuscated (readable as-is).
 
 android {
     namespace = "com.signal.receiver"
@@ -35,8 +33,8 @@ android {
         // Foreground-service types are already declared per service for
         // API 34 (typedFgs), which is the API 35 requirement too.
         targetSdk = 35       // Android 15
-        versionCode = 85
-        versionName = "1.22.6"
+        versionCode = 86
+        versionName = "1.22.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -59,10 +57,19 @@ android {
     //   • The keystore is NO LONGER COMMITTED. app/signing/pinned.keystore
     //     (with its passwords hardcoded in this very file) used to live in
     //     git — anyone with repo access could sign a malicious APK as this
-    //     app. It is removed from the tree; the SAME key material now lives
-    //     only in GitHub Actions Secrets (RELEASE_KEYSTORE_B64 + passwords)
-    //     so the APK signature is UNCHANGED — updates still install over
-    //     v1.17.4, and ANDROID_ID-derived device identity survives.
+    //     app. It was removed from the tree and lived only in GitHub
+    //     Actions Secrets (RELEASE_KEYSTORE_B64 + passwords).
+    //
+    //   • v1.22.4 (audit C1): the secret key material itself was ROTATED —
+    //     the v1.18.0-era key had been exposed in git HISTORY (commit
+    //     212e9ec, scrubbed via git filter-repo), so it could no longer be
+    //     trusted. Consequence, verified against the shipped release APKs:
+    //     v1.22.4+ signatures DIFFER from v1.22.3-and-older — every phone
+    //     needs ONE uninstall -> reinstall to cross the v1.22.3 → v1.22.4
+    //     boundary (applicationId/versionCode are unchanged; ANDROID_ID-
+    //     derived device identity survives the reinstall). Do NOT ship a
+    //     debug-signed APK: a second signature break would force another
+    //     uninstall round on every phone.
     //
     //   • CI (build.yml) decodes the secrets into the transient
     //     signing/release.keystore + env vars below, builds RELEASE for
@@ -115,21 +122,20 @@ android {
 
     buildTypes {
         release {
-            // v1.22.5 (audit D4 + LOW "minify off / 43 MB"): shrinking is
-            // BACK ON. The v1.18.0 blocker — R8 (AGP 8.5.2) failing to read
-            // material-icons-extended's classes.jar
-            // ("Could not read file … DashboardCustomizeKt.class") — is
-            // resolved by the AGP 8.7.3 / R8 bump that ships with this
-            // change (Gradle 8.10.2 was needed for AGP 8.7.x). The blanket
-            // Compose keep rule that would have re-shipped the whole icon
-            // pack was lifted from proguard-rules.pro, so R8 now strips the
-            // thousands of unused material icons — the APK shrinks from
-            // ~43 MB to a fraction of it. JNI-reflective code paths
-            // (org.webrtc), reflective workers, kotlinx.serialization
-            // serializers and the Firestore models all keep their explicit
-            // keep rules; verify realtime on a real phone after upgrade.
-            isMinifyEnabled = true
-            isShrinkResources = true
+            // v1.22.7 (owner decision): shrinking is OFF again. v1.22.5 turned
+            // it on (AGP 8.7.3 fixed the old material-icons R8 crash and the
+            // APK dropped 33.7 -> 20.8 MB), but the release shipped WITHOUT
+            // real-device verification of the R8-sensitive paths (WebRTC JNI
+            // callbacks, reflective WorkManager workers, kotlinx.serialization
+            // and Firestore model reflection) — a mis-stripped path there is a
+            // RUNTIME failure on a phone we cannot debug remotely. Reliability
+            // beats 13 MB: minify stays off until the keep-rule set is proven
+            // on a real phone (install a minified LOCAL build, exercise
+            // realtime/alarm/camera/screenshot, then flip isMinifyEnabled back
+            // and watch CI). AGP 8.7.3 + the leaner proguard-rules.pro stay —
+            // re-enabling later is a two-line change. APK returns to ~33 MB.
+            isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

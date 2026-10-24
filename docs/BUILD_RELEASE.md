@@ -3,12 +3,14 @@
 This guide walks you through generating a signed release APK suitable for
 sideloading on your own devices.
 
-> The release build uses R8 / ProGuard to shrink and obfuscate the code.
-> ProGuard rules are in `app/proguard-rules.pro` and keep:
-> - Firebase classes (the SDK has its own rules but we list them defensively).
-> - kotlinx.serialization serializers for our model classes.
-> - Compose runtime (Compose has its own default rules; we list nothing
->   custom here because Compose ships its consumer rules with the libraries).
+> **v1.22.7**: the shipped release build currently has R8 shrinking OFF
+> (owner decision — reliability over ~13 MB; see the release buildType
+> comment in `app/build.gradle.kts` for the full rationale and the
+> re-enable checklist). The ProGuard rules in `app/proguard-rules.pro`
+> (WebRTC JNI, reflective workers, kotlinx.serialization serializers,
+> Firestore models) stay maintained so flipping minify back on is a
+> two-line change once a minified build has been exercised on a real
+> phone.
 
 ## 1. Generate a release keystore
 
@@ -59,8 +61,11 @@ android {
     }
     buildTypes {
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            // v1.22.7: minify off — matches the shipped config (see the
+            // note at the top of this file). Flip both to true only after
+            // a minified build has been verified on a real phone.
+            isMinifyEnabled = false
+            isShrinkResources = false
             signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -130,13 +135,20 @@ On a clean device install, after the onboarding flow:
 
 ## 8. Size budget
 
-The release APK should land around 4–6 MB:
+> The numbers below date from the original single-flavor, pre-WebRTC app
+> and are kept for reference. The real shipped APKs are much larger:
+> ~33 MB with minify off (v1.22.7 config), ~21 MB with minify on
+> (v1.22.5/v1.22.6) — the difference is mostly the material-icons pack
+> and the two-ABI WebRTC native libs (arm64-v8a + armeabi-v7a, shipped
+> on purpose so 32-bit budget phones can install).
+
 - Kotlin stdlib + Coroutines + Lifecycle: ~1.5 MB
 - Compose runtime + Material 3: ~1.5 MB
 - Firebase (FCM + Firestore + Auth): ~1.2 MB
 - App code: ~300 KB
 - Resources: ~150 KB
 
-If you're significantly over, check that R8 is enabled
-(`isMinifyEnabled = true`) and that you didn't pull in transitive deps
-you don't need.
+If you're significantly over and need the size back, re-enable R8
+(`isMinifyEnabled = true` + `isShrinkResources = true`) — but only after
+exercising a minified build on a real phone (realtime, alarm, screenshot,
+file manager), per the note at the top of this file.

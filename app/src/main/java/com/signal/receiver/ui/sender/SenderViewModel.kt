@@ -60,272 +60,10 @@ private const val PHOTO_WAIT_TIMEOUT_MS = 90_000L
 private const val LINK_WATCH_MS = 4 * 60_000L
 private const val LINK_POLL_MS = 6_000L
 
-/** Live result of the "CHECK CONNECTION" button. null = not tested yet. */
-data class ConnectionUiState(
-    val checking: Boolean = false,
-    val internet: Boolean? = null,
-    val firebase: Boolean? = null,
-    val backend: Boolean? = null,
-    /** v1.13.0: minutes since the RECEIVER phone's last heartbeat
-     *  (null = unknown). The old check proved the OWNER's links were fine
-     *  while the target phone lay dead in Doze — the exact reason “check
-     *  says all OK” but live stayed stuck on “connecting”. */
-    val receiverLastSeenMin: Long? = null,
-)
-
-/** State of a LIVE broadcast session (near-live audio, video or screen feed). */
-data class LiveStreamUiState(
-    val active: Boolean = false,
-    val kind: String = "audio",          // LiveStreamService.KIND_AUDIO / KIND_VIDEO / KIND_SCREEN
-    val signalId: String = "",
-    val audioChunksPlayed: Int = 0,
-    // v1.22.3 (audit H10): videoFrames + latestFrameBase64 MOVED OUT (they
-    // changed on EVERY frame) — frames now ride [SenderViewModel.liveFrame];
-    // the "Frames received" readout reads that flow's seq.
-    val lastAudioBase64: String? = null,
-    // v1.10.8: live delivery feedback so the owner SEES what is happening
-    // instead of staring at "Waiting for the first frame…" forever:
-    //   sent     — command written, phone has not picked it up yet
-    //   stalled  — 20 s without the phone picking it up (frozen process —
-    //               measured in the wild: restart commands took ~2 MINUTES
-    //               to reach a frozen kid phone, 2 s while warm)
-    //   delivered— phone picked the command up, stream is starting
-    //   live     — first chunk arrived, frames/sound are flowing
-    //   failed   — the phone reported why it cannot stream (e.g. camera
-    //               permission missing) — see [statusText]
-    val phase: String = "",
-    val statusText: String = "",
-)
-
-/** State of a REALTIME (direct P2P) session — v1.7.0. */
-data class RtUiState(
-    /** Connectivity CHECK result (null = never run / re-running). */
-    val checking: Boolean = false,
-    val checkOk: Boolean? = null,
-    val checkText: String = "",
-    /** Live stream state. */
-    val active: Boolean = false,
-    val kind: String = "",             // audio | camera | screen
-    val phase: String = "",            // connecting | live | stopped | failed
-    val statusText: String = "",
-    // v1.22.3 (audit H10): frameBase64 / frameBytes / framesReceived MOVED
-    // OUT of this state — every incoming frame used to copy the whole
-    // ~50-field SenderUiState and re-emit it, recomposing the ENTIRE
-    // 2930-line SenderScreen at the frame cadence just to paint one image.
-    // Frames now ride [SenderViewModel.rtFrame]; this state keeps only the
-    // low-frequency session facts.
-    /** Camera video track (rendered through SurfaceViewRenderer). */
-    val videoTrack: VideoTrack? = null,
-    /** v1.20.0: which lens the kid streams ("front"/"back"; "" = not a
-     *  camera session). Drives the renderer mirror + the FLIP label. */
-    val cameraSide: String = "",
-    /** v1.20.0: a camswap request is in flight (FLIP button disabled). */
-    val flipPending: Boolean = false,
-    /** v1.20.1: the kid acked the flip (v1.20.1+ kid) — it IS switching,
-    *  just slowly re-opening the camera; the owner then waits for the
-    *  final camswapped:/camswap_failed: instead of timing out at 6 s. */
-    val flipAck: Boolean = false,
-    /** v1.22.2: the ACTUAL incoming video resolution + fps ("Live video:
-     *  2048 × 1536 @ 14 fps") — from the owner's own getStats once the
-     *  first frame decodes. The field-proof that the full-sensor 4:3 view
-     *  is really flowing (a cropped sub-mode would show a small size). */
-    val videoInfo: String = "",
-)
-
-/** One row of the remote APP USAGE report (label, minutes, last used). */
-data class UsageAppEntry(
-    val app: String,
-    val pkg: String,
-    val minutes: Long,
-    val lastUsedMs: Long,
-)
-
-/** One row of the v1.9.0 CALLS report (last calls of the other phone). */
-data class CallEntry(
-    val number: String,
-    val name: String,
-    val ts: Long,
-    val durSec: Long,
-    val type: String,        // in | out | missed | rejected | blocked
-)
-
-/** One row of the v1.9.0 SMS report. */
-data class SmsEntry(
-    val address: String,
-    val body: String,
-    val ts: Long,
-    val box: String,         // in (received) | out (sent)
-)
-
-/** One row of the v1.9.0 NOTIFICATIONS report. */
-data class NotifEntry(
-    val app: String,
-    val pkg: String,
-    val title: String,
-    val text: String,
-    val ts: Long,
-)
-
-/** v1.12.0 FILE MANAGER — one row of a remote directory listing. */
-data class FileEntry(
-    val name: String,
-    val path: String,
-    val isDir: Boolean,
-    val size: Long,
-    val lastModified: Long,
-)
-
-/** v1.12.0 FILE MANAGER — browse state (real-time listings, no database). */
-data class FileBrowserUiState(
-    /** True once the first listing arrived — the UI swaps from intro card
-     *  to the folder view. */
-    val active: Boolean = false,
-    /** Directory currently displayed (kid-side canonical path). */
-    val path: String = "",
-    /** Kid's storage root (parents of this = "up" stops at here). */
-    val root: String = "",
-    val entries: List<FileEntry> = emptyList(),
-    /** Real entry count (may exceed [entries] when truncated at 500). */
-    val total: Int = 0,
-    val truncated: Boolean = false,
-    /** A browse signal is in flight / awaiting the listing. */
-    val requesting: Boolean = false,
-    val statusText: String = "",
-    val isError: Boolean = false,
-)
-
-/** v1.12.0 FILE MANAGER — one file download in progress / finished. */
-data class FileDownloadUiState(
-    val active: Boolean = false,
-    val name: String = "",
-    val path: String = "",
-    val bytesReceived: Long = 0,
-    val totalBytes: Long = 0,
-    val statusText: String = "",
-    val isError: Boolean = false,
-    /** Set when the file is saved on THIS phone ("Downloads/<name>"). */
-    val savedTo: String = "",
-)
-
-/** v1.16.0 PHOTO PEEK — an in-app photo preview requested from the file
- *  browser. The kid compresses the image on ITS phone; the preview lands
- *  here as base64 and is decoded in the Screen (same pattern as the camera
- *  snapshots) — no download, no gallery hop.
- *
- *  v1.17.0: extended to VIDEO + AUDIO — [kind] says which; a video carries
- *  a frame thumbnail + [durationMs]/[width]/[height] and remembers [posMs]
- *  (what the shown frame was seeked to, -1 = opening thumb); an audio file
- *  carries duration + album art (photoBase64 then holds the art image).
- *  [fullSizeBytes] is the ORIGINAL file size — the whole point of a peek
- *  is seeing what a 200 MB video is without moving 200 MB. */
-data class FilePeekUiState(
-    val active: Boolean = false,
-    val name: String = "",
-    val statusText: String = "",
-    val isError: Boolean = false,
-    /** JPEG bytes of the arrived preview, base64 — null until it lands. */
-    val photoBase64: String? = null,
-    /** Byte size of the preview the kid compressed (shown under the photo). */
-    val previewBytes: Long = 0,
-    /** v1.17.0: "image" | "video" | "audio". */
-    val kind: String = "image",
-    /** v1.17.0: media duration in ms (0 when the kid could not read it). */
-    val durationMs: Long = 0,
-    /** v1.17.0: video resolution (0x0 for photos/audio). */
-    val width: Int = 0,
-    val height: Int = 0,
-    /** v1.17.0: what the shown frame was seeked to; -1 = opening thumbnail. */
-    val posMs: Long = -1,
-    /** v1.17.0: the ORIGINAL file's size on the other phone. */
-    val fullSizeBytes: Long = 0,
-)
-
-data class SenderUiState(
-    val title: String = "",
-    val message: String = "",
-    val type: SignalType = SignalType.both,
-    val targetDeviceId: String = "",
-    /** All devices, newest lastSeen first. */
-    val devices: List<DeviceInfo> = emptyList(),
-    /** Devices seen within [Constants.DEVICE_STALE_MS] — shown in the picker. */
-    val activeDevices: List<DeviceInfo> = emptyList(),
-    /** Devices not seen for 7+ days — hidden from the picker, manageable in the dialog. */
-    val staleDevices: List<DeviceInfo> = emptyList(),
-    val loadingDevices: Boolean = true,
-    val sending: Boolean = false,
-    val resultText: String = "",
-    val isError: Boolean = false,
-    /** v1.19.0 ACCOUNT LINK: state of the Manage-devices LINK ACCOUNT flow. */
-    val linkBusy: Boolean = false,
-    val linkMessage: String? = null,
-    val linkError: Boolean = false,
-    val isTakingSnapshot: Boolean = false,
-    val frontImageBase64: String? = null,
-    val backImageBase64: String? = null,
-    val isTakingScreenshot: Boolean = false,
-    val screenshotBase64: String? = null,
-    val isRecordingAudio: Boolean = false,
-    val audioBase64: String? = null,
-    /** v1.7.4 APP USAGE report request state. */
-    val isRequestingUsage: Boolean = false,
-    val usageApps: List<UsageAppEntry> = emptyList(),
-    /** v1.9.0 CALLS + SMS report state. */
-    val isRequestingCalls: Boolean = false,
-    val callEntries: List<CallEntry> = emptyList(),
-    val smsEntries: List<SmsEntry> = emptyList(),
-    /** v1.9.0 NOTIFICATIONS report state. */
-    val isRequestingNotif: Boolean = false,
-    val notifEntries: List<NotifEntry> = emptyList(),
-    /** v1.9.0 remote LOCK feedback ("locking…" while the command travels). */
-    val isSendingLock: Boolean = false,
-    val targetLat: Double? = null,
-    val targetLng: Double? = null,
-    /** v1.19.11: owner-chosen display names (deviceId -> label), local-only. */
-    val deviceLabels: Map<String, String> = emptyMap(),
-    /** v1.19.11: deviceId -> epoch-ms of the acknowledged rebind warning. */
-    val rebindAcks: Map<String, Long> = emptyMap(),
-    /** v1.19.12: THIS phone's own device id — the entry carrying it gets a
-     *  "📱 this phone" badge everywhere, so the OTHER entries are instantly
-     *  recognizable as "other phones" without ever showing a raw id. */
-    val ownDeviceId: String = "",
-    /** v1.19.12: deviceId of a pending IDENTIFY ring (null = idle). Disables
-     *  the Ring button while one identification is already running. */
-    val identifyBusyFor: String? = null,
-    val targetLocationUpdatedAt: Long = 0L,
-    val trackingActive: Boolean = false,
-    val connection: ConnectionUiState = ConnectionUiState(),
-    /** Owner-chosen ambient-audio duration (s) — 5..300, default 10. */
-    val audioDurationSec: Int = Constants.AUDIO_DURATION_DEFAULT_SEC,
-    val live: LiveStreamUiState = LiveStreamUiState(),
-    /** v1.7.0 REALTIME (direct P2P) state. */
-    val rt: RtUiState = RtUiState(),
-    /** v1.12.0 FILE MANAGER — remote browse + download state. */
-    val files: FileBrowserUiState = FileBrowserUiState(),
-    val fileDownload: FileDownloadUiState = FileDownloadUiState(),
-    /** v1.16.0 PHOTO PEEK — inline photo preview state. */
-    val filePeek: FilePeekUiState = FilePeekUiState(),
-    /** v1.14.0: audio output preference for LIVE + REALTIME sound sessions.
-     *  true = loud main speaker (default — the user's request), false =
-     *  earpiece. Toggleable live from both session cards. */
-    val speakerOn: Boolean = true,
-)
-
-/**
- * v1.22.3 (audit H10): one live VIDEO/SCREEN frame payload — lives OUTSIDE
- * [SenderUiState] on purpose. Frames arrive at the stream cadence (up to a
- * few per second on control/screen sessions); routing them through the
- * ~50-field main state copied + re-emitted the WHOLE state per frame and
- * recomposed the entire 2930-line SenderScreen just to paint one image.
- * Only the tiny preview composables collect these flows now.
- */
-data class RtFramePayload(
-    /** Raw JPEG bytes of the latest frame (null = none yet). */
-    val bytes: ByteArray? = null,
-    /** Monotonic frame counter (the produceState decode key + the
-     * "Frames received" readout). */
-    val seq: Int = 0,
-)
-
+/** v1.22.7 (audit H10 part 3): the thirteen UI-state data classes that
+ *  used to sit here moved VERBATIM to SenderUiModels.kt (same package —
+ *  no reference changes); the pure helpers moved to SenderVmDecoders.kt
+ *  and SenderVmParsers.kt. What remains is the stateful orchestration. */
 class SenderViewModel(
     private val app: SignalApp = SignalApp.get(),
 ) : ViewModel() {
@@ -1588,68 +1326,6 @@ init {
      *  lost playback nor a leaked chunk doc. */
     private val liveReorderers = mutableMapOf<String, ChunkReorderer>()
 
-    /**
-     * v1.21.4 (audit M8): LIVE chunk reorder buffer, one per active stream.
-     * Chunks upload in PARALLEL on the kid side (Semaphore 2-3) and arrive
-     * in Firestore snapshot order = doc-id LEXICOGRAPHIC — "{sid}__c10"
-     * sorts BEFORE "{sid}__c9" — so from seq 10 onward the raw arrival
-     * order swapped 2 s audio segments (garbled playback) and jittered
-     * video frames. This buffer emits strictly in seq order; after a 3 s
-     * stall with the next seq still missing it SKIPS the hole (one short
-     * gap beats every later segment playing out of order forever).
-     */
-    private class ChunkReorderer(private val stallMs: Long = 3_000L) {
-        private val lock = Any()
-        private val pending = java.util.TreeMap<Int, Pair<String, String>>()
-        private var nextSeq = -1
-        private var lastEmitAt = 0L
-
-        fun offer(seq: Int, kind: String, data: String): List<Triple<Int, String, String>> {
-            val out = mutableListOf<Triple<Int, String, String>>()
-            val now = System.currentTimeMillis()
-            synchronized(lock) {
-                if (nextSeq < 0) nextSeq = seq // first chunk defines the base
-                if (seq >= nextSeq) pending[seq] = kind to data
-                drainLocked(now, out)
-                if (pending.isNotEmpty() && now - lastEmitAt >= stallMs) {
-                    // The next expected seq never landed (lost upload or
-                    // Firestore lag) — skip forward to the lowest pending.
-                    nextSeq = pending.firstKey()
-                    drainLocked(now, out)
-                }
-            }
-            return out
-        }
-
-        /** v1.21.5 (audit N3): end-of-stream flush — everything still pending
-         *  is emitted IN SEQ ORDER (holes skipped) so a lost chunk near the
-         *  end no longer strands the tail in the buffer (never played, never
-         *  deleted from Firestore) until the idle watchdog kills the
-         *  session. Called by endLiveStreamLocally before the collectors
-         *  die. */
-        fun flush(): List<Triple<Int, String, String>> {
-            val out = mutableListOf<Triple<Int, String, String>>()
-            synchronized(lock) {
-                while (!pending.isEmpty()) {
-                    val e = pending.firstEntry() ?: break
-                    out.add(Triple(e.key, e.value.first, e.value.second))
-                    pending.remove(e.key)
-                }
-            }
-            return out
-        }
-
-        private fun drainLocked(now: Long, out: MutableList<Triple<Int, String, String>>) {
-            while (true) {
-                val e = pending.firstEntry() ?: break
-                if (e.key != nextSeq) break
-                out.add(Triple(e.key, e.value.first, e.value.second))
-                pending.remove(e.key)
-                nextSeq++
-                lastEmitAt = now
-            }
-        }
-    }
     /** v1.19.10: idle-finish watchdog — restarted on every chunk doc that
      *  lands; when it fires, data was flowing and has gone silent → the
      *  stream finished (max length) or the phone went offline. */
@@ -2834,44 +2510,8 @@ init {
         }
     }
 
-    /** v1.10.7: human "when" for a recovered report. */
-    private fun formatReportAge(deliveredAtMs: Long, createdAtMs: Long): String {
-        val t = if (deliveredAtMs > 0) deliveredAtMs else createdAtMs
-        if (t <= 0) return "from a previous request"
-        val min = (System.currentTimeMillis() - t) / 60_000L
-        return when {
-            min < 1 -> "that just landed"
-            min < 60 -> "from $min min ago"
-            min % 60 == 0L -> "from ${min / 60} h ago"
-            else -> "from ${min / 60} h ${min % 60} min ago"
-        }
-    }
-
-    /** Encrypted payload -> ordered app-usage rows (null = undecodable). */
-    private fun decodeUsageReport(payload: String): List<UsageAppEntry>? = runCatching {
-        val bytes = PayloadCrypto.decodePayload(payload) ?: return null
-        val arr = org.json.JSONArray(String(bytes, Charsets.UTF_8))
-        List(arr.length()) { i ->
-            val o = arr.getJSONObject(i)
-            UsageAppEntry(
-                app = o.optString("app"),
-                pkg = o.optString("pkg"),
-                minutes = o.optLong("min"),
-                lastUsedMs = o.optLong("last"),
-            )
-        }
-    }.getOrNull()
-
-    /** Reason-aware failure text for the APP USAGE request. */
-    private fun usageFailureText(reason: String?): String = when (reason) {
-        "usage_access_missing" ->
-            "App usage failed — on the OTHER phone open Settings, search \"Usage " +
-                "access\" (Special app access), and allow it for this app. One time only."
-        "usage_report_failed" ->
-            "The other phone could not read its usage data. Try again."
-        else ->
-            "App usage request failed on the other phone."
-    }
+    /** v1.10.7: human "when" for a recovered report — v1.22.7: moved to
+     *  SenderVmDecoders.kt (pure). */
 
     // =====================================================================
     // v1.9.0 REMOTE SCREEN LOCK — device-admin lockNow() on the kid phone
@@ -2945,16 +2585,8 @@ init {
         }
     }
 
-    /** Reason-aware failure text for the remote LOCK. */
-    private fun lockFailureText(reason: String?): String = when (reason) {
-        "device_admin_missing" ->
-            "Lock failed — on the OTHER phone open this app's Setup screen and " +
-                "activate the \"Protection Against Removal\" card (device admin) first."
-        "lock_failed" ->
-            "The other phone refused the lock command. Try again."
-        else ->
-            "Lock command failed on the other phone."
-    }
+    /** Reason-aware failure text for the remote LOCK — v1.22.7: moved to
+     *  SenderVmDecoders.kt (pure). */
 
     // =====================================================================
     // v1.9.0 CALLS + SMS report (who called / texted the kid phone)
@@ -3095,55 +2727,8 @@ init {
         }
     }
 
-    /** Encrypted payload -> (calls, sms) rows (null = undecodable). */
-    private fun decodeCallsSmsReport(payload: String): Pair<List<CallEntry>, List<SmsEntry>>? =
-        runCatching {
-            val bytes = PayloadCrypto.decodePayload(payload) ?: return null
-            val o = org.json.JSONObject(String(bytes, Charsets.UTF_8))
-            val calls = ArrayList<CallEntry>()
-            val arr = o.optJSONArray("calls")
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val c = arr.getJSONObject(i)
-                    calls.add(
-                        CallEntry(
-                            number = c.optString("n"),
-                            name = c.optString("name"),
-                            ts = c.optLong("ts"),
-                            durSec = c.optLong("dur"),
-                            type = c.optString("type"),
-                        )
-                    )
-                }
-            }
-            val sms = ArrayList<SmsEntry>()
-            val sarr = o.optJSONArray("sms")
-            if (sarr != null) {
-                for (i in 0 until sarr.length()) {
-                    val s = sarr.getJSONObject(i)
-                    sms.add(
-                        SmsEntry(
-                            address = s.optString("a"),
-                            body = s.optString("b"),
-                            ts = s.optLong("ts"),
-                            box = s.optString("box"),
-                        )
-                    )
-                }
-            }
-            calls to sms
-        }.getOrNull()
-
-    /** Reason-aware failure text for the CALLS + SMS request. */
-    private fun callsSmsFailureText(reason: String?): String = when (reason) {
-        "callsms_permission_missing" ->
-            "Calls + SMS failed — on the OTHER phone open this app's Setup screen " +
-                "and grant the \"Calls & SMS\" card (Allow both permissions). One time only."
-        "callsms_report_failed" ->
-            "The other phone could not read its calls/SMS. Try again."
-        else ->
-            "Calls + SMS request failed on the other phone."
-    }
+    /** Encrypted payload -> (calls, sms) rows — v1.22.7: moved to
+     *  SenderVmDecoders.kt (pure). */
 
     // =====================================================================
     // v1.9.0 NOTIFICATIONS report (WhatsApp / Messenger / everything)
@@ -3283,32 +2868,8 @@ init {
         }
     }
 
-    /** Encrypted payload -> notification rows, newest first (null = undecodable). */
-    private fun decodeNotifReport(payload: String): List<NotifEntry>? = runCatching {
-        val bytes = PayloadCrypto.decodePayload(payload) ?: return null
-        val arr = org.json.JSONArray(String(bytes, Charsets.UTF_8))
-        List(arr.length()) { i ->
-            val o = arr.getJSONObject(i)
-            NotifEntry(
-                app = o.optString("app"),
-                pkg = o.optString("pkg"),
-                title = o.optString("title"),
-                text = o.optString("text"),
-                ts = o.optLong("ts"),
-            )
-        }
-    }.getOrNull()
-
-    /** Reason-aware failure text for the NOTIFICATIONS request. */
-    private fun notifFailureText(reason: String?): String = when (reason) {
-        "notif_listener_disabled" ->
-            "Notification report failed — on the OTHER phone open Settings, search " +
-                "\"Notification access\", and allow it for this app. One time only."
-        "notif_report_failed" ->
-            "The other phone could not read its notification buffer. Try again."
-        else ->
-            "Notification report request failed on the other phone."
-    }
+    /** Encrypted payload -> notification rows + its failure text —
+     *  v1.22.7: both moved to SenderVmDecoders.kt (pure). */
 
     // =====================================================================
     // v1.12.0 FILE MANAGER — real-time remote browse + chunked download.
@@ -4027,100 +3588,9 @@ init {
         peekFile(entry, posMs)
     }
 
-    /** "1:23" / "0:07" — shared by the seeking status and the slider labels. */
-    private fun formatPosMs(ms: Long): String {
-        val total = (ms.coerceAtLeast(0L) / 1000L)
-        return "${total / 60}:${(total % 60).toString().padStart(2, '0')}"
-    }
-
-    /**
-     * v1.17.0: the peek done-marker JSON, parsed once in
-     * [collectPeekChunks]. kind/durMs/w/h/posMs are absent on old kids —
-     * the opt defaults keep those answers byte-compatible with v1.16.0.
-     */
-    private data class DoneMarker(
-        val name: String,
-        val size: Long,
-        val chunks: Int,
-        val kind: String,
-        val durMs: Long,
-        val w: Int,
-        val h: Int,
-        val posMs: Long,
-    )
-
-    /** Decrypt + parse a file listing payload. */
-    private data class DecodedListing(
-        val path: String, val root: String,
-        val total: Int, val truncated: Boolean,
-        val entries: List<FileEntry>,
-    )
-
-    private fun decodeFileList(payload: String): DecodedListing? = runCatching {
-        val bytes = PayloadCrypto.decodePayload(payload) ?: return null
-        val o = org.json.JSONObject(String(bytes, Charsets.UTF_8))
-        val arr = o.optJSONArray("entries") ?: return null
-        val entries = ArrayList<FileEntry>(arr.length())
-        val dirPath = o.optString("path")
-        for (i in 0 until arr.length()) {
-            val e = arr.getJSONObject(i)
-            val name = e.optString("n")
-            if (name.isBlank()) continue
-            entries.add(
-                FileEntry(
-                    name = name,
-                    path = if (dirPath.endsWith("/")) "$dirPath$name" else "$dirPath/$name",
-                    isDir = e.optBoolean("d"),
-                    size = e.optLong("s"),
-                    lastModified = e.optLong("m"),
-                )
-            )
-        }
-        DecodedListing(
-            path = dirPath,
-            root = o.optString("root"),
-            total = o.optInt("total", entries.size),
-            truncated = o.optBoolean("truncated"),
-            entries = entries,
-        )
-    }.getOrNull()
-
-    /** Reason-aware failure text for the FILE MANAGER. */
-    private fun fileFailureText(reason: String?): String = when (reason) {
-        "file_access_missing" ->
-            "File manager failed — on the OTHER phone open this app, Setup, " +
-                "item \"10. All Files Access\", and allow it (Settings → Apps → " +
-                "Device Guard → Permissions → Files and media → Allow management " +
-                "of all files). One time only."
-        "file_path_rejected" ->
-            "That path was rejected on the other phone. Go back and reopen the folder."
-        "file_read_failed" ->
-            "The other phone could not read that file (moved or protected). Try again."
-        "file_too_large" ->
-            "That file is larger than 20 MB — the download cap. Open it from a " +
-                "smaller copy if you need it."
-        "file_upload_failed" ->
-            "The other phone lost its connection while streaming the file. Try again."
-        "file_browse_failed" ->
-            "The other phone could not read that folder (permission revoked or " +
-                "folder deleted). Try again."
-        "overlay_permission_missing" ->
-            "File manager failed — on the OTHER phone enable \"Display over other " +
-                "apps\" for this app (Setup item 0.2)."
-        "image_unsupported" ->
-            "That format is not previewable yet (HEIC etc.) — use DOWNLOAD for " +
-                "this file."
-        "image_decode_failed" ->
-            "The other phone could not decode that image (corrupted or an " +
-                "unreadable format). Try DOWNLOAD instead."
-        "media_read_failed" ->
-            "The other phone could not read that media file (corrupt container " +
-                "or an unsupported codec). Try DOWNLOAD instead."
-        "file_peek_launch_failed", "file_service_start_failed" ->
-            "Could not start the preview on the other phone. Try again."
-        else ->
-            "File manager request failed on the other phone."
-    }
+    /** "1:23" / "0:07" + the peek done-marker/listing types + the file
+     *  decoders + mime guess — v1.22.7: all moved to SenderVmDecoders.kt
+     *  (pure). */
 
     /** Save assembled bytes where the owner can find them (Downloads). */
     private fun saveDownloadedFile(name: String, bytes: ByteArray): String? {
@@ -4161,35 +3631,7 @@ init {
         }
     }
 
-    /** Rough mime guess so gallery/file apps preview the download nicely. */
-    private fun guessMimeType(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
-        "jpg", "jpeg" -> "image/jpeg"
-        "png" -> "image/png"
-        "gif" -> "image/gif"
-        "webp" -> "image/webp"
-        "bmp" -> "image/bmp"
-        "heic" -> "image/heic"
-        "mp4" -> "video/mp4"
-        "3gp" -> "video/3gpp"
-        "mkv" -> "video/x-matroska"
-        "webm" -> "video/webm"
-        "mp3" -> "audio/mpeg"
-        "m4a" -> "audio/mp4"
-        "aac" -> "audio/aac"
-        "wav" -> "audio/wav"
-        "amr" -> "audio/amr"
-        "ogg" -> "audio/ogg"
-        "pdf" -> "application/pdf"
-        "txt" -> "text/plain"
-        "json" -> "application/json"
-        "doc" -> "application/msword"
-        "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        "xls" -> "application/vnd.ms-excel"
-        "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        "zip" -> "application/zip"
-        "apk" -> "application/vnd.android.package-archive"
-        else -> "application/octet-stream"
-    }
+    /** Rough mime guess — v1.22.7: moved to SenderVmDecoders.kt (pure). */
 
     /** STOP button — tells the kid phone to end the session too. */
     fun rtStop() {
@@ -4198,9 +3640,8 @@ init {
         _ui.value = _ui.value.copy(rt = RtUiState(checkOk = _ui.value.rt.checkOk, checkText = _ui.value.rt.checkText))
     }
 
-    /** Fresh short session id (no dashes — friendly to Firestore doc ids). */
-    private fun newRtSessionId(): String =
-        java.util.UUID.randomUUID().toString().replace("-", "").take(20)
+    /** Fresh short session id — v1.22.7: moved to SenderVmDecoders.kt
+     *  (pure). */
 
     /** Create the signaling doc + wake the kid. False = cannot even start. */
     private suspend fun rtSetupOk(sessionId: String, kind: String, type: SignalType): Boolean {

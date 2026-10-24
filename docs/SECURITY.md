@@ -80,10 +80,15 @@ Check first: Firebase console → Firestore → devices — every kid phone's
      swap — without that branch realtime would silently lose its relay).
 3. **Register App Check in the console** (if not done): Firebase console →
    App Check → the Android app → **Play Integrity**, using the pinned
-   signing cert SHA-256:
-   `89:BD:B7:E9:13:BC:18:C6:1A:89:D3:9E:B6:CC:E4:78:C5:C4:8D:0E:AE:20:1F:6A:B4:58:9A:F7:26:AE:A9:6C`
+   signing cert SHA-256 (v1.22.4+ — the key ROTATED after the old one
+   leaked into git history; see the v1.22.4 rotation commit):
+   `9C:D0:F9:F5:0B:B0:05:11:CF:A1:41:10:13:EF:6D:30:C7:4A:46:F1:45:8D:99:D5:94:11:18:86:8F:4B:D6:20`
    The app already ships the provider, so tokens start flowing silently.
    Optionally watch Firestore metrics for a few days (~100% verified).
+   ⚠ If App Check was EVER registered with the pre-rotation fingerprint
+   (`89:BD:B7:…`), REMOVE that entry — a cert that no longer matches the
+   shipped APK fails Play Integrity, and enforcing it would lock every
+   v1.22.4+ phone out of pairing and key material.
 4. **Flip `ENFORCE_APP_CHECK`** (`"1"` in `wrangler.toml`, push). Now
    `/api/pair/token` + `/api/key` require a valid App Check token; a
    decompiled/scripted client without a genuine APK is locked out of the

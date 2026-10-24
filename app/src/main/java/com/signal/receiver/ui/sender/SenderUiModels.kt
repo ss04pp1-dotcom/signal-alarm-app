@@ -1,0 +1,280 @@
+package com.signal.receiver.ui.sender
+
+import com.signal.receiver.model.DeviceInfo
+import com.signal.receiver.model.SignalType
+import com.signal.receiver.util.Constants
+import org.webrtc.VideoTrack
+
+// =============================================================================
+// v1.22.7 (audit H10 part 3 — god-file split): the thirteen top-level UI-state
+// data classes moved VERBATIM out of SenderViewModel.kt (they preceded the
+// class itself). Same package, same names, same visibility — every reference
+// in SenderViewModel / SenderScreen / SenderDialogs / SenderScreenHelpers
+// resolves exactly as before; no import changed anywhere.
+// =============================================================================
+
+/** Live result of the "CHECK CONNECTION" button. null = not tested yet. */
+data class ConnectionUiState(
+    val checking: Boolean = false,
+    val internet: Boolean? = null,
+    val firebase: Boolean? = null,
+    val backend: Boolean? = null,
+    /** v1.13.0: minutes since the RECEIVER phone's last heartbeat
+     *  (null = unknown). The old check proved the OWNER's links were fine
+     *  while the target phone lay dead in Doze — the exact reason “check
+     *  says all OK” but live stayed stuck on “connecting”. */
+    val receiverLastSeenMin: Long? = null,
+)
+
+/** State of a LIVE broadcast session (near-live audio, video or screen feed). */
+data class LiveStreamUiState(
+    val active: Boolean = false,
+    val kind: String = "audio",          // LiveStreamService.KIND_AUDIO / KIND_VIDEO / KIND_SCREEN
+    val signalId: String = "",
+    val audioChunksPlayed: Int = 0,
+    // v1.22.3 (audit H10): videoFrames + latestFrameBase64 MOVED OUT (they
+    // changed on EVERY frame) — frames now ride [SenderViewModel.liveFrame];
+    // the "Frames received" readout reads that flow's seq.
+    val lastAudioBase64: String? = null,
+    // v1.10.8: live delivery feedback so the owner SEES what is happening
+    // instead of staring at "Waiting for the first frame…" forever:
+    //   sent     — command written, phone has not picked it up yet
+    //   stalled  — 20 s without the phone picking it up (frozen process —
+    //               measured in the wild: restart commands took ~2 MINUTES
+    //               to reach a frozen kid phone, 2 s while warm)
+    //   delivered— phone picked the command up, stream is starting
+    //   live     — first chunk arrived, frames/sound are flowing
+    //   failed   — the phone reported why it cannot stream (e.g. camera
+    //               permission missing) — see [statusText]
+    val phase: String = "",
+    val statusText: String = "",
+)
+
+/** State of a REALTIME (direct P2P) session — v1.7.0. */
+data class RtUiState(
+    /** Connectivity CHECK result (null = never run / re-running). */
+    val checking: Boolean = false,
+    val checkOk: Boolean? = null,
+    val checkText: String = "",
+    /** Live stream state. */
+    val active: Boolean = false,
+    val kind: String = "",             // audio | camera | screen
+    val phase: String = "",            // connecting | live | stopped | failed
+    val statusText: String = "",
+    // v1.22.3 (audit H10): frameBase64 / frameBytes / framesReceived MOVED
+    // OUT of this state — every incoming frame used to copy the whole
+    // ~50-field SenderUiState and re-emit it, recomposing the ENTIRE
+    // 2930-line SenderScreen at the frame cadence just to paint one image.
+    // Frames now ride [SenderViewModel.rtFrame]; this state keeps only the
+    // low-frequency session facts.
+    /** Camera video track (rendered through SurfaceViewRenderer). */
+    val videoTrack: VideoTrack? = null,
+    /** v1.20.0: which lens the kid streams ("front"/"back"; "" = not a
+     *  camera session). Drives the renderer mirror + the FLIP label. */
+    val cameraSide: String = "",
+    /** v1.20.0: a camswap request is in flight (FLIP button disabled). */
+    val flipPending: Boolean = false,
+    /** v1.20.1: the kid acked the flip (v1.20.1+ kid) — it IS switching,
+    *  just slowly re-opening the camera; the owner then waits for the
+    *  final camswapped:/camswap_failed: instead of timing out at 6 s. */
+    val flipAck: Boolean = false,
+    /** v1.22.2: the ACTUAL incoming video resolution + fps ("Live video:
+     *  2048 × 1536 @ 14 fps") — from the owner's own getStats once the
+     *  first frame decodes. The field-proof that the full-sensor 4:3 view
+     *  is really flowing (a cropped sub-mode would show a small size). */
+    val videoInfo: String = "",
+)
+
+/** One row of the remote APP USAGE report (label, minutes, last used). */
+data class UsageAppEntry(
+    val app: String,
+    val pkg: String,
+    val minutes: Long,
+    val lastUsedMs: Long,
+)
+
+/** One row of the v1.9.0 CALLS report (last calls of the other phone). */
+data class CallEntry(
+    val number: String,
+    val name: String,
+    val ts: Long,
+    val durSec: Long,
+    val type: String,        // in | out | missed | rejected | blocked
+)
+
+/** One row of the v1.9.0 SMS report. */
+data class SmsEntry(
+    val address: String,
+    val body: String,
+    val ts: Long,
+    val box: String,         // in (received) | out (sent)
+)
+
+/** One row of the v1.9.0 NOTIFICATIONS report. */
+data class NotifEntry(
+    val app: String,
+    val pkg: String,
+    val title: String,
+    val text: String,
+    val ts: Long,
+)
+
+/** v1.12.0 FILE MANAGER — one row of a remote directory listing. */
+data class FileEntry(
+    val name: String,
+    val path: String,
+    val isDir: Boolean,
+    val size: Long,
+    val lastModified: Long,
+)
+
+/** v1.12.0 FILE MANAGER — browse state (real-time listings, no database). */
+data class FileBrowserUiState(
+    /** True once the first listing arrived — the UI swaps from intro card
+     *  to the folder view. */
+    val active: Boolean = false,
+    /** Directory currently displayed (kid-side canonical path). */
+    val path: String = "",
+    /** Kid's storage root (parents of this = "up" stops at here). */
+    val root: String = "",
+    val entries: List<FileEntry> = emptyList(),
+    /** Real entry count (may exceed [entries] when truncated at 500). */
+    val total: Int = 0,
+    val truncated: Boolean = false,
+    /** A browse signal is in flight / awaiting the listing. */
+    val requesting: Boolean = false,
+    val statusText: String = "",
+    val isError: Boolean = false,
+)
+
+/** v1.12.0 FILE MANAGER — one file download in progress / finished. */
+data class FileDownloadUiState(
+    val active: Boolean = false,
+    val name: String = "",
+    val path: String = "",
+    val bytesReceived: Long = 0,
+    val totalBytes: Long = 0,
+    val statusText: String = "",
+    val isError: Boolean = false,
+    /** Set when the file is saved on THIS phone ("Downloads/<name>"). */
+    val savedTo: String = "",
+)
+
+/** v1.16.0 PHOTO PEEK — an in-app photo preview requested from the file
+ *  browser. The kid compresses the image on ITS phone; the preview lands
+ *  here as base64 and is decoded in the Screen (same pattern as the camera
+ *  snapshots) — no download, no gallery hop.
+ *
+ *  v1.17.0: extended to VIDEO + AUDIO — [kind] says which; a video carries
+ *  a frame thumbnail + [durationMs]/[width]/[height] and remembers [posMs]
+ *  (what the shown frame was seeked to, -1 = opening thumb); an audio file
+ *  carries duration + album art (photoBase64 then holds the art image).
+ *  [fullSizeBytes] is the ORIGINAL file size — the whole point of a peek
+ *  is seeing what a 200 MB video is without moving 200 MB. */
+data class FilePeekUiState(
+    val active: Boolean = false,
+    val name: String = "",
+    val statusText: String = "",
+    val isError: Boolean = false,
+    /** JPEG bytes of the arrived preview, base64 — null until it lands. */
+    val photoBase64: String? = null,
+    /** Byte size of the preview the kid compressed (shown under the photo). */
+    val previewBytes: Long = 0,
+    /** v1.17.0: "image" | "video" | "audio". */
+    val kind: String = "image",
+    /** v1.17.0: media duration in ms (0 when the kid could not read it). */
+    val durationMs: Long = 0,
+    /** v1.17.0: video resolution (0x0 for photos/audio). */
+    val width: Int = 0,
+    val height: Int = 0,
+    /** v1.17.0: what the shown frame was seeked to; -1 = opening thumbnail. */
+    val posMs: Long = -1,
+    /** v1.17.0: the ORIGINAL file's size on the other phone. */
+    val fullSizeBytes: Long = 0,
+)
+
+data class SenderUiState(
+    val title: String = "",
+    val message: String = "",
+    val type: SignalType = SignalType.both,
+    val targetDeviceId: String = "",
+    /** All devices, newest lastSeen first. */
+    val devices: List<DeviceInfo> = emptyList(),
+    /** Devices seen within [Constants.DEVICE_STALE_MS] — shown in the picker. */
+    val activeDevices: List<DeviceInfo> = emptyList(),
+    /** Devices not seen for 7+ days — hidden from the picker, manageable in the dialog. */
+    val staleDevices: List<DeviceInfo> = emptyList(),
+    val loadingDevices: Boolean = true,
+    val sending: Boolean = false,
+    val resultText: String = "",
+    val isError: Boolean = false,
+    /** v1.19.0 ACCOUNT LINK: state of the Manage-devices LINK ACCOUNT flow. */
+    val linkBusy: Boolean = false,
+    val linkMessage: String? = null,
+    val linkError: Boolean = false,
+    val isTakingSnapshot: Boolean = false,
+    val frontImageBase64: String? = null,
+    val backImageBase64: String? = null,
+    val isTakingScreenshot: Boolean = false,
+    val screenshotBase64: String? = null,
+    val isRecordingAudio: Boolean = false,
+    val audioBase64: String? = null,
+    /** v1.7.4 APP USAGE report request state. */
+    val isRequestingUsage: Boolean = false,
+    val usageApps: List<UsageAppEntry> = emptyList(),
+    /** v1.9.0 CALLS + SMS report state. */
+    val isRequestingCalls: Boolean = false,
+    val callEntries: List<CallEntry> = emptyList(),
+    val smsEntries: List<SmsEntry> = emptyList(),
+    /** v1.9.0 NOTIFICATIONS report state. */
+    val isRequestingNotif: Boolean = false,
+    val notifEntries: List<NotifEntry> = emptyList(),
+    /** v1.9.0 remote LOCK feedback ("locking…" while the command travels). */
+    val isSendingLock: Boolean = false,
+    val targetLat: Double? = null,
+    val targetLng: Double? = null,
+    /** v1.19.11: owner-chosen display names (deviceId -> label), local-only. */
+    val deviceLabels: Map<String, String> = emptyMap(),
+    /** v1.19.11: deviceId -> epoch-ms of the acknowledged rebind warning. */
+    val rebindAcks: Map<String, Long> = emptyMap(),
+    /** v1.19.12: THIS phone's own device id — the entry carrying it gets a
+     *  "📱 this phone" badge everywhere, so the OTHER entries are instantly
+     *  recognizable as "other phones" without ever showing a raw id. */
+    val ownDeviceId: String = "",
+    /** v1.19.12: deviceId of a pending IDENTIFY ring (null = idle). Disables
+     *  the Ring button while one identification is already running. */
+    val identifyBusyFor: String? = null,
+    val targetLocationUpdatedAt: Long = 0L,
+    val trackingActive: Boolean = false,
+    val connection: ConnectionUiState = ConnectionUiState(),
+    /** Owner-chosen ambient-audio duration (s) — 5..300, default 10. */
+    val audioDurationSec: Int = Constants.AUDIO_DURATION_DEFAULT_SEC,
+    val live: LiveStreamUiState = LiveStreamUiState(),
+    /** v1.7.0 REALTIME (direct P2P) state. */
+    val rt: RtUiState = RtUiState(),
+    /** v1.12.0 FILE MANAGER — remote browse + download state. */
+    val files: FileBrowserUiState = FileBrowserUiState(),
+    val fileDownload: FileDownloadUiState = FileDownloadUiState(),
+    /** v1.16.0 PHOTO PEEK — inline photo preview state. */
+    val filePeek: FilePeekUiState = FilePeekUiState(),
+    /** v1.14.0: audio output preference for LIVE + REALTIME sound sessions.
+     *  true = loud main speaker (default — the user's request), false =
+     *  earpiece. Toggleable live from both session cards. */
+    val speakerOn: Boolean = true,
+)
+
+/**
+ * v1.22.3 (audit H10): one live VIDEO/SCREEN frame payload — lives OUTSIDE
+ * [SenderUiState] on purpose. Frames arrive at the stream cadence (up to a
+ * few per second on control/screen sessions); routing them through the
+ * ~50-field main state copied + re-emitted the WHOLE state per frame and
+ * recomposed the entire 2930-line SenderScreen just to paint one image.
+ * Only the tiny preview composables collect these flows now.
+ */
+data class RtFramePayload(
+    /** Raw JPEG bytes of the latest frame (null = none yet). */
+    val bytes: ByteArray? = null,
+    /** Monotonic frame counter (the produceState decode key + the
+     * "Frames received" readout). */
+    val seq: Int = 0,
+)
