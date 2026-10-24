@@ -16,6 +16,7 @@ import androidx.core.content.getSystemService
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.R
+import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Constants
@@ -29,6 +30,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -78,6 +80,29 @@ class RealtimeService : LifecycleService() {
          *  front-camera "who is holding it" view. */
         const val KIND_BACK_CAMERA = "back_camera"
 
+        /** v1.22.0 SCREEN CONTROL: the owner watches the kid's screen live
+         *  AND drives it — taps, swipes, pattern/PIN strokes and navigation
+         *  keys injected through the accessibility service while the display
+         *  is held at near-zero brightness ("off to the eye, fully working
+         *  underneath"). Frames ride the same data-channel pump as
+         *  rt_screen; control messages ride the same channel in the
+         *  owner->kid direction. */
+        const val KIND_CONTROL = "control"
+
+        /**
+         * v1.22.0: the CONTROL session's dim-wake flag — a WATCH_CONTROL
+         * DimWakeActivity holds the display lit at near-zero brightness
+         * for the whole session while this is true. Shared companion state
+         * exactly like ScreenshotService.dimWakeActive; the session's
+         * finally (and only the session that still owns the service)
+         * clears it.
+         */
+        val controlDimAwake = MutableStateFlow(false)
+
+        /** v1.22.0: how long a control session waits for the two wake
+         *  layers to light the display before failing honestly. */
+        private const val CONTROL_DISPLAY_WAKE_WAIT_MS = 6_000L
+
         fun start(context: Context, sessionId: String, kind: String, createdAtMs: Long = 0L) {
             val intent = Intent(context, RealtimeService::class.java)
                 .putExtra(EXTRA_SESSION, sessionId)
@@ -111,7 +136,7 @@ class RealtimeService : LifecycleService() {
 
         /** v1.21.3: kinds that use the accessibility takeScreenshot pump. */
         fun kindUsesScreen(kind: String) =
-            kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO
+            kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO || kind == KIND_CONTROL
 
         /**
          * v1.21.3 CONCURRENT-CAPTURE FIX. LiveStreamService calls this when a
@@ -140,6 +165,14 @@ class RealtimeService : LifecycleService() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var engine: RealtimeEngine? = null
     private var engineScope: CoroutineScope? = null
+
+    /**
+     * v1.22.0: the CONTROL session's dim wake lock (SCREEN_DIM +
+     * ACQUIRE_CAUSES_WAKEUP, session-length). Held while a control session
+     * runs so the display never times out mid-control; released by the
+     * owning session's finally (and onDestroy as a safety net).
+     */
+    private var controlDimWakeLock: PowerManager.WakeLock? = null
 
     /** v1.13.0: the session id this service instance is CURRENTLY running.
      *  The owner's cold-wake retry pushes the SAME session id several
@@ -202,10 +235,10 @@ class RealtimeService : LifecycleService() {
             (kind == KIND_CAMERA || kind == KIND_CAM_AUDIO || kind == KIND_BACK_CAMERA) &&
                 !hasPermission(android.Manifest.permission.CAMERA) ->
                 "camera_permission_missing"
-            (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO) &&
+            (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO || kind == KIND_CONTROL) &&
                 Build.VERSION.SDK_INT < Build.VERSION_CODES.R ->
                 "screenshot_requires_android_11"
-            (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO) &&
+            (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO || kind == KIND_CONTROL) &&
                 !ScreenshotService.isRunning ->
                 "screenshot_service_disabled"
             else -> null
@@ -370,6 +403,16 @@ class RealtimeService : LifecycleService() {
         val eScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         engineScope = eScope
         val applied = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+        /** v1.22.0 SCREEN CONTROL: this runSession's power manager + the
+         *  "we had to light the display" flag. The flag decides whether the
+         *  session's finally locks the display back off — never fire it
+         *  when the kid was actively using the phone (screen already lit).
+         *  Local to THIS session: a newer session that took the service
+         *  over has its own value, and only the owner (currentSessionId ==
+         *  sessionId) ever acts on it. */
+        val pm = getSystemService<PowerManager>()
+        var controlWokeIt = false
 
         /** v1.15.0: every OWNER candidate string we have ever seen on the
          *  session doc — counted by typ so the diag can say whether the
@@ -706,18 +749,9 @@ class RealtimeService : LifecycleService() {
                     }
 
                     /**
-                     * v1.17.0 THE BLACK-VIDEO FIX (kid side): the engine's
-                     * capturer was built with a NULL camera-events handler,
-                     * so a camera that failed to open or froze died in
-                     * COMPLETE silence — the session still connected, the
-                     * owner watched a black rectangle, and neither phone
-                     * reported anything. Now the engine tells us here, and
-                     * we (a) tell the owner instantly over the data channel,
-                     * (b) write the honest failure into the session doc the
-                     * owner is listening to, and (c) end this session.
-                     * Fires on the capturer's own thread — every hop below
-                     * is thread-safe (Log, engine.sendCameraError → data
-                     * channel send, eScope.launch, Job.cancel).
+                     * v1.17.0 THE BLACK-VIDEO FIX (kid side) — see the
+                     * listener interface doc. Fires on the capturer's own
+                     * thread; every hop below is thread-safe.
                      */
                     override fun onCameraError(reason: String) {
                         Log.w(TAG, "camera failed on this phone: $reason")
@@ -727,6 +761,31 @@ class RealtimeService : LifecycleService() {
                             runCatching { RealtimeSignaling.setStatus(sessionId, "failed") }
                         }
                         sessionScope.cancel("camera failed: $reason")
+                    }
+
+                    /**
+                     * v1.22.0 SCREEN CONTROL router: one validated command
+                     * arrived over the data channel. Runs on a WebRTC
+                     * native thread — ScreenshotService hops to the
+                     * accessibility main thread, and the ack rides the
+                     * data channel from the callback (thread-safe).
+                     */
+                    override fun onControlCommand(cmd: ControlProtocol.Command) {
+                        val eng = currentEngine.get() ?: return
+                        val queued = ScreenshotService.requestControlGesture(cmd) { ack ->
+                            // Captured eng: the engine that must answer,
+                            // even if a retry-swap replaced it as current
+                            // while the gesture ran (acks are per-command).
+                            eng.sendControlText(ControlProtocol.encodeAck(ack, cmd.seq))
+                        }
+                        if (!queued) {
+                            Log.w(TAG, "control command lost: accessibility service gone")
+                            currentEngine.get()?.sendControlText(
+                                ControlProtocol.encodeAck(
+                                    ControlProtocol.Ack.Failed("accessibility_gone"), cmd.seq
+                                )
+                            )
+                        }
                     }
                 },
                 extraIceServers = iceServers, forceRelay,
@@ -748,6 +807,71 @@ class RealtimeService : LifecycleService() {
         val first = buildEngine(false, extraIceServers)
         try {
             first.start()
+
+            // =============================================================
+            // v1.22.0 SCREEN CONTROL wake. The control session needs the
+            // display LIT (both takeScreenshot and dispatchGesture refuse
+            // a dark display) but DARK to the eye — the same two-layer
+            // treatment the one-shot screenshot path got in v1.21.6/8,
+            // stretched to session length:
+            //   1. a session-long SCREEN_DIM wake lock (ACQUIRE_CAUSES_WAKEUP
+            //      lights the panel at its dimmest level where the lock is
+            //      honored), and
+            //   2. the 1px DimWakeActivity in WATCH_CONTROL mode
+            //      (turnScreenOn + near-zero brightness) for the ROMs that
+            //      ignore background wake locks. It stays up for the WHOLE
+            //      session (controlDimAwake holds it); the finally below
+            //      then locks the display back off — the v1.21.8 stealth
+            //      treatment, session-length.
+            // =============================================================
+            if (kind == KIND_CONTROL) {
+                controlWokeIt = !(pm?.isInteractive ?: true)
+                controlDimAwake.value = true
+                @Suppress("DEPRECATION") // SCREEN_DIM: deprecated but still
+                // the one service-side way to hold the display at its
+                // dimmest level for the session.
+                runCatching {
+                    if (controlDimWakeLock?.isHeld != true) {
+                        controlDimWakeLock = pm?.newWakeLock(
+                            PowerManager.SCREEN_DIM_WAKE_LOCK or
+                                PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                            "SignalReceiver::RtControlDim",
+                        )?.also {
+                            it.acquire(Constants.RT_SESSION_MAX_MS + 30_000L)
+                        }
+                    }
+                }.onFailure { Log.w(TAG, "control dim wake lock failed: ${it.message}") }
+                runCatching {
+                    if (!DimWakeActivity.isUp) {
+                        startActivity(
+                            Intent(applicationContext, DimWakeActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                putExtra(DimWakeActivity.EXTRA_WATCH, DimWakeActivity.WATCH_CONTROL)
+                            }
+                        )
+                    }
+                }.onFailure { Log.w(TAG, "control DimWake launch failed: ${it.message}") }
+                // Give the two layers a moment; if the display is STILL
+                // dark, this phone cannot be controlled right now — fail
+                // honestly instead of a silent dead session.
+                val t0 = SystemClock.elapsedRealtime()
+                while ((pm?.isInteractive != true) &&
+                    SystemClock.elapsedRealtime() - t0 < CONTROL_DISPLAY_WAKE_WAIT_MS
+                ) {
+                    delay(250)
+                }
+                if (pm?.isInteractive != true) {
+                    diag("display would not light for control — failing honestly")
+                    runCatching { RealtimeSignaling.setStatus(sessionId, "failed") }
+                    currentEngine.get()?.sendControlError("display_wake_failed")
+                    sessionScope.cancel("control display wake failed")
+                    // Non-local return runs the finally below (engine stop,
+                    // doc cleanup, control teardown) — exactly the paths a
+                    // failed session owes.
+                    return@coroutineScope
+                }
+                diag("control display lit (dim) — wokeIt=$controlWokeIt")
+            }
 
             // A) Signaling: owner's answer + ICE candidates + remote stop.
             launch {
@@ -815,6 +939,8 @@ class RealtimeService : LifecycleService() {
             //    capture speed is limited only by Android's rate limit).
             //    v1.8.0: KIND_SCREEN_AUDIO streams the SAME frames beside the
             //    voice track — one session, two senses.
+            //    v1.22.0: KIND_CONTROL streams the SAME frames — the owner's
+            //    eyes while their hand (the injected gestures) works.
             //
             //    v1.17.3 (audit F1) — THE BLACK-REALTIME-SCREEN FIX, kid
             //    side. The pump used to swallow capture failures FOREVER:
@@ -829,7 +955,7 @@ class RealtimeService : LifecycleService() {
             //    means capture is genuinely dead -> tell the owner over the
             //    data channel, write the honest failure into the session
             //    doc, and end the session.
-            if (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO) {
+            if (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO || kind == KIND_CONTROL) {
                 launch {
                     // v1.20.3: wait until the WebRTC connection is LIVE and
                     // the DataChannel is OPEN before taking any screenshots —
@@ -1042,6 +1168,37 @@ class RealtimeService : LifecycleService() {
             // failure is only logged (a leftover doc is harmless).
             runCatching { RealtimeSignaling.deleteSession(sessionId) }
                 .onFailure { Log.w(TAG, "session doc cleanup failed: ${it.message}") }
+
+            // =============================================================
+            // v1.22.0 CONTROL teardown: end the dim session — take the
+            // display back off the moment the control session ends, the
+            // v1.21.8 stealth treatment at session length. OWNERSHIP CHECK
+            // FIRST: a newer control session that took the service over has
+            // its own wake live — releasing the shared lock / clearing the
+            // shared flag here would darken ITS display mid-session.
+            // =============================================================
+            if (kind == KIND_CONTROL) {
+                if (currentSessionId == sessionId) {
+                    controlDimAwake.value = false
+                    runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
+                    controlDimWakeLock = null
+                    if (controlWokeIt) {
+                        // Only when THIS session lit the display — never when
+                        // the kid was actively using the phone.
+                        ScreenshotService.requestLockScreen()
+                    }
+                    Log.i(
+                        TAG,
+                        "control session ended — display locked back off " +
+                            "(wokeIt=$controlWokeIt)"
+                    )
+                } else {
+                    Log.i(
+                        TAG,
+                        "control teardown skipped — a newer session owns the service"
+                    )
+                }
+            }
         }
     }
 
@@ -1124,6 +1281,17 @@ class RealtimeService : LifecycleService() {
         graceJob = null
         engine?.stop()
         engineScope?.cancel()
+        // v1.22.0: safety net — if the service dies while a control session
+        // is live (ROM kill), drop the dim flag + release the dim lock so
+        // DimWakeActivity retires and the display returns to its normal
+        // life instead of hanging at near-zero brightness for minutes.
+        // Unconditional on purpose: releasing an already-released lock and
+        // clearing an already-false flag are harmless no-ops, and the
+        // rare overlap with a superseding session is bounded by that
+        // session's 10.5-minute DimWake cap either way.
+        runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
+        controlDimWakeLock = null
+        controlDimAwake.value = false
         releaseWakeLock()
         super.onDestroy()
     }

@@ -33,6 +33,16 @@ enum class SignalType {
     /** v1.8.0 REALTIME: screen + voice together — the owner watches the other
      *  phone's screen AND hears the room at the same time (screen-cast call). */
     rt_screen_audio,
+    /**
+     * v1.22.0 SCREEN CONTROL: the owner watches the other phone's screen
+     * live AND drives it — taps, swipes, pattern/PIN strokes and navigation
+     * keys are injected through the accessibility service (dispatchGesture)
+     * while the display is held at near-zero brightness: "off to the eye,
+     * fully working underneath". The owner unlocks it with its own PIN /
+     * pattern by drawing it on the live feed; every command gets an honest
+     * per-command ack (ctl_ok / ctl_cancel / ctl_fail).
+     */
+    rt_control,
     /** v1.7.4: app-usage report — kid returns which apps were used (Usage access). */
     usage_report,
     /** v1.9.0: remote screen lock — kid locks its screen instantly via the

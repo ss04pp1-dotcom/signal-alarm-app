@@ -465,7 +465,7 @@ object SignalHandler {
             SignalType.rt_check, SignalType.rt_audio,
             SignalType.rt_camera, SignalType.rt_cam_audio,
             SignalType.rt_screen, SignalType.rt_screen_audio,
-            SignalType.rt_back_camera -> {
+            SignalType.rt_back_camera, SignalType.rt_control -> {
                 val sessionId = signal.message.trim()
                 // v1.19.3 CLOCK-FREE staleness. The old guard compared the
                 // owner's createdAt with THIS phone's wall clock and skipped
@@ -521,6 +521,7 @@ object SignalHandler {
                     SignalType.rt_cam_audio -> RealtimeService.KIND_CAM_AUDIO
                     SignalType.rt_screen_audio -> RealtimeService.KIND_SCREEN_AUDIO
                     SignalType.rt_back_camera -> RealtimeService.KIND_BACK_CAMERA
+                    SignalType.rt_control -> RealtimeService.KIND_CONTROL
                     else -> RealtimeService.KIND_SCREEN
                 }
                 val needsForeground = kind == RealtimeService.KIND_AUDIO ||
@@ -557,7 +558,8 @@ object SignalHandler {
                         )
                     }
                     (kind == RealtimeService.KIND_SCREEN ||
-                        kind == RealtimeService.KIND_SCREEN_AUDIO) &&
+                        kind == RealtimeService.KIND_SCREEN_AUDIO ||
+                        kind == RealtimeService.KIND_CONTROL) &&
                         Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> {
                         failed = true
                         app.firestoreRepository.markSignalFailed(
@@ -565,7 +567,8 @@ object SignalHandler {
                         )
                     }
                     (kind == RealtimeService.KIND_SCREEN ||
-                        kind == RealtimeService.KIND_SCREEN_AUDIO) &&
+                        kind == RealtimeService.KIND_SCREEN_AUDIO ||
+                        kind == RealtimeService.KIND_CONTROL) &&
                         !ScreenshotService.isRunning -> {
                         failed = true
                         notification.showPermissionProblemNotification(

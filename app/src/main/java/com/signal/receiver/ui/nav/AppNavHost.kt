@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SignalCellularAlt
@@ -34,6 +35,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.signal.receiver.R
+import com.signal.receiver.ui.control.ScreenControlScreen
 import com.signal.receiver.ui.history.HistoryScreen
 import com.signal.receiver.ui.home.HomeScreen
 import com.signal.receiver.ui.kid.KidHomeScreen
@@ -50,6 +52,10 @@ object Routes {
     const val HISTORY = "history"
     const val ONBOARDING = "onboarding"
     const val STATUS = "status"
+    /** v1.22.0 SCREEN CONTROL — its own standalone bottom-bar tab, exactly
+     *  as the user asked: fully separate from the Sender, its own screen,
+     *  its own session driver. */
+    const val CONTROL = "control"
 }
 
 private data class BottomItem(
@@ -105,10 +111,13 @@ fun AppNavHost() {
     val currentRoute = backStack?.destination?.route
 
     // KID build has custom Islamic Life bottom navigation inside KidHomeScreen
+    // v1.22.0: CONTROL is its OWN independent tab in the bottom bar (user's
+    // explicit request) — after History, before Settings.
     val items = if (AppMode.KID) emptyList() else listOf(
         BottomItem(Routes.HOME, "Home", Icons.Filled.SignalCellularAlt),
         BottomItem(Routes.SENDER, "Sender", Icons.Filled.Send),
         BottomItem(Routes.HISTORY, "History", Icons.Filled.History),
+        BottomItem(Routes.CONTROL, "Control", Icons.Filled.ScreenShare),
         BottomItem(Routes.SETTINGS, "Settings", Icons.Filled.Settings),
     )
 
@@ -166,10 +175,11 @@ fun AppNavHost() {
                     HomeScreen(navController = navController)
                 }
             }
-            // Sender / History / Settings exist ONLY in the full (owner) build.
+            // Sender / History / Control / Settings exist ONLY in the full (owner) build.
             if (!AppMode.KID) {
                 composable(Routes.SENDER) { SenderScreen() }
                 composable(Routes.HISTORY) { HistoryScreen() }
+                composable(Routes.CONTROL) { ScreenControlScreen() }
                 composable(Routes.SETTINGS) { SettingsScreen() }
             }
             composable(Routes.ONBOARDING) { 

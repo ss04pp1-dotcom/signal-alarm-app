@@ -87,6 +87,15 @@ class RealtimeClient(private val context: Context) {
          * switching, slow camera" waiting. Default no-op for compat.
          */
         fun onCameraSideAck() {}
+
+        /**
+         * v1.22.0 SCREEN CONTROL: the kid's per-command ack for one of the
+         * owner's ctl: messages. outcome is "ok" (the gesture completed /
+         * the key ran), "cancelled" (a newer gesture interrupted it — normal)
+         * or "failed" (honest refusal reason, e.g. display_off). Default
+         * no-op for compat.
+         */
+        fun onControlAck(seq: Long, outcome: String, detail: String) {}
     }
 
     companion object {
@@ -681,8 +690,12 @@ class RealtimeClient(private val context: Context) {
                         // cases instantly; this is the owner-side safety
                         // net (a silent pump, a channel that opened but
                         // delivers nothing).
+                        // v1.22.0: KIND_CONTROL streams the same frames —
+                        // the owner's EYES while their injected hand works;
+                        // same watchdog, same guarantee.
                         if (kind == RealtimeService.KIND_SCREEN ||
-                            kind == RealtimeService.KIND_SCREEN_AUDIO
+                            kind == RealtimeService.KIND_SCREEN_AUDIO ||
+                            kind == RealtimeService.KIND_CONTROL
                         ) startScreenFramesWatchdog()
                         // v1.21.4 (audit M10): in CHECK mode, also verify
                         // the DATA CHANNEL actually opens — see
@@ -842,6 +855,45 @@ class RealtimeClient(private val context: Context) {
                         listener?.onCameraSideFailed(reason)
                         return
                     }
+                    // v1.22.0 SCREEN CONTROL: the kid's per-command acks.
+                    // The UI keeps a running "last action" line so the
+                    // owner always knows whether their hand landed.
+                    ControlProtocol.parseAck(message)?.let { (seq, ack) ->
+                        val outcome = when (ack) {
+                            ControlProtocol.Ack.Ok -> "ok"
+                            ControlProtocol.Ack.Cancelled -> "cancelled"
+                            is ControlProtocol.Ack.Failed -> "failed"
+                        }
+                        val detail = when (ack) {
+                            is ControlProtocol.Ack.Failed -> ack.reason
+                            else -> ""
+                        }
+                        listener?.onControlAck(seq, outcome, detail)
+                        return
+                    }
+                    // v1.22.0: session-level instant error from the kid
+                    // (e.g. its display refused to light). Fail the phase
+                    // the moment it arrives instead of waiting for the doc.
+                    if (message.startsWith(ControlProtocol.ERR_PREFIX)) {
+                        val reason = message.removePrefix(ControlProtocol.ERR_PREFIX).take(140)
+                        if (!stopped) {
+                            stopped = true
+                            listener?.onPhase(
+                                "failed",
+                                "Connected, but the other phone could not light " +
+                                    "its display for control ($reason). Retry, or use " +
+                                    "a different mode / AUDIO."
+                            )
+                            val sid = sessionId
+                            if (sid != null) {
+                                SignalApp.get(context).appScope.launch {
+                                    runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                                }
+                            }
+                            teardown()
+                        }
+                        return
+                    }
                     if (message.startsWith("pong:")) {
                         val sentAt = message.removePrefix("pong:").toLongOrNull() ?: return
                         if (!gotRtt) {
@@ -884,6 +936,29 @@ class RealtimeClient(private val context: Context) {
             dc.send(
                 DataChannel.Buffer(
                     ByteBuffer.wrap("camswap".toByteArray(Charsets.UTF_8)),
+                    false,
+                )
+            )
+        }.isSuccess
+    }
+
+    /**
+     * v1.22.0 SCREEN CONTROL: send one control command JSON to the kid
+     * ("ctl:" + the caller's already-built JSON — the builders live in
+     * ControlProtocol and the ViewModel picks the shape). Returns false
+     * when the control channel is not open (not live yet) — the caller
+     * surfaces that honestly instead of silently dropping the tap.
+     */
+    fun sendControl(commandJson: String): Boolean {
+        val dc = dataChannel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        return runCatching {
+            dc.send(
+                DataChannel.Buffer(
+                    ByteBuffer.wrap(
+                        (ControlProtocol.MSG_PREFIX + commandJson)
+                            .toByteArray(Charsets.UTF_8)
+                    ),
                     false,
                 )
             )

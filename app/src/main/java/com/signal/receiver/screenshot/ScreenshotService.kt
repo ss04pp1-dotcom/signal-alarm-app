@@ -3,9 +3,11 @@ package com.signal.receiver.screenshot
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
 import android.accessibilityservice.AccessibilityService.ScreenshotResult
+import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Point
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -13,10 +15,12 @@ import android.os.PowerManager
 import android.util.Base64
 import android.util.Log
 import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import androidx.core.content.ContextCompat
 import com.signal.receiver.SignalApp
 import com.signal.receiver.camera.DimWakeActivity
+import com.signal.receiver.realtime.ControlProtocol
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -538,6 +542,148 @@ class ScreenshotService : AccessibilityService() {
         }
     }
 
+    // =====================================================================
+    // v1.22.0 SCREEN CONTROL — gesture injection through this SAME service.
+    // The owner drives the kid phone remotely: taps, swipes, pattern/PIN
+    // strokes and navigation keys, injected at the REAL input layer
+    // (dispatchGesture / performGlobalAction) while the control session
+    // keeps the display at near-zero brightness — "off to the eye, fully
+    // working underneath".
+    // =====================================================================
+
+    /** A tap stroke's on-screen duration — fast, but not zero. */
+    private fun controlTapMs(): Long = CONTROL_TAP_MS
+
+    /** Map a normalized (0..1) coordinate onto a real display axis. */
+    private fun cpx(n: Double, max: Int): Float =
+        (n * max).toFloat().coerceIn(0f, max.toFloat())
+
+    /**
+     * The real display size in pixels (INCLUDING the system bars) — the
+     * coordinate space injected gestures must use. Falls back to display
+     * metrics, then to a sane default; never crashes the session over a
+     * coordinate question.
+     */
+    @Suppress("DEPRECATION") // defaultDisplay: the Service-safe API on <= 34
+    private fun realScreenSize(): Point {
+        val fallback = runCatching {
+            val dm = resources.displayMetrics
+            Point(dm.widthPixels, dm.heightPixels)
+        }.getOrNull() ?: Point(1080, 2400)
+        return runCatching {
+            val wm = getSystemService(WindowManager::class.java) ?: return fallback
+            val display = wm.defaultDisplay ?: return fallback
+            val p = Point()
+            display.getRealSize(p)
+            if (p.x > 0 && p.y > 0) p else fallback
+        }.getOrNull() ?: fallback
+    }
+
+    /**
+     * Run one owner-issued control command. Must run on the service's main
+     * thread (system service calls). [onAck] fires EXACTLY once with the
+     * outcome: Ok (completed), Cancelled (interrupted by a newer gesture —
+     * normal during fast sequences), or Failed(honest reason).
+     */
+    private fun performControlCommand(
+        cmd: ControlProtocol.Command,
+        onAck: (ControlProtocol.Ack) -> Unit,
+    ) {
+        if (cmd is ControlProtocol.Command.Key) {
+            onAck(runKey(cmd.action))
+            return
+        }
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null && !pm.isInteractive) {
+            // Injected events go nowhere on a dark display. The control
+            // session normally holds it lit; if it slipped through, say so
+            // instead of a silent nothing.
+            onAck(ControlProtocol.Ack.Failed("display_off"))
+            return
+        }
+        val size = realScreenSize()
+        val builder = GestureDescription.Builder()
+        val built = runCatching {
+            when (cmd) {
+                is ControlProtocol.Command.Tap -> {
+                    val x = cpx(cmd.nx, size.x)
+                    val y = cpx(cmd.ny, size.y)
+                    builder.addStroke(
+                        GestureDescription.StrokeDescription(x, y, x, y, 0L, controlTapMs())
+                    )
+                    true
+                }
+                is ControlProtocol.Command.Swipe -> {
+                    val x1 = cpx(cmd.nx1, size.x); val y1 = cpx(cmd.ny1, size.y)
+                    val x2 = cpx(cmd.nx2, size.x); val y2 = cpx(cmd.ny2, size.y)
+                    val d = cmd.durationMs.coerceIn(
+                        ControlProtocol.MIN_DURATION_MS, ControlProtocol.MAX_DURATION_MS,
+                    )
+                    builder.addStroke(
+                        GestureDescription.StrokeDescription(x1, y1, x2, y2, 0L, d)
+                    )
+                    true
+                }
+                is ControlProtocol.Command.Path -> {
+                    val p = android.graphics.Path()
+                    var first = true
+                    for (pt in cmd.points) {
+                        val x = cpx(pt.nx, size.x)
+                        val y = cpx(pt.ny, size.y)
+                        if (first) { p.moveTo(x, y); first = false } else p.lineTo(x, y)
+                    }
+                    val d = cmd.durationMs.coerceIn(
+                        ControlProtocol.MIN_DURATION_MS, ControlProtocol.MAX_DURATION_MS,
+                    )
+                    builder.addStroke(GestureDescription.StrokeDescription(p, 0L, d))
+                    true
+                }
+                else -> false
+            }
+        }.getOrDefault(false)
+        if (!built) {
+            onAck(ControlProtocol.Ack.Failed("bad_gesture"))
+            return
+        }
+        val dispatched = runCatching {
+            dispatchGesture(
+                builder.build(),
+                object : AccessibilityService.GestureResultCallback() {
+                    override fun onCompleted(gestureId: Int) {
+                        onAck(ControlProtocol.Ack.Ok)
+                    }
+
+                    override fun onCancelled(gestureId: Int) {
+                        // A newly dispatched gesture auto-cancels the in-flight
+                        // one — normal during fast sequences, not an error.
+                        onAck(ControlProtocol.Ack.Cancelled)
+                    }
+                },
+                mainHandler,
+            )
+        }.getOrDefault(false)
+        if (!dispatched) onAck(ControlProtocol.Ack.Failed("dispatch_refused"))
+    }
+
+    /** Navigation keys via the global actions. */
+    private fun runKey(action: String): ControlProtocol.Ack = runCatching {
+        val global = when (action) {
+            "home" -> AccessibilityService.GLOBAL_ACTION_HOME
+            "back" -> AccessibilityService.GLOBAL_ACTION_BACK
+            "recents" -> AccessibilityService.GLOBAL_ACTION_RECENTS
+            "notifs" -> AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS
+            "lock" ->
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+                    return ControlProtocol.Ack.Failed("lock_requires_android_9")
+                } else {
+                    AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN
+                }
+            else -> return ControlProtocol.Ack.Failed("unknown_key")
+        }
+        if (performGlobalAction(global)) ControlProtocol.Ack.Ok
+        else ControlProtocol.Ack.Failed("key_refused")
+    }.getOrDefault(ControlProtocol.Ack.Failed("key_refused"))
+
     companion object {
         private const val TAG = "ScreenshotService"
 
@@ -556,6 +702,10 @@ class ScreenshotService : AccessibilityService() {
         /** v1.21.8: hard cap for the post-capture upload CPU wake lock
          *  (2 upload attempts x 20 s + compress + slack). */
         private const val UPLOAD_WAKE_CAP_MS = 45_000L
+
+        /** v1.22.0: injected tap duration (ms) — fast, but not zero. */
+        private const val CONTROL_TAP_MS = 48L
+
         private val mainHandler = Handler(Looper.getMainLooper())
 
         /**
@@ -619,6 +769,49 @@ class ScreenshotService : AccessibilityService() {
             val main = ContextCompat.getMainExecutor(svc)
             return runCatching {
                 main.execute { svc.captureFrameForLive(maxDimPx, maxRawBytes, onReady) }
+            }.isSuccess
+        }
+
+        /**
+         * v1.22.0 SCREEN CONTROL entry point — RealtimeService's control
+         * router calls this for every ctl: message that arrives over the
+         * data channel. Hops to the service's main thread and injects the
+         * gesture / runs the navigation key. [onAck] fires exactly once.
+         * Returns false only when the accessibility service is not
+         * connected (the caller reports "accessibility_gone").
+         */
+        fun requestControlGesture(
+            cmd: ControlProtocol.Command,
+            onAck: (ControlProtocol.Ack) -> Unit,
+        ): Boolean {
+            val svc = instance ?: return false
+            val main = ContextCompat.getMainExecutor(svc)
+            return runCatching {
+                main.execute {
+                    runCatching { svc.performControlCommand(cmd, onAck) }
+                        .onFailure {
+                            Log.w(TAG, "control gesture crashed: ${it.message}")
+                            onAck(ControlProtocol.Ack.Failed("dispatch_crashed"))
+                        }
+                }
+            }.isSuccess
+        }
+
+        /**
+         * v1.22.0: sleep the display RIGHT NOW (GLOBAL_ACTION_LOCK_SCREEN) —
+         * the control session's stealth lock-back at its end, mirroring the
+         * one-shot screenshot path's v1.21.8 fix: finishing DimWakeActivity
+         * alone leaves the panel lit until the system timeout. False when
+         * the service is gone or the platform is older than Android 9.
+         */
+        fun requestLockScreen(): Boolean {
+            val svc = instance ?: return false
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+            val main = ContextCompat.getMainExecutor(svc)
+            return runCatching {
+                main.execute {
+                    runCatching { svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN) }
+                }
             }.isSuccess
         }
     }

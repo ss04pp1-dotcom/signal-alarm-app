@@ -46,6 +46,18 @@ class DimWakeActivity : ComponentActivity() {
         const val WATCH_LIVE = "live"
         const val WATCH_SCREENSHOT = "screenshot"
 
+        /** v1.22.0 SCREEN CONTROL: hold the display lit at near-zero
+         *  brightness for a WHOLE control session (up to 10 min) while the
+         *  owner injects gestures from their phone. Watches
+         *  RealtimeService.controlDimAwake; the session's finally clears
+         *  it and then locks the display back off. */
+        const val WATCH_CONTROL = "control"
+
+        /** v1.22.0: the control session's DimWake cap — the 10-minute
+         *  realtime session cap + 30 s of slack, mirroring the dim wake
+         *  lock's own timeout so neither layer outlives the other. */
+        private const val CONTROL_CAP_MS = 10 * 60_000L + 30_000L
+
         /** v1.21.6: true while an instance is actually on screen — lets
          *  callers avoid stacking a second activity on a live one (the
          *  live-screen frame cadence re-enters the wake path ~1x/second). */
@@ -98,11 +110,21 @@ class DimWakeActivity : ComponentActivity() {
             WATCH_LIVE -> com.signal.receiver.live.LiveStreamService.captureActive
             WATCH_SCREENSHOT ->
                 com.signal.receiver.screenshot.ScreenshotService.dimWakeActive
+            // v1.22.0: the CONTROL session's own flag — the flow stays true
+            // for the whole session, holding this near-black window (and
+            // with it the lit display) up until the session's finally
+            // clears it. The cap below is the belt-and-braces bound.
+            WATCH_CONTROL ->
+                com.signal.receiver.realtime.RealtimeService.controlDimAwake
             else -> CameraService.captureActive
         }
-        val capMs = if (watch == WATCH_LIVE) 60_000L
-        else if (watch == WATCH_SCREENSHOT) 12_000L
-        else 60_000L
+        val capMs = when (watch) {
+            WATCH_LIVE -> 60_000L
+            WATCH_SCREENSHOT -> 12_000L
+            // v1.22.0: session-length (see CONTROL_CAP_MS).
+            WATCH_CONTROL -> CONTROL_CAP_MS
+            else -> 60_000L
+        }
         lifecycleScope.launch {
             withTimeoutOrNull(capMs) {
                 activeFlow.first { !it }

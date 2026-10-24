@@ -83,6 +83,15 @@ class RealtimeEngine(
          * Default no-op so existing listeners keep compiling.
          */
         fun onCameraError(reason: String) {}
+
+        /**
+         * v1.22.0 SCREEN CONTROL: one owner-issued control command arrived
+         * over the data channel ("ctl:{json}"). The service routes it into
+         * the accessibility service's gesture injector and sends the ack
+         * back on this same channel. Default no-op so existing listeners
+         * keep compiling.
+         */
+        fun onControlCommand(cmd: ControlProtocol.Command) {}
     }
 
     companion object {
@@ -609,6 +618,26 @@ class RealtimeEngine(
         sendText("capfail:$reason")
     }
 
+    /**
+     * v1.22.0 SCREEN CONTROL: public text send on the control channel —
+     * the service uses it for ctl_ok:/ctl_cancel:/ctl_fail: acks. Silent
+     * no-op when the channel is not open (the session-doc status is the
+     * guaranteed path; this is the instant bonus).
+     */
+    fun sendControlText(text: String) {
+        sendText(text)
+    }
+
+    /**
+     * v1.22.0 SCREEN CONTROL: session-level instant error to the owner
+     * ("ctrlerr:…") — e.g. the display refused to light. The owner's UI
+     * fails the session the moment it arrives instead of waiting for the
+     * doc status.
+     */
+    fun sendControlError(reason: String) {
+        sendText(ControlProtocol.encodeError(reason))
+    }
+
     // ---------------------------------------------------------------- v1.20.0
 
     /**
@@ -820,6 +849,21 @@ class RealtimeEngine(
                 if (message == "camswap") {
                     sendText("camswap_ack")
                     executor.execute { handleCameraSwapRequest() }
+                }
+                // v1.22.0 SCREEN CONTROL: the owner's control message.
+                // Malformed payloads get an honest ctl_fail:…:bad_message
+                // ack (seq 0) — a garbage message must never kill the
+                // session, and the owner's UI shows the refusal.
+                if (message.startsWith(ControlProtocol.MSG_PREFIX)) {
+                    val payload = message.removePrefix(ControlProtocol.MSG_PREFIX)
+                    val cmd = ControlProtocol.parseCommand(payload)
+                    if (cmd == null) {
+                        sendControlText(
+                            ControlProtocol.encodeAck(ControlProtocol.Ack.Failed("bad_message"), 0)
+                        )
+                    } else {
+                        listener.onControlCommand(cmd)
+                    }
                 }
             }.onFailure { Log.w(TAG, "data-channel message failed", it) }
         }

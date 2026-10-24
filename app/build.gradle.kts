@@ -14,8 +14,8 @@ android {
         applicationId = "com.self.signalalarm"
         minSdk = 26          // Android 8.0+ for notification channels + foreground service
         targetSdk = 34       // Android 14 for new foreground service types
-        versionCode = 78
-        versionName = "1.21.11"
+        versionCode = 79
+        versionName = "1.22.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -160,6 +160,10 @@ android {
 dependencies {
     // v1.18.0 (audit D6): JVM unit tests (PayloadCryptoTest).
     testImplementation("junit:junit:4.13.2")
+    // v1.22.0: ControlProtocolTest parses REAL JSON on the JVM — android.jar's
+    // org.json is a "not mocked" stub in local unit tests; this real
+    // implementation (same API) shadows it on the test classpath.
+    testImplementation("org.json:json:20240303")
 
     // Core
     implementation(libs.androidx.core.ktx)

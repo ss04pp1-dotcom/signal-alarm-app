@@ -827,3 +827,56 @@ Plus the sender device picker rework (owner request):
 - The kid app no longer displays its own device id (it was step 1 of the
   rebind attack: read the id on the sold phone, force-stop, re-register
   from an attacker's install after the 30-min stale window).
+
+## v1.22.0 — SCREEN CONTROL (standalone Control tab; remote control while the display looks off)
+
+The owner asked for a remote screen-control feature as **its own independent
+tab in the bottom bar** ("একবারে সতন্ত্র ভাবে একদম বটম বারে একটা অপশন ই হবে
+আলাদা"), with the display off to the eye but the phone fully working, and
+PIN / pattern unlock from the owner's phone. This release ships it complete:
+
+- **The CONTROL tab** (between History and Settings, ScreenShare icon) is a
+  fully standalone screen + ViewModel + session driver — nothing about it
+  lives in the Sender. The kid build gets no such tab.
+- **rt_control signal** rides the existing realtime pipeline: FCM wake →
+  RealtimeService (KIND_CONTROL, dataSync FGS — no overlay permission) →
+  the same WebRTC session/relay-retry ladder → the same accessibility frame
+  pump (~2 fps, 720 px, 38 KB frames, rate-limit backoff).
+- **The display is held lit but near-black for the whole session** (up to
+  10 min + 30 s slack): a session-long `SCREEN_DIM | ACQUIRE_CAUSES_WAKEUP`
+  wake lock (layer 1) + a `WATCH_CONTROL` DimWakeActivity at
+  `BRIGHTNESS_OVERRIDE_OFF` (layer 2, the ROMs that ignore background wake
+  locks). To the eye: off. Underneath: everything works — frames render,
+  input injects. If the display refuses to light, the session fails
+  honestly (`display_wake_failed`, 6 s wait) instead of hanging.
+- **At session end** (STOP / cap / failure) the display is locked back off
+  immediately (`GLOBAL_ACTION_LOCK_SCREEN`) — the v1.21.8 stealth treatment
+  stretched to session length — but only when THIS session lit it (never
+  while the kid is actively using the phone), and only when this session
+  still owns the service (a superseding session's dim is never stolen).
+- **The control vocabulary** rides the same data channel as text after the
+  frames' binary messages: `ctl:` + compact JSON — tap / swipe / path / key,
+  all with normalized 0..1 coordinates and hard bounds (2048-byte messages,
+  2..64 points, 40..10000 ms). The kid acks every command
+  (`ctl_ok:` / `ctl_cancel:` / `ctl_failed:`); the owner's UI shows the last
+  outcome. Malformed payloads get `bad_message` and never kill the session.
+- **Injection** goes through the SAME accessibility service (one new XML
+  flag, `canPerformGestures="true"` — takes effect on app update, no new
+  permission prompt, survives reboots): `dispatchGesture` for
+  taps/swipes/paths, `performGlobalAction` for home/back/recents/notifs/lock.
+  `canRetrieveWindowContent` and `accessibilityEventTypes` are still absent
+  — the service still reads no screen text and listens to no events.
+- **The owner drives with their own finger on the live feed**: TOUCH mode
+  (tap = tap, drag = swipe) for everyday use; DRAW mode (drag = one full
+  multi-point stroke with a green trace) for patterns, PINs and anything
+  that needs the whole trail. Plus Home / Back / Recents / Notifs keys.
+- **Honest limits, stated in the UI**: you must KNOW the PIN/pattern (no
+  bypass exists by design); wrong PIN attempts count on the other phone
+  (watch the feed, type carefully); FLAG_SECURE screens (banking apps)
+  show as black; the feed runs ~2 fps — deliberate control, not gaming.
+  The kid phone needs Android 11+ with the accessibility service enabled
+  (the same one screenshots have needed since v1.6.0).
+- **Tests**: ControlProtocolTest (13 methods) — wire round-trips plus the
+  security-relevant rejections (out-of-range coordinates, oversize
+  messages, unknown keys, foreign text on the ack channel). Real
+  `org.json` on the JVM test classpath (`testImplementation org.json:json`).

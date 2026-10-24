@@ -1,15 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Accessibility service configuration for remote screenshot capture.
+  Accessibility service configuration for remote screenshot capture
+  + (v1.22.0) remote screen CONTROL.
 
   Deliberately minimal:
    - NO accessibilityEventTypes   → the service receives no window events.
    - NO canRetrieveWindowContent  → the service can never read screen text.
-   - canTakeScreenshot="true"     → the ONLY capability we need (API 30+).
-
-  The service exists solely so the owner can trigger a screenshot of their
-  own device remotely; it reacts to nothing else.
+   - canTakeScreenshot="true"     → silent frame capture (API 30+).
+   - canPerformGestures="true"    → v1.22.0: inject taps / swipes / pattern
+                                    strokes + navigation keys on the owner's
+                                    demand (dispatchGesture, API 24+). Adding
+                                    the flag to an ALREADY-ENABLED service
+                                    takes effect on the next app update — no
+                                    new permission prompt, no re-enable.
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:canTakeScreenshot="true"
+    android:canPerformGestures="true"
     android:description="@string/screenshot_service_description" />
