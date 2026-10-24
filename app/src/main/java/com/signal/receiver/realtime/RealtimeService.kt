@@ -449,9 +449,18 @@ class RealtimeService : LifecycleService() {
                 relayCapable ->
                     "turn: available via OWNER-SHARED credentials " +
                         "(own fetch failed — this network blocks the credential endpoint)"
+                // v1.21.10 (audit H): the fetch ANSWERED but carried no TURN
+                // urls — the old text claimed the fetch itself failed, which
+                // sent the diagnosis hunting a network problem that was not
+                // there (a 200 with a STUN-only / empty list is a worker
+                // configuration issue, not a blocked endpoint).
+                ownTurnJson != null ->
+                    "turn: UNAVAILABLE — the credential endpoint answered but " +
+                        "carried no TURN servers (relay not possible from the " +
+                        "kid phone)"
                 else ->
-                    "turn: UNAVAILABLE — own credential fetch failed AND the " +
-                        "owner shared none; no relay possible from the kid phone"
+                    "turn: UNAVAILABLE — no TURN servers for the kid phone " +
+                        "(own fetch failed; the owner's share carried none either)"
             }
         )
 
@@ -462,6 +471,28 @@ class RealtimeService : LifecycleService() {
         val lastAppliedAnswer = java.util.concurrent.atomic.AtomicReference<String?>(null)
         // The engine that is live RIGHT NOW (swapped by the relay retry).
         val currentEngine = java.util.concurrent.atomic.AtomicReference<RealtimeEngine?>(null)
+
+        /** v1.21.10 (audit C): when the CURRENT engine published its offer —
+         *  reset to 0 by every buildEngine() swap, set by that engine's
+         *  onLocalOffer. The generational answer watchdog (C below) gives
+         *  EACH engine its own [Constants.RT_ANSWER_TIMEOUT_MS] answer
+         *  budget from this moment. */
+        val offerPublishedAt = java.util.concurrent.atomic.AtomicLong(0L)
+
+        /** v1.21.10 (audit C): the engine the latest doc answer was actually
+         *  handed to. In the retry-swap race the attempt-1 answer can be
+         *  consumed by the DYING engine (REE-guarded no-op) — the session
+         *  must not mistake that for “attempt 2 was answered”. */
+        val answeredEngine = java.util.concurrent.atomic.AtomicReference<RealtimeEngine?>(null)
+
+        /** v1.21.10 (audit E): local trickle-candidate buffer — candidates
+         *  drain to ONE batched session-doc write every ~0.5 s instead of one
+         *  write per candidate (Firestore sustains ~1 write/s/doc; a
+         *  GATHER_CONTINUALLY burst used to trip contention and lose
+         *  candidates silently). */
+        val kidCandidateOut = kotlinx.coroutines.channels.Channel<String>(
+            kotlinx.coroutines.channels.Channel.UNLIMITED
+        )
 
         // v1.14.0 RELAY-ONLY RETRY: when the first attempt's ICE fails, this
         // network is blocking every direct pair — the classic case is BOTH
@@ -521,11 +552,16 @@ class RealtimeService : LifecycleService() {
                 applicationContext, kind,
                 object : RealtimeEngine.EngineListener {
                     override fun onLocalOffer(sdp: String) {
+                        // v1.21.10 (audit C): the generational answer watchdog
+                        // counts THIS engine's 40 s budget from here.
+                        offerPublishedAt.set(SystemClock.elapsedRealtime())
                         eScope.launch { RealtimeSignaling.publishOffer(sessionId, sdp) }
                     }
 
                     override fun onLocalCandidate(candidate: String) {
-                        eScope.launch { RealtimeSignaling.addKidCandidate(sessionId, candidate) }
+                        // v1.21.10 (audit E): batched — the flush loop below
+                        // carries whole bursts in one doc write.
+                        kidCandidateOut.trySend(candidate)
                     }
 
                     override fun onStateChanged(state: String) {
@@ -679,6 +715,15 @@ class RealtimeService : LifecycleService() {
                 extraIceServers = iceServers, forceRelay,
             )
             engine = eng
+            // v1.21.10 (audit C): zero the offer clock BEFORE the swap so the
+            // generational answer watchdog can never judge the NEW current
+            // engine against the PREVIOUS engine's timestamp (even for the
+            // nanosecond window between the two sets below). everConnected is
+            // re-armed too: a mid-session drop that triggers the relay retry
+            // must let the watchdog cover the NEW engine's answer window
+            // (eng2's own "connected" callback re-sets it).
+            offerPublishedAt.set(0L)
+            everConnected.set(false)
             currentEngine.set(eng)
             return eng
         }
@@ -706,6 +751,10 @@ class RealtimeService : LifecycleService() {
                         lastAppliedAnswer.get() != answer
                     ) {
                         lastAppliedAnswer.set(answer)
+                        // v1.21.10 (audit C): remember WHICH engine took this
+                        // answer — the watchdog needs per-engine truth, not
+                        // just “some answer was applied”.
+                        answeredEngine.set(engNow)
                         // v1.17.2: timestamp the FIRST applied answer — the
                         // proactive relay watchdog (E below) counts its 15 s
                         // direct-path budget from this moment.
@@ -717,6 +766,30 @@ class RealtimeService : LifecycleService() {
                         val eng2 = currentEngine.get()
                         if (eng2 != null && applied.add(c)) eng2.onRemoteCandidate(c)
                     }
+                }
+            }
+
+            // A2) v1.21.10 (audit E) — the kid-side candidate FLUSH LOOP.
+            //     [kidCandidateOut] is filled by the engine's trickle
+            //     callbacks (any thread); this loop drains it: wait for the
+            //     first candidate, absorb whatever else lands within 500 ms,
+            //     then push the whole batch in ONE arrayUnion. A failed flush
+            //     gets ONE 2 s retry — a lost candidate write is a lost ICE
+            //     pair. Dies with the session scope.
+            launch {
+                val batch = ArrayList<String>(8)
+                while (true) {
+                    batch.add(kidCandidateOut.receive())
+                    withTimeoutOrNull(500L) {
+                        while (true) batch.add(kidCandidateOut.receive())
+                    }
+                    val res = RealtimeSignaling.addKidCandidates(sessionId, batch.toList())
+                    if (res.isFailure) {
+                        Log.w(TAG, "candidate batch flush failed — one retry: ${res.exceptionOrNull()?.message}")
+                        delay(2_000L)
+                        runCatching { RealtimeSignaling.addKidCandidates(sessionId, batch.toList()) }
+                    }
+                    batch.clear()
                 }
             }
 
@@ -819,19 +892,35 @@ class RealtimeService : LifecycleService() {
                 }
             }
 
-            // C) Watchdog: the owner never answered (app closed / offline).
-            //    v1.7.2 FIX: write `failed` into the session doc BEFORE cancelling
-            //    — otherwise the owner's UI would wait on "connecting" forever.
-            //    v1.14.0: the condition is "NO answer ever arrived" — the relay
-            //    retry makes the owner answer a second time, which is NOT a
-            //    timeout (the old answerSet-once flag would have counted it).
+            // C) Answer watchdog (v1.21.10 audit C — GENERATIONAL). The old
+            //    single-shot check ("did ANY answer ever arrive?") went blind
+            //    exactly when the relay retry needed it most: an owner answer
+            //    for offer #1 landing in the swap window (claimRelayRetry ->
+            //    currentEngine.set(eng2), 1-10 ms) was consumed by the DYING
+            //    engine (REE-guarded no-op) yet still satisfied the check —
+            //    if the owner's answer for offer #2 never came (its 25 s
+            //    deadline expired mid-race), the session hung on "connecting"
+            //    until the 10-min cap with mic/camera hot.
+            //    Per-engine truth: the CURRENT engine must be the one that
+            //    received an answer, within RT_ANSWER_TIMEOUT_MS of ITS OWN
+            //    offer (offerPublishedAt is zeroed on every swap, so a
+            //    mid-build engine is never judged against its predecessor's
+            //    clock).
             launch {
-                delay(Constants.RT_ANSWER_TIMEOUT_MS)
-                if (lastAppliedAnswer.get() == null) {
+                while (isActive) {
+                    delay(1_000L)
+                    val eng = currentEngine.get() ?: continue
+                    val offeredAt = offerPublishedAt.get()
+                    if (offeredAt <= 0L) continue
+                    if (answeredEngine.get() === eng) continue
+                    if (everConnected.get()) continue
+                    if (SystemClock.elapsedRealtime() - offeredAt <
+                        Constants.RT_ANSWER_TIMEOUT_MS
+                    ) continue
                     runCatching {
                         RealtimeSignaling.setStatus(sessionId, "failed")
                     }
-                    this@coroutineScope.cancel("no answer from owner")
+                    this@coroutineScope.cancel("no answer from owner (current engine)")
                 }
             }
 

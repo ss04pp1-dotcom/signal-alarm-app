@@ -4148,8 +4148,15 @@ init {
     override fun onCleared() {
         // Release the live player; the receiver's stream self-caps safely.
         stopLiveAudio()
-        // End any REALTIME session quietly (kid self-caps anyway).
-        rtClient?.stop(byOwner = false)
+        // v1.21.10 (audit A): end any REALTIME session BY OWNER. The old
+        // byOwner=false tore down only OUR side — the kid's PeerConnection
+        // saw CLOSED/FAILED late (or never), burned its relay retry, and
+        // kept the MIC/CAMERA hot until the 10-minute cap, streaming to a
+        // phone that was no longer listening. status=stop makes the kid
+        // tear down within its observer latency (~instant). The Sender
+        // backstack entry is popped on tab-away (saveState), so the owner's
+        // audio/view is gone here anyway — nobody is watching.
+        rtClient?.stop(byOwner = true)
         rtClient = null
         // v1.12.0 FILE MANAGER: drop browse + download listeners (chunk
         // docs left in the cloud are swept by the kid's late sweep).

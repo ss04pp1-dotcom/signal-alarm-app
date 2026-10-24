@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -1098,6 +1099,20 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                                 init(eglCtx, null)
                                                 setMirror(mirror)
                                                 setEnableHardwareScaler(true)
+                                                // v1.21.10 "পুরো এড়িয়া": the
+                                                // kid streams an EXACT 4:3
+                                                // full-sensor frame (v1.20.2
+                                                // fullFovCaptureSize). FIT +
+                                                // the 4:3 box below guarantee
+                                                // the WHOLE frame is visible —
+                                                // the old fixed 320 dp height
+                                                // with default BALANCED scaling
+                                                // center-cropped the edges on
+                                                // every screen whose width/
+                                                // 320dp was not exactly 4:3.
+                                                setScalingType(
+                                                    org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT
+                                                )
                                             }
                                             runCatching { track.addSink(this) }
                                             sinkTrack.value = track
@@ -1118,7 +1133,13 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                         // re-mirrors it like a selfie call.
                                         runCatching { renderer.setMirror(mirror) }
                                     },
-                                    modifier = Modifier.fillMaxWidth().height(320.dp),
+                                    // v1.21.10 "পুরো এড়িয়া": match the streamed
+                                    // 4:3 aspect — zero crop, zero bars; on rare
+                                    // 16:9-only kid sensors the FIT scaling above
+                                    // letterboxes instead of cropping.
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(4f / 3f),
                                 )
                                 // v1.20.1 THE SILENT-FLIP FIX: the live camera
                                 // branch NEVER rendered statusText before — every

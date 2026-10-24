@@ -36,7 +36,8 @@ rules_version = '2';
 //     never decrypt their media (it only holds its own device's key).
 //   • rt_sessions signaling docs are small, carry no media, live 2 h;
 //     paired kids may read/update them (their WebRTC session writes through
-//     the same doc). Creation and deletion stay owner-only.
+//     the same doc) and DELETE them at session end (the kid service's own
+//     finally-block cleanup, v1.17.4). Creation stays owner-only.
 // =============================================================================
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -215,7 +216,16 @@ service cloud.firestore {
     // are random app-generated strings. v1.21.0: a paired kid reads + writes
     // its session docs (offer/candidates/diag flow through them); create
     // stays owner-only (the owner's app creates the session before the wake
-    // signal) and delete stays owner-only (TTL cron / owner cleanup).
+    // signal).
+    // v1.21.10 (audit B): delete is now `isOwner() || isKid()` — the KID's
+    // session finally-block has deleted its session doc at session end
+    // since v1.17.4, and an owner-only delete rule would silently deny
+    // every kid cleanup (PERMISSION_DENIED is swallowed as best-effort),
+    // leaving docs to linger the full 2 h TTL sweep. A kid session can
+    // already UPDATE every field on these docs (unbounded isKid() branch
+    // above), so delete grants it no new power over the signaling data —
+    // worst case a compromised kid deletes an ephemeral doc that the owner
+    // was about to stop reading anyway.
     match /rt_sessions/{sessionId} {
       allow get: if isOwner() || isKid();
       allow list: if isOwner();
@@ -228,7 +238,7 @@ service cloud.firestore {
           && request.resource.data.status.size() < 40
           && sessionId.size() < 128)
         || isKid();
-      allow delete: if isOwner();
+      allow delete: if isOwner() || isKid();
     }
 
     // v1.21.0: server-only media keys (/api/key). The Worker's service

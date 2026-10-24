@@ -338,10 +338,20 @@ object SignalsListener {
             // rt sessions are almost always dead by the time we look.)
             if (signal.type.name.startsWith("rt_")) {
                 val sid = signal.message.trim()
+                // v1.21.10 (audit F): tri-state doc read. Found+terminal ->
+                // skip; Missing (session ran + was deleted at its end) ->
+                // skip; Unknown (offline read) -> skip too: catch-up is
+                // minutes late by definition, rt sessions are almost always
+                // over, and an optimistic start here would build a zombie
+                // engine streaming to nobody.
                 val sess = runCatching {
-                    com.signal.receiver.realtime.RealtimeSignaling.readStatus(sid)
+                    com.signal.receiver.realtime.RealtimeSignaling.readSessionDocStatus(sid)
                 }.getOrNull()
-                if (sess == null || sess == "failed" || sess == "stop") continue
+                when (sess) {
+                    is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Found ->
+                        if (sess.status == "failed" || sess.status == "stop") continue
+                    else -> continue
+                }
             }
             Log.i(TAG, "Catch-up dispatch of ${signal.type} signal ${signal.signalId}")
             scope.launch {

@@ -380,13 +380,9 @@ object Constants {
      *  security routes live here: /api/pair/token + /api/key. */
     const val PUSH_BASE_URL = "https://signal-alarm-push.salman61902.workers.dev"
 
-    /**
-     * v1.10.7 — catch-up must NOT dispatch realtime wake signals older than
-     * this: the owner's client gives up after [RT_CHECK_TIMEOUT_MS] (45 s),
-     * so a late dispatch only starts a session nobody answers — it wasted
-     * trampolines, marked the signal "delivered" without an offer ever
-     * being published (exactly the pending-forever rt_sessions seen in the
-     * wild), and cancelled any NEWER realtime session the kid just started.
-     */
-    const val RT_STALE_SKIP_MS = 60 * 1000L
+    // v1.21.10 (audit H): RT_STALE_SKIP_MS REMOVED — dead since v1.19.3,
+    // when the realtime staleness checks went CLOCK-FREE (they read the
+    // rt_sessions doc's terminal status instead of comparing wall clocks;
+    // see RealtimeSignaling.readSessionDocStatus). The constant had zero
+    // readers and its comment described the pre-v1.19.3 world.
 }

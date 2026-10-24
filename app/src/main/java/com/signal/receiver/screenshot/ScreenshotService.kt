@@ -482,10 +482,15 @@ class ScreenshotService : AccessibilityService() {
 
     /**
      * Live-screen compression — smaller and faster than the one-shot
-     * screenshot path: ≤1080 px / ≤60 KB for Firestore chunks, or
-     * ≤720 px / ≤38 KB for WebRTC realtime screen frames (v1.20.3) so
-     * frames encode and cross the data channel at high cadence. Both the
-     * source and any scaled copy are recycled.
+     * screenshot path. Targets: ≤1080 px / ~60 KB for Firestore chunks, or
+     * ≤720 px / ~38 KB for WebRTC realtime screen frames (v1.20.3) so frames
+     * encode and cross the data channel at high cadence.
+     *
+     * v1.21.10 (audit H): those byte numbers are TARGETS, not hard caps —
+     * the quality loop floors at 22 and then RETURNS whatever it produced,
+     * so a noise-heavy frame can land above the target rather than being
+     * dropped (an oversize frame still crosses; a dropped one freezes the
+     * stream). Both the source and any scaled copy are recycled.
      */
     private fun compressForLive(
         source: Bitmap,

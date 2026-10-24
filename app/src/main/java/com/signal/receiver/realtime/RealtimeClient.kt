@@ -13,6 +13,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
@@ -114,6 +115,16 @@ class RealtimeClient(private val context: Context) {
      *  candidates are never lost. */
     private val pendingRemoteCandidates = ArrayList<String>()
     @Volatile private var remoteDescriptionSet = false
+
+    /** v1.21.10 (audit E): owner-side trickle-candidate buffer — the flush
+     *  loop started in [start] carries whole bursts to the session doc in
+     *  ONE batched arrayUnion write (Firestore sustains ~1 write/s/doc; one
+     *  write per candidate tripped contention on GATHER_CONTINUALLY bursts
+     *  and lost candidates silently). UNLIMITED: trySend from the ICE
+     *  callback never drops. */
+    private val candidateOut = kotlinx.coroutines.channels.Channel<String>(
+        kotlinx.coroutines.channels.Channel.UNLIMITED
+    )
 
     /** Exposed so the UI's SurfaceViewRenderer can share the same GL context. */
     val eglContext: EglBase.Context get() = eglBase.eglBaseContext
@@ -224,6 +235,33 @@ class RealtimeClient(private val context: Context) {
         listener.onPhase("connecting", "Waiting for the other phone to wake and connect…")
 
         scope.launch {
+            // v1.21.10 (audit E): owner-side candidate FLUSH LOOP — drain
+            // [candidateOut], absorb a 600 ms burst window, push ONE batched
+            // arrayUnion; one 2 s retry on a failed write (a lost candidate
+            // write is a lost ICE pair). Dies with the client scope at
+            // teardown. Candidates from ALL pc generations ride the same
+            // session-doc array (arrayUnion dedupes server-side).
+            launch {
+                val batch = ArrayList<String>(8)
+                while (true) {
+                    batch.add(candidateOut.receive())
+                    withTimeoutOrNull(600L) {
+                        while (true) batch.add(candidateOut.receive())
+                    }
+                    val sid = sessionId
+                    if (sid != null && batch.isNotEmpty()) {
+                        val res = RealtimeSignaling.addOwnerCandidates(sid, batch.toList())
+                        if (res.isFailure) {
+                            Log.w(TAG, "owner candidate batch flush failed — one retry")
+                            delay(2_000L)
+                            runCatching {
+                                RealtimeSignaling.addOwnerCandidates(sid, batch.toList())
+                            }
+                        }
+                    }
+                    batch.clear()
+                }
+            }
             // v1.10.7: fetch TURN relay credentials FIRST (cached, ~0-4 s on
             // a cold miss) so the kid's offer — which may land seconds after
             // the wake push — is answered by a PeerConnection that can
@@ -437,7 +475,6 @@ class RealtimeClient(private val context: Context) {
                 }
                 pc = factory!!.createPeerConnection(config, newPcObserver(epoch))
                     ?: error("createPeerConnection returned null")
-
                 // v1.14.0 AUDIO ROUTING: kinds that carry sound route the
                 // output BEFORE the answer, so the very first frame is
                 // already on the loud speaker (was: earpiece at call volume).
@@ -456,7 +493,13 @@ class RealtimeClient(private val context: Context) {
                 pc!!.setRemoteDescription(
                     object : SdpObserver {
                         override fun onSetSuccess() {
-                            executor.execute {
+                            // v1.21.10 (audit D): the ONE collector-path submit
+                            // that still used a bare executor.execute — exactly
+                            // the N1 class submitToExecutor was built for; a
+                            // snapshot processed during teardown() could throw
+                            // RejectedExecutionException on the signaling
+                            // thread and crash the app.
+                            submitToExecutor {
                                 remoteDescriptionSet = true
                                 val cur = pc
                                 if (cur != null && pendingRemoteCandidates.isNotEmpty()) {
@@ -470,30 +513,49 @@ class RealtimeClient(private val context: Context) {
                                         }
                                     }
                                 }
-                            }
-                            pc!!.createAnswer(object : SdpObserver {
-                                override fun onCreateSuccess(desc: SessionDescription) {
-                                    pc!!.setLocalDescription(object : SdpObserver {
-                                        override fun onSetSuccess() {
-                                            scope.launch {
-                                                RealtimeSignaling.publishAnswer(
-                                                    sessionId, desc.description
+                                // v1.21.10 (audit D): capture the pc THIS
+                                // answer chain belongs to. The old code used
+                                // pc!! in the createAnswer/setLocalDescription
+                                // callbacks — a teardown between the callbacks
+                                // nulls the field (NPE) or closes the native
+                                // handle (use-after-dispose native crash).
+                                // runCatching wraps the whole chain the same
+                                // way the outer builder does.
+                                val answerPc = pc ?: return@submitToExecutor
+                                runCatching {
+                                    answerPc.createAnswer(object : SdpObserver {
+                                        override fun onCreateSuccess(desc: SessionDescription) {
+                                            runCatching {
+                                                answerPc.setLocalDescription(
+                                                    object : SdpObserver {
+                                                        override fun onSetSuccess() {
+                                                            scope.launch {
+                                                                RealtimeSignaling.publishAnswer(
+                                                                    sessionId, desc.description
+                                                                )
+                                                            }
+                                                        }
+                                                        override fun onCreateSuccess(p0: SessionDescription?) {}
+                                                        override fun onCreateFailure(p0: String?) {}
+                                                        override fun onSetFailure(p0: String?) {
+                                                            fail("Could not finalize the connection.")
+                                                        }
+                                                    }, desc
                                                 )
+                                            }.onFailure {
+                                                Log.w(TAG, "setLocalDescription after teardown: ${it.message}")
                                             }
                                         }
-                                        override fun onCreateSuccess(p0: SessionDescription?) {}
-                                        override fun onCreateFailure(p0: String?) {}
-                                        override fun onSetFailure(p0: String?) {
-                                            fail("Could not finalize the connection.")
+                                        override fun onSetSuccess() {}
+                                        override fun onCreateFailure(error: String?) {
+                                            fail("Could not answer the connection.")
                                         }
-                                    }, desc)
+                                        override fun onSetFailure(error: String?) {}
+                                    }, MediaConstraints())
+                                }.onFailure {
+                                    Log.w(TAG, "createAnswer after teardown: ${it.message}")
                                 }
-                                override fun onSetSuccess() {}
-                                override fun onCreateFailure(error: String?) {
-                                    fail("Could not answer the connection.")
-                                }
-                                override fun onSetFailure(error: String?) {}
-                            }, MediaConstraints())
+                            }
                         }
                         override fun onCreateSuccess(p0: SessionDescription?) {}
                         override fun onCreateFailure(p0: String?) {
@@ -525,12 +587,9 @@ class RealtimeClient(private val context: Context) {
             override fun onIceCandidate(candidate: IceCandidate) {
                 if (!current()) return
                 ownCandidates.add(candidate.sdp)
-                val sid = sessionId ?: return
-                scope.launch {
-                    RealtimeSignaling.addOwnerCandidate(
-                        sid, RealtimeEngine.candidateToString(candidate)
-                    )
-                }
+                // v1.21.10 (audit E): batched through [candidateOut] — the
+                // flush loop pushes whole bursts in one doc write.
+                candidateOut.trySend(RealtimeEngine.candidateToString(candidate))
             }
 
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
@@ -982,19 +1041,26 @@ class RealtimeClient(private val context: Context) {
      */
     private fun startNoFramesWatchdog() {
         scope.launch {
-            var polls = 0
-            while (polls < 5 && !stopped) {
+            // v1.21.10 (audit H4): UNREADABLE stats are no longer counted as
+            // zero-frame evidence. The old loop incremented `polls` on every
+            // round — including rounds where getStats itself failed (pc
+            // mid-rebuild, native hiccup) — so 5 unreadable rounds in a row
+            // (10 s) failed a LIVE session as "camera did not start" when
+            // nothing was actually known. Now: only a READABLE zero counts
+            // toward the 5-round verdict; 10 unreadable rounds (20 s) retire
+            // the watchdog silently (the kid-side camfail message and the
+            // CLOSED/FAILED events remain the safety nets).
+            var zeroStreak = 0
+            var unreadable = 0
+            while (zeroStreak < 5 && unreadable < 10 && !stopped) {
                 delay(2_000L)
-                polls++
-                val decoded = framesDecodedNow()
-                if (decoded != null && decoded > 0) return@launch
-                if (decoded == null) {
-                    // Stats unreadable this round — treat as unknown, keep
-                    // watching; the kid-side camfail path remains the primary.
-                    continue
+                when (val decoded = framesDecodedNow()) {
+                    null -> unreadable++
+                    0L -> zeroStreak++
+                    else -> return@launch
                 }
             }
-            if (stopped) return@launch
+            if (stopped || zeroStreak < 5) return@launch
             // Still connected with zero decoded frames — but double-check the
             // connection state so a mid-poll disconnect is not misreported.
             val stillLive = pc?.connectionState() ==

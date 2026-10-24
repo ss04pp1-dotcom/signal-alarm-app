@@ -82,6 +82,30 @@ object RealtimeSignaling {
         doc(sessionId).update("ownerCandidates", FieldValue.arrayUnion(candidate)).await()
     }
 
+    /**
+     * v1.21.10 (audit E): BATCHED candidate write — one arrayUnion carrying
+     * a whole trickle burst. Each individual arrayUnion is a separate
+     * Firestore write on the SAME doc, and Firestore sustains ~1 write/s/doc;
+     * GATHER_CONTINUALLY bursts (network change mid-session) could trip
+     * contention, and every swallowed write was a silently LOST candidate.
+     * The kid + owner engines now buffer candidates for ~0.5 s and flush
+     * through here, cutting the write rate on the session doc by ~5-10x.
+     * arrayUnion dedupes server-side, so a re-flushed batch is harmless.
+     */
+    suspend fun addKidCandidates(sessionId: String, candidates: List<String>): Result<Unit> = runCatching {
+        if (candidates.isEmpty()) return@runCatching
+        doc(sessionId)
+            .update("kidCandidates", FieldValue.arrayUnion(*candidates.toTypedArray()))
+            .await()
+    }
+
+    suspend fun addOwnerCandidates(sessionId: String, candidates: List<String>): Result<Unit> = runCatching {
+        if (candidates.isEmpty()) return@runCatching
+        doc(sessionId)
+            .update("ownerCandidates", FieldValue.arrayUnion(*candidates.toTypedArray()))
+            .await()
+    }
+
     /** Best-effort status write used by BOTH sides (live / stop / failed). */
     suspend fun setStatus(sessionId: String, status: String): Result<Unit> = runCatching {
         doc(sessionId).update(mapOf("status" to status)).await()
@@ -119,10 +143,34 @@ object RealtimeSignaling {
      * reading the doc decides freshness WITHOUT comparing wall clocks — a
      * kid phone with a skewed clock (seen in the wild: hours ahead) used to
      * discard EVERY realtime wake as "stale" and realtime never connected.
+     *
+     * v1.21.10 (audit F): TRI-STATE — the old String? collapsed "read OK but
+     * the doc is gone" (the session already ran and was deleted at its end,
+     * v1.17.4 cleanup) into the same null as "read failed" (offline). The
+     * FCM fast path treated both as optimistic, so a very-late duplicate
+     * wake for an ended+deleted session built a ZOMBIE engine — ~40-60 s of
+     * silent radio burn whose offer nobody was waiting for. Missing now
+     * means "skip, it is over"; only Unknown (offline read) stays
+     * optimistic, and the session's own watchdogs clean that case up.
      */
-    suspend fun readStatus(sessionId: String): String? = runCatching {
-        doc(sessionId).get().await().getString("status")
-    }.getOrNull()
+    sealed interface SessionDocStatus {
+        /** Doc exists (status may be null on a half-written doc). */
+        data class Found(val status: String?) : SessionDocStatus
+
+        /** Read succeeded and the doc does NOT exist — session ended + deleted. */
+        object Missing : SessionDocStatus
+
+        /** The read itself failed (offline / permission) — unknown, stay optimistic. */
+        object Unknown : SessionDocStatus
+    }
+
+    suspend fun readSessionDocStatus(sessionId: String): SessionDocStatus = try {
+        val snap = doc(sessionId).get().await()
+        if (snap.exists()) SessionDocStatus.Found(snap.getString("status"))
+        else SessionDocStatus.Missing
+    } catch (t: Exception) {
+        SessionDocStatus.Unknown
+    }
 
     /**
      * v1.17.4: delete a finished session doc. Every realtime session left

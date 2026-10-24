@@ -34,10 +34,21 @@ import android.util.Log
  *
  * [restore] puts the phone back to MODE_NORMAL when the last session ends,
  * so ringtones/media on the owner phone behave normally afterwards.
+ *
+ * v1.21.10 (audit G): restore() also puts BOTH stream volumes back where
+ * they were BEFORE the first apply() — the old restore() cleared the
+ * device + mode but left voice/music at the raised levels, so the owner's
+ * next actual phone call or media playback started at (near) MAX volume.
  */
 object RtAudioRoute {
 
     private const val TAG = "RtAudioRoute"
+
+    /** v1.21.10 (audit G): the pre-session volumes — saved by the FIRST
+     *  apply() (before anything is raised) and restored by restore().
+     *  In-memory only: apply/restore run in the same owner-app process. */
+    @Volatile private var savedVoice: Int? = null
+    @Volatile private var savedMusic: Int? = null
 
     private fun am(context: Context): AudioManager? =
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -82,6 +93,19 @@ object RtAudioRoute {
             val maxMusic = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
             val voiceTarget = if (speakerOn) maxVoice else (maxVoice * 9 / 10).coerceAtLeast(1)
             val musicTarget = if (speakerOn) maxMusic else (maxMusic * 6 / 10).coerceAtLeast(1)
+            // v1.21.10 (audit G): remember the ORIGINAL levels once, BEFORE
+            // the first raise — re-asserts (route re-assert at CONNECTED,
+            // speaker toggles mid-session) must not overwrite the baseline.
+            if (savedVoice == null && maxVoice > 0) {
+                runCatching {
+                    savedVoice = audio.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+                }
+            }
+            if (savedMusic == null && maxMusic > 0) {
+                runCatching {
+                    savedMusic = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+                }
+            }
             if (maxVoice > 0) {
                 runCatching {
                     audio.setStreamVolume(AudioManager.STREAM_VOICE_CALL, voiceTarget, 0)
@@ -97,8 +121,11 @@ object RtAudioRoute {
     }
 
     /**
-     * Back to normal phone audio (call the LAST session end / VM clear).
-     * Never throws.
+     * Back to normal phone audio (call the LAST session end / VM clear):
+     * communication device cleared, MODE_NORMAL, and — v1.21.10 (audit G)
+     * — the voice/music volumes put back to their pre-session levels (the
+     * old restore() left them at the raised values, so the owner's next
+     * real call / media playback started at max). Never throws.
      */
     fun restore(context: Context) {
         val audio = am(context) ?: return
@@ -110,7 +137,24 @@ object RtAudioRoute {
                 audio.isSpeakerphoneOn = false
             }
             audio.mode = AudioManager.MODE_NORMAL
-            Log.i(TAG, "audio route restored to normal")
+            // v1.21.10 (audit G): volumes back to the pre-apply baseline.
+            savedVoice?.let { v ->
+                runCatching {
+                    if (v in 0..audio.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)) {
+                        audio.setStreamVolume(AudioManager.STREAM_VOICE_CALL, v, 0)
+                    }
+                }
+            }
+            savedMusic?.let { v ->
+                runCatching {
+                    if (v in 0..audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)) {
+                        audio.setStreamVolume(AudioManager.STREAM_MUSIC, v, 0)
+                    }
+                }
+            }
+            savedVoice = null
+            savedMusic = null
+            Log.i(TAG, "audio route restored to normal (volumes returned)")
         }.onFailure { Log.w(TAG, "audio route restore failed: ${it.message}") }
     }
 }

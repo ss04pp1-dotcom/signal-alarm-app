@@ -478,17 +478,41 @@ object SignalHandler {
                 // the same fact-based pattern the live_* branches use for
                 // their cancel guard. An unreadable doc (offline) is treated
                 // optimistically: the session's own watchdogs clean up.
-                val sessStatus = if (sessionId.isBlank()) null
+                //
+                // v1.21.10 (audit F): the read is now TRI-STATE. A session
+                // doc that is MISSING (read OK, doc gone) is a session that
+                // already ran and was deleted at its end — the old code
+                // treated that like "offline" (optimistic), so a very-late
+                // duplicate wake for an ended session built a zombie engine
+                // (~40-60 s of silent radio burn, offer nobody wants). The
+                // owner creates the doc BEFORE the wake signal is sent, so
+                // a missing doc on the FCM fast path is never "not yet
+                // created" — it is always "already over". Skip it.
+                val sessRead = if (sessionId.isBlank()) null
                 else runCatching {
-                    RealtimeSignaling.readStatus(sessionId)
+                    RealtimeSignaling.readSessionDocStatus(sessionId)
                 }.getOrNull()
-                if (sessStatus == "failed" || sessStatus == "stop") {
-                    Log.i(
-                        TAG,
-                        "Realtime wake ${signal.signalId}: session $sessionId is " +
-                            "already '$sessStatus' — the owner gave up, not starting"
-                    )
-                    return
+                when (sessRead) {
+                    is RealtimeSignaling.SessionDocStatus.Found ->
+                        if (sessRead.status == "failed" || sessRead.status == "stop") {
+                            Log.i(
+                                TAG,
+                                "Realtime wake ${signal.signalId}: session $sessionId is " +
+                                    "already '${sessRead.status}' — the owner gave up, not starting"
+                            )
+                            return
+                        }
+                    RealtimeSignaling.SessionDocStatus.Missing -> {
+                        Log.i(
+                            TAG,
+                            "Realtime wake ${signal.signalId}: session $sessionId doc is " +
+                                "gone — the session already ended and was cleaned up, not starting"
+                        )
+                        return
+                    }
+                    // Unknown (offline read) / null (read call itself threw):
+                    // stay optimistic — the session's own watchdogs clean up.
+                    else -> Unit
                 }
                 val kind = when (signal.type) {
                     SignalType.rt_check -> RealtimeService.KIND_CHECK
