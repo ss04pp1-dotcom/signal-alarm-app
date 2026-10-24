@@ -50,20 +50,27 @@ class FirestoreRepository(
     private val fs: FirebaseFirestore by lazy { FirebaseFirestore.getInstance() }
     private val auth: FirebaseAuth by lazy { FirebaseAuth.getInstance() }
 
-        
-    suspend fun updateLocation(deviceId: String, lat: Double, lng: Double) = runCatching {
-        if (!Extensions.isOnline(context)) return@runCatching
-        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
-            .update(
-                "locationLat", lat,
-                "locationLng", lng,
-                "locationUpdatedAt", Timestamp.now()
-            )
-            .await()
-    }
+    // ---------------------------------------------------------------------
+    // v1.22.5 (audit dedup): ONE shared skeleton for every "watch a single
+    // Firestore document and emit a transformed value" flow. Twelve
+    // observers used to carry a verbatim copy of this listener body (with
+    // the v1.21.4 audit M6 note) — close NORMALLY on permanent errors so
+    // collector-side catch handlers never see them (collectors historically
+    // collected without a catch, so a rules/quota error must not crash the
+    // app); emit only when the doc exists AND the transform yields
+    // non-null. Only the transform differs per observer.
+    // ---------------------------------------------------------------------
+    private fun signalDocRef(signalId: String): com.google.firebase.firestore.DocumentReference =
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
 
-    suspend fun getDeviceLocation(deviceId: String): kotlinx.coroutines.flow.Flow<Map<String, Any>> = kotlinx.coroutines.flow.callbackFlow {
-        val listener = fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+    private fun deviceDocRef(deviceId: String): com.google.firebase.firestore.DocumentReference =
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+
+    private fun <T> observeDoc(
+        docRef: com.google.firebase.firestore.DocumentReference,
+        transform: (com.google.firebase.firestore.DocumentSnapshot) -> T?,
+    ): kotlinx.coroutines.flow.Flow<T> = kotlinx.coroutines.flow.callbackFlow {
+        val listener = docRef
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     // v1.21.4 (audit M6): close NORMALLY, not with the
@@ -77,16 +84,36 @@ class FirestoreRepository(
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
-                    val lat = snapshot.getDouble("locationLat")
-                    val lng = snapshot.getDouble("locationLng")
-                    val updated = snapshot.getTimestamp("locationUpdatedAt")
-                    if (lat != null && lng != null) {
-                        trySend(mapOf("lat" to lat, "lng" to lng, "updatedAt" to (updated?.toDate()?.time ?: 0L)))
-                    }
+                    transform(snapshot)?.let { trySend(it) }
                 }
             }
         awaitClose { listener.remove() }
     }
+
+        
+    suspend fun updateLocation(deviceId: String, lat: Double, lng: Double) = runCatching {
+        if (!Extensions.isOnline(context)) return@runCatching
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .update(
+                "locationLat", lat,
+                "locationLng", lng,
+                "locationUpdatedAt", Timestamp.now()
+            )
+            .await()
+    }
+
+    suspend fun getDeviceLocation(deviceId: String): kotlinx.coroutines.flow.Flow<Map<String, Any>> =
+        // v1.22.5 (audit dedup): shared [observeDoc] skeleton; the transform
+        // keeps the exact old semantics (emit only when BOTH coordinates
+        // exist on the device doc).
+        observeDoc(deviceDocRef(deviceId)) { snapshot ->
+            val lat = snapshot.getDouble("locationLat")
+            val lng = snapshot.getDouble("locationLng")
+            val updated = snapshot.getTimestamp("locationUpdatedAt")
+            if (lat != null && lng != null) {
+                mapOf("lat" to lat, "lng" to lng, "updatedAt" to (updated?.toDate()?.time ?: 0L))
+            } else null
+        }
 
     suspend fun getDevices(): Result<List<DeviceInfo>> = runCatching {
         val snapshot = fs.collection(Constants.FS_COLLECTION_DEVICES)
@@ -640,31 +667,16 @@ class FirestoreRepository(
         raw?.let { runCatching { SignalStatus.valueOf(it.lowercase()) }.getOrNull() }
     }.getOrNull()
 
-    fun observeSignalStatus(signalId: String): kotlinx.coroutines.flow.Flow<SignalStatus> = kotlinx.coroutines.flow.callbackFlow {
-        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    // v1.21.4 (audit M6): close NORMALLY, not with the
-                    // error — every owner-side collector collected these
-                    // flows without a catch, so a PERMANENT Firestore error
-                    // (rules change, quota) crashed the whole app. The UI's
-                    // per-feature wait ceilings own the "never answered"
-                    // messaging; a dead listener just goes quiet.
-                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
-                    close()
-                    return@addSnapshotListener
-                }
-                if (snapshot != null && snapshot.exists()) {
-                    val statusStr = snapshot.getString(Constants.FS_FIELD_STATUS) ?: SignalStatus.sent.name
-                    try {
-                        trySend(SignalStatus.valueOf(statusStr.lowercase()))
-                    } catch(e: Exception) {
-                        trySend(SignalStatus.sent)
-                    }
-                }
+    fun observeSignalStatus(signalId: String): kotlinx.coroutines.flow.Flow<SignalStatus> =
+        // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
+        observeDoc(signalDocRef(signalId)) { snapshot ->
+            val statusStr = snapshot.getString(Constants.FS_FIELD_STATUS) ?: SignalStatus.sent.name
+            try {
+                SignalStatus.valueOf(statusStr.lowercase())
+            } catch (e: Exception) {
+                SignalStatus.sent
             }
-        awaitClose { listener.remove() }
-    }
+        }
 
     /**
      * v1.6.1: like [observeSignalStatus], but also carries the machine-
@@ -674,35 +686,21 @@ class FirestoreRepository(
      * now show the REAL cause of a failure (screen off / rate limit / upload
      * timeout / accessibility off) instead of one generic guess.
      */
-    fun observeSignalStatusWithReason(signalId: String): kotlinx.coroutines.flow.Flow<Pair<SignalStatus, String?>> = kotlinx.coroutines.flow.callbackFlow {
-        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    // v1.21.4 (audit M6): close NORMALLY, not with the
-                    // error — every owner-side collector collected these
-                    // flows without a catch, so a PERMANENT Firestore error
-                    // (rules change, quota) crashed the whole app. The UI's
-                    // per-feature wait ceilings own the "never answered"
-                    // messaging; a dead listener just goes quiet.
-                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
-                    close()
-                    return@addSnapshotListener
-                }
-                if (snapshot != null && snapshot.exists()) {
-                    val statusStr = snapshot.getString(Constants.FS_FIELD_STATUS) ?: SignalStatus.sent.name
-                    val status = try {
-                        SignalStatus.valueOf(statusStr.lowercase())
-                    } catch (e: Exception) {
-                        SignalStatus.sent
-                    }
-                    val reason = if (status == SignalStatus.failed) {
-                        snapshot.getString("failReason")
-                    } else null
-                    trySend(status to reason)
-                }
+    fun observeSignalStatusWithReason(signalId: String): kotlinx.coroutines.flow.Flow<Pair<SignalStatus, String?>> =
+        // v1.22.5 (audit dedup): shared [observeDoc] skeleton; ONE snapshot
+        // still feeds both values, so status and reason stay in sync.
+        observeDoc(signalDocRef(signalId)) { snapshot ->
+            val statusStr = snapshot.getString(Constants.FS_FIELD_STATUS) ?: SignalStatus.sent.name
+            val status = try {
+                SignalStatus.valueOf(statusStr.lowercase())
+            } catch (e: Exception) {
+                SignalStatus.sent
             }
-        awaitClose { listener.remove() }
-    }
+            val reason = if (status == SignalStatus.failed) {
+                snapshot.getString("failReason")
+            } else null
+            status to reason
+        }
 
     suspend fun updateSignalAudio(signalId: String, audioBase64: String): Result<Unit> = runCatching {
         // No isOnline guard: with Firestore offline persistence the write is
@@ -718,27 +716,9 @@ class FirestoreRepository(
             .await()
     }
 
-    
-    fun observeSignalAudio(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
-        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    // v1.21.4 (audit M6): close NORMALLY, not with the
-                    // error — every owner-side collector collected these
-                    // flows without a catch, so a PERMANENT Firestore error
-                    // (rules change, quota) crashed the whole app. The UI's
-                    // per-feature wait ceilings own the "never answered"
-                    // messaging; a dead listener just goes quiet.
-                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
-                    close()
-                    return@addSnapshotListener
-                }
-                if (snapshot != null && snapshot.exists()) {
-                    trySend(snapshot.getString("audioBase64"))
-                }
-            }
-        awaitClose { listener.remove() }
-    }
+    fun observeSignalAudio(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
+        // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
+        observeDoc(signalDocRef(signalId)) { it.getString("audioBase64") }
 
     
     suspend fun updateSignalImages(signalId: String, frontBase64: String?, backBase64: String?) = runCatching {
@@ -784,30 +764,16 @@ class FirestoreRepository(
             .await()
     }
 
-    fun observeSignalImages(signalId: String): kotlinx.coroutines.flow.Flow<Map<String, String?>> = kotlinx.coroutines.flow.callbackFlow {
-        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    // v1.21.4 (audit M6): close NORMALLY, not with the
-                    // error — every owner-side collector collected these
-                    // flows without a catch, so a PERMANENT Firestore error
-                    // (rules change, quota) crashed the whole app. The UI's
-                    // per-feature wait ceilings own the "never answered"
-                    // messaging; a dead listener just goes quiet.
-                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
-                    close()
-                    return@addSnapshotListener
-                }
-                if (snapshot != null && snapshot.exists()) {
-                    val front = snapshot.getString("frontImageBase64")
-                    val back = snapshot.getString("backImageBase64")
-                    if (front != null || back != null) {
-                        trySend(mapOf("front" to front, "back" to back))
-                    }
-                }
-            }
-        awaitClose { listener.remove() }
-    }
+    fun observeSignalImages(signalId: String): kotlinx.coroutines.flow.Flow<Map<String, String?>> =
+        // v1.22.5 (audit dedup): shared [observeDoc] skeleton; keeps the
+        // old conditional emit (only when a photo actually landed).
+        observeDoc(signalDocRef(signalId)) { snapshot ->
+            val front = snapshot.getString("frontImageBase64")
+            val back = snapshot.getString("backImageBase64")
+            if (front != null || back != null) {
+                mapOf("front" to front, "back" to back)
+            } else null
+        }
 
     /**
      * v1.19.7: per-lens photo-set outcome written by the kid once BOTH
@@ -841,31 +807,18 @@ class FirestoreRepository(
     /** v1.19.7: owner-side watcher for the kid's photo-set completion
      *  marker. Emits only when the doc carries photo-set state (marker or
      *  a per-lens error), so a quiet doc costs nothing. */
-    fun observePhotoCompletion(signalId: String): kotlinx.coroutines.flow.Flow<PhotoCompletion?> = kotlinx.coroutines.flow.callbackFlow {
-        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    // v1.21.4 (audit M6): close NORMALLY, not with the
-                    // error — every owner-side collector collected these
-                    // flows without a catch, so a PERMANENT Firestore error
-                    // (rules change, quota) crashed the whole app. The UI's
-                    // per-feature wait ceilings own the "never answered"
-                    // messaging; a dead listener just goes quiet.
-                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
-                    close()
-                    return@addSnapshotListener
-                }
-                if (snapshot != null && snapshot.exists()) {
-                    val complete = snapshot.getBoolean("photoSetComplete") == true
-                    val frontError = snapshot.getString("frontPhotoError")
-                    val backError = snapshot.getString("backPhotoError")
-                    if (complete || frontError != null || backError != null) {
-                        trySend(PhotoCompletion(complete, frontError, backError))
-                    }
-                }
-            }
-        awaitClose { listener.remove() }
-    }
+    fun observePhotoCompletion(signalId: String): kotlinx.coroutines.flow.Flow<PhotoCompletion?> =
+        // v1.22.5 (audit dedup): shared [observeDoc] skeleton; keeps the
+        // old conditional emit (marker or a per-lens error) — a quiet doc
+        // costs nothing.
+        observeDoc(signalDocRef(signalId)) { snapshot ->
+            val complete = snapshot.getBoolean("photoSetComplete") == true
+            val frontError = snapshot.getString("frontPhotoError")
+            val backError = snapshot.getString("backPhotoError")
+            if (complete || frontError != null || backError != null) {
+                PhotoCompletion(complete, frontError, backError)
+            } else null
+        }
 
     /** Write the captured screen frame (base64 JPEG) onto the signal doc. */
     suspend fun updateSignalScreenshot(signalId: String, screenshotBase64: String) = runCatching {
@@ -881,26 +834,9 @@ class FirestoreRepository(
     }
 
     /** Sender-side live listener for a screenshot result. */
-    fun observeSignalScreenshot(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
-        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    // v1.21.4 (audit M6): close NORMALLY, not with the
-                    // error — every owner-side collector collected these
-                    // flows without a catch, so a PERMANENT Firestore error
-                    // (rules change, quota) crashed the whole app. The UI's
-                    // per-feature wait ceilings own the "never answered"
-                    // messaging; a dead listener just goes quiet.
-                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
-                    close()
-                    return@addSnapshotListener
-                }
-                if (snapshot != null && snapshot.exists()) {
-                    trySend(snapshot.getString("screenshotBase64"))
-                }
-            }
-        awaitClose { listener.remove() }
-    }
+    fun observeSignalScreenshot(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
+        // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
+        observeDoc(signalDocRef(signalId)) { it.getString("screenshotBase64") }
 
     suspend fun markSignalDelivered(signalId: String) = runCatching {
         // No isOnline guard — Firestore queues offline and syncs later.
@@ -1179,26 +1115,9 @@ class FirestoreRepository(
             .await()
     }
 
-    fun observeSignalUsage(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
-        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    // v1.21.4 (audit M6): close NORMALLY, not with the
-                    // error — every owner-side collector collected these
-                    // flows without a catch, so a PERMANENT Firestore error
-                    // (rules change, quota) crashed the whole app. The UI's
-                    // per-feature wait ceilings own the "never answered"
-                    // messaging; a dead listener just goes quiet.
-                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
-                    close()
-                    return@addSnapshotListener
-                }
-                if (snapshot != null && snapshot.exists()) {
-                    trySend(snapshot.getString("usageReport"))
-                }
-            }
-        awaitClose { listener.remove() }
-    }
+    fun observeSignalUsage(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
+        // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
+        observeDoc(signalDocRef(signalId)) { it.getString("usageReport") }
 
     suspend fun clearSignalUsageField(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
@@ -1221,26 +1140,9 @@ class FirestoreRepository(
             .await()
     }
 
-    fun observeSignalCalls(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
-        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    // v1.21.4 (audit M6): close NORMALLY, not with the
-                    // error — every owner-side collector collected these
-                    // flows without a catch, so a PERMANENT Firestore error
-                    // (rules change, quota) crashed the whole app. The UI's
-                    // per-feature wait ceilings own the "never answered"
-                    // messaging; a dead listener just goes quiet.
-                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
-                    close()
-                    return@addSnapshotListener
-                }
-                if (snapshot != null && snapshot.exists()) {
-                    trySend(snapshot.getString("callsReport"))
-                }
-            }
-        awaitClose { listener.remove() }
-    }
+    fun observeSignalCalls(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
+        // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
+        observeDoc(signalDocRef(signalId)) { it.getString("callsReport") }
 
     suspend fun clearSignalCallsField(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
@@ -1262,26 +1164,9 @@ class FirestoreRepository(
             .await()
     }
 
-    fun observeSignalNotif(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
-        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    // v1.21.4 (audit M6): close NORMALLY, not with the
-                    // error — every owner-side collector collected these
-                    // flows without a catch, so a PERMANENT Firestore error
-                    // (rules change, quota) crashed the whole app. The UI's
-                    // per-feature wait ceilings own the "never answered"
-                    // messaging; a dead listener just goes quiet.
-                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
-                    close()
-                    return@addSnapshotListener
-                }
-                if (snapshot != null && snapshot.exists()) {
-                    trySend(snapshot.getString("notifReport"))
-                }
-            }
-        awaitClose { listener.remove() }
-    }
+    fun observeSignalNotif(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
+        // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
+        observeDoc(signalDocRef(signalId)) { it.getString("notifReport") }
 
     suspend fun clearSignalNotifField(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
@@ -1307,26 +1192,9 @@ class FirestoreRepository(
     }
 
     /** Owner side: watch for the listing of a file_browse signal. */
-    fun observeSignalFileList(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
-        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    // v1.21.4 (audit M6): close NORMALLY, not with the
-                    // error — every owner-side collector collected these
-                    // flows without a catch, so a PERMANENT Firestore error
-                    // (rules change, quota) crashed the whole app. The UI's
-                    // per-feature wait ceilings own the "never answered"
-                    // messaging; a dead listener just goes quiet.
-                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
-                    close()
-                    return@addSnapshotListener
-                }
-                if (snapshot != null && snapshot.exists()) {
-                    trySend(snapshot.getString("fileList"))
-                }
-            }
-        awaitClose { listener.remove() }
-    }
+    fun observeSignalFileList(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
+        // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
+        observeDoc(signalDocRef(signalId)) { it.getString("fileList") }
 
     suspend fun clearSignalFileListField(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
@@ -1349,26 +1217,9 @@ class FirestoreRepository(
     }
 
     /** Owner side: watch for the done marker of a file_download signal. */
-    fun observeSignalFileDone(signalId: String): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.callbackFlow {
-        val listener = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    // v1.21.4 (audit M6): close NORMALLY, not with the
-                    // error — every owner-side collector collected these
-                    // flows without a catch, so a PERMANENT Firestore error
-                    // (rules change, quota) crashed the whole app. The UI's
-                    // per-feature wait ceilings own the "never answered"
-                    // messaging; a dead listener just goes quiet.
-                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
-                    close()
-                    return@addSnapshotListener
-                }
-                if (snapshot != null && snapshot.exists()) {
-                    trySend(snapshot.getString("fileDone"))
-                }
-            }
-        awaitClose { listener.remove() }
-    }
+    fun observeSignalFileDone(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
+        // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
+        observeDoc(signalDocRef(signalId)) { it.getString("fileDone") }
 
     suspend fun clearSignalFileDoneField(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)

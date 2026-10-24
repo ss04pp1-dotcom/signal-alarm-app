@@ -339,12 +339,8 @@ class AudioService : LifecycleService() {
 
     /** Tell the sender the command failed so they stop waiting. */
     private fun reportFailure(signalId: String, reason: String) {
-        val app = application as SignalApp
-        app.appScope.launch {
-            withTimeoutOrNull(8_000L) {
-                app.firestoreRepository.markSignalFailed(signalId, reason)
-            }
-        }
+        // v1.22.5 (audit dedup): delegated to the shared SignalApp helper.
+        (application as SignalApp).reportSignalFailure(signalId, reason)
     }
 
     private fun releaseRecorderSafely() {

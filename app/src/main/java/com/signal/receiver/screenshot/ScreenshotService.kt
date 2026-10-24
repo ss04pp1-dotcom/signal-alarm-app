@@ -532,14 +532,8 @@ class ScreenshotService : AccessibilityService() {
     }
 
     private fun reportFailure(appContext: Context, signalId: String, reason: String) {
-        runCatching {
-            val app = SignalApp.get(appContext)
-            app.appScope.launch {
-                withTimeoutOrNull(8_000L) {
-                    app.firestoreRepository.markSignalFailed(signalId, reason)
-                }
-            }
-        }
+        // v1.22.5 (audit dedup): delegated to the shared SignalApp helper.
+        runCatching { SignalApp.get(appContext).reportSignalFailure(signalId, reason) }
     }
 
     // =====================================================================

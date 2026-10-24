@@ -47,6 +47,22 @@ class SignalApp : Application(), Configuration.Provider {
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
+    /**
+     * v1.22.5 (audit dedup): the six capture services (audio / live stream /
+     * screenshot / camera / location / files) each carried a verbatim copy
+     * of this "write the failure onto the signal doc" dance. One shared
+     * implementation now; the services keep their thin private wrappers.
+     * Same semantics as the copies: 8 s ceiling, best-effort, never throws.
+     */
+    fun reportSignalFailure(signalId: String?, reason: String) {
+        val id = signalId ?: return
+        appScope.launch {
+            kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                firestoreRepository.markSignalFailed(id, reason)
+            }
+        }
+    }
+
     // --- Storage ---
     lateinit var settingsStore: SettingsStore
         private set

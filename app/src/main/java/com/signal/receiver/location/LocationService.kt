@@ -214,13 +214,9 @@ class LocationService : LifecycleService() {
 
     /** Tell the sender the command failed so they stop waiting. */
     private fun reportFailure(signalId: String?, reason: String) {
-        val id = signalId ?: return
-        val app = SignalApp.get(this)
-        app.appScope.launch {
-            withTimeoutOrNull(8_000L) {
-                app.firestoreRepository.markSignalFailed(id, reason)
-            }
-        }
+        // v1.22.5 (audit dedup): delegated to the shared SignalApp helper
+        // (which also owns the null-id no-op).
+        SignalApp.get(this).reportSignalFailure(signalId, reason)
     }
 
     private fun hasLocationWhileInUse(): Boolean =

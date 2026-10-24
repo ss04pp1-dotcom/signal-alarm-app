@@ -944,12 +944,8 @@ class LiveStreamService : LifecycleService() {
     }
 
     private fun reportFailure(signalId: String, reason: String) {
-        val app = SignalApp.get(this)
-        app.appScope.launch {
-            kotlinx.coroutines.withTimeoutOrNull(8_000L) {
-                app.firestoreRepository.markSignalFailed(signalId, reason)
-            }
-        }
+        // v1.22.5 (audit dedup): delegated to the shared SignalApp helper.
+        SignalApp.get(this).reportSignalFailure(signalId, reason)
     }
 
     private fun typedFgs(kind: String?): Int = when {
