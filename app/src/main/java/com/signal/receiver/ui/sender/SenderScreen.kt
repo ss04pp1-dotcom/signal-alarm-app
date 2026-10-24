@@ -2258,3 +2258,4 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             )
         }
     }
+}
