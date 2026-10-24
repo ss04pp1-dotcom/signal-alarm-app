@@ -35,6 +35,7 @@ import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
 
 /**
@@ -314,6 +315,23 @@ class CameraService : LifecycleService() {
                     withTimeoutOrNull(8_000L) {
                         app.firestoreRepository.markPhotoSetComplete(signalId, frontErr, backErr)
                     }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            // v1.22.3 (audit H4): this pipeline had try/finally with NO
+            // catch — a flaky camera HAL answer (provider await() throwing,
+            // an OOM mid-bitmap) propagated into lifecycleScope and crashed
+            // the WHOLE app. Any surprise now reports an honest failure to
+            // the owner and lets the finally below stop the service cleanly.
+            // In-flight appScope upload jobs (if any photo existed) keep
+            // running and still write their per-lens markers.
+            Log.e(TAG, "capture pipeline crashed", t)
+            val app = SignalApp.get(this)
+            app.appScope.launch {
+                withTimeoutOrNull(8_000L) {
+                    app.firestoreRepository.markSignalFailed(signalId, "camera_capture_failed")
                 }
             }
         } finally {

@@ -481,6 +481,18 @@ class FirestoreRepository(
     }.getOrNull()
 
     /**
+     * v1.22.3 (audit H3): the account_link DIRECT path fetches the payload
+     * AND the doc's senderUid in one read — the sender's uid is the origin
+     * proof AccountLinker verifies before applying any credentials.
+     */
+    suspend fun getSignalPayloadAndSender(signalId: String): Pair<String?, String?> =
+        runCatching {
+            val doc = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .get().await()
+            doc.getString("payload")?.takeIf { it.isNotBlank() } to doc.getString("senderUid")
+        }.getOrNull(null to null)
+
+    /**
      * v1.19.4 — owner-side LINK watcher probe. Reads a signal doc's
      * status + reason without touching it. Success(null) = the doc no
      * longer exists (the kid consumed + DELETED it = the link applied);

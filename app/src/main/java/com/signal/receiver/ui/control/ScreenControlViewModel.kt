@@ -270,7 +270,10 @@ class ScreenControlViewModel(
 
     /** Create the signaling doc + wake the kid. False = cannot even start. */
     private suspend fun rtSetupOk(sessionId: String): Boolean {
-        if (RealtimeSignaling.createSession(sessionId, RealtimeService.KIND_CONTROL).isFailure) {
+        // v1.22.3 (audit H1): the session doc records its TARGET device so
+        // the rules can bind kid access to exactly that phone.
+        val target = _ui.value.targetDeviceId
+        if (RealtimeSignaling.createSession(sessionId, RealtimeService.KIND_CONTROL, target).isFailure) {
             return false
         }
         val sent = withTimeoutOrNull(10_000L) {

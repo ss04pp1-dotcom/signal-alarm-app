@@ -158,10 +158,46 @@ object AccountLinker {
      * directly). Returns true on success.
      */
     suspend fun handleLinkSignal(app: SignalApp, signalId: String): Boolean {
-        // 1. Fetch the encrypted payload.
-        val payload = app.firestoreRepository.getSignalPayload(signalId)
+        // 1. Fetch the encrypted payload + the doc's senderUid in ONE read.
+        val (payload, senderUid) = app.firestoreRepository.getSignalPayloadAndSender(signalId)
         if (payload.isNullOrBlank()) {
             Log.w(TAG, "account_link $signalId has no payload — ignoring")
+            return false
+        }
+        // 2. v1.22.3 (audit H3): ORIGIN AUTHENTICATION. The payload's RSA
+        //    encryption only proves "someone encrypted to THIS phone's
+        //    public key" — and that key is (or was) world-readable in the
+        //    devices doc under the old open rules. Anyone who could CREATE
+        //    a signal doc could deliver THEIR OWN credentials and this
+        //    phone would silently sign into the ATTACKER's account (media
+        //    key + session replaced). Two guards close that:
+        //    • a phone already on the shared account (the owner phone, or
+        //      a paired kid — its custom token carries the SAME uid) only
+        //      accepts a link whose senderUid equals the account uid —
+        //      exactly what the owner's sendAccountLinkSignal writes;
+        //    • an ANONYMOUS (unlinked) phone refuses the direct path
+        //      outright: the Worker pairing channel (/api/pair/poll,
+        //      pairAnonUid-bound to the session that registered this
+        //      device) is the only trusted delivery for a phone with no
+        //      session to verify against. SignalHandler's existing
+        //      fallback routes there.
+        val accountUid = app.authGate.accountUser()?.uid
+        if (accountUid == null) {
+            Log.w(
+                TAG,
+                "account_link $signalId: direct path refused for anonymous/unlinked " +
+                    "session — worker pairing channel only"
+            )
+            return false
+        }
+        if (senderUid != accountUid) {
+            Log.e(
+                TAG,
+                "account_link $signalId REJECTED: senderUid " +
+                    "${senderUid ?: "<missing>"} != account uid — foreign-origin " +
+                    "credential delivery"
+            )
+            app.firestoreRepository.clearSignalPayload(signalId)
             return false
         }
         return applyLinkPayload(app, signalId, payload)

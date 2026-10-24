@@ -11,6 +11,7 @@ import android.location.Location
 import android.os.Build
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -38,8 +39,26 @@ class LocationService : LifecycleService() {
     private val TAG = "LocationService"
     private var wakeLock: PowerManager.WakeLock? = null
 
+    /** v1.22.3 (audit H7): throttle/cap bookkeeping — see [shouldUpload]. */
+    private var lastUploaded: Location? = null
+    private var lastUploadAtMs = 0L
+    private var sessionStartElapsedMs = 0L
+
     companion object {
         private const val NOTIF_ID = 2001
+
+        /** v1.22.3 (audit H7): tracking session ceiling — 60 minutes. */
+        private const val SESSION_CAP_MS = 60 * 60_000L
+
+        /** v1.22.3 (audit H7): minimum time between two Firestore writes. */
+        private const val UPLOAD_MIN_INTERVAL_MS = 10_000L
+
+        /** v1.22.3 (audit H7): minimum movement (meters) to re-publish. */
+        private const val UPLOAD_MIN_MOVE_M = 25f
+
+        /** v1.22.3 (audit H7): stationary heartbeat — a still-alive write
+         *  even when the phone has not moved. */
+        private const val UPLOAD_MAX_GAP_MS = 120_000L
 
         /**
          * Live reference to the running service instance (same process).
@@ -57,17 +76,53 @@ class LocationService : LifecycleService() {
         override fun onLocationResult(locationResult: LocationResult) {
             super.onLocationResult(locationResult)
             val location: Location? = locationResult.lastLocation
-            if (location != null) {
-                Log.d(TAG, "Location updated: ${location.latitude}, ${location.longitude}")
-                lifecycleScope.launch {
-                    val app = (application as SignalApp)
-                    val settings = app.settingsStore.data.first()
+            if (location == null) return
+            // v1.22.3 (audit M/privacy): GPS coordinates used to go to
+            // logcat on every fix — a parental-monitoring app leaking the
+            // child's live position to any attached log reader. Never again.
+            // v1.22.3 (audit H7): session cap — a forgotten start_location
+            // used to run HIGH_ACCURACY GPS + a Firestore write per fix for
+            // an UNLIMITED time (battery + quota drain). One hour is far
+            // beyond any real tracking need; after that the service stops
+            // itself exactly like a remote STOP.
+            if (SystemClock.elapsedRealtime() - sessionStartElapsedMs > SESSION_CAP_MS) {
+                Log.i(TAG, "Tracking session cap (${SESSION_CAP_MS / 60_000} min) reached — stopping")
+                stopFromRemote()
+                return
+            }
+            if (!shouldUpload(location)) return
+            lastUploaded = location
+            lastUploadAtMs = SystemClock.elapsedRealtime()
+            lifecycleScope.launch {
+                val app = (application as SignalApp)
+                val settings = app.settingsStore.data.first()
+                // v1.22.3 (audit H5 family): bounded write — offline this
+                // coroutine used to pile up one per 3 s fix, forever.
+                withTimeoutOrNull(15_000L) {
                     app.firestoreRepository.updateLocation(
                         settings.deviceId, location.latitude, location.longitude
                     )
                 }
             }
         }
+    }
+
+    /**
+     * v1.22.3 (audit H7): upload throttle — write a fix to Firestore only
+     * when it is BOTH at least [UPLOAD_MIN_INTERVAL_MS] after the previous
+     * write AND the phone moved at least [UPLOAD_MIN_MOVE_M] since it…
+     * EXCEPT the [UPLOAD_MAX_GAP_MS] heartbeat, which confirms the tracker
+     * is still alive even for a stationary phone. A forgotten tracking
+     * session on a desk used to cost ~20-30 writes/min for nothing; now a
+     * stationary phone costs one write per 2 minutes and a driving phone at
+     * most 6/min (the 10 s floor).
+     */
+    private fun shouldUpload(loc: Location): Boolean {
+        val last = lastUploaded ?: return true
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = now - lastUploadAtMs
+        if (elapsed >= UPLOAD_MAX_GAP_MS) return true
+        return elapsed >= UPLOAD_MIN_INTERVAL_MS && last.distanceTo(loc) >= UPLOAD_MIN_MOVE_M
     }
 
     override fun onCreate() {
@@ -187,6 +242,12 @@ class LocationService : LifecycleService() {
                 Looper.getMainLooper()
             )
             isTracking = true
+            // v1.22.3 (audit H7): fresh session clock + clean throttle state
+            // — a RESTART (owner re-tapped track) must not inherit the
+            // previous session's cap budget or stale "last uploaded" fix.
+            sessionStartElapsedMs = SystemClock.elapsedRealtime()
+            lastUploaded = null
+            lastUploadAtMs = 0L
         } catch (e: SecurityException) {
             Log.e(TAG, "Missing location permissions", e)
         }

@@ -21,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileInputStream
 
@@ -256,9 +257,12 @@ class FileService : LifecycleService() {
                     // Sequential (awaited) write — the done marker must never
                     // overtake a chunk. A single failure aborts the whole
                     // download with a clear reason.
-                    val wrote = runCatching {
+                    // v1.22.3 (audit H5): 45 s ceiling per chunk — offline,
+                    // the FIRST write used to suspend forever and the whole
+                    // service stuck mid-download, forever.
+                    val wrote = withTimeoutOrNull(45_000L) {
                         app.firestoreRepository.writeLiveChunk(signalId, seq, KIND_FILE, b64)
-                    }.isSuccess
+                    }?.isSuccess == true
                     if (!wrote) {
                         reportFailure(signalId, "file_upload_failed")
                         return
@@ -272,9 +276,9 @@ class FileService : LifecycleService() {
                     .put("size", size)
                     .put("chunks", seq)
                     .toString()
-                val marked = runCatching {
+                val marked = withTimeoutOrNull(45_000L) {
                     app.firestoreRepository.updateSignalFileDone(signalId, done)
-                }.isSuccess
+                }?.isSuccess == true
                 if (!marked) reportFailure(signalId, "file_upload_failed")
                 Log.i(TAG, "Download complete: $seq chunks")
             }
@@ -425,9 +429,11 @@ class FileService : LifecycleService() {
 
         if (preview != null) {
             val b64 = Base64.encodeToString(preview, Base64.DEFAULT)
-            val wrote = runCatching {
+            // v1.22.3 (audit H5): 45 s ceiling — same offline-hang fix as
+            // the download path.
+            val wrote = withTimeoutOrNull(45_000L) {
                 app.firestoreRepository.writeLiveChunk(signalId, 0, KIND_FILE, b64)
-            }.isSuccess
+            }?.isSuccess == true
             if (!wrote) {
                 reportFailure(signalId, "file_upload_failed")
                 return
@@ -442,9 +448,9 @@ class FileService : LifecycleService() {
             .put("w", w)
             .put("h", h)
         if (scrubPosMs >= 0) done.put("posMs", scrubPosMs)
-        val marked = runCatching {
+        val marked = withTimeoutOrNull(45_000L) {
             app.firestoreRepository.updateSignalFileDone(signalId, done.toString())
-        }.isSuccess
+        }?.isSuccess == true
         if (!marked) reportFailure(signalId, "file_upload_failed")
         Log.i(
             TAG,

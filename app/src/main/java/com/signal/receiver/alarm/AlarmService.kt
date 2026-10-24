@@ -83,7 +83,12 @@ class AlarmService : LifecycleService() {
         when (intent.action) {
             Constants.ACTION_START_ALARM -> startAlarm(intent)
             Constants.ACTION_STOP_ALARM -> { satisfyForegroundContract(); stopSelfSafely() }
-            Constants.ACTION_SNOOZE_ALARM -> snoozeAlarm()
+            // v1.22.3 (audit H6): a fresh-service snooze (AlarmActivity up,
+            // service killed, user taps SNOOZE -> startForegroundService)
+            // skipped the contract satisfaction the STOP/default branches
+            // already had — ForegroundServiceDidNotStartInTimeException
+            // crash, the exact crash this helper exists to prevent.
+            Constants.ACTION_SNOOZE_ALARM -> { satisfyForegroundContract(); snoozeAlarm() }
             else -> { satisfyForegroundContract(); stopSelfSafely() }
         }
         return START_STICKY

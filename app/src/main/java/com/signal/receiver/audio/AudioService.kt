@@ -281,8 +281,18 @@ class AudioService : LifecycleService() {
                 if (bytes.isNotEmpty()) {
                     val base64 = Base64.encodeToString(bytes, Base64.DEFAULT)
                     Log.d(TAG, "Uploading audio of size ${bytes.size} bytes for signal $signalId")
-                    val result = app.firestoreRepository.updateSignalAudio(signalId, base64)
-                    if (result.isFailure) {
+                    // v1.22.3 (audit H5): updateSignalAudio had NO ceiling —
+                    // offline, the Firestore write suspends forever waiting
+                    // for the backend: the "Mic in use" notification sticks,
+                    // stopSelf() is never reached and the NEXT recording
+                    // eats audio_busy. 60 s ceiling (audio is the biggest
+                    // single payload); a timeout takes the SAME
+                    // queueForRetry path as a thrown failure — the SDK's own
+                    // offline queue may still deliver the write later.
+                    val result = withTimeoutOrNull(60_000L) {
+                        app.firestoreRepository.updateSignalAudio(signalId, base64)
+                    }
+                    if (result == null || result.isFailure) {
                         // The Firestore write itself threw (auth hiccup, disk
                         // issue…). Keep the audio in a durable file queue and
                         // retry automatically once the network is healthy —

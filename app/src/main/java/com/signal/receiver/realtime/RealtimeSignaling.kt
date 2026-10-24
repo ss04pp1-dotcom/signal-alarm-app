@@ -62,12 +62,28 @@ object RealtimeSignaling {
     private fun doc(sessionId: String) =
         FirebaseFirestore.getInstance().collection(COL).document(sessionId)
 
-    /** Owner creates the session doc BEFORE sending the wake signal. */
-    suspend fun createSession(sessionId: String, kind: String): Result<Unit> = runCatching {
+    /** Owner creates the session doc BEFORE sending the wake signal.
+     *
+     *  v1.22.3 (audit H1): the doc now records WHICH kid device the
+     *  session targets (targetDid). The rules bind every kid read/update/
+     *  delete of the doc to that device and freeze the owner-owned
+     *  signaling fields — until now any paired kid could answer or patch
+     *  ANOTHER kid's session (offer/answer substitution = stream hijack
+     *  / monitoring evasion). DEPLOY ORDER: the OWNER phone must run this
+     *  version BEFORE the tightened rules go live (docs/SECURITY.md) —
+     *  old-owner docs carry no targetDid and the new rules deny kid
+     *  access to them.
+     */
+    suspend fun createSession(
+        sessionId: String,
+        kind: String,
+        targetDid: String,
+    ): Result<Unit> = runCatching {
         doc(sessionId).set(
             mapOf(
                 "kind" to kind,
                 "status" to "pending",
+                "targetDid" to targetDid,
                 "createdAt" to FieldValue.serverTimestamp(),
             )
         ).await()

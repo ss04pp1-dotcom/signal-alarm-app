@@ -506,13 +506,22 @@ describe('v1.21.0 kid sessions — signals + live chunks', () => {
 describe('v1.21.0 kid sessions — rt_sessions + config', () => {
   // v1.21.10 (audit B): the kid service's session finally-block deletes
   // the session doc at session end (app behavior since v1.17.4), so the
-  // rules now allow kid DELETE. The kid can already UPDATE every field
-  // on these docs, so delete grants no new power; CREATE stays owner-only
-  // (the owner's app creates the session before the wake signal).
-  it('kid can GET + UPDATE + DELETE a session doc; CANNOT create', async () => {
+  // rules now allow kid DELETE. CREATE stays owner-only (the owner's app
+  // creates the session before the wake signal).
+  // v1.22.3 (audit H1): kid access is now BOUND to the session's targetDid
+  // (the owner stamps it at create time) and the owner-owned signaling
+  // fields are frozen for kid updates. Old unbound sessions (no targetDid)
+  // are denied to kids entirely.
+  const boundSession = {
+    kind: 'check',
+    status: 'pending',
+    targetDid: 'dev_kid1',
+    createdAt: new Date(),
+  };
+
+  it('target kid can GET + UPDATE + DELETE its session; CANNOT create', async () => {
     await assertSucceeds(
-      ownerDb().collection('rt_sessions').doc('sess_1')
-        .set({ kind: 'check', status: 'pending', createdAt: new Date() })
+      ownerDb().collection('rt_sessions').doc('sess_1').set(boundSession)
     );
     const kid = kidDb();
     await assertSucceeds(kid.collection('rt_sessions').doc('sess_1').get());
@@ -523,6 +532,78 @@ describe('v1.21.0 kid sessions — rt_sessions + config', () => {
       kid.collection('rt_sessions').doc('sess_2').set({ kind: 'check', status: 'pending' })
     );
     await assertSucceeds(kid.collection('rt_sessions').doc('sess_1').delete());
+  });
+
+  it('v1.22.3 (audit H1): ANOTHER paired kid is denied get/update/delete on a session that does not target it', async () => {
+    await assertSucceeds(
+      ownerDb().collection('rt_sessions').doc('sess_h1').set(boundSession)
+    );
+    const otherKid = kidDb('dev_kid2');
+    // The pre-v1.22.3 rules let ANY paired kid overwrite ANY session's
+    // offer/answer — answer substitution connected the owner to the WRONG
+    // phone (monitoring evasion).
+    await assertFails(otherKid.collection('rt_sessions').doc('sess_h1').get());
+    await assertFails(
+      otherKid.collection('rt_sessions').doc('sess_h1').update({ offerSdp: 'v=0 evil' })
+    );
+    await assertFails(
+      otherKid.collection('rt_sessions').doc('sess_h1').update({ answerSdp: 'v=0 evil' })
+    );
+    await assertFails(otherKid.collection('rt_sessions').doc('sess_h1').delete());
+  });
+
+  it('v1.22.3 (audit H1): the target kid cannot touch owner-owned signaling fields', async () => {
+    await assertSucceeds(
+      ownerDb().collection('rt_sessions').doc('sess_h2').set(boundSession)
+    );
+    const kid = kidDb();
+    // The owner's answer / candidates / shared TURN creds are never
+    // writable by the kid — a forged answer used to fool the owner into
+    // connecting to the wrong phone.
+    await assertFails(
+      kid.collection('rt_sessions').doc('sess_h2').update({ answerSdp: 'v=0 forged' })
+    );
+    await assertFails(
+      kid.collection('rt_sessions').doc('sess_h2').update({
+        ownerCandidates: ['evil|0|candidate:1 1 udp 999 1.2.3.4 9999 typ relay'],
+      })
+    );
+    await assertFails(
+      kid.collection('rt_sessions').doc('sess_h2').update({ ownerIce: '{"iceServers":[]}' })
+    );
+  });
+
+  it('v1.22.3 (audit H1): the target kid cannot re-target or re-kind the session', async () => {
+    await assertSucceeds(
+      ownerDb().collection('rt_sessions').doc('sess_h3').set(boundSession)
+    );
+    const kid = kidDb();
+    await assertFails(
+      kid.collection('rt_sessions').doc('sess_h3').update({ targetDid: 'dev_kid2' })
+    );
+    await assertFails(
+      kid.collection('rt_sessions').doc('sess_h3').update({ kind: 'audio' })
+    );
+    // Sanity: the kid's OWN fields still work on the same doc.
+    await assertSucceeds(
+      kid.collection('rt_sessions').doc('sess_h3').update({
+        offerSdp: 'v=0 ok',
+        status: 'live',
+        kidIce: '{"iceServers":[]}',
+      })
+    );
+  });
+
+  it('v1.22.3 (audit H1): a session WITHOUT targetDid (old-owner doc) is denied to kids', async () => {
+    await assertSucceeds(
+      ownerDb().collection('rt_sessions').doc('sess_h4')
+        .set({ kind: 'check', status: 'pending', createdAt: new Date() })
+    );
+    const kid = kidDb();
+    await assertFails(kid.collection('rt_sessions').doc('sess_h4').get());
+    await assertFails(
+      kid.collection('rt_sessions').doc('sess_h4').update({ offerSdp: 'v=0' })
+    );
   });
 
   it('config/media_key_* docs are denied to EVERYONE (owner, kid, attacker)', async () => {

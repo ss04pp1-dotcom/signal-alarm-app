@@ -213,7 +213,16 @@ class RealtimeEngine(
     private var currentCameraName: String? = null
 
     private var surfaceHelper: SurfaceTextureHelper? = null
+
+    /** v1.22.3 (audit H14): pc is written on the engine executor and read
+     *  from WebRTC signaling threads (SDP callbacks, getStats) and the
+     *  frame pump — @Volatile so no thread ever acts on a stale reference. */
+    @Volatile
     private var pc: PeerConnection? = null
+
+    /** v1.22.3 (audit H14): same cross-thread visibility for the channels
+     *  (written on the executor, read by WebRTC observers + the pump). */
+    @Volatile
     private var dataChannel: DataChannel? = null
 
     /**
@@ -221,6 +230,7 @@ class RealtimeEngine(
      * reliable, CONTROL-kind sessions only. See the creation-site comment
      * in [start] for why commands must NOT ride the frame lane.
      */
+    @Volatile
     private var controlChannel: DataChannel? = null
     private val appliedCandidates = HashSet<String>()
     /** v1.20.3: candidates that arrived before pc / remoteDescription was
@@ -235,6 +245,18 @@ class RealtimeEngine(
 
     @Volatile
     private var stopped = false
+
+    /**
+     * v1.22.3 (audit H14 — the RealtimeClient v1.14.0 pcEpoch port): the
+     * SDP offer chain's callbacks arrive on WebRTC's signaling thread and
+     * used to dereference the SHARED `pc` field (pc!!…) — after stop()
+     * disposed that pc, a late onCreateSuccess / onSetSuccess hit a dead
+     * native object (use-after-free class). The engine never rebuilds its
+     * pc (a relay retry builds a whole NEW engine), so a monotonic counter
+     * bumped once in stop() is enough: callbacks capture it at pc-build
+     * time and go silent the moment it moves.
+     */
+    private val pcEpoch = java.util.concurrent.atomic.AtomicInteger(0)
 
     // ---------------------------------------------------------------- public
 
@@ -458,24 +480,37 @@ class RealtimeEngine(
                 dataChannel = pc!!.createDataChannel("rt", dcInit)
                 dataChannel!!.registerObserver(dcObserver)
 
-                pc!!.createOffer(object : SdpObserver {
+                // v1.22.3 (audit H14): capture the pc + epoch NOW — every
+                // async callback below uses the captured reference and
+                // verifies the epoch, so a stop() that disposes the pc
+                // mid-negotiation leaves these callbacks silently inert
+                // instead of dereferencing freed native memory (the
+                // client-side pcEpoch pattern, finally ported).
+                val builtPc = pc!!
+                val epoch = pcEpoch.get()
+                builtPc.createOffer(object : SdpObserver {
                     override fun onCreateSuccess(desc: SessionDescription) {
-                        pc!!.setLocalDescription(object : SdpObserver {
+                        if (stopped || pcEpoch.get() != epoch) return
+                        builtPc.setLocalDescription(object : SdpObserver {
                             override fun onSetSuccess() {
+                                if (stopped || pcEpoch.get() != epoch) return
                                 listener.onLocalOffer(desc.description)
                             }
                             override fun onCreateSuccess(p0: SessionDescription?) {}
                             override fun onCreateFailure(p0: String?) {}
                             override fun onSetFailure(p0: String?) {
+                                if (pcEpoch.get() != epoch) return
                                 listener.onStateChanged("failed")
                             }
                         }, desc)
                     }
                     override fun onSetSuccess() {}
                     override fun onCreateFailure(error: String?) {
+                        if (pcEpoch.get() != epoch) return
                         listener.onStateChanged("failed")
                     }
                     override fun onSetFailure(error: String?) {
+                        if (pcEpoch.get() != epoch) return
                         listener.onStateChanged("failed")
                     }
                 }, MediaConstraints())
@@ -501,7 +536,7 @@ class RealtimeEngine(
                 p.setRemoteDescription(
                     object : SdpObserver {
                         override fun onSetSuccess() {
-                            executor.execute {
+                            post {
                                 remoteDescriptionSet = true
                                 val cur = pc
                                 if (cur != null && pendingRemoteCandidates.isNotEmpty()) {
@@ -801,6 +836,9 @@ class RealtimeEngine(
     fun stop() {
         if (stopped) return
         stopped = true
+        // v1.22.3 (audit H14): invalidate in-flight SDP callbacks BEFORE
+        // the teardown below disposes the pc they may be about to touch.
+        pcEpoch.incrementAndGet()
         executor.execute {
             runCatching {
                 videoCapturer?.let { c -> runCatching { c.stopCapture() } }
@@ -822,6 +860,21 @@ class RealtimeEngine(
 
     // ---------------------------------------------------------------- private
 
+    /**
+     * v1.22.3 (audit H13): guarded executor post. The v1.21.5 (audit N2)
+     * fix guarded onRemoteAnswer/onRemoteCandidate, but three more bare
+     * execute() calls survived inside WebRTC callbacks (the candidate
+     * flush, CONNECTED's applyPreferFramerate and the camswap hop): a
+     * late callback after stop() shut the executor down threw
+     * RejectedExecutionException straight out of a native thread and
+     * crashed the app. A rejected late callback is a logged no-op now.
+     */
+    private fun post(block: () -> Unit) {
+        runCatching { executor.execute(block) }.onFailure {
+            Log.w(TAG, "late callback rejected (engine stopped): ${it.message}")
+        }
+    }
+
     private val pcObserver = object : PeerConnection.Observer {
         override fun onIceCandidate(candidate: IceCandidate) {
             ownCandidates.add(candidate.sdp)
@@ -839,7 +892,7 @@ class RealtimeEngine(
                     // v1.20.1: re-apply the smooth-motion preference once
                     // negotiated — some builds reject setParameters before
                     // the answer exists, and this one must not be missable.
-                    executor.execute { applyPreferFramerate() }
+                    post { applyPreferFramerate() }
                 }
                 PeerConnection.PeerConnectionState.FAILED ->
                     listener.onStateChanged("failed")
@@ -891,7 +944,7 @@ class RealtimeEngine(
                 // the final result instead of reporting a fake timeout.
                 if (message == "camswap") {
                     sendText("camswap_ack")
-                    executor.execute { handleCameraSwapRequest() }
+                    post { handleCameraSwapRequest() }
                 }
                 // v1.22.0 SCREEN CONTROL: the owner's control message
                 // (v1.22.1: routed by [routeControlText], shared with the
@@ -918,6 +971,18 @@ class RealtimeEngine(
      */
     private fun routeControlText(message: String) {
         if (!message.startsWith(ControlProtocol.MSG_PREFIX)) return
+        // v1.22.3 (audit H2 — least privilege): control traffic (gesture
+        // injection) is legal ONLY on a KIND_CONTROL session. Before this
+        // gate a ctl: message riding ANY session's data channel (audio /
+        // camera / check) reached the same injector — with the screen lit,
+        // a hijacked non-control lane could tap and swipe this phone. The
+        // owner's UI only ever sends ctl: on control sessions
+        // (ScreenControlViewModel.start(KIND_CONTROL)), so legitimate
+        // traffic is unaffected; every other kind now ignores it outright.
+        if (kind != RealtimeService.KIND_CONTROL) {
+            Log.w(TAG, "ctl: dropped — session kind '$kind' is not control")
+            return
+        }
         val payload = message.removePrefix(ControlProtocol.MSG_PREFIX)
         val cmd = ControlProtocol.parseCommand(payload)
         if (cmd == null) {

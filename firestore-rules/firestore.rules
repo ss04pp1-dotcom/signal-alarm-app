@@ -217,17 +217,28 @@ service cloud.firestore {
     // its session docs (offer/candidates/diag flow through them); create
     // stays owner-only (the owner's app creates the session before the wake
     // signal).
-    // v1.21.10 (audit B): delete is now `isOwner() || isKid()` — the KID's
+    // v1.21.10 (audit B): delete is now owner-or-target-kid — the KID's
     // session finally-block has deleted its session doc at session end
     // since v1.17.4, and an owner-only delete rule would silently deny
     // every kid cleanup (PERMISSION_DENIED is swallowed as best-effort),
-    // leaving docs to linger the full 2 h TTL sweep. A kid session can
-    // already UPDATE every field on these docs (unbounded isKid() branch
-    // above), so delete grants it no new power over the signaling data —
-    // worst case a compromised kid deletes an ephemeral doc that the owner
-    // was about to stop reading anyway.
+    // leaving docs to linger the full 2 h TTL sweep.
+    // v1.22.3 (audit H1 — DEVICE BINDING): the owner now stamps every
+    // session with targetDid (the device the wake signal goes to) and kid
+    // access is BOUND to it: a kid may get/update/delete ONLY the session
+    // that targets IT, and its updates may never touch the owner-owned
+    // signaling fields (answerSdp / ownerCandidates / ownerIce) nor
+    // re-target the doc (targetDid / kind / createdAt frozen via
+    // diff().affectedKeys()). Before this, ANY paired kid could overwrite
+    // ANY session's offer/answer — answer substitution connected the owner
+    // to the WRONG phone (monitoring evasion) and candidate injection
+    // misdirected another kid's session. DEPLOY ORDER: update the OWNER
+    // phone first (v1.22.3+ writes targetDid); sessions created by older
+    // owner apps carry no targetDid and are denied to kids by these rules.
     match /rt_sessions/{sessionId} {
-      allow get: if isOwner() || isKid();
+      allow get: if isOwner()
+        || (isKid()
+          && resource.data.targetDid is string
+          && resource.data.targetDid == myDid());
       allow list: if isOwner();
       allow create: if isOwner()
         && request.resource.data.status is string
@@ -237,8 +248,18 @@ service cloud.firestore {
           && request.resource.data.status is string
           && request.resource.data.status.size() < 40
           && sessionId.size() < 128)
-        || isKid();
-      allow delete: if isOwner() || isKid();
+        || (isKid()
+          && resource.data.targetDid is string
+          && resource.data.targetDid == myDid()
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(
+            ['targetDid', 'kind', 'createdAt', 'answerSdp', 'ownerCandidates', 'ownerIce']
+          )
+          && request.resource.data.status is string
+          && request.resource.data.status.size() < 40);
+      allow delete: if isOwner()
+        || (isKid()
+          && resource.data.targetDid is string
+          && resource.data.targetDid == myDid());
     }
 
     // v1.21.0: server-only media keys (/api/key). The Worker's service
