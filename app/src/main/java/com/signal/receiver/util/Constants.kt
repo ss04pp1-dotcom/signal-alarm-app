@@ -194,8 +194,17 @@ object Constants {
      * reach CONNECTED fails with the REAL reason instead of dangling.
      * Generous on purpose — a first attempt that is going to fail usually
      * does so in 5-15 s, and the kid needs room to publish its retry offer.
+     * v1.22.10: 25 s -> 35 s. The deadline re-arms on every NEW offer, so
+     * the only thing the extra 10 s buys is headroom for the SLOW WAKE
+     * cases the owner reported ("first try says network blocked, then it
+     * works"): a deep-dozing kid phone whose FCM push is throttled can take
+     * 10-20 s just to create the session doc — under the old 25 s the
+     * deadline fired while the kid was still waking, and the honest
+     * "network is blocking" verdict landed on a session that was about to
+     * connect. The cost is only a later failure MESSAGE, never a longer
+     * successful connect (CONNECTED cancels the deadline instantly).
      */
-    const val RT_CONNECT_TIMEOUT_MS = 25_000L
+    const val RT_CONNECT_TIMEOUT_MS = 35_000L
     /**
      * v1.17.2: kid side — after the owner's ANSWER is applied, how long
      * attempt 1 (all transports) gets to reach CONNECTED before the
@@ -209,7 +218,7 @@ object Constants {
      * chance to run before the owner gave up. 15 s is generous for a
      * WORKING direct path (hole-punch pairs complete in ~1-3 s, slow ones
      * < 10 s) and still lands the retry offer ~8 s inside the owner's
-     * 25 s window (which re-arms on the rebuild).
+     * window (which re-arms on the rebuild).
      */
     const val RT_DIRECT_GIVEUP_MS = 15_000L
     /**

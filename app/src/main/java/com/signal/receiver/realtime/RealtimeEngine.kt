@@ -1072,29 +1072,52 @@ class RealtimeEngine(
             ?.takeIf { it.isNotEmpty() }
             ?: return null
         val maxArea = 2048 * 1536
-        val fourThirds = formats.filter { f ->
+        // v1.22.10 ("camera area STILL cropped"): the v1.22.2 picker filtered
+        // to 4:3 modes ONLY. On a sensor whose FULL readout is 16:9 (several
+        // cheap Vivo/Oppo/Realme front cameras), every 4:3 mode is a
+        // WIDTH-CROPPED view of that full readout — so "the largest 4:3"
+        // still delivered a zoomed-in picture, exactly the new field report.
+        // The fix: consider BOTH common sensor aspects (4:3 AND 16:9, each
+        // within ±0.03) and pick the mode with the LARGEST AREA. The full
+        // readout always has more pixels than any crop of itself, so
+        // max-area lands on the true full view whichever aspect it is:
+        //   • 4:3-native sensor: its 4:3 mode (2048x1536 = 3.1 MP) beats its
+        //     own 16:9 crops (1920x1080 = 2.1 MP) — unchanged from v1.22.2.
+        //   • 16:9-native sensor: the 16:9 full readout (2048x1152 = 2.4 MP)
+        //     now beats the width-cropped 4:3 (1536x1152 = 1.8 MP).
+        // The owner's renderer is SCALE_ASPECT_FIT in a 4:3 box (v1.21.10),
+        // so a 16:9 stream letterboxes with ZERO content loss — the full
+        // area is visible for every sensor shape.
+        fun aspectNear(f: CameraEnumerationAndroid.CaptureFormat, target: Double) =
+            abs(f.width.toDouble() / f.height - target) <= 0.03
+        val candidates = formats.filter { f ->
             val w = f.width
             val h = f.height
             if (w <= 0 || h <= 0 || w * h > maxArea) return@filter false
-            abs(w.toDouble() / h - 4.0 / 3.0) <= 0.03
+            aspectNear(f, 4.0 / 3.0) || aspectNear(f, 16.0 / 9.0)
         }
-        if (fourThirds.isNotEmpty()) {
-            // v1.22.2: field-diagnosis log — every 4:3 mode this camera
-            // offers (a future "still cropped" report is answerable from
-            // this one line in logcat).
+        if (candidates.isNotEmpty()) {
+            // v1.22.2: field-diagnosis log — every full-readout candidate
+            // this camera offers (a future "still cropped" report is
+            // answerable from this one line in logcat).
             Log.i(
                 TAG,
-                "camera 4:3 modes: " + fourThirds.joinToString(", ") {
+                "camera full-FOV candidates (4:3 + 16:9): " + candidates.joinToString(", ") {
                     "${it.width}x${it.height}@≤${it.framerate.max / 1000}"
                 }
             )
         }
-        // THE LARGEST 4:3 mode wins — the sensor's widest readout. On
-        // devices where every 4:3 mode shares the same full FOV this is
-        // simply a sharper picture; on devices with cropped sub-modes
-        // (the user's kid phone) it is the difference between the zoomed
-        // live view and the full-area snapshot view.
-        return fourThirds.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        // THE LARGEST-AREA mode wins — the sensor's widest readout. On
+        // devices where every mode shares the same full FOV this is simply
+        // a sharper picture; on devices with cropped sub-modes it is the
+        // difference between the zoomed live view and the full-area
+        // snapshot view. Area ties prefer 4:3 (matches the UI box).
+        return candidates.maxWithOrNull(
+            compareBy(
+                { it.width.toLong() * it.height.toLong() },
+                { if (aspectNear(it, 4.0 / 3.0)) 1L else 0L },
+            )
+        )
     }
 
     /**

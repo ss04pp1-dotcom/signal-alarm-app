@@ -1,44 +1,36 @@
 # Security Rollout Guide (v1.21.0)
 
-## Deployed rules state (v1.22.9 rules audit — READ FIRST)
+## Deployed rules state (v1.22.10 — CLOSED)
 
-The rules live in production are **NOT the file in this repo**. Timeline,
-verified from the failed CI runs and the console contents:
+**The gap is CLOSED: production runs `kid-aware-5` since 2026-10-24
+14:22 UTC.** Timeline for the record:
 
-- Every CI rules deploy (`Deploy Backends` → `deploy_rules=true`) has
-  FAILED with `firebaserules.googleapis.com ... 403 The caller does not
-  have permission` — the `SERVICE_ACCOUNT` GitHub secret lacks the
-  Firebase Rules API permission.
-- The production rules were therefore last deployed **manually (console
-  paste) around v1.21.5** = `kid-aware-3`. They pre-date:
-  - v1.21.10 — kid may DELETE its own `rt_sessions` doc at session end
-    (deployed rules say owner-only → kid cleanup is silently denied, docs
-    linger until the 2 h TTL sweep — cosmetic, not a lockout);
-  - v1.22.3 (audit H1) — the **rt_sessions device binding**. Under the
-    deployed rules ANY paired kid can still read/overwrite ANY session
-    doc (answer substitution = the owner's viewer connects to the WRONG
-    phone; candidate injection; SDP/ICE = other phones' IP leak). With a
-    single kid phone this is latent; the moment a second kid pairs it is
-    a real monitoring-evasion hole;
-  - v1.22.9 (rules audit B1) — the `diff()`-based devices identity
-    freeze (legacy docs without `pairAnonUid` currently deadlock the
-    kid heartbeat; the Worker-side heal in v1.22.9 mitigates it without
-    a rules deploy).
-- How to close the gap (either one):
-  1. **Grant the role, deploy from CI (recommended, durable):** GCP
-     console → IAM → find the service account used by the Worker →
-     grant **`Firebase Rules Admin`** (`roles/firebaserules.admin`) →
-     GitHub → Actions → "Deploy Backends" → Run workflow with
-     `deploy_rules=true`. The workflow stamps
-     `DEPLOYED_RULES_VERSION` into the file so the console always shows
-     what is live.
-  2. **Console paste:** generate the substituted file
-     (`sed "s/__OWNER_EMAIL__/<owner email>/g" firestore-rules/firestore.rules`)
-     and paste it into Firebase console → Firestore → Rules. Add the
-     `DEPLOYED_RULES_VERSION` footer comment manually for traceability.
-- The app is fully functional under the older deployed rules (they are
-  strictly more permissive for kid sessions) — this is a security-drift
-  gap, not an outage.
+- Every CI rules deploy before 2026-10-24 failed with
+  `firebaserules.googleapis.com ... 403 The caller does not have
+  permission` — the `SERVICE_ACCOUNT` GitHub secret lacked the Firebase
+  Rules API permission. Production was manually console-pasted around
+  v1.21.5 (`kid-aware-3`) until then.
+- 2026-10-24: the owner granted **`Firebase Rules Admin`**
+  (`roles/firebaserules.admin`) to the service account, and CI run #39
+  (workflow_dispatch, `deploy_rules=true`) deployed the repo rules:
+  `✔ released rules ... Deploy complete!` — **kid-aware-5 is LIVE**
+  (rt_sessions device binding, kid rt_sessions delete, B1
+  `diff()`-based devices identity freeze).
+- That same run was marked FAILED by a workflow bug (the deploy step
+  grepped for the word "error" anywhere in the log — firebase-tools'
+  own informational line "checking ... for compilation errors..."
+  matched). The deploy itself HAD succeeded; v1.22.10 fixes the check
+  (`set -o pipefail` + a precise `Error:|HTTP Error` grep), so future
+  deploys report honestly.
+- Verify what is live any time: Firebase console → Firestore → Rules —
+  the CI deploy stamps a `DEPLOYED_RULES_VERSION` footer with the
+  version, source commit and timestamp. Future rules changes: push the
+  `firestore-rules/` change, then run "Deploy Backends" with
+  `deploy_rules=true` — CI runs the 52-test emulator suite first and
+  refuses to deploy a failing or unversioned file.
+- App-version requirement while kid-aware-5 is live: every phone should
+  run v1.22.9+ (the rules' `senderUid`/`targetDid` expectations match
+  that app generation).
 
 ---
 

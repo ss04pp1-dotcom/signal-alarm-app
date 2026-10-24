@@ -159,9 +159,15 @@ class ScreenshotService : AccessibilityService() {
                                 // v1.6.1: TWO upload attempts — a single slow
                                 // network moment on the receiver used to mark an
                                 // entire successful capture as failed.
+                                // v1.22.10: 20 s -> 30 s per attempt + the
+                                // 480 KB -> 320 KB raw cap above — on the
+                                // kid phone's real uplink a ~430 KB base64
+                                // write could exceed the whole 20 s window,
+                                // which read as "failed" on the owner's
+                                // card even though the capture was fine.
                                 var uploaded = false
                                 for (uploadAttempt in 1..2) {
-                                    val res = withTimeoutOrNull(20_000L) {
+                                    val res = withTimeoutOrNull(30_000L) {
                                         app.firestoreRepository.updateSignalScreenshot(signalId, base64)
                                     }
                                     if (res != null && res.isSuccess) {
@@ -694,21 +700,24 @@ class ScreenshotService : AccessibilityService() {
     companion object {
         private const val TAG = "ScreenshotService"
 
-        /** Raw JPEG cap — ~640 KB after Base64, safely inside the 1 MiB doc limit. */
-        private const val MAX_RAW_BYTES = 480_000
+        /** Raw JPEG cap — ~427 KB after Base64, safely inside the 1 MiB doc
+         *  limit (v1.22.10: 480 K -> 320 K — UI-content screenshots rarely
+         *  exceed ~250 K at 1280 px, and the outliers were the uploads that
+         *  blew the timeout window on slow links). */
+        private const val MAX_RAW_BYTES = 320_000
         private const val MAX_DIM_PX = 1280
 
         /** v1.6.1: capture-reliability knobs (see [attemptCapture]). */
         private const val MAX_CAPTURE_ATTEMPTS = 3
         private const val CAPTURE_RETRY_DELAY_MS = 800L
-        private const val SCREEN_WAKE_SETTLE_MS = 900L
+        private const val SCREEN_WAKE_SETTLE_MS = 600L
 
         /** v1.21.6: settle time for the layer-2 DimWakeActivity wake. */
-        private const val DIM_WAKE_SETTLE_MS = 1_800L
+        private const val DIM_WAKE_SETTLE_MS = 1_200L
 
         /** v1.21.8: hard cap for the post-capture upload CPU wake lock
-         *  (2 upload attempts x 20 s + compress + slack). */
-        private const val UPLOAD_WAKE_CAP_MS = 45_000L
+         *  (v1.22.10: 2 upload attempts x 30 s + compress + slack). */
+        private const val UPLOAD_WAKE_CAP_MS = 70_000L
 
         /** v1.22.1: injected tap duration (ms) — fast, but with a little
          *  more down-time than the original 48 ms so slower apps still

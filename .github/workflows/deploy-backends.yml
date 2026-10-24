@@ -411,8 +411,18 @@ jobs:
           GOOGLE_APPLICATION_CREDENTIALS: /tmp/sa.json
         run: |
           npm i -g firebase-tools@13
-          firebase deploy --only firestore:rules --project "$PID" --non-interactive | tee /tmp/rules.log
-          if grep -qiE 'error' /tmp/rules.log; then
+          # v1.22.10: the old check grepped for the word "error" ANYWHERE in
+          # the log — firebase-tools' own informational line "checking
+          # firestore.rules for compilation errors..." contains "errors", so
+          # the FIRST-EVER successful deploy (run #39, 2026-10-24: "released
+          # rules ... Deploy complete!") was marked FAILED minutes after the
+          # rules had already gone live. Two fixes:
+          #   1. pipefail — the firebase CLI's real failures exit non-zero.
+          #   2. the grep now matches only firebase's actual error prefixes
+          #      ("Error:" / "HTTP Error"), never benign prose.
+          set -o pipefail
+          firebase deploy --only firestore:rules --project "$PID" --non-interactive 2>&1 | tee /tmp/rules.log
+          if grep -qE 'Error:|HTTP Error' /tmp/rules.log; then
             echo "::error::Rules deploy failed — see log above."; exit 1
           fi
           echo "LOCKED rules deployed."

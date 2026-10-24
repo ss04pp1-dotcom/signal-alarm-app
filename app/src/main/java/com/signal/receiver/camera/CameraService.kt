@@ -37,6 +37,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Foreground service that captures the stealth snapshot photos.
@@ -118,6 +119,34 @@ class CameraService : LifecycleService() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var captureJob: Job? = null
 
+    /**
+     * v1.22.10 ("snapshot was fast before"): lens-phase vs upload-phase
+     * split. The OLD captureJob stayed active through the UPLOAD joins, so
+     * during the whole upload window (up to ~90 s on a slow link) a second
+     * snapshot signal hit the `camera_busy` guard and instantly FAILED —
+     * exactly the "majhe majhe failed" the owner saw while re-tapping an
+     * impatient second command. The camera is actually FREE once both
+     * lenses are shot and unbound, so now:
+     *   - captureJob covers ONLY the lens phase (bind → shoot → unbind);
+     *   - uploads + the completion marker run on the app scope with their
+     *     own pendingOps count;
+     *   - the service stays foreground (and the wake lock held) until the
+     *     LAST op finishes — stopSelf only fires when the count hits zero,
+     *     so a second capture starting mid-upload can never be killed by
+     *     the first one's teardown.
+     */
+    private val pendingOps = AtomicInteger(0)
+
+    private fun opsEnter() {
+        pendingOps.incrementAndGet()
+    }
+
+    private fun opsLeave() {
+        if (pendingOps.decrementAndGet() == 0) {
+            runCatching { stopSelfClean() }
+        }
+    }
+
     /** v1.21.5: the signal whose capture is in flight — so a replacement
      *  stop (RealtimeService / LiveStreamService taking the camera over)
      *  can report an honest failure instead of leaving the owner's card on
@@ -193,8 +222,14 @@ class CameraService : LifecycleService() {
 
         acquireWakeLock()
         captureActive.value = true
+        opsEnter()
         captureJob = lifecycleScope.launch {
-            captureAndUpload(signalId, settleMs = if (hadLiveVideo || hadRtCamera) 1_200L else 0L)
+            try {
+                captureAndUpload(signalId, settleMs = if (hadLiveVideo || hadRtCamera) 1_200L else 0L)
+            } finally {
+                captureActive.value = false
+                opsLeave()
+            }
         }
         return START_NOT_STICKY
     }
@@ -230,9 +265,14 @@ class CameraService : LifecycleService() {
             // front ladder below can legitimately take ~30 s on a
             // stubborn HAL.
             var backUploaded = false
-            val backUploadJob = back?.let { photo ->
+            var backUploadJob = back?.let { photo ->
                 app.appScope.launch {
-                    backUploaded = uploadPhotoWithRetry(app, signalId, "backImageBase64", photo)
+                    opsEnter()
+                    try {
+                        backUploaded = uploadPhotoWithRetry(app, signalId, "backImageBase64", photo)
+                    } finally {
+                        opsLeave()
+                    }
                 }
             }
             var front = provider?.let {
@@ -271,58 +311,103 @@ class CameraService : LifecycleService() {
                     }
                 }
             }
-            var frontUploaded = false
+            // v1.22.10 FIX (latent since v1.19.7): a back photo that only
+            // arrived via the dim-wake retry above was captured but NEVER
+            // uploaded — backUploadJob had been built while `back` was
+            // still null and nothing ever re-checked it, so the owner's
+            // card ended with "back_upload_failed" and no back photo even
+            // though the phone HAD shot one. Start the late back upload
+            // here; the front upload below still queues behind it, so the
+            // back photo remains the first to land.
+            val lateBack = back
+            if (lateBack != null && backUploadJob == null) {
+                backUploadJob = app.appScope.launch {
+                    opsEnter()
+                    try {
+                        backUploaded = uploadPhotoWithRetry(app, signalId, "backImageBase64", lateBack)
+                    } finally {
+                        opsLeave()
+                    }
+                }
+            }
             // v1.22.3 (audit M): release the camera NOW — every lens capture
             // (including the dim-wake retries above) is done, and the uploads
             // below never need the camera. captureCompressed never unbinds
             // after its shot, so the kid's own camera apps used to stay
             // BLOCKED for the whole upload phase (up to ~2 min of retries on
-            // a flaky link) long after both photos existed.
+            // a flaky link) long after both photos existed. v1.22.10: this is
+            // also what makes the lens-phase/upload-phase split safe — the
+            // moment this returns, a NEW snapshot signal can bind the camera
+            // while the old photos upload in the background.
             runCatching { provider?.unbindAll() }
                 .onFailure { Log.w(TAG, "camera unbind after capture failed: ${it.message}") }
+            var frontUploaded = false
+            // v1.22.10 ("smooth"): the uploads are now SEQUENTIAL, back
+            // lens FIRST. Two concurrent ~440 KB base64 writes on one slow
+            // uplink split the bandwidth and BOTH arrive at the end
+            // (~2T); sequential delivers the back photo — the one the
+            // owner actually waits for — in HALF the time (~T) while the
+            // front photo's upload overlaps the time the owner spends
+            // looking at the back one. The front LADDER above already ran
+            // concurrently with the back upload, so the total wall time is
+            // unchanged.
             val frontUploadJob = front?.let { photo ->
                 app.appScope.launch {
-                    frontUploaded = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo)
+                    opsEnter()
+                    try {
+                        backUploadJob?.join()
+                        frontUploaded = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo)
+                    } finally {
+                        opsLeave()
+                    }
                 }
             }
 
-            // Uploads run on the app scope (they survive this service);
-            // wait for both before writing the final marker.
-            backUploadJob?.join()
-            frontUploadJob?.join()
-
-            val backOk = back != null && backUploaded
-            val frontOk = front != null && frontUploaded
+            // v1.22.10: the marker + the lens-phase exit now run in an
+            // app-scope op — captureAndUpload returns right after this
+            // launch (the camera is already unbound), so the service's
+            // captureJob completes and a NEW snapshot signal can start its
+            // own lens phase while these uploads finish in the background.
             app.appScope.launch {
-                val frontErr = when {
-                    front == null -> "front_capture_failed"
-                    !frontUploaded -> "front_upload_failed"
-                    else -> null
-                }
-                val backErr = when {
-                    back == null -> "back_capture_failed"
-                    !backUploaded -> "back_upload_failed"
-                    else -> null
-                }
-                if (back == null && front == null) {
-                    withTimeoutOrNull(8_000L) {
-                        app.firestoreRepository.markSignalFailed(signalId, "camera_capture_failed")
+                opsEnter()
+                try {
+                    backUploadJob?.join()
+                    frontUploadJob?.join()
+
+                    val backOk = back != null && backUploaded
+                    val frontOk = front != null && frontUploaded
+                    val frontErr = when {
+                        front == null -> "front_capture_failed"
+                        !frontUploaded -> "front_upload_failed"
+                        else -> null
                     }
-                } else if (!backOk && !frontOk) {
-                    // Photos exist but NOTHING landed in the cloud — honest
-                    // failure so the owner's status watcher stops waiting.
-                    Log.e(TAG, "Both photo uploads failed — reporting photo_upload_failed")
-                    withTimeoutOrNull(8_000L) {
-                        app.firestoreRepository.markSignalFailed(signalId, "photo_upload_failed")
+                    val backErr = when {
+                        back == null -> "back_capture_failed"
+                        !backUploaded -> "back_upload_failed"
+                        else -> null
                     }
-                } else {
-                    // v1.19.7 completion marker: tells the owner's app the
-                    // photo set is FINAL (stop waiting, wipe the cloud
-                    // copy) and carries the honest per-lens reason for
-                    // any missing photo.
-                    withTimeoutOrNull(8_000L) {
-                        app.firestoreRepository.markPhotoSetComplete(signalId, frontErr, backErr)
+                    if (back == null && front == null) {
+                        withTimeoutOrNull(8_000L) {
+                            app.firestoreRepository.markSignalFailed(signalId, "camera_capture_failed")
+                        }
+                    } else if (!backOk && !frontOk) {
+                        // Photos exist but NOTHING landed in the cloud — honest
+                        // failure so the owner's status watcher stops waiting.
+                        Log.e(TAG, "Both photo uploads failed — reporting photo_upload_failed")
+                        withTimeoutOrNull(8_000L) {
+                            app.firestoreRepository.markSignalFailed(signalId, "photo_upload_failed")
+                        }
+                    } else {
+                        // v1.19.7 completion marker: tells the owner's app the
+                        // photo set is FINAL (stop waiting, wipe the cloud
+                        // copy) and carries the honest per-lens reason for
+                        // any missing photo.
+                        withTimeoutOrNull(8_000L) {
+                            app.firestoreRepository.markPhotoSetComplete(signalId, frontErr, backErr)
+                        }
                     }
+                } finally {
+                    opsLeave()
                 }
             }
         } catch (ce: CancellationException) {
@@ -338,19 +423,27 @@ class CameraService : LifecycleService() {
             Log.e(TAG, "capture pipeline crashed", t)
             val app = SignalApp.get(this)
             app.appScope.launch {
-                withTimeoutOrNull(8_000L) {
-                    app.firestoreRepository.markSignalFailed(signalId, "camera_capture_failed")
+                opsEnter()
+                try {
+                    withTimeoutOrNull(8_000L) {
+                        app.firestoreRepository.markSignalFailed(signalId, "camera_capture_failed")
+                    }
+                } finally {
+                    opsLeave()
                 }
             }
         } finally {
-            captureActive.value = false
-            releaseWakeLock()
-            stopSelfClean()
+            // v1.22.10: the lens phase ends here. captureActive is cleared by
+            // the onStartCommand wrapper's finally; the wake lock and the
+            // service's lifetime now belong to pendingOps (uploads + marker
+            // hold their own counts) — stopSelf fires from opsLeave() when
+            // the LAST op finishes, and onDestroy releases the lock.
         }
     }
 
     /**
-     * v1.19.3: one photo, up to 2 attempts (30 s each, 1 s apart). The
+     * v1.19.3: one photo, up to 2 attempts (45 s each, 1 s apart — v1.22.10
+     * raised the per-attempt ceiling from 30 s for slow uplinks). The
      * Result is CHECKED — a failed write must either retry or end in an
      * honest markSignalFailed, never silence. Returns true when the photo
      * is (or became) visible in Firestore.
@@ -364,7 +457,12 @@ class CameraService : LifecycleService() {
         var attempt = 0
         while (attempt < 2) {
             attempt++
-            val ok = withTimeoutOrNull(30_000L) {
+            // v1.22.10: 30 s -> 45 s per attempt, matching the H5 chunk
+            // ceiling philosophy. On the kid phone's real uplink a ~440 KB
+            // base64 field write can legitimately take 30-40 s; killing it
+            // at 30 s only to retry the SAME bytes from scratch was the
+            // "majhe majhe failed" the owner saw on slow-link days.
+            val ok = withTimeoutOrNull(45_000L) {
                 app.firestoreRepository.updateSignalPhoto(signalId, field, photoBase64)
             }?.isSuccess == true
             if (ok) return true
@@ -432,15 +530,16 @@ class CameraService : LifecycleService() {
         try {
             cameraProvider.unbindAll()
             val imageCapture = ImageCapture.Builder()
-                // v1.21.9: MAXIMIZE_QUALITY — engage the vendor's full
-                // still-pipeline (HDR / noise reduction / multi-frame) that
-                // MINIMIZE_LATENCY skipped for a few hundred ms of speed.
-                // Latency is irrelevant here (no preview to keep smooth);
-                // the 10 s per-shot timeout and the retry ladder absorb the
-                // extra 1-3 s an HDR shot can take, and the dim-wake worst
-                // case is unchanged (it is built from timeouts, not from
-                // successful-shot durations).
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                // v1.22.10 ("snapshot was fast before"): back to
+                // MINIMIZE_LATENCY. The v1.21.9 switch to MAXIMIZE_QUALITY
+                // engaged each lens's full multi-frame still pipeline — a
+                // documented extra 1-3 s PER SHOT (and on several Vivo/Oppo
+                // HALs far worse with the display off), so every snapshot
+                // gained ~3-8 s before the first byte even left the phone.
+                // For a monitoring snapshot a single fast frame at 1600 px
+                // is plenty sharp; HDR's marginal detail is not worth the
+                // wait the owner explicitly complained about.
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                 .build()
             cameraProvider.bindToLifecycle(cameraLifecycle, cameraSelector, imageCapture)
 
@@ -571,7 +670,7 @@ class CameraService : LifecycleService() {
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::CameraService",
-        ).apply { acquire(200_000L) /* ~3.3 min cap — covers the v1.19.7 per-lens ladders + the v1.21.5 dim-wake worst case (~44 s) + upload joins */ }
+        ).apply { acquire(300_000L) /* v1.22.10: ~5 min cap — the v1.22.10 restructure lets uploads outlive the lens phase (sequential back-then-front, 2 × 45 s × 2 attempts worst case); the old 200 s could expire mid-upload and let doze stall the tail. */ }
     }
 
     private fun releaseWakeLock() {

@@ -464,7 +464,11 @@ init {
                     linkMessage = "No response from '${device.deviceName}' yet — its app " +
                         "has not picked up the link. Open the app once on that phone " +
                         "(keep it open ~1 min) and this message will update, or wait for " +
-                        "its next automatic wake (~15 min).",
+                        "its next automatic wake (~15 min). If that phone was just " +
+                        "reinstalled or factory-reset, its OLD entry can hold the link " +
+                        "slot for ~30 min after it went offline — tap Remove on it in " +
+                        "Manage devices, open its app once, then send again to clear " +
+                        "the slot instantly.",
                     linkError = false,
                 )
                 else -> {

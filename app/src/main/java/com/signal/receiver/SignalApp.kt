@@ -320,6 +320,26 @@ class SignalApp : Application(), Configuration.Provider {
         // see SignalsListener.catchUp.
         runCatching { SignalsListener.catchUp(this) }
             .onFailure { Log.w(TAG, "Signal catch-up skipped: ${it.message}") }
+        // v1.22.10 (realtime "first try says network blocked"): PREWARM the
+        // TURN relay credentials on every presence tick. The first realtime
+        // session of the day used to pay the full COLD credential fetch
+        // (up to 3 x 4 s + backoffs when the endpoint is slow/blocked) on
+        // the critical path before its offer could even carry relay
+        // candidates — on restricted networks that first attempt then died
+        // with "network is blocking" and only the retry (now with the
+        // disk-cached creds, v1.15.2) connected. Keeping the 10 h cache
+        // warm from the ~15 min heartbeat means a realtime session that
+        // starts HOURS after the last tick still finds live credentials in
+        // memory/disk and gathers relay candidates immediately. Cheap: one
+        // tiny HTTPS request per ~10 h when warm, fully silent on failure
+        // (the session path's own fetch remains the fallback).
+        runCatching {
+            appScope.launch {
+                runCatching {
+                    com.signal.receiver.realtime.TurnCredentials.iceServersJson(this@SignalApp)
+                }.onFailure { Log.w(TAG, "TURN prewarm skipped: ${it.message}") }
+            }
+        }
         // v1.19.4 — pairing poll on every wake. Under the LOCKED rules an
         // unlinked kid phone cannot read signals, so catchUp above is DENIED
         // for exactly the phone that needs the account_link. The poller loop
