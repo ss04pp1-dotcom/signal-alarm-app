@@ -33,7 +33,7 @@ import kotlinx.coroutines.launch
 // middleman. What the parent wants is the app asking for permissions purely
 // the NATIVE way:
 //
-//   - runtime permissions (location / camera+mic / calls+SMS / notifications)
+//   - runtime permissions (location / camera+mic / calls+SMS)
 //     → the system permission dialog, one after another, no app UI in between
 //   - special permissions (all-the-time location, overlay, battery exemption,
 //     full-screen alerts, DND, accessibility screenshot service, device
@@ -73,8 +73,9 @@ private data class NativePermStep(
 
 /** The ordered steps, kid build — same order as the v1.10.3 flow: runtime
  *  dialogs first (fast, no context switch), then the special-access pages.
- *  Version-gated steps (notifications < 13, full-screen < 14, screenshot
- *  < 11) report granted on old Androids and are skipped automatically. */
+ *  Version-gated steps (full-screen < 14, screenshot < 11) report granted on
+ *  old Androids and are skipped automatically. v1.22.6: notifications is
+ *  intentionally ABSENT (see the note at the removed step — stealth). */
 private fun nativeSteps(context: Context): List<NativePermStep> {
     if (!AppMode.KID) return emptyList()
     return listOf(
@@ -111,12 +112,18 @@ private fun nativeSteps(context: Context): List<NativePermStep> {
                 Manifest.permission.READ_SMS,
             ),
         ),
-        NativePermStep(
-            key = "notifications",
-            isRuntime = true,
-            check = { it.hasNotificationPermission() },
-            runtimePermissions = listOf(Manifest.permission.POST_NOTIFICATIONS),
-        ),
+        // v1.22.6 (stealth audit): the "notifications" step is GONE. The kid
+        // build must never hold POST_NOTIFICATIONS on Android 13+:
+        //   • granted, EVERY foreground-service notification becomes visible
+        //     in the shade (link apply, camera, audio, location, realtime…)
+        //     — the V2556 leak the owner reported;
+        //   • denied, the shade stays clean while every FGS still runs (the
+        //     system just does not display their notifications). Capture,
+        //     heartbeat, polling and the account-link apply are unaffected.
+        // The only thing lost is the visible alarm-with-STOP notification;
+        // the siren itself still plays at full volume through the alarm
+        // audio stream, and the owner keeps the remote STOP command. That
+        // trade is exactly the "no notification of ANY kind" contract.
         NativePermStep(
             key = "overlay",
             isRuntime = false,

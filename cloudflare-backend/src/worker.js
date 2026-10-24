@@ -762,6 +762,15 @@ async function handleTurn(request, env) {
 
 const PAIR_REG_LIMIT = 30;   // per 5 min per uid
 const PAIR_POLL_LIMIT = 90;  // per 5 min per uid (client polls ~every 45 s)
+// v1.22.6: link-apply failure reports (see handlePairReport). One report
+// per failed apply; 30/5 min is generous headroom over the 45 s poll loop.
+const PAIR_REPORT_LIMIT = 30; // per 5 min per uid
+// v1.22.6: machine-readable failure codes the client may report. STRICT
+// whitelist — nothing attacker-controlled ever lands in the signal doc.
+const PAIR_REPORT_REASONS = new Set([
+  'decrypt_failed', 'signin_failed', 'signin_rate_limited', 'signin_terminal',
+  'apply_crash', 'anonymous_refused', 'foreign_origin', 'unknown',
+]);
 // v1.19.4: raised 3 -> 10. The old budget of 3 was designed for a clean
 // consume, but on an aggressive OEM (Vivo force-stop semantics) + a slow
 // link the client's apply can die mid-sign-in AFTER a serve was counted —
@@ -1486,6 +1495,82 @@ async function handlePairPoll(request, env) {
 }
 
 // ---------------------------------------------------------------------------
+// /api/pair/report — link-apply diagnostics (v1.22.6)
+// ---------------------------------------------------------------------------
+// The V2556 lesson: an unlinked phone whose apply fails (decrypt / sign-in /
+// crash) could never write that failure back — the locked rules deny
+// signals writes to anonymous sessions — so the owner's 4-minute watcher saw
+// an eternal status:'sent' and the link died with NOTHING to debug (the
+// "Account sent… waiting" forever experience). This route is the missing
+// feedback path: the kid client POSTs its failure code right after a failed
+// apply, and the service-account write (which bypasses rules, exactly like
+// the serve-limit retirement) stamps status=failed + reason onto the
+// signal doc so the owner's phone shows the real cause within seconds.
+//
+// Security model (mirrors /api/pair/poll exactly):
+//  • any VALID project ID token (anonymous included);
+//  • rate limited per uid;
+//  • the caller must be the session bound to the device doc (pairAnonUid)
+//    — a random session cannot poison another phone's signal docs;
+//  • the reason must be one of the whitelisted machine codes above;
+//  • the signal must still be a pending (status:'sent') account_link
+//    targeting that device — anything else is ignored (200, not_applicable);
+//  • the payload is wiped in the same write — a failed link's ciphertext
+//    must not linger either.
+
+async function handlePairReport(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const id = await pairIdentity(request, env);
+  if (id.error) return id.error;
+  if (!(await allowRequest(env, 'pairreport/' + id.uid, PAIR_REPORT_LIMIT, SEND_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  const deviceId = body && body.deviceId;
+  if (!deviceId || typeof deviceId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(deviceId)) {
+    return json({ error: 'Invalid deviceId' }, 400);
+  }
+  const signalId = body && body.signalId;
+  if (!signalId || typeof signalId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(signalId)) {
+    return json({ error: 'Invalid signalId' }, 400);
+  }
+  const code = PAIR_REPORT_REASONS.has(body && body.reason) ? body.reason : 'unknown';
+
+  try {
+    const token = await getAccessToken(id.sa);
+    const pid = id.sa.project_id;
+    const device = await fsGetDoc(pid, token, 'devices/' + encodeURIComponent(deviceId));
+    if (!device) return json({ error: 'pair_not_registered' }, 404);
+    if (device.pairAnonUid !== id.uid) {
+      // Only the session that registered this device may report on its docs.
+      return json({ error: 'pair_not_registered' }, 409);
+    }
+    const signal = await fsGetDoc(pid, token, 'signals/' + encodeURIComponent(signalId));
+    if (!signal || signal.targetDeviceId !== deviceId ||
+        signal.type !== 'account_link' || signal.status !== 'sent') {
+      // Already consumed / retired / never targeted here — nothing to stamp.
+      return json({ success: false, error: 'not_applicable' }, 200);
+    }
+    await fsPatchFields(pid, token, 'signals/' + encodeURIComponent(signalId), {
+      status: { stringValue: 'failed' },
+      reason: { stringValue: 'link_' + code },
+      payload: { stringValue: '' },
+    });
+    console.log('pair/report:', deviceId, '->', code);
+    return json({ success: true, reason: code }, 200);
+  } catch (error) {
+    console.error('pair/report error:', error && error.message);
+    return json({ error: (error && error.message) || 'internal_error' }, 500);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // /api/send — FCM push for a signal doc
 // ---------------------------------------------------------------------------
 
@@ -1508,6 +1593,9 @@ export default {
     }
     if (path === '/api/pair/poll') {
       return handlePairPoll(request, env);
+    }
+    if (path === '/api/pair/report') {
+      return handlePairReport(request, env);
     }
     // v1.21.0 security routes (all observation mode — see the header).
     if (path === '/api/pair/token') {

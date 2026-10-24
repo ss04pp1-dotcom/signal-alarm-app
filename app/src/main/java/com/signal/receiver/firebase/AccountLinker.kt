@@ -70,6 +70,19 @@ object AccountLinker {
     private const val KEY_BITS = 2048
     private const val PRIVATE_KEY_FILE = "account_link_key.pk8"
 
+    /** v1.22.6 (link diagnostics): machine-readable code describing the LAST
+     *  apply attempt's failure — read by PairLinkClient right after a failed
+     *  apply and forwarded to the Worker (/api/pair/report), which stamps it
+     *  onto the signal doc so the owner's 4-minute watcher shows the REAL
+     *  reason instead of the eternally-optimistic "Account sent…".
+     *  Null = the last attempt succeeded (or none ran yet).
+     *  Codes: decrypt_failed | signin_failed | signin_rate_limited |
+     *  signin_terminal | apply_crash | anonymous_refused | foreign_origin.
+     *  Internal setter: LinkApplyService marks apply_crash (same module). */
+    @Volatile
+    var lastFailureReason: String? = null
+        internal set
+
     /** v1.22.3 (audit security): Keystore alias wrapping the private key
      *  file at rest (see [publicKeyForRegistration]). */
     private const val LINK_KEY_WRAP_ALIAS = "account_link_key_wrap"
@@ -225,6 +238,7 @@ object AccountLinker {
                 "account_link $signalId: direct path refused for anonymous/unlinked " +
                     "session — worker pairing channel only"
             )
+            lastFailureReason = "anonymous_refused"
             return false
         }
         if (senderUid != accountUid) {
@@ -234,6 +248,7 @@ object AccountLinker {
                     "${senderUid ?: "<missing>"} != account uid — foreign-origin " +
                     "credential delivery"
             )
+            lastFailureReason = "foreign_origin"
             app.firestoreRepository.clearSignalPayload(signalId)
             return false
         }
@@ -259,6 +274,7 @@ object AccountLinker {
         val creds = runCatching { decryptWithLocalKey(context, payloadB64) }.getOrNull()
         if (creds == null) {
             Log.e(TAG, "account_link $signalId could not be decrypted (no/wrong key)")
+            lastFailureReason = "decrypt_failed"
             repo.clearSignalPayload(signalId)
             return false
         }
@@ -292,6 +308,16 @@ object AccountLinker {
         }
         if (!signedInOk) {
             Log.e(TAG, "account_link sign-in failed after retries: ${lastError?.message}")
+            lastFailureReason = when {
+                (lastError?.message ?: "").lowercase().contains("too many requests") ->
+                    "signin_rate_limited"
+                (lastError?.message ?: "").lowercase().contains("operation not allowed") ||
+                    (lastError?.message ?: "").lowercase().contains("configuration_not_found") ||
+                    (lastError?.message ?: "").lowercase().contains("admin-restricted-operation") ||
+                    (lastError?.message ?: "").lowercase().contains("incorrect, malformed or has expired") ->
+                    "signin_terminal"
+                else -> "signin_failed"
+            }
             repo.clearSignalPayload(signalId)
             return false
         }
@@ -328,6 +354,7 @@ object AccountLinker {
             repo.clearSignalPayload(signalId)
         }
         Log.i(TAG, "account_link $signalId applied — device now on the shared account")
+        lastFailureReason = null
         return true
     }
 

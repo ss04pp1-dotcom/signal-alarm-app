@@ -371,6 +371,13 @@ object Constants {
     const val PAIR_REGISTER_URL = "https://signal-alarm-push.salman61902.workers.dev/api/pair/register"
     const val PAIR_POLL_URL = "https://signal-alarm-push.salman61902.workers.dev/api/pair/poll"
 
+    /** v1.22.6 — link diagnostics: the kid phone reports a FAILED account-link
+     *  apply (decrypt / sign-in / crash) through the Worker, which stamps the
+     *  reason onto the signal doc (service-account write — an anonymous kid
+     *  cannot write it under the locked rules) so the owner's watcher shows
+     *  the true failure instead of "No response". */
+    const val PAIR_REPORT_URL = "https://signal-alarm-push.salman61902.workers.dev/api/pair/report"
+
     /** v1.21.0 — kid-session pairing: swaps the kid phone's shared-account
      *  session for a custom token carrying { role:"kid", did }. The Worker
      *  gates it with the RULES_KID_READY deploy flag (503 = defer). */

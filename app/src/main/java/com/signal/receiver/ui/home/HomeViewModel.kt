@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.signal.receiver.SignalApp
 import com.signal.receiver.permission.PermissionManager
 import com.signal.receiver.storage.AppSettings
+import com.signal.receiver.util.AppMode
 import com.signal.receiver.util.Extensions
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -47,7 +48,12 @@ data class HomeUiState(
     val lastAlarmAt: Long? = null,
     val lastSignalPreview: String = "",
 ) {
-    val allCritical: Boolean get() = permNotifications && permFullScreen && permBattery && permLocation && permMicrophone && permCamera && permOverlay && permScreenshot
+    // v1.22.6 (stealth): on the kid build permNotifications is DELIBERATELY
+    // absent from "critical" — the kid app never asks for it, so counting it
+    // would leave allCritical false forever, and with it the kid home's red
+    // security FAB + the auto permission chain would stay armed for good.
+    // On the full (owner) build it stays a real critical permission.
+    val allCritical: Boolean get() = (AppMode.KID || permNotifications) && permFullScreen && permBattery && permLocation && permMicrophone && permCamera && permOverlay && permScreenshot
     val fcmStatusText: String get() = if (fcmRegistered) "Registered" else if (fcmError.isNotBlank()) "Failed: $fcmError" else "Pending"
     val connStatusText: String get() = if (online) "Connected" else "Offline"
 }

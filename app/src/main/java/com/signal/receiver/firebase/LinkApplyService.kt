@@ -96,6 +96,11 @@ class LinkApplyService : Service() {
                     SignalApp.get(this@LinkApplyService), signalId, payload,
                 )
             } catch (t: Throwable) {
+                // v1.22.6: surface the crash as a machine-readable code — the
+                // caller (PairLinkClient) forwards it to the Worker's
+                // /api/pair/report so the owner sees "link_apply_crash"
+                // instead of an eternal "Account sent…".
+                AccountLinker.lastFailureReason = "apply_crash"
                 Log.e(TAG, "link apply crashed: ${t.message}")
             } finally {
                 complete(signalId, ok)

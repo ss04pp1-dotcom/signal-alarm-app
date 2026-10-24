@@ -377,20 +377,27 @@ class FirestoreRepository(
      */
     private fun permissionHealth(): Map<String, Boolean> {
         val pm = com.signal.receiver.permission.PermissionManager(context)
-        return mapOf(
-            "notifications" to pm.hasNotificationPermission(),
-            "overlay" to pm.hasOverlayPermission(),
-            "battery" to pm.isBatteryOptimizationExempt(),
-            "usage" to pm.isUsageAccessGranted(),
-            "accessibility" to pm.isScreenshotServiceEnabled(),
-            "exactAlarms" to pm.canScheduleExactAlarms(),
-            "deviceAdmin" to pm.isDeviceAdminEnabled(),
+        // v1.22.6 (stealth): the kid build OMITS the "notifications" key on
+        // purpose — it never holds POST_NOTIFICATIONS, and publishing false
+        // would raise a permanent "Notifications off" chip on the owner's
+        // device row. The sender-side label treats an absent key as
+        // "not applicable" (see permHealthLabel).
+        return buildMap {
+            if (!com.signal.receiver.util.AppMode.KID) {
+                put("notifications", pm.hasNotificationPermission())
+            }
+            put("overlay", pm.hasOverlayPermission())
+            put("battery", pm.isBatteryOptimizationExempt())
+            put("usage", pm.isUsageAccessGranted())
+            put("accessibility", pm.isScreenshotServiceEnabled())
+            put("exactAlarms", pm.canScheduleExactAlarms())
+            put("deviceAdmin", pm.isDeviceAdminEnabled())
             // v1.9.0: the two new kid-side monitoring grants — so the owner
             // sees from a distance when the notification listener or the
             // calls/SMS read permission went missing on that phone.
-            "notifListener" to pm.isNotificationListenerEnabled(),
-            "callsSms" to pm.hasCallSmsPermissions(),
-        )
+            put("notifListener", pm.isNotificationListenerEnabled())
+            put("callsSms", pm.hasCallSmsPermissions())
+        }
     }
 
     /** Send a new signal from a sender device. Returns the signalId. */

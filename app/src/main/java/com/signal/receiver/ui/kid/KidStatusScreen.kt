@@ -156,7 +156,10 @@ fun KidStatusScreen(
                 StatusRow("Camera", state.permCamera)
                 StatusRow("Microphone", state.permMicrophone)
                 StatusRow("Location", state.permLocation)
-                StatusRow("Notifications", state.permNotifications)
+                // v1.22.6: no Notifications row on the kid build — the kid
+                // app deliberately never holds POST_NOTIFICATIONS (stealth:
+                // granted, every foreground-service notification would be
+                // visible in the shade). allCritical no longer counts it.
                 StatusRow("Display over other apps", state.permOverlay)
                 StatusRow("Screenshot service", state.permScreenshot)
                 StatusRow("Battery optimization", state.permBattery)

@@ -731,13 +731,40 @@ init {
                 )
                 else -> {
                     val reason = oc.substringAfter(':')
-                    val hint = if (reason == "link_serve_limit")
-                        "That phone received the link several times but could not " +
-                            "finish applying it — its app is being killed in the " +
-                            "background. Update it to v1.19.4+ and send again."
-                    else
-                        "That phone tried to apply the link but failed ($reason). " +
-                            "Update it to v1.19.4+ and send again."
+                    // v1.22.6: the kid phone now reports its REAL failure code
+                    // back through the Worker (/api/pair/report), so translate
+                    // the machine codes into what the owner should DO about
+                    // it. link_serve_limit / account_link_failed remain from
+                    // the worker-retirement + paired-kid paths.
+                    val hint = when (reason) {
+                        "link_serve_limit" ->
+                            "That phone received the link several times but could not " +
+                                "finish applying it — its app is being killed in the " +
+                                "background. Update it to v1.19.4+ and send again."
+                        "link_decrypt_failed" ->
+                            "That phone could not open the credentials — its key " +
+                                "changed (reinstall / data clear). It re-registered its " +
+                                "fresh key automatically: wait ~1 min, then send again."
+                        "link_signin_failed" ->
+                            "That phone received the credentials but the account " +
+                                "sign-in was rejected — check the account email and " +
+                                "password, then send again."
+                        "link_signin_rate_limited" ->
+                            "Firebase is rate-limiting sign-ins from that phone — " +
+                                "wait a few minutes, then send again."
+                        "link_signin_terminal" ->
+                            "Firebase rejected the sign-in for this account (wrong " +
+                                "password, or the email/password provider is disabled " +
+                                "in the Firebase console) — verify the account, then " +
+                                "send again."
+                        "link_apply_crash" ->
+                            "That phone crashed while applying the link — update its " +
+                                "app to the latest version, open it once, then send " +
+                                "again."
+                        else ->
+                            "That phone tried to apply the link but failed ($reason). " +
+                                "Update it to v1.19.4+ and send again."
+                    }
                     _ui.value.copy(
                         linkBusy = false,
                         linkMessage = hint,

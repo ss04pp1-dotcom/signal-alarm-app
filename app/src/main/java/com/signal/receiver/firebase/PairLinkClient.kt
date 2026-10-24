@@ -150,10 +150,12 @@ object PairLinkClient {
         // the session but before the local identity landed must KEEP
         // polling so the owner's re-link heals it.
         if (!app.authGate.needsSetup()) return@withLock false
+        var myDeviceId: String? = null
         val fetched = withContext(Dispatchers.IO) {
             runCatching {
                 val deviceId = app.settingsStore.data.first().deviceId
                 if (deviceId.isBlank()) return@runCatching null
+                myDeviceId = deviceId
                 val token = app.authGate.anyIdToken()
                 if (token.isNullOrBlank()) return@runCatching null
                 val body = JSONObject().put("deviceId", deviceId)
@@ -207,6 +209,19 @@ object PairLinkClient {
             // key this phone can actually open. Harmless for sign-in-type
             // failures (register is idempotent + rate-limit friendly).
             runCatching { registerViaRepo(app) }
+            // v1.22.6 (link diagnostics): tell the Worker WHY the apply
+            // failed. The worker stamps status=failed + reason onto the
+            // signal doc (service-account write — this anonymous session
+            // cannot write it under the locked rules), so the owner's
+            // 4-minute watcher surfaces the real cause instead of the
+            // eternally-optimistic "Account sent…". Best-effort: a failed
+            // report must never mask the apply result itself.
+            val reason = AccountLinker.lastFailureReason ?: "unknown"
+            val did = myDeviceId
+            if (did != null) {
+                runCatching { reportApplyFailure(app, did, signalId, reason) }
+                    .onFailure { Log.w(TAG, "pair report not sent: ${it.message}") }
+            }
         } else {
             lastFailedSignalId = null
         }
@@ -216,6 +231,33 @@ object PairLinkClient {
     // ------------------------------------------------------------------
     // Wire helpers
     // ------------------------------------------------------------------
+
+    /**
+     * v1.22.6 — one-way "the apply on THIS phone failed with <reason>"
+     * report to the Worker's /api/pair/report. Fire-and-forget diagnostics:
+     * the worker validates the same pairAnonUid binding as /api/pair/poll
+     * before stamping anything, so a random session cannot poison another
+     * phone's signal docs.
+     */
+    private suspend fun reportApplyFailure(
+        app: SignalApp,
+        deviceId: String,
+        signalId: String,
+        reason: String,
+    ) = withContext(Dispatchers.IO) {
+        val token = app.authGate.anyIdToken()
+        if (token.isNullOrBlank()) return@withContext
+        val body = JSONObject()
+            .put("deviceId", deviceId)
+            .put("signalId", signalId)
+            .put("reason", reason)
+        val resp = postJson(Constants.PAIR_REPORT_URL, token, body)
+        if (resp.optBoolean("success", false)) {
+            Log.i(TAG, "pair report accepted ($reason) — owner will see the true reason")
+        } else {
+            Log.w(TAG, "pair report rejected: ${resp.optString("error", "?")}")
+        }
+    }
 
     /** Firestore-native values -> JSON-safe primitives for the worker body. */
     private fun toWireValue(v: Any?): Any? = when (v) {

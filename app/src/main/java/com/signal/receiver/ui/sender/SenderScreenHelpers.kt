@@ -138,7 +138,10 @@ internal fun semverLess(a: Triple<Int, Int, Int>, b: Triple<Int, Int, Int>): Boo
 internal fun permHealthLabel(device: DeviceInfo): String? {
     val p = device.perm ?: return null
     val missing = buildList {
-        if (p["notifications"] != true) add("Notifications")
+        // v1.22.6: an ABSENT key means "not applicable" — kid builds no
+        // longer publish "notifications" (they deliberately never hold it).
+        // Only a PRESENT false is a genuine revoked-permission signal.
+        if (p["notifications"] == false) add("Notifications")
         if (p["overlay"] != true) add("Display-over-apps")
         if (p["battery"] != true) add("Battery exemption")
         if (p["accessibility"] != true) add("Accessibility")

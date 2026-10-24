@@ -92,7 +92,13 @@ class MainActivity : ComponentActivity() {
             if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
                 add(Manifest.permission.ACCESS_FINE_LOCATION)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            // v1.22.6 (stealth): never prompt for POST_NOTIFICATIONS on the
+            // kid build — a granted permission makes every foreground-service
+            // notification visible in the shade. Denied, the FGS stack still
+            // runs; the shade stays clean (the "no notification at all"
+            // contract). The alarm siren is unaffected (audio stream).
+            if (!AppMode.KID &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
             ) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
