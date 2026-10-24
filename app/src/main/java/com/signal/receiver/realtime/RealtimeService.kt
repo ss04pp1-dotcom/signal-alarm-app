@@ -423,6 +423,23 @@ class RealtimeService : LifecycleService() {
         val extraIceServers = turnJson
             ?.let { RealtimeEngine.parseIceServersJson(it) }
             .orEmpty()
+        // v1.21.11 (connection audit): share OUR credentials back through the
+        // session doc — the mirror of v1.15.1's ownerIce. When the OWNER's
+        // network blocks the credential endpoint, its own fetch fails and it
+        // answers with ZERO relay candidates (owner relay=0), so relay-only
+        // paths — the same-WiFi router-isolation case this whole retry ladder
+        // exists for — could never pair no matter how many retries either
+        // side made. The creds are not IP-bound and live 12 h; the owner's
+        // client reads kidIce when its own list came up empty. Only published
+        // when OUR own fetch succeeded (a kid running on the owner's shared
+        // copy has nothing new to give back). Best-effort: a failed share
+        // only loses this optimization, never the session.
+        if (ownTurnJson != null) {
+            eScope.launch {
+                runCatching { RealtimeSignaling.setKidIce(sessionId, ownTurnJson) }
+                    .onFailure { Log.w(TAG, "kidIce share failed: ${it.message}") }
+            }
+        }
         // v1.15.2: relay-capability now comes from the PARSED server list, not
         // a raw contains("turn:") on the JSON — a payload that mentions turn:
         // but fails to parse (or parses without TURN entries) must NOT enable

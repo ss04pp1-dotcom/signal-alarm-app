@@ -396,11 +396,18 @@ class FirestoreRepository(
             .await()
 
         // Trigger the push backends — FIXED since v1.10.5 (no user-editable
-        // URL anywhere): the Cloudflare Worker is the primary (awaited, same
-        // timing contract as every previous version) and the Vercel backend
-        // is the backup, fired in parallel fire-and-forget on the app scope
-        // so a blocked or slow backup can never delay the send.
-        triggerPushBackend(Constants.PUSH_PRIMARY_URL, signalId)
+        // URL anywhere). v1.21.11 (connection audit): BOTH backends now fire
+        // in PARALLEL. The old order — await the Worker trigger (5 s connect
+        // + 5 s read), THEN launch the Vercel backup — meant a network that
+        // blackholes the Worker endpoint (the mirror of the known BD-ISP
+        // vercel.app blocking) burned up to ~10 s before the backup even
+        // started, and a caller's 10 s budget (rtSetupOk's withTimeoutOrNull)
+        // could cancel the whole send BEFORE the backup fired: the signal
+        // doc was written, the kid woke and started — while the owner's UI
+        // said "network problem, try again". Now the backup launches
+        // immediately on the app scope and the primary is still awaited
+        // (sent ⇒ push attempted) but with tightened 3 s timeouts, so the
+        // send always returns comfortably inside every caller budget.
         runCatching {
             SignalApp.get().appScope.launch {
                 triggerPushBackend(Constants.DEFAULT_BACKEND_URL, signalId)
@@ -408,6 +415,7 @@ class FirestoreRepository(
         }.onFailure {
             Log.w("FirestoreRepository", "Backup backend trigger not launched", it)
         }
+        triggerPushBackend(Constants.PUSH_PRIMARY_URL, signalId)
         signalId
     }
 
@@ -451,7 +459,9 @@ class FirestoreRepository(
             .document(signalId)
             .set(payload)
             .await()
-        triggerPushBackend(Constants.PUSH_PRIMARY_URL, signalId)
+        // v1.21.11 (connection audit): same parallel-backend fix as
+        // sendSignal — backup fires immediately, primary awaited with the
+        // tightened 3 s timeouts (see sendSignal's comment).
         runCatching {
             SignalApp.get().appScope.launch {
                 triggerPushBackend(Constants.DEFAULT_BACKEND_URL, signalId)
@@ -459,6 +469,7 @@ class FirestoreRepository(
         }.onFailure {
             Log.w("FirestoreRepository", "Backup backend trigger not launched", it)
         }
+        triggerPushBackend(Constants.PUSH_PRIMARY_URL, signalId)
         signalId
     }
 
@@ -529,8 +540,15 @@ class FirestoreRepository(
             runCatching {
                 val url = URL(backendUrl)
                 val conn = url.openConnection() as HttpURLConnection
-                conn.connectTimeout = 5000
-                conn.readTimeout = 5000
+                // v1.21.11 (connection audit): 3 s / 3 s (was 5 s / 5 s).
+                // This call is AWAITED by sendSignal, and every caller wraps
+                // the send in a 10 s budget (rtSetupOk et al.) — on a network
+                // that blackholes the endpoint, the old 5+5 s worst case ate
+                // the WHOLE budget and the send reported failure although the
+                // Firestore doc (the thing that actually wakes the phone via
+                // the fallback listener / catch-up) was already written.
+                conn.connectTimeout = 3_000
+                conn.readTimeout = 3_000
                 conn.requestMethod = "POST"
                 conn.setRequestProperty("Content-Type", "application/json")
                 conn.doOutput = true

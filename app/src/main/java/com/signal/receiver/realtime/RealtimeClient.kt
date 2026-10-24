@@ -194,6 +194,13 @@ class RealtimeClient(private val context: Context) {
      *  carrier-NAT phones (the old openrelay TURN is dead). */
     @Volatile private var dynamicIceServers: List<PeerConnection.IceServer> = emptyList()
 
+    /** v1.21.11 (connection audit): the KID's shared credential JSON
+     *  (mirror of the ownerIce share) — parsed once from the session doc.
+     *  Used as the ICE server list when OUR own /api/turn fetch came up
+     *  empty (this network blocking the endpoint), so the answer still
+     *  carries relay candidates instead of the unfixable owner relay=0. */
+    @Volatile private var sharedKidIce: List<PeerConnection.IceServer> = emptyList()
+
     /** v1.15.0: the LATEST pc's OWN gathered candidates — per-pc (cleared at
      *  every rebuild) so a failure diag speaks about the pc that died, not
      *  the one before it. */
@@ -262,28 +269,49 @@ class RealtimeClient(private val context: Context) {
                     batch.clear()
                 }
             }
-            // v1.10.7: fetch TURN relay credentials FIRST (cached, ~0-4 s on
-            // a cold miss) so the kid's offer — which may land seconds after
-            // the wake push — is answered by a PeerConnection that can
-            // actually gather relay candidates. Non-fatal on failure.
-            runCatching {
-                TurnCredentials.iceServersJson(context)?.let { json ->
-                    RealtimeEngine.parseIceServersJson(json)?.let { dynamicIceServers = it }
-                    // v1.15.1: SHARE the credentials through the session doc.
-                    // If the kid's network blocks the credential endpoint
-                    // (workers.dev), its own fetch fails and it gathers ZERO
-                    // relay candidates — every pair dies (the 2026-10-18
-                    // 23:49 failure: kid relay=0, owner relay=6). The creds
-                    // are not IP-bound and live 12 h, so the kid can use our
-                    // copy verbatim. Same trust domain as the SDP/candidates
-                    // already on this auth-gated, random-id doc.
-                    runCatching { RealtimeSignaling.setOwnerIce(sessionId, json) }
-                        .onFailure { Log.w(TAG, "ownerIce share failed: ${it.message}") }
+            // v1.21.11 (connection audit): the credential fetch now runs
+            // CONCURRENTLY with the observer attach. It used to sit
+            // SEQUENTIALLY in front of observe() — a cold-miss fetch (3
+            // attempts x 4 s + backoffs, up to ~13.6 s on a slow or blocked
+            // credential endpoint) left the kid's offer sitting unseen on
+            // the session doc: the UI stayed on "waiting for the other
+            // phone", the cold-wake retry loop kept burning pushes, and
+            // every first-session-of-the-day on such a network felt dead.
+            // Now the observer attaches immediately ("negotiating" fires the
+            // moment the offer is SEEN, which also stops the retry loop),
+            // and only the ANSWER waits for the credentials — the join
+            // below, bounded by the fetch's own internal timeouts.
+            val credsJob = launch {
+                runCatching {
+                    TurnCredentials.iceServersJson(context)?.let { json ->
+                        RealtimeEngine.parseIceServersJson(json)?.let { dynamicIceServers = it }
+                        // v1.15.1: SHARE the credentials through the session doc.
+                        // If the kid's network blocks the credential endpoint
+                        // (workers.dev), its own fetch fails and it gathers ZERO
+                        // relay candidates — every pair dies (the 2026-10-18
+                        // 23:49 failure: kid relay=0, owner relay=6). The creds
+                        // are not IP-bound and live 12 h, so the kid can use our
+                        // copy verbatim. Same trust domain as the SDP/candidates
+                        // already on this auth-gated, random-id doc.
+                        runCatching { RealtimeSignaling.setOwnerIce(sessionId, json) }
+                            .onFailure { Log.w(TAG, "ownerIce share failed: ${it.message}") }
+                    }
                 }
             }
             RealtimeSignaling.observe(sessionId).collect { session ->
                 if (session == null) return@collect
                 lastSession = session
+                // v1.21.11 (connection audit): capture the kid's shared
+                // credentials the moment they appear — same pattern as the
+                // kid's ownerIceJson. The kid publishes kidIce BEFORE its
+                // engine builds, so the snapshot carrying the offer already
+                // carries them; createPcAndAnswer falls back to this list
+                // when our own fetch came up empty.
+                if (sharedKidIce.isEmpty()) {
+                    session.kidIce?.let { json ->
+                        RealtimeEngine.parseIceServersJson(json)?.let { sharedKidIce = it }
+                    }
+                }
                 if (session.status == "stop" || session.status == "failed") {
                     if (!stopped) {
                         stopped = true
@@ -315,6 +343,12 @@ class RealtimeClient(private val context: Context) {
                             "Direct link blocked — retrying through the TURN relay…"
                         else "The phone is up — setting up the direct link…"
                     )
+                    // v1.21.11: the answer must still wait for the credential
+                    // fetch (answering STUN-only would regress the relay retry
+                    // on every cold-miss network) — but ONLY now, with the
+                    // offer in hand, instead of before the observer attached.
+                    // Bounded by the fetch's own 3x4 s + backoff timeouts.
+                    credsJob.join()
                     // v1.15.0: the kid's relay-only retry only has TURN
                     // candidates; answer it in kind — a host/srflx gathering
                     // on this side would only add pairs that the isolated
@@ -332,9 +366,25 @@ class RealtimeClient(private val context: Context) {
                     val p = pc
                     if (p != null && remoteDescriptionSet && appliedCandidates.add(c)) {
                         submitToExecutor {
-                            runCatching {
-                                RealtimeEngine.stringToCandidate(c)
-                                    ?.let { p.addIceCandidate(it) }
+                            // v1.21.11 (connection audit): re-validate INSIDE
+                            // the task. `p` was captured on the collector
+                            // thread; a relay-retry offer landing in between
+                            // queued createPcAndAnswer — which DISPOSES the
+                            // old pc — ahead of this task, so the captured p
+                            // can be a dead native peer by the time this runs.
+                            // addIceCandidate on a disposed peer is a
+                            // use-after-free crash no runCatching can catch
+                            // (the audit-D class, in the one candidate path it
+                            // missed). Identity-check against the CURRENT pc;
+                            // a dropped candidate is re-delivered by the next
+                            // snapshot after the rebuild's
+                            // appliedCandidates.clear() (v1.17.4 semantics).
+                            val cur = pc
+                            if (cur != null && cur === p) {
+                                runCatching {
+                                    RealtimeEngine.stringToCandidate(c)
+                                        ?.let { cur.addIceCandidate(it) }
+                                }
                             }
                         }
                     } else if (p != null && !remoteDescriptionSet) {
@@ -449,7 +499,15 @@ class RealtimeClient(private val context: Context) {
                 }
 
                 val config = PeerConnection.RTCConfiguration(
-                    RealtimeEngine.iceServers() + dynamicIceServers
+                    // v1.21.11 (connection audit): kidIce fallback — when our
+                    // own /api/turn fetch came up empty (this network blocking
+                    // the endpoint), answer with the KID's shared credentials
+                    // instead of STUN-only, so relay-only pairs can still form
+                    // (the previously unfixable owner-relay=0 case). Creds are
+                    // not IP-bound and live 12 h — the mirror of the kid-side
+                    // ownerIce share from v1.15.1.
+                    RealtimeEngine.iceServers() +
+                        (dynamicIceServers.ifEmpty { sharedKidIce })
                 ).apply {
                     sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
                     // v1.15.0: answering the kid's relay-only retry in kind —

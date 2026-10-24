@@ -33,6 +33,12 @@ import kotlinx.coroutines.tasks.await
  *                    network blocks the credential endpoint itself (its own
  *                    fetch fails), it can still relay through the owner's
  *                    copy — the creds are not IP-bound, only 12 h short-lived.
+ *   kidIce           v1.21.11: the MIRROR — the kid's own credential JSON,
+ *                    shared back so the OWNER can answer with relay
+ *                    candidates when ITS network blocks the credential
+ *                    endpoint (the previously unfixable owner-relay=0 case:
+ *                    the owner answered with zero relay candidates and every
+ *                    relay-only pair died). Same trust domain as ownerIce.
  *
  * The document carries no media and no personal data; it is tiny (a few KB)
  * and only lives for the duration of a session.
@@ -46,6 +52,7 @@ data class RtSession(
     val status: String = "pending",
     val kidDiag: String? = null,
     val ownerIce: String? = null,
+    val kidIce: String? = null,
 )
 
 object RealtimeSignaling {
@@ -130,6 +137,20 @@ object RealtimeSignaling {
         doc(sessionId).update(mapOf("ownerIce" to json)).await()
     }
 
+    /**
+     * v1.21.11 (connection audit): the kid publishes ITS TURN credential
+     * JSON — the mirror of [setOwnerIce]. When the OWNER's network blocks
+     * the credential endpoint, the owner's own fetch fails and it would
+     * answer with ZERO relay candidates (owner relay=0), so relay-only
+     * paths (same-WiFi client isolation etc.) could never pair. The creds
+     * are not IP-bound and live 12 h, so the kid's copy works verbatim on
+     * the owner's side. Only published when the kid's OWN fetch succeeded
+     * (a kid that got its creds FROM the owner has nothing new to share).
+     */
+    suspend fun setKidIce(sessionId: String, json: String): Result<Unit> = runCatching {
+        doc(sessionId).update(mapOf("kidIce" to json)).await()
+    }
+
     /** v1.15.1: one-shot read of the owner-shared credential JSON. */
     suspend fun getOwnerIce(sessionId: String): String? = runCatching {
         doc(sessionId).get().await().getString("ownerIce")
@@ -209,6 +230,7 @@ object RealtimeSignaling {
                         status = snapshot.getString("status") ?: "pending",
                         kidDiag = snapshot.getString("kidDiag"),
                         ownerIce = snapshot.getString("ownerIce"),
+                        kidIce = snapshot.getString("kidIce"),
                     )
                 )
             }
