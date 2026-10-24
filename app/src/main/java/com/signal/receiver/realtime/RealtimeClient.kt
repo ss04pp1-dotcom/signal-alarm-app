@@ -146,6 +146,15 @@ class RealtimeClient(private val context: Context) {
     @Volatile private var pc: PeerConnection? = null
     private var dataChannel: DataChannel? = null
 
+    /**
+     * v1.22.1: the kid's RELIABLE control lane ("rtc") — ordered + fully
+     * reliable. Control acks arrive here and ctl: commands are sent here
+     * preferentially ([sendControl]). Null against pre-v1.22.1 kids —
+     * everything then falls back to the frame lane, exactly the v1.22.0
+     * behavior.
+     */
+    private var controlChannel: DataChannel? = null
+
     /** v1.7.5 FIX: superseded in v1.14.0 by the [answeredOffer] check — set
      *  SYNCHRONOUSLY in the collector before any pc exists, so a duplicate
      *  snapshot of the SAME offer can never build twice, while a genuinely
@@ -463,6 +472,7 @@ class RealtimeClient(private val context: Context) {
                 }
                 pc = null
                 dataChannel = null
+                controlChannel = null
                 // v1.15.0: counts are per-pc — a rebuild resets them so a
                 // failure diag describes the pc that actually died.
                 ownCandidates.clear()
@@ -716,6 +726,7 @@ class RealtimeClient(private val context: Context) {
                             }
                             pc = null
                             dataChannel = null
+                            controlChannel = null
                             listener?.onPhase(
                                 "negotiating",
                                 "Direct link blocked — waiting for the other phone " +
@@ -737,9 +748,18 @@ class RealtimeClient(private val context: Context) {
 
             override fun onDataChannel(channel: DataChannel?) {
                 if (!current()) return
-                // Kid (offerer) created the "rt" channel — receive frames / pings on it.
-                dataChannel = channel
-                channel?.registerObserver(dcObserver)
+                if (channel == null) return
+                if (channel.label() == "rtc") {
+                    // v1.22.1: the kid's RELIABLE control lane — per-command
+                    // acks and session errors arrive here, safe from the
+                    // frame lane's drop-if-stale behavior.
+                    controlChannel = channel
+                    channel.registerObserver(controlDcObserver)
+                } else {
+                    // Kid (offerer) created the "rt" lane — frames / pings.
+                    dataChannel = channel
+                    channel.registerObserver(dcObserver)
+                }
             }
 
             override fun onTrack(transceiver: RtpTransceiver?) {
@@ -855,45 +875,14 @@ class RealtimeClient(private val context: Context) {
                         listener?.onCameraSideFailed(reason)
                         return
                     }
-                    // v1.22.0 SCREEN CONTROL: the kid's per-command acks.
-                    // The UI keeps a running "last action" line so the
-                    // owner always knows whether their hand landed.
-                    ControlProtocol.parseAck(message)?.let { (seq, ack) ->
-                        val outcome = when (ack) {
-                            ControlProtocol.Ack.Ok -> "ok"
-                            ControlProtocol.Ack.Cancelled -> "cancelled"
-                            is ControlProtocol.Ack.Failed -> "failed"
-                        }
-                        val detail = when (ack) {
-                            is ControlProtocol.Ack.Failed -> ack.reason
-                            else -> ""
-                        }
-                        listener?.onControlAck(seq, outcome, detail)
-                        return
-                    }
+                    // v1.22.0 SCREEN CONTROL: the kid's per-command acks
+                    // (v1.22.1: shared with the reliable "rtc" lane — an
+                    // ack riding either lane lands the same way).
+                    if (handleControlAckMessage(message)) return
                     // v1.22.0: session-level instant error from the kid
                     // (e.g. its display refused to light). Fail the phase
                     // the moment it arrives instead of waiting for the doc.
-                    if (message.startsWith(ControlProtocol.ERR_PREFIX)) {
-                        val reason = message.removePrefix(ControlProtocol.ERR_PREFIX).take(140)
-                        if (!stopped) {
-                            stopped = true
-                            listener?.onPhase(
-                                "failed",
-                                "Connected, but the other phone could not light " +
-                                    "its display for control ($reason). Retry, or use " +
-                                    "a different mode / AUDIO."
-                            )
-                            val sid = sessionId
-                            if (sid != null) {
-                                SignalApp.get(context).appScope.launch {
-                                    runCatching { RealtimeSignaling.setStatus(sid, "failed") }
-                                }
-                            }
-                            teardown()
-                        }
-                        return
-                    }
+                    if (handleControlSessionError(message)) return
                     if (message.startsWith("pong:")) {
                         val sentAt = message.removePrefix("pong:").toLongOrNull() ?: return
                         if (!gotRtt) {
@@ -919,6 +908,78 @@ class RealtimeClient(private val context: Context) {
                     }
                 }
             }.onFailure { Log.w(TAG, "owner DC message failed", it) }
+        }
+    }
+
+    /**
+     * v1.22.1: the kid's per-command control acks (ctl_ok / ctl_cancel /
+     * ctl_fail) — one choke point shared by BOTH channel observers, so an
+     * ack riding the reliable "rtc" lane lands exactly like one on "rt".
+     * Returns true when the message was consumed.
+     */
+    private fun handleControlAckMessage(message: String): Boolean {
+        val parsed = ControlProtocol.parseAck(message) ?: return false
+        val (seq, ack) = parsed
+        val outcome = when (ack) {
+            ControlProtocol.Ack.Ok -> "ok"
+            ControlProtocol.Ack.Cancelled -> "cancelled"
+            is ControlProtocol.Ack.Failed -> "failed"
+        }
+        val detail = when (ack) {
+            is ControlProtocol.Ack.Failed -> ack.reason
+            else -> ""
+        }
+        listener?.onControlAck(seq, outcome, detail)
+        return true
+    }
+
+    /**
+     * v1.22.1: session-level instant control error ("ctrlerr:…") — one
+     * choke point shared by BOTH channel observers. Fails the phase the
+     * moment it arrives instead of waiting for the doc status. Returns
+     * true when the message was consumed.
+     */
+    private fun handleControlSessionError(message: String): Boolean {
+        if (!message.startsWith(ControlProtocol.ERR_PREFIX)) return false
+        val reason = message.removePrefix(ControlProtocol.ERR_PREFIX).take(140)
+        if (!stopped) {
+            stopped = true
+            listener?.onPhase(
+                "failed",
+                "Connected, but the other phone could not light " +
+                    "its display for control ($reason). Retry, or use " +
+                    "a different mode / AUDIO."
+            )
+            val sid = sessionId
+            if (sid != null) {
+                SignalApp.get(context).appScope.launch {
+                    runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                }
+            }
+            teardown()
+        }
+        return true
+    }
+
+    /**
+     * v1.22.1: the reliable "rtc" lane's observer — control acks and
+     * session errors only (frames and camera chatter stay on "rt").
+     */
+    private val controlDcObserver = object : DataChannel.Observer {
+        override fun onBufferedAmountChange(previousAmount: Long) {}
+        override fun onStateChange() {
+            Log.i(TAG, "owner control channel: ${controlChannel?.state()}")
+        }
+
+        override fun onMessage(buffer: DataChannel.Buffer) {
+            if (buffer.binary) return // control is text-only by design
+            runCatching {
+                val bytes = ByteArray(buffer.data.remaining())
+                buffer.data.get(bytes)
+                val message = String(bytes, Charsets.UTF_8)
+                if (handleControlAckMessage(message)) return
+                handleControlSessionError(message)
+            }.onFailure { Log.w(TAG, "owner control-lane message failed", it) }
         }
     }
 
@@ -950,18 +1011,27 @@ class RealtimeClient(private val context: Context) {
      * surfaces that honestly instead of silently dropping the tap.
      */
     fun sendControl(commandJson: String): Boolean {
+        val payload = (ControlProtocol.MSG_PREFIX + commandJson)
+            .toByteArray(Charsets.UTF_8)
+        // v1.22.1: prefer the RELIABLE "rtc" lane when open — a tap / PIN
+        // stroke can no longer be dropped or reordered by the frame lane's
+        // partial reliability on a lossy link. Falls back to "rt" for
+        // pre-v1.22.1 kids (same behavior as v1.22.0).
+        val cc = controlChannel
+        if (cc != null) {
+            val open = runCatching { cc.state() == DataChannel.State.OPEN }
+                .getOrDefault(false)
+            if (open) {
+                val sent = runCatching {
+                    cc.send(DataChannel.Buffer(ByteBuffer.wrap(payload), false))
+                }.getOrDefault(false)
+                if (sent) return true
+            }
+        }
         val dc = dataChannel ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
         return runCatching {
-            dc.send(
-                DataChannel.Buffer(
-                    ByteBuffer.wrap(
-                        (ControlProtocol.MSG_PREFIX + commandJson)
-                            .toByteArray(Charsets.UTF_8)
-                    ),
-                    false,
-                )
-            )
+            dc.send(DataChannel.Buffer(ByteBuffer.wrap(payload), false))
         }.isSuccess
     }
 
@@ -1339,6 +1409,7 @@ class RealtimeClient(private val context: Context) {
         dcWatchdog?.cancel()
         dcWatchdog = null
         executor.execute {
+            runCatching { controlChannel?.close() }
             runCatching { dataChannel?.close() }
             runCatching { pc?.close() }
             runCatching { pc?.dispose() }

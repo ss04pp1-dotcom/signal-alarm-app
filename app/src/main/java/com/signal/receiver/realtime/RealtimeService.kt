@@ -604,6 +604,16 @@ class RealtimeService : LifecycleService() {
         /** v1.17.2: atomically claim the ONE relay retry this session has. */
         fun claimRelayRetry(): Boolean = relayRetried.compareAndSet(false, true)
 
+        // v1.22.1 CONTROL FEEDBACK KICK: a conflated signal from the control
+        // router below to the screen-frame pump — every COMPLETED gesture
+        // wakes the pump early so the owner sees the RESULT of their tap /
+        // swipe / key on the very next frame instead of up to a full 550 ms
+        // cadence later. Conflated: kicks coalesce, and a stale kick costs
+        // at most one early (still cadence-floored) capture.
+        val controlFrameKick = kotlinx.coroutines.channels.Channel<Unit>(
+            kotlinx.coroutines.channels.Channel.CONFLATED,
+        )
+
         fun buildEngine(
             forceRelay: Boolean,
             iceServers: List<org.webrtc.PeerConnection.IceServer>,
@@ -777,6 +787,13 @@ class RealtimeService : LifecycleService() {
                             // even if a retry-swap replaced it as current
                             // while the gesture ran (acks are per-command).
                             eng.sendControlText(ControlProtocol.encodeAck(ack, cmd.seq))
+                            // v1.22.1: a COMPLETED gesture kicks the frame
+                            // pump — the owner's eyes deserve the result of
+                            // their handiwork on the next frame, not up to
+                            // a full cadence later.
+                            if (ack == ControlProtocol.Ack.Ok) {
+                                controlFrameKick.trySend(Unit)
+                            }
                         }
                         if (!queued) {
                             Log.w(TAG, "control command lost: accessibility service gone")
@@ -984,7 +1001,26 @@ class RealtimeService : LifecycleService() {
                             rateLimitStreak = 0
                             engNow.sendFrame(bytes)
                             val spent = SystemClock.elapsedRealtime() - started
-                            delay((Constants.RT_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(180L))
+                            val waitMs =
+                                (Constants.RT_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(180L)
+                            // v1.22.1: the idle wait is INTERRUPTIBLE — a
+                            // completed control gesture kicks the pump so
+                            // the next frame shows the result of the owner's
+                            // action as soon as the cadence allows. The
+                            // floor below keeps the inter-capture gap never
+                            // SHORTER than the regular cadence, so the kick
+                            // cannot trip Android's takeScreenshot rate
+                            // limit — it only re-aligns the schedule to the
+                            // owner's hand.
+                            val kicked = withTimeoutOrNull(waitMs) {
+                                controlFrameKick.receive()
+                            } != null
+                            if (kicked) {
+                                val sincePrev = SystemClock.elapsedRealtime() - started
+                                if (sincePrev < Constants.RT_SCREEN_FRAME_INTERVAL_MS) {
+                                    delay(Constants.RT_SCREEN_FRAME_INTERVAL_MS - sincePrev)
+                                }
+                            }
                         } else if (errCode == 3) {
                             // ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT (3):
                             // Android rate-limited this tick because the previous

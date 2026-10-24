@@ -14,8 +14,8 @@ android {
         applicationId = "com.self.signalalarm"
         minSdk = 26          // Android 8.0+ for notification channels + foreground service
         targetSdk = 34       // Android 14 for new foreground service types
-        versionCode = 79
-        versionName = "1.22.0"
+        versionCode = 80
+        versionName = "1.22.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

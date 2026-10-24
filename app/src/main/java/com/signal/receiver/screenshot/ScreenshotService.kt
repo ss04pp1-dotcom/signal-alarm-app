@@ -611,8 +611,17 @@ class ScreenshotService : AccessibilityService() {
                     // a degenerate moveTo-only path is exactly how a press-
                     // and-release is injected (proven pattern from every
                     // accessibility tap implementation in the wild).
+                    // v1.22.1 hardening: a 1 px segment gives the path an
+                    // ACTUAL segment — some ROMs' stroke sampler swallows a
+                    // zero-length path — and 60 ms gives the target app a
+                    // little more down-time to recognize the click. 1 px is
+                    // far below the ~8 dp touch slop everywhere, so this
+                    // remains a plain tap on every device.
+                    val x = cpx(cmd.nx, size.x)
+                    val y = cpx(cmd.ny, size.y)
                     val p = android.graphics.Path()
-                    p.moveTo(cpx(cmd.nx, size.x), cpx(cmd.ny, size.y))
+                    p.moveTo(x, y)
+                    p.lineTo(if (x >= size.x - 1f) x - 1f else x + 1f, y)
                     builder.addStroke(
                         GestureDescription.StrokeDescription(p, 0L, controlTapMs())
                     )
@@ -707,8 +716,10 @@ class ScreenshotService : AccessibilityService() {
          *  (2 upload attempts x 20 s + compress + slack). */
         private const val UPLOAD_WAKE_CAP_MS = 45_000L
 
-        /** v1.22.0: injected tap duration (ms) — fast, but not zero. */
-        private const val CONTROL_TAP_MS = 48L
+        /** v1.22.1: injected tap duration (ms) — fast, but with a little
+         *  more down-time than the original 48 ms so slower apps still
+         *  recognize the click (still a plain tap, well under long-press). */
+        private const val CONTROL_TAP_MS = 60L
 
         private val mainHandler = Handler(Looper.getMainLooper())
 

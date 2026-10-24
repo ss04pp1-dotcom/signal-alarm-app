@@ -2,6 +2,7 @@ package com.signal.receiver.ui.control
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,8 +24,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -40,6 +43,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlin.math.hypot
 
 /**
@@ -286,6 +291,12 @@ fun ScreenControlScreen(
     }
 }
 
+/** v1.22.1: one instant tap-feedback ring (see [ControlFeed]). */
+private data class TapPing(val x: Float, val y: Float, val atMs: Long)
+
+/** v1.22.1: how long a tap ring stays on the owner's feed (ms). */
+private const val TAP_PING_MS = 600L
+
 /**
  * The live feed + the touch overlay that converts the owner's finger into
  * normalized control commands. The Box carries the frame's own aspect ratio
@@ -301,10 +312,43 @@ private fun ControlFeed(vm: ScreenControlViewModel, ui: ControlUiState) {
     // the (at most ~2 fps) feed catches up.
     val trace = remember { mutableStateOf(listOf<Offset>()) }
 
+    // v1.22.1: instant tap-feedback rings. At ~2 fps the live frame that
+    // CONFIRMS a tap takes up to ~1 s to arrive — without a local marker
+    // every tap feels dead ("did it even land?"). Each tap pops a ring at
+    // the exact spot; this cheap loop sweeps expired ones away.
+    val tapPings = remember { mutableStateListOf<TapPing>() }
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            delay(100)
+            if (tapPings.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                tapPings.removeAll { now - it.atMs > TAP_PING_MS }
+            }
+        }
+    }
+
     Box(
         Modifier
             .fillMaxWidth()
             .aspectRatio(ratio)
+            // v1.22.1 THE "TOUCH DOESN'T REGISTER" FIX: the drag detector
+            // below only fires once the finger crosses the system touch
+            // slop (~8 dp). A CLEAN tap — press and release without moving —
+            // NEVER reached onDragStart/onDragEnd, so it was silently
+            // dropped: scrolls worked, taps vanished. This tap detector
+            // catches exactly those clean presses (and the under-slop
+            // micro-jitter ones too). TOUCH mode only — in DRAW mode a
+            // stationary press is not a stroke.
+            .pointerInput(ui.mode) {
+                if (ui.mode == "touch") {
+                    detectTapGestures { off ->
+                        val w = size.width.coerceAtLeast(1)
+                        val h = size.height.coerceAtLeast(1)
+                        tapPings.add(TapPing(off.x, off.y, System.currentTimeMillis()))
+                        vm.sendTap(off.x.toDouble() / w, off.y.toDouble() / h)
+                    }
+                }
+            }
             .pointerInput(ui.mode) {
                 var start = Offset.Zero
                 var last = Offset.Zero
@@ -351,6 +395,13 @@ private fun ControlFeed(vm: ScreenControlViewModel, ui: ControlUiState) {
                             if (travel < 0.03) {
                                 // Finger stayed put — a tap, however long it
                                 // was held; duration only matters for strokes.
+                                // (v1.22.1: this catches the sloppy taps that
+                                // crossed the system touch slop; CLEAN taps
+                                // never reach the drag detector at all — the
+                                // tap detector above handles those.)
+                                tapPings.add(
+                                    TapPing(start.x, start.y, System.currentTimeMillis())
+                                )
                                 vm.sendTap(nx1, ny1)
                             } else {
                                 vm.sendSwipe(nx1, ny1, nx2, ny2, dur)
@@ -368,6 +419,26 @@ private fun ControlFeed(vm: ScreenControlViewModel, ui: ControlUiState) {
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Fit,
         )
+        // v1.22.1: instant tap rings — the local "it registered" marker
+        // while the ~2 fps live feed catches up.
+        if (tapPings.isNotEmpty()) {
+            Canvas(Modifier.fillMaxSize()) {
+                val green = Color(0xFF3DFF88)
+                tapPings.toList().forEach { p ->
+                    drawCircle(
+                        color = green.copy(alpha = 0.85f),
+                        radius = 10.dp.toPx(),
+                        center = Offset(p.x, p.y),
+                        style = Stroke(width = 2.5.dp.toPx()),
+                    )
+                    drawCircle(
+                        color = green,
+                        radius = 3.5.dp.toPx(),
+                        center = Offset(p.x, p.y),
+                    )
+                }
+            }
+        }
         if (ui.mode == "draw" && trace.value.size >= 2) {
             Canvas(Modifier.fillMaxSize()) {
                 val p = Path().apply {

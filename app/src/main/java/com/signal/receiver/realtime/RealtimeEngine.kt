@@ -215,6 +215,13 @@ class RealtimeEngine(
     private var surfaceHelper: SurfaceTextureHelper? = null
     private var pc: PeerConnection? = null
     private var dataChannel: DataChannel? = null
+
+    /**
+     * v1.22.1: the RELIABLE control lane ("rtc") — ordered + fully
+     * reliable, CONTROL-kind sessions only. See the creation-site comment
+     * in [start] for why commands must NOT ride the frame lane.
+     */
+    private var controlChannel: DataChannel? = null
     private val appliedCandidates = HashSet<String>()
     /** v1.20.3: candidates that arrived before pc / remoteDescription was
      *  ready — queued on the engine executor and flushed in onRemoteAnswer
@@ -427,6 +434,26 @@ class RealtimeEngine(
                 // froze the screen on mobile data / WiFi). Allowing up to 2
                 // fast retransmits recovers single-packet drops while staying
                 // non-blocking and low-latency.
+                //
+                // v1.22.1 THE "TOUCH GETS LOST" FIX: that partial reliability
+                // is right for STALEABLE frames and WRONG for control
+                // commands — a tap / PIN stroke riding "rt" could be dropped
+                // after 2 failed retransmissions or arrive OUT OF ORDER (a
+                // swipe executing before the tap that was sent first), so on
+                // a lossy link the owner's hand silently vanished. Fix: a
+                // SECOND SCTP stream on the same association — "rtc",
+                // ordered + fully reliable — created FIRST so a v1.22.0
+                // owner (which binds whatever channel arrives LAST) still
+                // ends up on "rt" and keeps its frames; it registers its
+                // observer on every arriving channel, so acks on "rtc"
+                // reach it too.
+                if (kind == RealtimeService.KIND_CONTROL) {
+                    controlChannel = pc!!.createDataChannel(
+                        "rtc",
+                        DataChannel.Init().apply { ordered = true },
+                    )
+                    controlChannel!!.registerObserver(controlDcObserver)
+                }
                 val dcInit = DataChannel.Init().apply {
                     ordered = false
                     maxRetransmits = 2
@@ -625,6 +652,24 @@ class RealtimeEngine(
      * guaranteed path; this is the instant bonus).
      */
     fun sendControlText(text: String) {
+        val cc = controlChannel
+        if (cc != null) {
+            val usable = runCatching {
+                cc.state() == DataChannel.State.OPEN &&
+                    cc.bufferedAmount() <= MAX_BUFFERED_BYTES
+            }.getOrDefault(false)
+            if (usable) {
+                val sent = runCatching {
+                    cc.send(
+                        DataChannel.Buffer(
+                            ByteBuffer.wrap(text.toByteArray(Charsets.UTF_8)),
+                            false,
+                        )
+                    )
+                }.getOrDefault(false)
+                if (sent) return
+            }
+        }
         sendText(text)
     }
 
@@ -764,6 +809,7 @@ class RealtimeEngine(
                 videoCapturer?.let { c -> runCatching { c.stopCapture() } }
                 runCatching { videoCapturer?.dispose() }
                 runCatching { surfaceHelper?.dispose() }
+                runCatching { controlChannel?.close() }
                 runCatching { dataChannel?.close() }
                 runCatching { pc?.close() }
                 runCatching { pc?.dispose() }
@@ -850,21 +896,10 @@ class RealtimeEngine(
                     sendText("camswap_ack")
                     executor.execute { handleCameraSwapRequest() }
                 }
-                // v1.22.0 SCREEN CONTROL: the owner's control message.
-                // Malformed payloads get an honest ctl_fail:…:bad_message
-                // ack (seq 0) — a garbage message must never kill the
-                // session, and the owner's UI shows the refusal.
-                if (message.startsWith(ControlProtocol.MSG_PREFIX)) {
-                    val payload = message.removePrefix(ControlProtocol.MSG_PREFIX)
-                    val cmd = ControlProtocol.parseCommand(payload)
-                    if (cmd == null) {
-                        sendControlText(
-                            ControlProtocol.encodeAck(ControlProtocol.Ack.Failed("bad_message"), 0)
-                        )
-                    } else {
-                        listener.onControlCommand(cmd)
-                    }
-                }
+                // v1.22.0 SCREEN CONTROL: the owner's control message
+                // (v1.22.1: routed by [routeControlText], shared with the
+                // reliable "rtc" lane — commands may arrive on either).
+                routeControlText(message)
             }.onFailure { Log.w(TAG, "data-channel message failed", it) }
         }
     }
@@ -874,6 +909,52 @@ class RealtimeEngine(
         if (dc.state() != DataChannel.State.OPEN) return
         runCatching {
             dc.send(DataChannel.Buffer(ByteBuffer.wrap(message.toByteArray(Charsets.UTF_8)), false))
+        }
+    }
+
+    /**
+     * v1.22.1: one choke point for owner->kid control text — used by BOTH
+     * the frame lane ("rt") and the reliable control lane ("rtc"), so an
+     * owner on any version reaches the same router. Malformed payloads get
+     * an honest ctl_fail:…:bad_message ack (seq 0) — garbage never kills
+     * the session.
+     */
+    private fun routeControlText(message: String) {
+        if (!message.startsWith(ControlProtocol.MSG_PREFIX)) return
+        val payload = message.removePrefix(ControlProtocol.MSG_PREFIX)
+        val cmd = ControlProtocol.parseCommand(payload)
+        if (cmd == null) {
+            sendControlText(
+                ControlProtocol.encodeAck(ControlProtocol.Ack.Failed("bad_message"), 0)
+            )
+        } else {
+            listener.onControlCommand(cmd)
+        }
+    }
+
+    /**
+     * The reliable "rtc" lane's observer (v1.22.1) — see [controlChannel].
+     * Control commands only; frames and camera chatter stay on "rt".
+     */
+    private val controlDcObserver = object : DataChannel.Observer {
+        override fun onBufferedAmountChange(previousAmount: Long) {}
+        override fun onStateChange() {
+            Log.i(TAG, "kid control channel: ${controlChannel?.state()}")
+        }
+
+        override fun onMessage(buffer: DataChannel.Buffer) {
+            if (buffer.binary) return // control is text-only by design
+            runCatching {
+                val bytes = ByteArray(buffer.data.remaining())
+                buffer.data.get(bytes)
+                val message = String(bytes, Charsets.UTF_8)
+                if (message.startsWith("ping:")) {
+                    // Echo on the same lane (parity with "rt"; current
+                    // owners ping on "rt" — future-proofing only).
+                    sendControlText("pong:" + message.removePrefix("ping:"))
+                }
+                routeControlText(message)
+            }.onFailure { Log.w(TAG, "control-channel message failed", it) }
         }
     }
 
