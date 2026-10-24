@@ -1179,32 +1179,7 @@ init {
      *  camera permission / Display over other apps") for EVERY failure,
      *  including "camera busy" which the kid has reported precisely since
      *  v1.3.x. Mirrors screenshotFailureText()/audioFailureText(). */
-    private fun photoFailureText(reason: String?): String = when (reason) {
-        "camera_permission_missing" ->
-            "Photos failed — the receiver phone's camera permission is turned off."
-        "camera_busy" ->
-            "Photos failed — another app was using the receiver phone's camera " +
-                "at that moment (video call / camera app). Try again."
-        "camera_replaced_by_newer_command" ->
-            // v1.21.5: a newer camera command (live view / realtime call)
-            // replaced this snapshot mid-capture on the receiver.
-            "Photos cancelled — a newer camera command replaced this snapshot " +
-                "on the receiver phone (photos that had already arrived are kept)."
-        "camera_capture_failed" ->
-            "Photos failed — the camera did not deliver a frame on the receiver " +
-                "phone. Try again."
-        "photo_upload_failed" ->
-            "Photos were taken on the receiver phone but could not be uploaded — " +
-                "its internet connection was too slow or dropped. Try again."
-        "camera_service_start_failed" ->
-            "Photos failed — the receiver phone could not start its camera " +
-                "service. Try again."
-        "overlay_permission_missing" ->
-            "Photos failed — enable 'Display over other apps' for the app on the " +
-                "receiver phone."
-        else ->
-            "Snapshot failed on the receiver — check its camera permission / Display over other apps."
-    }
+    /** v1.22.5: photoFailureText moved to SenderVmParsers.kt (pure when-map). */
 
     /** Send the remote SCREENSHOT command and watch for the result. */
     fun startScreenshot() {
@@ -1346,61 +1321,9 @@ init {
     /** v1.6.1: human-readable text for each machine-readable reason the
      *  receiver can write for a failed screenshot — this replaces the old
      *  single "enable Accessibility" message that showed for EVERY failure. */
-    private fun screenshotFailureText(reason: String?): String = when (reason) {
-        "screenshot_service_disabled" ->
-            "Screenshot failed — on the receiver phone enable the app's accessibility " +
-                "service in Settings → Accessibility ('Signal Screenshot' on the owner " +
-                "build, 'Device Guard Service' on the kid build). One-time setup."
-        "screenshot_requires_android_11" ->
-            "Screenshot failed — the receiver phone is below Android 11 and " +
-                "cannot capture its screen."
-        "screenshot_failed_code_1", "screenshot_launch_failed",
-        "screenshot_decode_failed", "screenshot_compress_failed" ->
-            "Screen capture failed on the receiver (its screen was likely OFF or " +
-                "mid-transition). This version auto-wakes and retries the screen — " +
-                "please try again. If it keeps failing, update that phone to " +
-                "v1.21.6+ (stronger screen wake)."
-        "screenshot_failed_code_3" ->
-            "The receiver is capturing too fast (Android rate limit). " +
-                "Wait a few seconds and try again."
-        "screenshot_upload_timeout" ->
-            "The receiver captured the frame but could not upload it — check the " +
-                "receiver phone's internet connection."
-        else ->
-            "Screenshot failed on the receiver phone. If it keeps failing, check " +
-                "that 'Signal Screenshot' stays enabled in its Accessibility settings."
-    }
+    /** v1.22.5: screenshotFailureText moved to SenderVmParsers.kt (pure when-map). */
 
-    /** v1.6.1: same reason-mapping for failed audio recordings. */
-    private fun audioFailureText(reason: String?): String = when (reason) {
-        "microphone_permission_missing" ->
-            "Audio failed — the receiver phone's microphone permission is turned off."
-        "microphone_blocked_background" ->
-            "Audio failed — Android blocked the microphone while the receiver " +
-                "phone was in the background. Try again."
-        "overlay_permission_missing" ->
-            "Audio failed — enable 'Display over other apps' for the app on the " +
-                "receiver phone."
-        "audio_busy" ->
-            // v1.21.4 (audit M5): the kid now reports this honestly instead
-            // of silently ignoring the second command.
-            "Audio failed — another recording was still running on the receiver " +
-                "phone. Wait a moment and try again."
-        "audio_service_killed" ->
-            // v1.21.4 (audit B9): the kid's service was killed mid-recording.
-            "The receiver's recording was cut short — its phone killed the " +
-                "recording service. Try again."
-        "audio_replaced_by_newer_command" ->
-            // v1.21.5: a newer mic command (live audio / realtime call) took
-            // over the receiver's microphone mid-recording; the partial
-            // upload, if any, was kept.
-            "Recording replaced — a newer microphone command took over the " +
-                "receiver phone mid-recording; any partial audio was kept."
-        "audio_launch_failed", "audio_service_start_failed", "audio_recording_failed" ->
-            "Audio failed to record on the receiver phone. Try again."
-        else ->
-            "Audio recording failed on the receiver — check its microphone permission."
-    }
+    /** v1.22.5: audioFailureText moved to SenderVmParsers.kt (pure when-map). */
 
     private fun observeAudioResult(signalId: String, durationSec: Int) {
         // v1.21.4 (audit M7+M9): gate-per-attempt + a HARD CEILING scaled to
@@ -1543,8 +1466,7 @@ init {
     private var activeAudioSignalId: String? = null
     private var audioGate: Job? = null
 
-    private fun toPlainBase64(bytes: ByteArray): String =
-        android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+    /** v1.22.5: toPlainBase64 moved to SenderVmParsers.kt (pure Base64 helper). */
 
     private var trackingJob: Job? = null
 
@@ -2160,36 +2082,7 @@ init {
     }
 
     /** Human-readable cause for the LIVE card when the phone refuses. */
-    private fun friendlyLiveFailure(reason: String): String = when (reason) {
-        "camera_permission_missing" ->
-            "Camera permission is missing on that phone — open the app there once and grant Camera."
-        "microphone_permission_missing" ->
-            "Microphone permission is missing on that phone — open the app there once and grant Microphone."
-        "overlay_permission_missing" ->
-            "Display over other apps is disabled on that phone — enable it in the app there."
-        "screenshot_service_disabled" ->
-            "The Accessibility service is not enabled on that phone (needed for screen view)."
-        "screenshot_requires_android_11" ->
-            "That phone is too old for screen capture (needs Android 11)."
-        "live_video_camera_init_failed" ->
-            "The camera could not start on that phone (in use by another app?)."
-        "live_video_capture_failed" ->
-            "The camera stopped delivering frames on that phone — in use by another app, or frozen."
-        "live_video_upload_failed", "live_audio_upload_failed", "live_screen_upload_failed" ->
-            "The stream could not upload its data to the cloud from that phone (no internet / database refused the write). Check that phone's connection and try again."
-        "live_audio_init_failed" ->
-            "The microphone could not start on that phone."
-        "live_audio_mic_failed" ->
-            "The microphone produced no audio on that phone (blocked by another app or its battery manager?)."
-        "live_audio_stopped_early" ->
-            "The microphone stopped mid-stream on that phone."
-        "screen_capture_failed" ->
-            "Screen capture failed repeatedly on that phone — its Accessibility service may have stopped; re-enable it in the app there."
-        "live_service_start_failed", "live_video_launch_failed",
-        "live_audio_launch_failed", "live_screen_launch_failed" ->
-            "The stream could not be launched on that phone."
-        else -> reason.ifBlank { "unknown reason" }
-    }
+    /** v1.22.5: friendlyLiveFailure moved to SenderVmParsers.kt (pure when-map). */
 
     /**
      * Parse a canonical WAV blob into raw PCM bytes (strips the RIFF

@@ -2152,30 +2152,30 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             } // ---- end of when (selectedTab) ----
         } // ---- end of scrollable tab content ----
 
-        // --- LOCK confirmation dialog (global: can be triggered only from the
-        //     MONITOR tab, but lives outside the branches so it stays put) ---
-        if (showLockConfirm) {
-            AlertDialog(
-                onDismissRequest = { showLockConfirm = false },
-                title = { Text("Lock the other phone now?") },
-                text = {
-                    Text(
-                        "The selected phone's screen locks immediately. It can be unlocked " +
-                            "normally with its PIN / pattern / fingerprint — this is a lock, " +
-                            "not a block."
-                    )
-                },
-                confirmButton = {
-                    TextButton(onClick = {
-                        showLockConfirm = false
-                        viewModel.lockNow()
-                    }) { Text("LOCK NOW", color = Error) }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showLockConfirm = false }) { Text("Cancel") }
-                },
-            )
+        // v1.22.5 (audit H10 part 2): shared prefill for BOTH rename entry
+        // points (the manage-list pencil + the device-info Rename button).
+        // v1.19.14 (audit L4): local label first, else the cloud copy
+        // (v1.19.13), else empty — a named device never looks unnamed.
+        fun requestRename(device: DeviceInfo) {
+            renameText = state.deviceLabels[device.deviceId]?.takeIf { it.isNotBlank() }
+                ?: device.ownerLabel?.takeIf { it.isNotBlank() }
+                ?: ""
+            renameTarget = device
         }
+
+        // --- LOCK confirmation dialog (global: can be triggered only from the
+        //     MONITOR tab, but lives outside the branches so it stays put).
+        //     v1.22.5: the six device/command dialogs moved to
+        //     SenderDialogs.kt (audit H10 god-file split); THIS screen keeps
+        //     owning the state and threads change-callbacks down. ---
+        LockConfirmDialog(
+            visible = showLockConfirm,
+            onConfirm = {
+                showLockConfirm = false
+                viewModel.lockNow()
+            },
+            onDismiss = { showLockConfirm = false },
+        )
 
         // --- v1.10.0 PINNED STATUS BAR: what the last command is doing RIGHT NOW ---
         // The old result text lived in a small card at the very top of one
@@ -2188,765 +2188,73 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
         }
         // --- Manage devices dialog (remove old / uninstalled phones) ---
         if (showManage) {
-            AlertDialog(
-                onDismissRequest = { showManage = false },
-                title = { Text("Manage Devices") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            "Phones with the app installed stay listed automatically. " +
-                                "Remove an entry only if that phone no longer has the app — " +
-                                "removed phones with the app still installed come back by " +
-                                "themselves within ~15 minutes.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (state.devices.isEmpty() && !state.loadingDevices) {
-                            Text("No devices registered yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        state.devices.forEach { device ->
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    val tag = if (device.appType == "kid") " [protected]" else ""
-                                    // v1.19.11: the owner's own label first, the
-                                    // phone's model as fallback — never the raw id.
-                                    Text(
-                                        deviceDisplayName(device, state.deviceLabels) + tag,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    // v1.19.12: this row is THIS phone itself — the
-                                    // anchor that identifies every OTHER row too.
-                                    if (state.ownDeviceId.isNotBlank() &&
-                                        device.deviceId == state.ownDeviceId
-                                    ) {
-                                        Text(
-                                            "📱 This phone — the one in your hand",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = Amber,
-                                        )
-                                    }
-                                    Text(
-                                        presenceLabel(device),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (isDeviceActive(device)) Success else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    // v1.19.12: when this entry first appeared — a
-                                    // recently-added row here is the freshly-linked /
-                                    // reinstalled phone (its predecessor goes stale).
-                                    if (device.createdAt > 0L) {
-                                        Text(
-                                            "Added ${Extensions.relativeTime(device.createdAt)} ago",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    // v1.19.11: un-acknowledged rebind marker — the
-                                    // same warning the pinned card shows for the
-                                    // selected device, visible here for ANY device.
-                                    if (device.rebindAt != null && device.rebindAt > 0L &&
-                                        state.rebindAcks[device.deviceId] != device.rebindAt
-                                    ) {
-                                        Text(
-                                            "⚠ Re-registered from a different install " +
-                                                "${Extensions.relativeTime(device.rebindAt)} ago",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = Error,
-                                        )
-                                    }
-                                    // v1.19.0: remote account-link state per device.
-                                    accountLinkLine(device)?.let { line ->
-                                        Text(
-                                            line,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = if (device.accountLinked == true) Success
-                                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    permHealthLabel(device)?.let {
-                                        Text(
-                                            it,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = if (it.startsWith("✓")) Success else Error,
-                                        )
-                                    }
-                                }
-                                // v1.19.11: give this device a name of your own
-                                // (local, this phone only) — shown in the picker.
-                                // v1.19.14 (audit L4): prefill falls back to the
-                                // CLOUD copy (v1.19.13) when no local label exists
-                                // — e.g. after a reinstall — so a named device
-                                // never looks unnamed here; saving fixes both.
-                                IconButton(onClick = {
-                                    renameText = state.deviceLabels[device.deviceId]?.takeIf { it.isNotBlank() }
-                                        ?: device.ownerLabel?.takeIf { it.isNotBlank() }
-                                        ?: ""
-                                    renameTarget = device
-                                }, modifier = Modifier.size(36.dp)) {
-                                    Icon(
-                                        Icons.Default.Edit,
-                                        contentDescription = "Rename device",
-                                        tint = Amber,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                                // v1.19.11: full details — model, version, status,
-                                // and the complete device id (copyable), which no
-                                // longer appears anywhere else in the UI.
-                                IconButton(onClick = { infoTarget = device }, modifier = Modifier.size(36.dp)) {
-                                    Icon(
-                                        Icons.Default.Info,
-                                        contentDescription = "Device information",
-                                        tint = Amber,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                                // v1.19.0: remotely + invisibly deliver the shared
-                                // account to this phone (kid phones have NO
-                                // account UI — this is the ONLY way they join).
-                                if (device.accountLinked != true && !device.linkPublicKey.isNullOrBlank()) {
-                                    TextButton(onClick = {
-                                        linkPassword = ""
-                                        linkTarget = device
-                                    }) {
-                                        Text("Link", color = MaterialTheme.colorScheme.primary)
-                                    }
-                                }
-                                TextButton(onClick = { deleteTarget = device }) {
-                                    Text("Remove", color = Error)
-                                }
-                            }
-                        }
-                        if (state.staleDevices.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            TextButton(onClick = { viewModel.deleteStaleDevices() }) {
-                                Text("REMOVE ALL NOT SEEN 7+ DAYS", color = Error)
-                            }
-                        }
-                    }
+            ManageDevicesDialog(
+                state = state,
+                onDismiss = { showManage = false },
+                onRenameRequest = { requestRename(it) },
+                onInfoRequest = { infoTarget = it },
+                onLinkRequest = {
+                    linkPassword = ""
+                    linkTarget = it
                 },
-                confirmButton = {
-                    TextButton(onClick = { showManage = false }) { Text("Done") }
-                },
+                onRemoveRequest = { deleteTarget = it },
+                onRemoveStale = { viewModel.deleteStaleDevices() },
             )
         }
 
         // --- Delete confirmation ---
         deleteTarget?.let { device ->
-            AlertDialog(
-                onDismissRequest = { deleteTarget = null },
-                title = { Text("Remove device?") },
-                text = {
-                    Text(
-                        "Remove '${deviceDisplayName(device, state.deviceLabels)}' from the list? If the app is still " +
-                            "installed on that phone it will reappear automatically " +
-                            "within ~15 minutes."
-                    )
+            DeleteDeviceDialog(
+                device = device,
+                labels = state.deviceLabels,
+                onConfirm = {
+                    viewModel.deleteDevice(device.deviceId)
+                    deleteTarget = null
                 },
-                confirmButton = {
-                    TextButton(onClick = {
-                        viewModel.deleteDevice(device.deviceId)
-                        deleteTarget = null
-                    }) { Text("Remove", color = Error) }
-                },
-                dismissButton = {
-                    TextButton(onClick = { deleteTarget = null }) { Text("Cancel") }
-                },
+                onDismiss = { deleteTarget = null },
             )
         }
 
         // --- v1.19.11 RENAME dialog: owner-chosen display name, local-only ---
         renameTarget?.let { device ->
-            AlertDialog(
-                onDismissRequest = { renameTarget = null },
-                title = { Text("Name this device") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            "A name of your choice (e.g. \"Tam\", \"My phone\"). " +
-                                "It replaces the device id in your picker AND appears " +
-                                "on that phone's own app as its device name — that is " +
-                                "how you both tell which entry is which phone. Keep the " +
-                                "name neutral; whoever holds that phone will see it.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        OutlinedTextField(
-                            value = renameText,
-                            onValueChange = { renameText = it.take(40) },
-                            label = { Text("Device name") },
-                            singleLine = true,
-                        )
-                    }
+            RenameDeviceDialog(
+                device = device,
+                name = renameText,
+                onNameChange = { renameText = it },
+                onSave = {
+                    viewModel.setDeviceLabel(device.deviceId, renameText)
+                    renameTarget = null
                 },
-                confirmButton = {
-                    TextButton(onClick = {
-                        viewModel.setDeviceLabel(device.deviceId, renameText)
-                        renameTarget = null
-                    }) { Text("Save") }
-                },
-                dismissButton = {
-                    TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
-                },
+                onDismiss = { renameTarget = null },
             )
         }
 
         // --- v1.19.11 DEVICE INFO dialog: everything about the phone in one
         // place — the ONLY place the full device id is shown (with COPY) ---
         infoTarget?.let { device ->
-            val clipboard = LocalClipboardManager.current
-            AlertDialog(
-                onDismissRequest = { infoTarget = null },
-                title = { Text(deviceDisplayName(device, state.deviceLabels)) },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        // v1.19.12: the direct answer to "which phone is this
-                        // entry?" — either the phone in your hand, or another
-                        // one (which the 🔔 Ring button below will identify
-                        // physically in seconds).
-                        InfoLine(
-                            "Which phone is this?",
-                            if (state.ownDeviceId.isNotBlank() && device.deviceId == state.ownDeviceId)
-                                "📱 This phone — the one in your hand"
-                            else "Another phone (not this one)",
-                        )
-                        InfoLine("Model / registered name", device.deviceName)
-                        InfoLine(
-                            "Type",
-                            if (device.appType == "kid") "Protected (kid app)" else "Full app"
-                        )
-                        InfoLine("App version", device.appVersion ?: "unknown (old build)")
-                        InfoLine("Presence", presenceLabel(device))
-                        InfoLine(
-                            "Added",
-                            if (device.createdAt > 0L)
-                                "${Extensions.relativeTime(device.createdAt)} ago"
-                            else "unknown (old entry)",
-                        )
-                        accountLinkLine(device)?.let { InfoLine("Account", it) }
-                        device.batteryPct?.let {
-                            InfoLine(
-                                "Battery",
-                                "$it%" + (if (device.charging == true) " (charging)" else "")
-                            )
-                        }
-                        device.net?.let { net ->
-                            InfoLine(
-                                "Network",
-                                net + (device.wifiSsid?.let { s -> " — $s" } ?: "")
-                            )
-                        }
-                        if (device.rebindAt != null && device.rebindAt > 0L) {
-                            InfoLine(
-                                "Re-registered",
-                                "${Extensions.relativeTime(device.rebindAt)} ago" +
-                                    (if (state.rebindAcks[device.deviceId] == device.rebindAt)
-                                        " (acknowledged by you)" else "")
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            "Tap 🔔 RING to make this entry's phone ring loudly for 6 " +
-                                "seconds — whichever phone makes noise IS this entry. " +
-                                "Works even on old app builds.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            "Device ID (for support — tap to copy):",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            device.deviceId,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    clipboard.setText(AnnotatedString(device.deviceId))
-                                }
-                                .padding(vertical = 4.dp),
-                            color = Amber,
-                        )
-                    }
-                },
-                confirmButton = {
-                    Row {
-                        // v1.19.12 IDENTIFY RING: 6 s loud ring + auto-stop on
-                        // the entry's phone — the physical, cannot-mistake-it
-                        // way to tell which entry is which phone.
-                        TextButton(
-                            onClick = { viewModel.identifyDevice(device.deviceId) },
-                            enabled = state.identifyBusyFor == null,
-                        ) {
-                            Text(
-                                if (state.identifyBusyFor == device.deviceId) "Ringing…"
-                                else "🔔 Ring",
-                                color = Amber,
-                            )
-                        }
-                        TextButton(onClick = {
-                            // v1.19.14 (audit L4): same cloud-name fallback as the
-                            // picker's pencil — local label, else the v1.19.13 cloud
-                            // copy, else empty.
-                            renameText = state.deviceLabels[device.deviceId]?.takeIf { it.isNotBlank() }
-                                ?: device.ownerLabel?.takeIf { it.isNotBlank() }
-                                ?: ""
-                            infoTarget = null
-                            renameTarget = device
-                        }) { Text("Rename", color = Amber) }
-                        TextButton(onClick = { infoTarget = null }) { Text("Close") }
-                    }
-                },
+            DeviceInfoDialog(
+                device = device,
+                state = state,
+                onIdentify = { viewModel.identifyDevice(it) },
+                onRenameRequest = { requestRename(it) },
+                onDismiss = { infoTarget = null },
             )
         }
 
         // --- v1.19.0: remote ACCOUNT LINK confirmation ---
         linkTarget?.let { device ->
-            AlertDialog(
-                onDismissRequest = {
+            AccountLinkDialog(
+                device = device,
+                password = linkPassword,
+                passwordVisible = linkPasswordVisible,
+                onPasswordChange = { linkPassword = it },
+                state = state,
+                onSend = { viewModel.linkAccount(device, linkPassword) },
+                onDismiss = {
                     linkTarget = null
                     linkPassword = ""
                     viewModel.dismissLinkMessage()
                 },
-                title = { Text("Link '${device.deviceName}'?") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            "Sends this phone's account to that phone, encrypted " +
-                                "so ONLY that phone can read it. It signs in by " +
-                                "itself — nothing appears on its screen, ever.\n\n" +
-                                "Only link phones YOU own.\n\n" +
-                                "Re-enter the account password to confirm:"
-                        )
-                        // v1.19.5: guard against linking a STALE duplicate row
-                        // (a reinstall creates a fresh row with the same name —
-                        // linking the dead old one waits forever). If this entry
-                        // has not been heard from within the active window, say
-                        // so BEFORE the owner burns a send on it.
-                        if (!isDeviceActive(device)) {
-                            Text(
-                                "Heads-up: this entry was last heard from " +
-                                    "${Extensions.relativeTime(device.lastSeen)} ago. If that " +
-                                    "phone was recently reinstalled, Remove this entry — " +
-                                    "the phone re-adds itself (open its app once) and you " +
-                                    "can link the fresh entry instead.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Amber,
-                            )
-                        }
-                        OutlinedTextField(
-                            value = linkPassword,
-                            onValueChange = { linkPassword = it },
-                            label = { Text("Account password") },
-                            singleLine = true,
-                            visualTransformation = if (linkPasswordVisible)
-                                androidx.compose.ui.text.input.VisualTransformation.None
-                            else PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        state.linkMessage?.let { msg ->
-                            Text(
-                                msg,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (state.linkError) Error else Success,
-                            )
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = { viewModel.linkAccount(device, linkPassword) },
-                        enabled = !state.linkBusy && linkPassword.length >= 6,
-                    ) {
-                        Text(if (state.linkBusy) "Sending…" else "Send")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = {
-                        linkTarget = null
-                        linkPassword = ""
-                        viewModel.dismissLinkMessage()
-                    }) { Text("Close") }
-                },
             )
         }
     }
-}
-
-/** Honest presence: "Active now" inside one heartbeat window (with slack),
- *  "Seen X ago" beyond it. `lastSeen` is refreshed every ~15 min by the
- *  HeartbeatWorker, so this no longer rots into a permanent "Offline". */
-private fun isDeviceActive(device: DeviceInfo): Boolean =
-    System.currentTimeMillis() - device.lastSeen < Constants.DEVICE_ACTIVE_MS
-
-private fun presenceLabel(device: DeviceInfo): String =
-    if (isDeviceActive(device)) "Active now"
-    else "Seen ${Extensions.relativeTime(device.lastSeen)} ago"
-
-/**
- * v1.19.0: one honest line about the remote account-link state of a device,
- * shown in Manage devices. Null = nothing to say (owner's own full phone,
- * or an old doc that reports nothing).
- * v1.19.5: for an UNLINKED kid phone the line now also says whether the
- * phone is actually ASKING for the account (the worker stamps
- * devices.lastPollAt on every authenticated poll) — "asking" = the phone
- * is alive, its binding is current and the owner just needs to send the
- * link; "has not asked" = its app is not running, too old, or this row is
- * a stale duplicate from a previous install.
- */
-private fun accountLinkLine(device: DeviceInfo): String? {
-    if (device.appType != "kid") return null
-    return when {
-        device.accountLinked == true -> "Account: linked"
-        device.linkPublicKey != null -> {
-            val lp = device.lastPollAt
-            val asking = when {
-                lp == null -> " — phone has not asked yet (open its app once)"
-                System.currentTimeMillis() - lp < 5 * 60_000L ->
-                    " — phone is asking for the account NOW"
-                else -> " — phone last asked ${Extensions.relativeTime(lp)} ago"
-            }
-            "Account: NOT linked$asking"
-        }
-        else -> "Account: NOT linked (that phone needs app v1.19.0+ first)"
-    }
-}
-
-/**
- * v1.16.1: the OTHER phone's app version vs THIS phone's — equal = green
- * "up to date", older = amber "update that phone", newer = amber "update
- * YOUR phone" (the owner being the stale one), not reported = neutral note
- * (old build or heartbeat has not run yet — never a scare, always true).
- */
-@Composable
-private fun VersionLine(device: DeviceInfo) {
-    val theirs = versionSemver(device.appVersion)
-    val mine = versionSemver(Constants.APP_VERSION)
-    val (text, color) = when {
-        theirs == null ->
-            "App version not reported yet (old build or first heartbeat pending) — update that phone" to
-                MaterialTheme.colorScheme.onSurfaceVariant
-        mine == null ->
-            "App v${device.appVersion}" to MaterialTheme.colorScheme.onSurfaceVariant
-        theirs == mine ->
-            "App v${device.appVersion} — up to date ✓" to Success
-        semverLess(theirs, mine) ->
-            "App v${device.appVersion} — older than yours (v${Constants.APP_VERSION}); update that phone" to Amber
-        else ->
-            "App v${device.appVersion} — newer than yours (v${Constants.APP_VERSION}); update YOUR phone" to Amber
-    }
-    Text(text, style = MaterialTheme.typography.bodySmall, color = color)
-}
-
-/** "1.16.0" -> (1,16,0); null when absent or unparseable. */
-private fun versionSemver(v: String?): Triple<Int, Int, Int>? {
-    val m = Regex("(\\d+)\\.(\\d+)\\.(\\d+)").find(v ?: return null) ?: return null
-    val (a, b, c) = m.destructured
-    return runCatching { Triple(a.toInt(), b.toInt(), c.toInt()) }.getOrNull()
-}
-
-/** Lexicographic (a<b) for version triples — Triple is NOT Comparable in
- *  Kotlin, so `a < b` does not compile; the explicit walk is the fix. */
-private fun semverLess(a: Triple<Int, Int, Int>, b: Triple<Int, Int, Int>): Boolean =
-    a.first < b.first ||
-        (a.first == b.first && (a.second < b.second ||
-            (a.second == b.second && a.third < b.third)))
-
-/**
- * v1.8.0 permission-health line for a device row. Reports ONLY what is off
- * (a fully-healthy phone gets a single quiet ✓). Null = the phone runs an
- * older app version that does not report yet — show nothing instead of a
- * scary warning the user cannot act on.
- */
-private fun permHealthLabel(device: DeviceInfo): String? {
-    val p = device.perm ?: return null
-    val missing = buildList {
-        if (p["notifications"] != true) add("Notifications")
-        if (p["overlay"] != true) add("Display-over-apps")
-        if (p["battery"] != true) add("Battery exemption")
-        if (p["accessibility"] != true) add("Accessibility")
-        if (p["usage"] != true) add("Usage access")
-        if (p["exactAlarms"] != true) add("Exact alarms")
-        if (p["deviceAdmin"] != true && device.appType == "kid") add("Device admin")
-        // v1.9.0 monitoring grants — only meaningful on the protected phone,
-        // and only flagged when that phone REPORTS them as off. A v1.8.0 phone
-        // does not report these keys at all (null) — that must NOT read as
-        // "revoked", it just does not have the feature yet.
-        if (p["notifListener"] == false && device.appType == "kid") add("Notification access")
-        if (p["callsSms"] == false && device.appType == "kid") add("Calls & SMS")
-    }
-    return when {
-        missing.isEmpty() -> "✓ All permissions ON"
-        else -> "⚠ Needs on that phone: ${missing.joinToString(", ")}"
-    }
-}
-
-@Composable
-private fun DeviceOptionLabel(
-    device: DeviceInfo,
-    labels: Map<String, String>,
-    ownDeviceId: String = "",
-) {
-    val active = isDeviceActive(device)
-    val marker = if (active) "🟢" else "🟡"
-    val status = presenceLabel(device)
-    // kid devices (sold phones) get a [protected] tag so the owner can tell
-    // them apart from their own phone.
-    val tag = if (device.appType == "kid") " [protected]" else ""
-    Column {
-        // v1.19.11: the owner's own label (fallback: the phone's model) —
-        // the raw device id no longer appears anywhere in the picker.
-        Text("$marker ${deviceDisplayName(device, labels)}$tag — $status")
-        // v1.19.12: THE anchor for telling entries apart — the row carrying
-        // this phone's own id says so outright; every other row is by
-        // elimination another phone. No raw id needed, ever.
-        if (ownDeviceId.isNotBlank() && device.deviceId == ownDeviceId) {
-            Text(
-                "📱 This phone — the one in your hand",
-                style = MaterialTheme.typography.bodySmall,
-                color = Amber,
-            )
-        }
-        // v1.19.12: fresh entries (a just-linked or just-reinstalled phone
-        // registers a NEW doc) get an instantly recognizable badge + their
-        // first-seen age, so "which one is the new phone?" answers itself.
-        if (device.createdAt > 0L &&
-            System.currentTimeMillis() - device.createdAt < Constants.DEVICE_NEW_MS
-        ) {
-            Text(
-                "🆕 New — added ${Extensions.relativeTime(device.createdAt)} ago",
-                style = MaterialTheme.typography.bodySmall,
-                color = Amber,
-            )
-        }
-        // v1.16.1: app-version line — a stale build on the OTHER phone is
-        // visible right in the picker (the 2026-10-19 WiFi relay=0 case was
-        // exactly a stale kid app; nothing on screen could say so).
-        VersionLine(device)
-        permHealthLabel(device)?.let {
-            Text(
-                it,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (it.startsWith("✓")) Success else Error,
-            )
-        }
-    }
-}
-
-/**
- * v1.19.11: what the UI calls a device everywhere (picker field, dropdown
- * rows, manage list, dialogs): the owner's own LOCAL label if set, then
- * the CLOUD owner-label (v1.19.13), otherwise the registered device name
- * (the phone's model). NEVER the raw deviceId — the full id lives only in
- * the device-info dialog where it can be copied.
- */
-private fun deviceDisplayName(device: DeviceInfo, labels: Map<String, String>): String {
-    // 1. The owner's LOCAL label — instant, and untouchable from the
-    //    cloud: nothing anyone writes to Firestore can change what this
-    //    screen shows once a local name exists.
-    labels[device.deviceId]?.takeIf { it.isNotBlank() }?.let { return it }
-    // 2. v1.19.13: the cloud copy of the owner's own name (set by the
-    //    same Rename button, pushed to the device doc). Used when this
-    //    phone has no local label — e.g. after the owner reinstalled the
-    //    app. The owner set this value themselves, so it is trusted for
-    //    display; local always outranks it above.
-    device.ownerLabel?.takeIf { it.isNotBlank() }?.let { return it }
-    // 3. The phone's registered model name (Build.MODEL at registration).
-    return device.deviceName.takeIf { it.isNotBlank() } ?: "Device"
-}
-
-/** v1.19.11: one label/value row inside the device-info dialog. */
-@Composable
-private fun InfoLine(label: String, value: String) {
-    Row(verticalAlignment = Alignment.Top) {
-        Text(
-            "$label:  ",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Text(value, style = MaterialTheme.typography.bodySmall)
-    }
-}
-
-@Composable
-private fun StatusLine(label: String, ok: Boolean?, warn: Boolean = false) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            when {
-                ok == true -> "✅"
-                warn -> "⚠️" // v1.10.1: degraded shortcut — signals still work
-                else -> "❌"
-            },
-            modifier = Modifier.width(24.dp),
-        )
-        Text(label, style = MaterialTheme.typography.bodySmall)
-    }
-}
-
-@Composable
-private fun OutlinedButtonCompact(
-    text: String,
-    enabled: Boolean,
-    onClick: () -> Unit,
-) {
-    androidx.compose.material3.OutlinedButton(
-        onClick = onClick,
-        enabled = enabled,
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-    ) {
-        Text(text, style = MaterialTheme.typography.labelMedium)
-    }
-}
-
-/**
- * v1.22.3 (audit H11): async still-image decode. The snapshot / screenshot
- * / peek photos used remember{} decodes ON THE MAIN THREAD — 100-300 ms of
- * jank per photo (the live frame paths had already moved to
- * produceState + Dispatchers.Default in v1.6.0). Same pattern here,
- * shared by every still-image site: decode off the main thread, keep the
- * last bitmap until the new one is ready (no flash of empty card), and
- * auto-cancel a stale decode when the payload changes.
- */
-@Composable
-private fun decodedStillBitmap(base64: String?): android.graphics.Bitmap? {
-    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, base64) {
-        if (base64 != null) {
-            value = withContext(Dispatchers.Default) { decodeBase64Bitmap(base64) }
-        }
-    }
-    return bitmap
-}
-
-private fun decodeBase64Bitmap(base64: String?): android.graphics.Bitmap? {
-    if (base64 == null) return null
-    return runCatching {
-        val bytes = Base64.decode(base64, Base64.DEFAULT)
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-    }.getOrNull()
-}
-
-/** "134 min" -> "2 h 14 min" for the APP USAGE total. */
-private fun formatMinutes(totalMinutes: Long): String =
-    if (totalMinutes >= 60) "${totalMinutes / 60} h ${totalMinutes % 60} min"
-    else "$totalMinutes min"
-
-
-/** v1.12.0 FILE MANAGER: human-readable byte size. */
-private fun formatFileSize(bytes: Long): String = when {
-    bytes >= 1L shl 30 -> String.format(java.util.Locale.US, "%.1f GB", bytes / 1e9)
-    bytes >= 1L shl 20 -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1e6)
-    bytes >= 1L shl 10 -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1e3)
-    bytes >= 1 -> "$bytes B"
-    else -> "—"
-}
-
-
-@Composable
-private fun TypeRow(
-    label: String,
-    type: SignalType,
-    selected: SignalType,
-    onSelect: (SignalType) -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RadioButton(selected = selected == type, onClick = { onSelect(type) })
-        Text(label, color = MaterialTheme.colorScheme.onSurface)
-    }
-}
-
-/**
- * v1.10.0 — pinned "last command" status bar (the answer to "signal pathale
- * bojha jay na ki hosse"). Always visible at the bottom of the Sender screen
- * on EVERY tab, colored by state:
- *
- *   ⏳ amber + live elapsed timer — the command is travelling / the other
- *      phone is working on it. After 60 s an honest "may be offline" hint
- *      appears so a dead phone does not look like an endless wait.
- *   ✅ green — done (delivered / received / stopped / locked ...).
- *   ❌ red  — failed / expired.
- *
- * The waiting/done classification is derived from the existing state flags
- * plus the result text's own words ("waiting…", "starting…", "asking…") —
- * zero new ViewModel logic, so nothing on the signal path could break. A
- * mis-classified edge case at worst shows the wrong color for one message.
- */
-@Composable
-private fun LastCommandBar(state: SenderUiState) {
-    val t = state.resultText
-    val waitingWords = listOf(
-        "waiting", "requesting", "streaming", "waking", "asking",
-        "starting", "connecting", "on its way", "delivered...",
-    )
-    val isWaiting = !state.isError && (
-        state.sending || state.isRecordingAudio || state.isTakingSnapshot ||
-            state.isTakingScreenshot || state.isRequestingUsage ||
-            state.isRequestingCalls || state.isRequestingNotif || state.isSendingLock ||
-            waitingWords.any { t.contains(it, ignoreCase = true) }
-    )
-
-    // Elapsed-seconds ticker: restarts whenever the text moves to a new
-    // phase (sent -> delivered -> received), ticks only while waiting.
-    var elapsed by remember(t) { mutableStateOf(0) }
-    LaunchedEffect(t, isWaiting) {
-        if (isWaiting) {
-            while (true) {
-                delay(1_000L)
-                elapsed += 1
-            }
-        }
-    }
-
-    val bg = when {
-        state.isError -> Error.copy(alpha = 0.18f)
-        isWaiting -> Amber.copy(alpha = 0.18f)
-        else -> Success.copy(alpha = 0.18f)
-    }
-    Card(
-        colors = CardDefaults.cardColors(containerColor = bg),
-        shape = RoundedCornerShape(12.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-    ) {
-        Column(modifier = Modifier.padding(start = 14.dp, top = 10.dp, end = 14.dp, bottom = 10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    when {
-                        state.isError -> "❌"
-                        isWaiting -> "⏳"
-                        else -> "✅"
-                    },
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    t,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-            }
-            if (isWaiting) {
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    buildString {
-                        append("⏱ ${elapsed}s")
-                        if (elapsed >= 60) {
-                            append(" — the other phone may be offline or out of network; if so it still picks this up on its own (within ~15 min)")
-                        }
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Amber,
-                )
-            }
-        }
-    }
-}
