@@ -18,16 +18,22 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
-# Compose
--keep class androidx.compose.** { *; }
+# v1.22.5 (audit D4): the blanket "-keep class androidx.compose.** { *; }"
+# that used to sit here is GONE — it kept every one of the thousands of
+# material-icons-extended icon classes alive, which is exactly what made the
+# APK the ~43 MB it was. Compose UI code is referenced through ordinary,
+# direct Kotlin calls that R8 traces statically — the whole ecosystem ships
+# minified Compose apps with NO Compose keep rules. Icons shrink to just
+# the referenced set now. If a preview/tooling-only issue ever shows up in
+# a minified build, re-add targeted keeps — not the blanket.
 -dontwarn androidx.compose.**
 
 # Keep our serializable models
 -keep class com.signal.receiver.model.** { *; }
 
 # v1.17.4 (audit): belt-and-braces for FUTURE minified release builds.
-# (Shipped CI artifacts are debug builds — minify off — so none of this can
-# regress the current pipeline; it only future-proofs `assembleRelease`.)
+# v1.22.5: that future arrived — minify is ON in the release buildType and
+# these rules are now LIVE contract, no longer insurance.
 #
 # WebRTC: libwebrtc is JNI-heavy — native code calls back into Java members
 # by exact name; R8 renaming/stripping them breaks the whole realtime

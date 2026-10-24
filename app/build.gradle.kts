@@ -10,22 +10,33 @@ plugins {
     alias(libs.plugins.firebase.crashlytics)
 }
 
-// v1.22.3: minify is off (documented R8/material-icons bug), so R8 produces
-// no mapping file and the Crashlytics mapping-upload tasks are skipped with
-// NO-SOURCE — the release build stays network-free by itself. If R8 ever
-// comes back and you want symbolicated Crashlytics stacks, re-add:
-//   crashlytics { mappingFileUploadEnabled = true }
+// v1.22.3: minify was off until v1.22.5, so R8 produced no mapping file
+// and the Crashlytics mapping-upload tasks were skipped with NO-SOURCE
+// (the release build stayed network-free). v1.22.5 turns minify ON, which
+// re-activates those upload tasks — but the repo has NO FIREBASE_TOKEN
+// secret, so an upload attempt would fail the release build. The tasks are
+// disabled below: Crashlytics still receives crash reports, just with
+// R8-obfuscated (un-symbolicated) stacks. To get symbolicated stacks, add
+// a FIREBASE_TOKEN secret and remove the onlyIf { false } block.
 
 android {
     namespace = "com.signal.receiver"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.self.signalalarm"
         minSdk = 26          // Android 8.0+ for notification channels + foreground service
-        targetSdk = 34       // Android 14 for new foreground service types
-        versionCode = 83
-        versionName = "1.22.4"
+        // v1.22.5 (audit LOW "sdk 34"): targetSdk 35. Safe here BECAUSE the
+        // app already opts into edge-to-edge on every OS version
+        // (MainActivity.enableEdgeToEdge + Theme's
+        // WindowCompat.setDecorFitsSystemWindows(false)) and the nav
+        // Scaffold's TopAppBar/NavigationBar already apply window insets —
+        // the Android 15 edge-to-edge ENFORCEMENT changes nothing visually.
+        // Foreground-service types are already declared per service for
+        // API 34 (typedFgs), which is the API 35 requirement too.
+        targetSdk = 35       // Android 15
+        versionCode = 84
+        versionName = "1.22.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -104,15 +115,21 @@ android {
 
     buildTypes {
         release {
-            // v1.18.0: minify OFF for this release. R8 (AGP 8.5.2) fails
-            // reading material-icons-extended's classes.jar entries
-            // ("Could not read file … DashboardCustomizeKt.class") — a known
-            // R8 bug with this artifact. The debug builds this app has always
-            // shipped were never minified either, so the APK size stays in
-            // the same ~43 MB range the phones already install. Enabling
-            // shrinking again needs an AGP/R8 bump (documented under D4).
-            isMinifyEnabled = false
-            isShrinkResources = false
+            // v1.22.5 (audit D4 + LOW "minify off / 43 MB"): shrinking is
+            // BACK ON. The v1.18.0 blocker — R8 (AGP 8.5.2) failing to read
+            // material-icons-extended's classes.jar
+            // ("Could not read file … DashboardCustomizeKt.class") — is
+            // resolved by the AGP 8.7.3 / R8 bump that ships with this
+            // change (Gradle 8.10.2 was needed for AGP 8.7.x). The blanket
+            // Compose keep rule that would have re-shipped the whole icon
+            // pack was lifted from proguard-rules.pro, so R8 now strips the
+            // thousands of unused material icons — the APK shrinks from
+            // ~43 MB to a fraction of it. JNI-reflective code paths
+            // (org.webrtc), reflective workers, kotlinx.serialization
+            // serializers and the Firestore models all keep their explicit
+            // keep rules; verify realtime on a real phone after upgrade.
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -252,4 +269,15 @@ dependencies {
     // near-instant live screen/camera/audio with NO server cost; Firestore
     // is used only for the tiny offer/answer signaling docs).
     implementation("io.getstream:stream-webrtc-android:1.1.3")
+}
+
+// v1.22.5 (audit D4): minify is back on (see the release buildType note),
+// which re-activates Crashlytics' mapping-file upload tasks inside
+// assembleRelease. Uploading needs a FIREBASE_TOKEN this repo does not
+// have, so the upload tasks are turned into a no-op: the release build
+// stays network-free exactly as in v1.22.3/v1.22.4. Crash reports keep
+// flowing — only their stack frames stay R8-obfuscated until a
+// FIREBASE_TOKEN secret is added and this block is removed.
+tasks.matching { it.name.startsWith("uploadCrashlyticsMappingFile") }.configureEach {
+    onlyIf { false }
 }
