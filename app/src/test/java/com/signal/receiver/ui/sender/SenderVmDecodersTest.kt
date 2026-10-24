@@ -1,0 +1,222 @@
+package com.signal.receiver.ui.sender
+
+import com.signal.receiver.util.PayloadCrypto
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * v1.22.7 (audit H10 part 3 — verification): the pure helpers that moved
+ * from SenderViewModel to SenderVmDecoders.kt are behavior-locked by these
+ * tests. Every decoder round-trips a REAL enc2 payload through
+ * [PayloadCrypto] (same envelope the kid phones write), so a regression in
+ * the move — wrong visibility, lost statement, altered when-branch — fails
+ * here instead of on a phone in the field.
+ */
+class SenderVmDecodersTest {
+
+    private fun enc(payload: String): String {
+        PayloadCrypto.setDerivedKey(
+            PayloadCrypto.deriveKeyFromPassword("decoders-test-key")
+        )
+        return PayloadCrypto.encryptToPayload(payload.toByteArray(Charsets.UTF_8))
+    }
+
+    // ------------------------------------------------------------------
+    // ChunkReorderer (v1.21.4 M8 + v1.21.5 N3 semantics)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `reorderer emits in-order chunks immediately`() {
+        val r = ChunkReorderer(stallMs = 60_000L)
+        val out = r.offer(0, "a", "d0") + r.offer(1, "a", "d1")
+        assertEquals(listOf(0 to "d0", 1 to "d1"), out.map { it.first to it.third })
+    }
+
+    @Test
+    fun `reorderer buffers a hole and releases in seq order`() {
+        val r = ChunkReorderer(stallMs = 60_000L)
+        val first = r.offer(0, "a", "d0")
+        // seq 2 arrives before seq 1 -> must be buffered, not emitted.
+        val buffered = r.offer(2, "a", "d2")
+        assertEquals(listOf(0 to "d0"), first.map { it.first to it.third })
+        assertTrue(buffered.isEmpty())
+        // seq 1 lands -> 1 then 2 both release, in order.
+        val released = r.offer(1, "a", "d1")
+        assertEquals(
+            listOf(1 to "d1", 2 to "d2"),
+            released.map { it.first to it.third },
+        )
+    }
+
+    @Test
+    fun `reorderer skips a hole after the stall`() {
+        // lastEmitAt only advances on drains; with a fresh reorderer the
+        // very first offer cannot stall-skip yet, so warm it up with a
+        // drained chunk first, then punch a hole.
+        val r = ChunkReorderer(stallMs = 0L)
+        r.offer(5, "a", "d5") // defines base seq 5, drains immediately
+        // seq 7 with seq 6 missing and stallMs=0 -> skip forward releases 7.
+        val out = r.offer(7, "a", "d7")
+        assertEquals(listOf(7 to "d7"), out.map { it.first to it.third })
+    }
+
+    @Test
+    fun `reorderer flush drains the tail in seq order`() {
+        val r = ChunkReorderer(stallMs = 60_000L)
+        r.offer(0, "a", "d0")
+        r.offer(3, "a", "d3")
+        r.offer(1, "a", "d1") // 1 releases; 3 stays pending (2 missing)
+        val flushed = r.flush()
+        assertEquals(listOf(3 to "d3"), flushed.map { it.first to it.third })
+        assertTrue(r.flush().isEmpty()) // nothing left
+    }
+
+    // ------------------------------------------------------------------
+    // Report decoders — real enc2 round-trips
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `usage report round trip`() {
+        val json = """[
+            {"app":"WhatsApp","pkg":"com.whatsapp","min":42,"last":1700000000000},
+            {"app":"Chrome","pkg":"com.android.chrome","min":7,"last":1700000009000}
+        ]"""
+        val rows = decodeUsageReport(enc(json))
+        assertNotNull(rows)
+        assertEquals(2, rows!!.size)
+        assertEquals("WhatsApp", rows[0].app)
+        assertEquals("com.whatsapp", rows[0].pkg)
+        assertEquals(42L, rows[0].minutes)
+        assertEquals(1700000000000L, rows[0].lastUsedMs)
+        assertEquals("Chrome", rows[1].app)
+    }
+
+    @Test
+    fun `usage report rejects garbage`() {
+        assertNull(decodeUsageReport("not-a-payload"))
+    }
+
+    @Test
+    fun `calls and sms report round trip`() {
+        val json = """{
+            "calls":[{"n":"+8801700000000","name":"Abul","ts":1700000000000,"dur":65,"type":"in"}],
+            "sms":[{"a":"+8801800000000","b":"salam","ts":1700000001000,"box":"in"}]
+        }"""
+        val pair = decodeCallsSmsReport(enc(json))
+        assertNotNull(pair)
+        val (calls, sms) = pair!!
+        assertEquals(1, calls.size)
+        assertEquals("Abul", calls[0].name)
+        assertEquals("in", calls[0].type)
+        assertEquals(65L, calls[0].durSec)
+        assertEquals(1, sms.size)
+        assertEquals("salam", sms[0].body)
+        assertEquals("in", sms[0].box)
+    }
+
+    @Test
+    fun `calls and sms report tolerates empty object`() {
+        val pair = decodeCallsSmsReport(enc("{}"))
+        assertNotNull(pair)
+        assertTrue(pair!!.first.isEmpty() && pair.second.isEmpty())
+    }
+
+    @Test
+    fun `notification report round trip`() {
+        val json = """[
+            {"app":"Messenger","pkg":"com.facebook.orca","title":"Hi","text":"korcho?","ts":1700000000000}
+        ]"""
+        val rows = decodeNotifReport(enc(json))
+        assertNotNull(rows)
+        assertEquals(1, rows!!.size)
+        assertEquals("korcho?", rows[0].text)
+        assertEquals("com.facebook.orca", rows[0].pkg)
+    }
+
+    @Test
+    fun `file listing round trip with truncation and path joining`() {
+        val json = """{
+            "path":"/sdcard/DCIM/",
+            "root":"/sdcard",
+            "total":642,
+            "truncated":true,
+            "entries":[
+                {"n":"Camera","d":true,"s":0,"m":1700000000000},
+                {"n":"IMG_1.jpg","d":false,"s":204800,"m":1700000001000}
+            ]
+        }"""
+        val listing = decodeFileList(enc(json))
+        assertNotNull(listing)
+        assertEquals("/sdcard/DCIM/", listing!!.path)
+        assertEquals(642, listing.total)
+        assertTrue(listing.truncated)
+        assertEquals(2, listing.entries.size)
+        // Trailing-slash path joining: "/sdcard/DCIM/" + "IMG_1.jpg".
+        assertEquals("/sdcard/DCIM/IMG_1.jpg", listing.entries[1].path)
+        assertTrue(listing.entries[0].isDir)
+        assertEquals(204800L, listing.entries[1].size)
+    }
+
+    @Test
+    fun `file listing rejects entries without names`() {
+        val json = """{"path":"/x","root":"/","total":1,"truncated":false,
+            "entries":[{"n":"","d":false,"s":1,"m":1}]}"""
+        val listing = decodeFileList(enc(json))
+        assertNotNull(listing)
+        assertTrue(listing!!.entries.isEmpty())
+    }
+
+    // ------------------------------------------------------------------
+    // Formatters + failure texts
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `formatPosMs renders minutes and padded seconds`() {
+        assertEquals("0:00", formatPosMs(0L))
+        assertEquals("0:07", formatPosMs(7_000L))
+        assertEquals("1:23", formatPosMs(83_000L))
+        assertEquals("12:05", formatPosMs(725_000L))
+        assertEquals("0:00", formatPosMs(-50L)) // negative clamps to zero
+    }
+
+    @Test
+    fun `formatReportAge buckets honestly`() {
+        val now = System.currentTimeMillis()
+        assertEquals("from a previous request", formatReportAge(0L, 0L))
+        assertTrue(formatReportAge(now - 30_000L, 0L).contains("just landed"))
+        assertTrue(formatReportAge(now - 5 * 60_000L, 0L).contains("5 min"))
+        assertTrue(formatReportAge(now - 60 * 60_000L, 0L).contains("1 h ago"))
+        assertTrue(formatReportAge(now - 90 * 60_000L, 0L).contains("1 h 30 min"))
+    }
+
+    @Test
+    fun `newRtSessionId shape`() {
+        val id = newRtSessionId()
+        assertEquals(20, id.length)
+        assertTrue(id.all { it.isDigit() || it in 'a'..'f' })
+    }
+
+    @Test
+    fun `guessMimeType covers the common families`() {
+        assertEquals("image/jpeg", guessMimeType("photo.JPG"))
+        assertEquals("video/mp4", guessMimeType("clip.mp4"))
+        assertEquals("audio/wav", guessMimeType("rec.wav"))
+        assertEquals("application/pdf", guessMimeType("doc.pdf"))
+        assertEquals("application/zip", guessMimeType("backup.zip"))
+        assertEquals("application/octet-stream", guessMimeType("weird.xyzzy"))
+    }
+
+    @Test
+    fun `failure texts map known reasons and fall through honestly`() {
+        assertTrue(usageFailureText("usage_access_missing").contains("Usage"))
+        assertTrue(usageFailureText(null).contains("failed"))
+        assertTrue(lockFailureText("device_admin_missing").contains("Protection"))
+        assertTrue(callsSmsFailureText("callsms_permission_missing").contains("Calls"))
+        assertTrue(notifFailureText("notif_listener_disabled").contains("Notification access"))
+        assertTrue(fileFailureText("file_too_large").contains("20 MB"))
+        assertTrue(fileFailureText("mystery_reason").contains("failed"))
+    }
+}

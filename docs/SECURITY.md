@@ -78,23 +78,28 @@ Check first: Firebase console → Firestore → devices — every kid phone's
      list denial);
    - `/api/turn` accepts the paired kid session (no email claim after the
      swap — without that branch realtime would silently lose its relay).
-3. **Register App Check in the console** (if not done): Firebase console →
-   App Check → the Android app → **Play Integrity**, using the pinned
-   signing cert SHA-256 (v1.22.4+ — the key ROTATED after the old one
-   leaked into git history; see the v1.22.4 rotation commit):
-   `9C:D0:F9:F5:0B:B0:05:11:CF:A1:41:10:13:EF:6D:30:C7:4A:46:F1:45:8D:99:D5:94:11:18:86:8F:4B:D6:20`
-   The app already ships the provider, so tokens start flowing silently.
-   Optionally watch Firestore metrics for a few days (~100% verified).
-   ⚠ If App Check was EVER registered with the pre-rotation fingerprint
-   (`89:BD:B7:…`), REMOVE that entry — a cert that no longer matches the
-   shipped APK fails Play Integrity, and enforcing it would lock every
-   v1.22.4+ phone out of pairing and key material.
-4. **Flip `ENFORCE_APP_CHECK`** (`"1"` in `wrangler.toml`, push). Now
-   `/api/pair/token` + `/api/key` require a valid App Check token; a
-   decompiled/scripted client without a genuine APK is locked out of the
-   key material and of pairing.
+3. **App Check — DO NOT enforce (sideloaded distribution)**. The app ships
+   the Play Integrity provider and sends `X-Firebase-AppCheck` when it can,
+   but Play Integrity only issues verifiable tokens for apps distributed
+   **through Google Play** — this app is sideloaded (GitHub releases), so
+   its attestation requests fail and the header stays empty. That is fine:
+   the Worker runs in observation mode (`ENFORCE_APP_CHECK = ""`), which
+   means the missing header is simply not required. **Never flip
+   `ENFORCE_APP_CHECK = "1"`** while the app is sideloaded — it would 403
+   every phone at `/api/pair/token` + `/api/key` (pairing and key material)
+   and break the whole fleet. The same goes for Firestore App Check
+   enforcement in the console. If real App Check is ever wanted, the paths
+   are: publish the app to Play (then register with the rotated cert
+   SHA-256 `9C:D0:F9:F5:0B:B0:05:11:CF:A1:41:10:13:EF:6D:30:C7:4A:46:F1:45:8D:99:D5:94:11:18:86:8F:4B:D6:20`),
+   or switch the provider to reCAPTCHA Enterprise (needs a GCP billing
+   account this project does not have). Until then the actual security
+   boundary remains what it is today: the locked owner-account Firestore
+   rules, the RSA-encrypted pairing channel, and the service-account-bound
+   Worker routes.
+4. ~~**Flip `ENFORCE_APP_CHECK`**~~ — see step 3: keep it `""` (observation
+   mode) while the app is sideloaded.
 5. Optional last hardening: Firebase console → App Check → Firestore →
-   Enforce (only while the metrics look clean).
+   Enforce — same answer as step 3: do NOT while sideloaded.
 
 ## Step 4 — Remove the legacy keys (weeks later)
 

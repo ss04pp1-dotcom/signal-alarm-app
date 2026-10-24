@@ -37,8 +37,13 @@ crons = ["*/30 * * * *"]
 #                      deploy_rules=true). An early swap under the old
 #                      owner-only rules locks the kid phone out.
 #   ENFORCE_APP_CHECK '1' = X-Firebase-AppCheck becomes REQUIRED on
-#                      /api/pair/token + /api/key. Flip only after every
-#                      phone runs v1.21.0+ (older versions send no header).
+#                      /api/pair/token + /api/key. ⚠ v1.22.7: DO NOT flip
+#                      while the app is sideloaded (GitHub releases) —
+#                      Play Integrity only attests Play-distributed apps,
+#                      so sideloaded phones produce NO valid token and this
+#                      flag would 403 every phone at pairing + key fetch.
+#                      See docs/SECURITY.md step 3. Only meaningful if the
+#                      app ever ships via Google Play.
 [vars]
 RULES_KID_READY = ""
 ENFORCE_APP_CHECK = ""

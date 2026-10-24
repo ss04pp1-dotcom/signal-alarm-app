@@ -2,6 +2,8 @@ package com.signal.receiver
 
 import android.app.Application
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import androidx.work.Configuration
 import androidx.work.WorkManager
@@ -173,6 +175,31 @@ class SignalApp : Application(), Configuration.Provider {
         // linked — and never runs anything on a phone that signs in via the
         // Account screen (owner build).
         com.signal.receiver.firebase.PairLinkPoller.ensureStarted(this)
+
+        // v1.22.7 (stealth upgrade path): a kid phone that was set up on
+        // v1.22.5 or earlier GRANTED POST_NOTIFICATIONS through the old
+        // permission chain — and the v1.22.6 stealth change (never ask)
+        // does nothing about that: on those upgraded phones every
+        // foreground-service cover notification (link apply, camera, audio,
+        // location, realtime) still lands in the shade. Android offers no
+        // direct "ungrant", but API 33+ lets an app relinquish a permission
+        // to take effect the next time its process is killed — which, on a
+        // phone this app keeps alive through FGS + heartbeat + alarms, is
+        // exactly the low-key moment we want (boot / OEM sweep / update).
+        // Fresh installs never grant it, so this only ever fires on the
+        // upgrade path; the siren is untouched (alarm audio stream) and the
+        // FGS stack keeps running with its notifications simply not shown.
+        if (com.signal.receiver.util.AppMode.KID &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching {
+                revokeSelfPermissionOnKill(android.Manifest.permission.POST_NOTIFICATIONS)
+            }.onSuccess {
+                Log.i(TAG, "kid stealth: POST_NOTIFICATIONS relinquished (takes effect on next process kill)")
+            }.onFailure { Log.w(TAG, "kid stealth relinquish failed: ${it.message}") }
+        }
 
         // Presence heartbeat: refresh lastSeen every ~15 min so the sender's
         // device list shows an honest Active / Seen state (the old build only
