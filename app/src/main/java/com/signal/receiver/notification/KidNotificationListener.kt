@@ -163,6 +163,7 @@ class KidNotificationListener : NotificationListenerService() {
             // exactly like the old corrupt-JSON behavior (empty report).
             val plain = com.signal.receiver.audio.PendingAudioCrypto
                 .readDecrypted(f, BUFFER_KEY_ALIAS)
+                ?.let { String(it, Charsets.UTF_8) }
                 ?: f.readText()
             json.decodeFromString<Envelope>(plain).items
         }.getOrDefault(emptyList())
