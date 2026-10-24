@@ -49,9 +49,10 @@ CHECKS = [
         "private fun performControlCommand(",
         "private fun runKey(",
         "private fun realScreenSize(",
-        "GestureDescription.StrokeDescription(x, y, x, y, 0L, controlTapMs())",
-        "GestureDescription.StrokeDescription(x1, y1, x2, y2, 0L, d)",
-        "GestureDescription.StrokeDescription(p, 0L, d)",
+        "StrokeDescription(p, 0L, controlTapMs())",
+        "StrokeDescription(p, 0L, d)",
+        "override fun onCompleted(gestureDescription: GestureDescription?)",
+        "override fun onCancelled(gestureDescription: GestureDescription?)",
     ]),
     ("camera/DimWakeActivity.kt", [
         'const val WATCH_CONTROL = "control"',

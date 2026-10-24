@@ -339,12 +339,12 @@ private fun ControlFeed(vm: ScreenControlViewModel, ui: ControlUiState) {
                             .coerceIn(60, 10_000)
                         val w = size.width.coerceAtLeast(1)
                         val h = size.height.coerceAtLeast(1)
-                        val nx1 = start.x / w
-                        val ny1 = start.y / h
-                        val nx2 = last.x / w
-                        val ny2 = last.y / h
+                        val nx1 = start.x.toDouble() / w
+                        val ny1 = start.y.toDouble() / h
+                        val nx2 = last.x.toDouble() / w
+                        val ny2 = last.y.toDouble() / h
                         if (ui.mode == "draw") {
-                            val mapped = pts.map { it.x / w to it.y / h }
+                            val mapped = pts.map { it.x.toDouble() / w to it.y.toDouble() / h }
                             vm.sendPath(mapped, dur)
                         } else {
                             val travel = hypot(nx2 - nx1, ny2 - ny1)

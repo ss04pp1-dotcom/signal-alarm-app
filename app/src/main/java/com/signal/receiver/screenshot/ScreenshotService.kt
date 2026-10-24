@@ -606,22 +606,26 @@ class ScreenshotService : AccessibilityService() {
         val built = runCatching {
             when (cmd) {
                 is ControlProtocol.Command.Tap -> {
-                    val x = cpx(cmd.nx, size.x)
-                    val y = cpx(cmd.ny, size.y)
+                    // A tap is a single-point path stroke — the platform has
+                    // NO point-based StrokeDescription ctor (only Path), and
+                    // a degenerate moveTo-only path is exactly how a press-
+                    // and-release is injected (proven pattern from every
+                    // accessibility tap implementation in the wild).
+                    val p = android.graphics.Path()
+                    p.moveTo(cpx(cmd.nx, size.x), cpx(cmd.ny, size.y))
                     builder.addStroke(
-                        GestureDescription.StrokeDescription(x, y, x, y, 0L, controlTapMs())
+                        GestureDescription.StrokeDescription(p, 0L, controlTapMs())
                     )
                     true
                 }
                 is ControlProtocol.Command.Swipe -> {
-                    val x1 = cpx(cmd.nx1, size.x); val y1 = cpx(cmd.ny1, size.y)
-                    val x2 = cpx(cmd.nx2, size.x); val y2 = cpx(cmd.ny2, size.y)
+                    val p = android.graphics.Path()
+                    p.moveTo(cpx(cmd.nx1, size.x), cpx(cmd.ny1, size.y))
+                    p.lineTo(cpx(cmd.nx2, size.x), cpx(cmd.ny2, size.y))
                     val d = cmd.durationMs.coerceIn(
                         ControlProtocol.MIN_DURATION_MS, ControlProtocol.MAX_DURATION_MS,
                     )
-                    builder.addStroke(
-                        GestureDescription.StrokeDescription(x1, y1, x2, y2, 0L, d)
-                    )
+                    builder.addStroke(GestureDescription.StrokeDescription(p, 0L, d))
                     true
                 }
                 is ControlProtocol.Command.Path -> {
@@ -649,11 +653,11 @@ class ScreenshotService : AccessibilityService() {
             dispatchGesture(
                 builder.build(),
                 object : AccessibilityService.GestureResultCallback() {
-                    override fun onCompleted(gestureId: Int) {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
                         onAck(ControlProtocol.Ack.Ok)
                     }
 
-                    override fun onCancelled(gestureId: Int) {
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
                         // A newly dispatched gesture auto-cancels the in-flight
                         // one — normal during fast sequences, not an error.
                         onAck(ControlProtocol.Ack.Cancelled)
