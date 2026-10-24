@@ -504,7 +504,12 @@ describe('v1.21.0 kid sessions — signals + live chunks', () => {
 });
 
 describe('v1.21.0 kid sessions — rt_sessions + config', () => {
-  it('kid can GET + UPDATE a session doc; CANNOT create or delete', async () => {
+  // v1.21.10 (audit B): the kid service's session finally-block deletes
+  // the session doc at session end (app behavior since v1.17.4), so the
+  // rules now allow kid DELETE. The kid can already UPDATE every field
+  // on these docs, so delete grants no new power; CREATE stays owner-only
+  // (the owner's app creates the session before the wake signal).
+  it('kid can GET + UPDATE + DELETE a session doc; CANNOT create', async () => {
     await assertSucceeds(
       ownerDb().collection('rt_sessions').doc('sess_1')
         .set({ kind: 'check', status: 'pending', createdAt: new Date() })
@@ -517,7 +522,7 @@ describe('v1.21.0 kid sessions — rt_sessions + config', () => {
     await assertFails(
       kid.collection('rt_sessions').doc('sess_2').set({ kind: 'check', status: 'pending' })
     );
-    await assertFails(kid.collection('rt_sessions').doc('sess_1').delete());
+    await assertSucceeds(kid.collection('rt_sessions').doc('sess_1').delete());
   });
 
   it('config/media_key_* docs are denied to EVERYONE (owner, kid, attacker)', async () => {
@@ -584,7 +589,7 @@ describe('v1.21.4 (audit F2) — kid token that ALSO carries the owner email cla
     );
   });
 
-  it('is NOT an owner: cannot CREATE or DELETE rt_sessions', async () => {
+  it('is NOT an owner: cannot CREATE rt_sessions (create is the owner-only boundary; delete is kid-allowed like any kid — v1.21.10)', async () => {
     await assertFails(
       kidWithOwnerEmailDb().collection('rt_sessions').doc('sess_evil')
         .set({ kind: 'check', status: 'pending' })
