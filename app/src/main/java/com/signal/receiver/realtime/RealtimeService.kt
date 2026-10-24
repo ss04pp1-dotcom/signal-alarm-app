@@ -416,7 +416,13 @@ class RealtimeService : LifecycleService() {
 
         /** v1.15.0: every OWNER candidate string we have ever seen on the
          *  session doc — counted by typ so the diag can say whether the
-         *  owner side ever produced relay candidates. */
+         *  owner side ever produced relay candidates. v1.22.5 (audit R3):
+         *  bounded at [maxOwnerCandidatesSeen] — a long
+         *  GATHER_CONTINUALLY session can no longer grow this set without
+         *  limit (the early relay candidates a relay-only retry needs are
+         *  gathered first, so freezing at the cap loses nothing that
+         *  matters). */
+        val maxOwnerCandidatesSeen = 512
         val ownerCandidatesSeen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
         /** v1.15.0: rolling diagnosis written to the session doc. */
@@ -939,7 +945,10 @@ class RealtimeService : LifecycleService() {
                         engNow.onRemoteAnswer(answer)
                     }
                     session.ownerCandidates.forEach { c ->
-                        ownerCandidatesSeen.add(c)
+                        // v1.22.5 (audit R3): cap the diagnostic set.
+                        if (ownerCandidatesSeen.size < maxOwnerCandidatesSeen) {
+                            ownerCandidatesSeen.add(c)
+                        }
                         val eng2 = currentEngine.get()
                         if (eng2 != null && applied.add(c)) eng2.onRemoteCandidate(c)
                     }
@@ -950,21 +959,53 @@ class RealtimeService : LifecycleService() {
             //     [kidCandidateOut] is filled by the engine's trickle
             //     callbacks (any thread); this loop drains it: wait for the
             //     first candidate, absorb whatever else lands within 500 ms,
-            //     then push the whole batch in ONE arrayUnion. A failed flush
-            //     gets ONE 2 s retry — a lost candidate write is a lost ICE
-            //     pair. Dies with the session scope.
+            //     then push the whole batch in ONE arrayUnion. v1.22.5
+            //     (audit R1): a lost candidate write is a lost ICE pair, so
+            //     the old "one 2 s retry then silently drop the batch"
+            //     became a 3-attempt backoff (2 s / 4 s) whose survivors are
+            //     CARRIED into the next batch instead of dropped — offline
+            //     edge no longer loses candidates. Dies with the session
+            //     scope.
             launch {
                 val batch = ArrayList<String>(8)
+                var carried: List<String> = emptyList()
                 while (true) {
-                    batch.add(kidCandidateOut.receive())
+                    if (carried.isEmpty()) {
+                        batch.add(kidCandidateOut.receive())
+                    } else {
+                        // v1.22.5 (R1): a batch that failed all retries rides
+                        // the next flush (prepended) instead of vanishing.
+                        batch.addAll(carried)
+                        carried = emptyList()
+                    }
                     withTimeoutOrNull(500L) {
                         while (true) batch.add(kidCandidateOut.receive())
                     }
-                    val res = RealtimeSignaling.addKidCandidates(sessionId, batch.toList())
-                    if (res.isFailure) {
-                        Log.w(TAG, "candidate batch flush failed — one retry: ${res.exceptionOrNull()?.message}")
-                        delay(2_000L)
-                        runCatching { RealtimeSignaling.addKidCandidates(sessionId, batch.toList()) }
+                    var sent = false
+                    var attempt = 0
+                    while (!sent && attempt < 3) {
+                        val res = RealtimeSignaling.addKidCandidates(sessionId, batch.toList())
+                        sent = res.isSuccess
+                        if (!sent) {
+                            attempt++
+                            Log.w(
+                                TAG,
+                                "candidate batch flush attempt $attempt/3 failed: " +
+                                    "${res.exceptionOrNull()?.message}"
+                            )
+                            if (attempt < 3) delay(2_000L * attempt)
+                        }
+                    }
+                    if (!sent) {
+                        Log.e(
+                            TAG,
+                            "candidate flush failed 3x — carrying ${batch.size} " +
+                                "candidates into the next flush"
+                        )
+                        carried = batch.toList()
+                        // Bounded pause so a persistently-offline kid phone
+                        // does not hot-loop the carry-retry cycle.
+                        delay(5_000L)
                     }
                     batch.clear()
                 }
