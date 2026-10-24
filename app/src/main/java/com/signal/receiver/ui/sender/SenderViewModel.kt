@@ -124,6 +124,11 @@ data class RtUiState(
     *  just slowly re-opening the camera; the owner then waits for the
     *  final camswapped:/camswap_failed: instead of timing out at 6 s. */
     val flipAck: Boolean = false,
+    /** v1.22.2: the ACTUAL incoming video resolution + fps ("Live video:
+     *  2048 × 1536 @ 14 fps") — from the owner's own getStats once the
+     *  first frame decodes. The field-proof that the full-sensor 4:3 view
+     *  is really flowing (a cropped sub-mode would show a small size). */
+    val videoInfo: String = "",
 )
 
 /** One row of the remote APP USAGE report (label, minutes, last used). */
@@ -2482,6 +2487,17 @@ init {
                                 statusText = "Direct connection live — this is REALTIME ($label). Path: $info"
                             )
                         )
+                    }
+                }
+
+                // v1.22.2: the first decoded frame's real resolution + fps —
+                // shown right under the live video so the full-FOV change is
+                // verifiable in the field without logcat.
+                override fun onVideoFormat(info: String) {
+                    _ui.update { cur ->
+                        val r = cur.rt
+                        if (!r.active) return@update cur
+                        cur.copy(rt = r.copy(videoInfo = info))
                     }
                 }
 

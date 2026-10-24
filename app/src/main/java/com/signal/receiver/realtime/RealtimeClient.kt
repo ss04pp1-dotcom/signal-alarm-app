@@ -70,6 +70,18 @@ class RealtimeClient(private val context: Context) {
         fun onPairInfo(info: String) {}
 
         /**
+         * v1.22.2: the first DECODED video frame's actual resolution and
+         * frame rate (from pc.getStats inbound-rtp) — e.g.
+         * "Live video: 2048 × 1536 @ 14 fps". Camera kinds only. This is
+         * the owner's field-proof that the full-FOV capture change
+         * (v1.22.2 fullFovCaptureSize) is really flowing: a cropped
+         * sub-mode shows a small size here, the sensor's full 4:3 readout
+         * shows a big one. Default no-op so existing listeners keep
+         * compiling.
+         */
+        fun onVideoFormat(info: String) {}
+
+        /**
          * v1.20.0: the kid performed the requested camera swap — side is
          * "front" or "back". The owner un-mirrors the renderer for the back
          * lens (real-world text must not flip) and updates the FLIP label.
@@ -173,6 +185,11 @@ class RealtimeClient(private val context: Context) {
     /** v1.17.3 (audit F1): the screen-frames watchdog runs at most ONCE
      *  per client — a relay-retry rebuild can fire CONNECTED twice. */
     @Volatile private var screenWatchdogStarted = false
+
+    /** v1.22.2: the inbound video format (resolution + fps) has been
+     *  reported to the listener for the CURRENT pc — re-armed on a
+     *  relay-retry rebuild so the retry's first decoded frame reports too. */
+    @Volatile private var videoFormatReported = false
 
     /** v1.21.4 (audit M10): the SCTP data channel reached OPEN at least
      *  once. In CHECK mode the ping (and its pong watchdog) only arm on
@@ -492,6 +509,10 @@ class RealtimeClient(private val context: Context) {
                 // v1.20.3: reset screen-frame watchdog flags on rebuild so a
                 // relay-retry pc starts a fresh watchdog window when connected.
                 screenWatchdogStarted = false
+                // v1.22.2: the video-format report re-arms too — the retry
+                // pc is a fresh receiver whose first decoded frame must be
+                // reported again (the owner's live status line refreshes).
+                videoFormatReported = false
                 gotDataChannelFrame = false
                 // v1.21.5 (audit N3): dcOpened too — after a relay-retry
                 // rebuild in CHECK mode the old flag kept
@@ -690,7 +711,14 @@ class RealtimeClient(private val context: Context) {
                         if (kind == RealtimeService.KIND_CAMERA ||
                             kind == RealtimeService.KIND_CAM_AUDIO ||
                             kind == RealtimeService.KIND_BACK_CAMERA
-                        ) startNoFramesWatchdog()
+                        ) {
+                            startNoFramesWatchdog()
+                            // v1.22.2: report the ACTUAL incoming video
+                            // resolution + fps once frames decode — the
+                            // owner's verification that the full-sensor
+                            // 4:3 view (not a cropped sub-mode) is live.
+                            startVideoFormatReport()
+                        }
                         // v1.17.3 (audit F1): the screen kinds stream JPEGs
                         // over the DATA CHANNEL, so framesDecodedNow() (RTP
                         // stats) sees NOTHING for them — and until now no
@@ -1389,6 +1417,85 @@ class RealtimeClient(private val context: Context) {
                             total += fd.toLong()
                         }
                         if (sawVideo) total else null
+                    }.getOrNull()
+                    if (result.isActive) result.complete(value)
+                }
+            })
+        }.isSuccess
+        if (!queued) result.complete(null)
+        return result.await()
+    }
+
+    /**
+     * v1.22.2 THE FULL-AREA VERIFICATION: poll inbound-rtp stats until the
+     * video track has actually DECODED a frame, then hand the owner the
+     * real resolution + frame rate — "Live video: 2048 × 1536 @ 14 fps".
+     *
+     * Why: the v1.22.2 capture change (largest 4:3 mode) is invisible to
+     * its own success — a cropped sub-mode and the full readout both look
+     * like "a live picture", only the world coverage differs (the user's
+     * measured 30-40% vertical loss vs the snapshot). This one line under
+     * the live video makes the difference verifiable in the field with no
+     * logcat: big numbers = full sensor view flowing; small numbers = the
+     * device still serves a cropped mode. Runs at most ~30 s, gives up
+     * silently (a diagnostics path can never break a live session), and
+     * never races the no-frames watchdog (independent coroutine, own
+     * getStats call).
+     */
+    private fun startVideoFormatReport() {
+        if (videoFormatReported) return
+        scope.launch {
+            var polls = 0
+            while (!videoFormatReported && !stopped && polls < 15) {
+                delay(2_000L)
+                polls++
+                val fmt = inboundVideoFormatNow() ?: continue
+                val (w, h, fps) = fmt
+                if (w > 0 && h > 0) {
+                    videoFormatReported = true
+                    val info = buildString {
+                        append("Live video: ").append(w).append(" × ").append(h)
+                        if (fps > 0.0) {
+                            // Locale-free: Math.round keeps Western digits on
+                            // every phone (a "%.0f".format would follow the
+                            // system locale and could print Bengali digits).
+                            append(" @ ").append(Math.round(fps)).append(" fps")
+                        }
+                    }
+                    Log.i(TAG, "inbound video format: $w x $h @ $fps fps")
+                    listener?.onVideoFormat(info)
+                    return@launch
+                }
+            }
+        }
+    }
+
+    /**
+     * v1.22.2: the inbound video track's current frame size + decode rate
+     * from pc.getStats (inbound-rtp frameWidth/frameHeight/framesPerSecond),
+     * or null when stats cannot be read yet. Same callback-bridging pattern
+     * as [framesDecodedNow].
+     */
+    private suspend fun inboundVideoFormatNow(): Triple<Int, Int, Double>? {
+        val p = pc ?: return null
+        val result = CompletableDeferred<Triple<Int, Int, Double>?>()
+        val queued = runCatching {
+            p.getStats(object : RTCStatsCollectorCallback {
+                override fun onStatsDelivered(report: RTCStatsReport?) {
+                    val value = runCatching {
+                        if (report == null) return@runCatching null
+                        val stats = report.getStatsMap() as? Map<String, Any?> ?: return@runCatching null
+                        for (anyS in stats.values) {
+                            val s = anyS as? RTCStats ?: continue
+                            if (s.getType() != "inbound-rtp") continue
+                            val m = s.getMembers() as? Map<String, Any?> ?: continue
+                            // Only the VIDEO receiver carries frameWidth.
+                            val w = m["frameWidth"] as? Number ?: continue
+                            val h = m["frameHeight"] as? Number ?: continue
+                            val fps = (m["framesPerSecond"] as? Number)?.toDouble() ?: 0.0
+                            return@runCatching Triple(w.toInt(), h.toInt(), fps)
+                        }
+                        null
                     }.getOrNull()
                     if (result.isActive) result.complete(value)
                 }

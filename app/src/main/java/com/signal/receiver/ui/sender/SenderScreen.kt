@@ -1141,6 +1141,18 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                         .fillMaxWidth()
                                         .aspectRatio(4f / 3f),
                                 )
+                                // v1.22.2: the ACTUAL incoming resolution +
+                                // fps (owner's own getStats) — one glance
+                                // answers "is the full-sensor view really
+                                // flowing?" (big numbers = yes; a cropped
+                                // sub-mode would show a small size).
+                                if (state.rt.videoInfo.isNotBlank()) {
+                                    Text(
+                                        state.rt.videoInfo,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                                 // v1.20.1 THE SILENT-FLIP FIX: the live camera
                                 // branch NEVER rendered statusText before — every
                                 // flip outcome (switched / failed / timed out /

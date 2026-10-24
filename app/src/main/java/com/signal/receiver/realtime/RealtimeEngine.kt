@@ -331,9 +331,10 @@ class RealtimeEngine(
                         capturer.initialize(
                             surfaceHelper, context, videoSource!!.capturerObserver
                         )
-                        // v1.20.1: 24 fps call-grade motion; v1.20.2: EXACT
-                        // full-FOV 4:3 size (see fullFovCaptureSize) + the
-                        // sharper 1280x960 face view (same as flip-to-front).
+                        // v1.20.1: 24 fps call-grade motion; v1.22.2: the
+                        // LARGEST full-FOV 4:3 mode (see fullFovCaptureSize)
+                        // — the same full-sensor area the snapshot shows,
+                        // fps-clamped to the mode's max.
                         startCaptureFullFov(capturer, enumerator, cameraName, 1280, 960, 24)
                         videoCapturer = capturer
                         pc!!.addTrack(
@@ -361,8 +362,8 @@ class RealtimeEngine(
                         capturer.initialize(
                             surfaceHelper, context, videoSource!!.capturerObserver
                         )
-                        // v1.20.1: 24 fps; v1.20.2: EXACT full-FOV 4:3 size —
-                        // same fix as the voice+camera mode.
+                        // v1.20.1: 24 fps; v1.22.2: LARGEST full-FOV 4:3
+                        // mode — same fix as the voice+camera mode.
                         startCaptureFullFov(capturer, enumerator, cameraName, 1280, 960, 24)
                         videoCapturer = capturer
                         val track = factory!!.createVideoTrack("kid_video", videoSource)
@@ -393,16 +394,12 @@ class RealtimeEngine(
                             surfaceHelper, context, videoSource!!.capturerObserver
                         )
                         // v1.20.0 WIDE AREA: 1280x720 was a 16:9 CROP of the
-                        // 4:3 sensor — it threw away roughly a third of the
-                        // vertical view. v1.20.2 THE SNAPSHOT-vs-REALTIME FIX:
-                        // just ASKING for a 4:3 size (1600x1200) was not
-                        // enough — WebRTC's closest-match picks sizes by
-                        // |Δwidth|+|Δheight|, and on HALs without 1600x1200
-                        // the 16:9 1920x1080 often wins (diff 440 vs the 4:3
-                        // 1280x960's 560), silently cropping the sensor again.
-                        // We now pick an EXACT 4:3 size from the device's own
-                        // supported-format list — the same full-sensor view
-                        // the SNAPSHOT feature (CameraX default 4:3) captures.
+                        // 4:3 sensor — a third of the vertical view gone.
+                        // v1.22.2: fullFovCaptureSize now takes the LARGEST
+                        // 4:3 mode (≤2048x1536) — the same full-sensor view
+                        // the SNAPSHOT feature (CameraX) captures; even
+                        // CLOSEST-4:3 (v1.20.2) still landed on a center-
+                        // cropped 1280x960 sub-mode on the user's kid phone.
                         startCaptureFullFov(capturer, enumerator, cameraName, 1600, 1200, 15)
                         videoCapturer = capturer
                         val track = factory!!.createVideoTrack("kid_video", videoSource)
@@ -746,9 +743,9 @@ class RealtimeEngine(
             val capturer = enumerator.createCapturer(cameraName, cameraEvents())
             candidate = capturer
             capturer.initialize(helper, context, src.capturerObserver)
-            // v1.20.2: EXACT full-FOV 4:3 size on both lenses (see
-            // fullFovCaptureSize) — the flipped BACK view must show the same
-            // area as a snapshot, and 24 fps keeps the front face view fluid.
+            // v1.22.2: LARGEST full-FOV 4:3 size on both lenses (see
+            // fullFovCaptureSize) — a flipped lens shows the same full
+            // area as a snapshot; fps clamped to the mode's max.
             if (enumerator.isFrontFacing(cameraName)) {
                 startCaptureFullFov(capturer, enumerator, cameraName, 1280, 960, 24)
             } else {
@@ -778,7 +775,7 @@ class RealtimeEngine(
                 val capturer = enumerator.createCapturer(name, cameraEvents())
                 rc = capturer
                 capturer.initialize(helper, context, src.capturerObserver)
-                // v1.20.2: exact 4:3 full-FOV size here too.
+                // v1.22.2: largest 4:3 full-FOV size here too.
                 if (enumerator.isFrontFacing(name))
                     startCaptureFullFov(capturer, enumerator, name, 1280, 960, 24)
                 else
@@ -962,44 +959,69 @@ class RealtimeEngine(
     fun ownCandidateCounts(): String = countCandidates(ownCandidates)
 
     /**
-     * v1.20.2 THE "REALTIME SHOWS LESS AREA THAN THE SNAPSHOT" FIX.
+     * v1.20.2 THE "REALTIME SHOWS LESS AREA THAN THE SNAPSHOT" FIX —
+     * v1.22.2 THE SECOND ROUND (field evidence: the crop was STILL there).
      *
      * The SNAPSHOT feature (CameraX ImageCapture) defaults to the sensor's
      * FULL 4:3 view — the maximum area the lens physically gives. The
      * realtime path used to just call startCapture(1600, 1200, 15) and let
      * WebRTC's closest-match pick the actual size: |Δw|+|Δh|, so on devices
      * without a 1600x1200 mode the 16:9 1920x1080 often WON over the 4:3
-     * 1280x960 (440 vs 560) — a silent ~25% vertical crop of the very view
-     * the user asked to maximize.
+     * 1280x960 (440 vs 560) — a silent ~25% vertical crop. v1.20.2 fixed
+     * THAT by picking an exact 4:3 size... but the CLOSEST one to the ideal
+     * (front: 1280x960) — and the user's kid phone proved that is not
+     * enough either: measured against a same-position snapshot, the live
+     * video still showed the same width with ~30-40% LESS vertical world
+     * (the ceiling fan above and the roof edge gone) — i.e. that device's
+     * 1280x960 mode is a CENTER-CROPPED (zoomed) readout, not the full
+     * sensor view. HALs expose cropped sub-modes like that regularly; there
+     * is no API that says which modes are cropped.
      *
-     * This picks an EXACT 4:3 (±0.03) size straight from the device's own
-     * supported-format list — the closest one to (idealWidth, idealHeight),
-     * capped at 2048x1536 (3.1 MP) so no weak encoder is handed a 12 MP
-     * stream. Returns null when the camera reports no 4:3 mode at all (rare,
-     * e.g. some 16:9-only sensors); the caller then falls back to the legacy
-     * closest-match behavior — the same view as before, never worse.
+     * The honest heuristic that matches what CameraX/photo mode uses: the
+     * LARGEST 4:3 mode the camera lists (within the 3.1 MP encoder cap) is
+     * the sensor's widest readout — smaller same-aspect modes may be crops,
+     * but a larger mode can never be a crop of a smaller one's view. This
+     * now picks the LARGEST 4:3 (±0.03) size straight from the device's own
+     * supported-format list, capped at 2048x1536 so no weak encoder is
+     * handed a 12 MP stream. Returns null when the camera reports no 4:3
+     * mode at all (rare, e.g. some 16:9-only sensors); the caller then
+     * falls back to the legacy closest-match behavior — the same view as
+     * before, never worse.
      */
     private fun fullFovCaptureSize(
         enumerator: Camera2Enumerator,
         cameraName: String,
-        idealWidth: Int,
-        idealHeight: Int,
+        @Suppress("UNUSED_PARAMETER") idealWidth: Int,
+        @Suppress("UNUSED_PARAMETER") idealHeight: Int,
     ): CameraEnumerationAndroid.CaptureFormat? {
         val formats = runCatching { enumerator.getSupportedFormats(cameraName) }
             .getOrNull()
             ?.takeIf { it.isNotEmpty() }
             ?: return null
         val maxArea = 2048 * 1536
-        return formats
-            .filter { f ->
-                val w = f.width
-                val h = f.height
-                if (w <= 0 || h <= 0 || w * h > maxArea) return@filter false
-                abs(w.toDouble() / h - 4.0 / 3.0) <= 0.03
-            }
-            .minByOrNull { f ->
-                abs(f.width - idealWidth) + abs(f.height - idealHeight)
-            }
+        val fourThirds = formats.filter { f ->
+            val w = f.width
+            val h = f.height
+            if (w <= 0 || h <= 0 || w * h > maxArea) return@filter false
+            abs(w.toDouble() / h - 4.0 / 3.0) <= 0.03
+        }
+        if (fourThirds.isNotEmpty()) {
+            // v1.22.2: field-diagnosis log — every 4:3 mode this camera
+            // offers (a future "still cropped" report is answerable from
+            // this one line in logcat).
+            Log.i(
+                TAG,
+                "camera 4:3 modes: " + fourThirds.joinToString(", ") {
+                    "${it.width}x${it.height}@≤${it.framerate.max / 1000}"
+                }
+            )
+        }
+        // THE LARGEST 4:3 mode wins — the sensor's widest readout. On
+        // devices where every 4:3 mode shares the same full FOV this is
+        // simply a sharper picture; on devices with cropped sub-modes
+        // (the user's kid phone) it is the difference between the zoomed
+        // live view and the full-area snapshot view.
+        return fourThirds.maxByOrNull { it.width.toLong() * it.height.toLong() }
     }
 
     /**
@@ -1007,6 +1029,15 @@ class RealtimeEngine(
      * really supports (falls back to the legacy closest-match request when
      * the device lists no 4:3 mode). One choke point used by every camera
      * kind, the live flip and the swap revert.
+     *
+     * v1.22.2: the fps is CLAMPED to the chosen mode's maximum — the
+     * largest 4:3 mode (the full-sensor readout this picker now prefers)
+     * sometimes tops out below the caller's ideal (e.g. 2048x1536@15 where
+     * the caller asked 24), and Camera2Capturer matches formats by an fps
+     * range CONTAINING the request — asking for more than the mode's max
+     * could reject the very mode we chose. A slightly lower frame rate is
+     * the honest price of the full area; MAINTAIN_FRAMERATE degradation
+     * then keeps what motion there is continuous.
      */
     private fun startCaptureFullFov(
         capturer: CameraVideoCapturer,
@@ -1018,12 +1049,15 @@ class RealtimeEngine(
     ) {
         val f = fullFovCaptureSize(enumerator, cameraName, idealWidth, idealHeight)
         if (f != null) {
+            val fpsCap = f.framerate.max / 1000
+            val useFps = if (fpsCap in 1 until fps) fpsCap else fps
             Log.i(
                 TAG,
-                "full-FOV capture ${f.width}x${f.height} @≤${f.framerate.max / 1000}fps " +
-                    "(ideal $idealWidth x $idealHeight @$fps)"
+                "full-FOV capture ${f.width}x${f.height} @$useFps fps " +
+                    "(mode max ${f.framerate.max / 1000}, ideal " +
+                    "$idealWidth x $idealHeight @$fps)"
             )
-            capturer.startCapture(f.width, f.height, fps)
+            capturer.startCapture(f.width, f.height, useFps)
         } else {
             Log.w(TAG, "no 4:3 mode listed for $cameraName — legacy closest-match fallback")
             capturer.startCapture(idealWidth, idealHeight, fps)
