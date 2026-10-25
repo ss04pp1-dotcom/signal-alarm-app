@@ -160,6 +160,12 @@ class FirebaseAuthGate(
             m.contains("configuration_not_found") ||            // provider not set up
             m.contains("admin-restricted-operation") ||         // auth disabled entirely
             m.contains("too many requests") ||                   // rate limited
+            // v1.22.13 (audit): Firebase's DEVICE-level rate limit reads
+            // "We have blocked all requests from this device due to
+            // unusual activity…" — it does NOT contain "too many requests",
+            // so a rate-limited sign-in fell through to a pointless
+            // create-account round-trip (which burns the same limit).
+            m.contains("blocked all requests") ||
             m.contains("network error")                          // offline
     }
 

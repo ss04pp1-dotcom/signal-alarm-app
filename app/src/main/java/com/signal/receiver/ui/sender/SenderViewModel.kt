@@ -693,6 +693,10 @@ init {
 
     fun startAudioRecording() {
         if (ui.value.targetDeviceId.isBlank()) return
+        // v1.22.13 (audit): re-entrancy guard — two taps in one frame both
+        // passed the old blank-only check, sent TWO record signals, and the
+        // kid recorded twice (second overwriting the first mid-flight).
+        if (ui.value.sending || ui.value.isRecordingAudio) return
         setType(SignalType.record_audio)
         val duration = _ui.value.audioDurationSec
 
@@ -730,6 +734,10 @@ init {
 
     fun startCameraSnapshot() {
         if (ui.value.targetDeviceId.isBlank()) return
+        // v1.22.13 (audit): re-entrancy guard — same double-send class as
+        // startAudioRecording; also stops a re-tap's clearPrevious* sweep
+        // from stranding the first attempt's late-uploaded photos.
+        if (ui.value.sending || ui.value.isTakingSnapshot) return
         setType(SignalType.snapshot)
         
         viewModelScope.launch {
@@ -760,6 +768,18 @@ init {
         }
     }
     
+    /** v1.22.13 (full-project audit): observer gates were detached root
+     *  `Job()`s — `viewModelScope.launch(gate)` REPLACES the scope's Job as
+     *  the coroutine's parent, so cancelling viewModelScope on VM clear did
+     *  NOT cancel them: Firestore listeners + their ceiling timers (up to
+     *  90 s snapshots, 10 min reports, 20 min downloads) outlived the dead
+     *  ViewModel, retained it, and kept writing to a UI nobody saw. A gate
+     *  that is a CHILD of the viewModelScope job keeps both properties the
+     *  design needs: gate.cancel() still retires one attempt instantly
+     *  (re-tap), and viewModelScope.cancel() (VM clear) now tears down every
+     *  observer through the parent-child chain. */
+    private fun newGate(): Job = Job(viewModelScope.coroutineContext[Job])
+
     private fun observeSnapshotResult(signalId: String) {
         // v1.19.7 REWRITE — the old observer killed itself (AND wiped the
         // cloud copy) the moment the FIRST photo arrived. Since v1.19.3
@@ -776,7 +796,7 @@ init {
         //   - only THEN wipes the cloud copy, and
         //   - says plainly when the front (or back) photo never came,
         //     with the kid's own diagnostic reason when it has one.
-        val gate = Job()
+        val gate = newGate()
         snapshotGate?.cancel() // a re-tap instantly retires the old attempt
         snapshotGate = gate
         activeSnapshotSignalId = signalId
@@ -953,6 +973,8 @@ init {
     /** Send the remote SCREENSHOT command and watch for the result. */
     fun startScreenshot() {
         if (ui.value.targetDeviceId.isBlank()) return
+        // v1.22.13 (audit): re-entrancy guard (double-send class).
+        if (ui.value.sending || ui.value.isTakingScreenshot) return
         setType(SignalType.screenshot)
 
         viewModelScope.launch {
@@ -993,7 +1015,7 @@ init {
         // clobber the NEW attempt with "No screenshot arrived" and (when
         // the flag was false) exit WITHOUT cancelling its gate — the old
         // doc listeners stayed attached until the ViewModel died.
-        val gate = Job()
+        val gate = newGate()
         screenshotGate?.cancel() // a re-tap instantly retires the old attempt
         screenshotGate = gate
         activeScreenshotSignalId = signalId
@@ -1101,7 +1123,7 @@ init {
         // force-closed) left the owner on "RECORDING…" forever — nothing in
         // the pipeline ever writes a terminal status for the never-picked-up
         // case. Ceiling = duration + 60 s upload margin.
-        val gate = Job()
+        val gate = newGate()
         audioGate?.cancel() // a re-tap instantly retires the old attempt
         audioGate = gate
         activeAudioSignalId = signalId
@@ -1248,10 +1270,18 @@ init {
 
     fun startTracking() {
         if (ui.value.targetDeviceId.isBlank()) return
+        // v1.22.13 (audit): the old path called send(), which silently
+        // no-ops while ANY other signal is in flight — but still flipped
+        // trackingActive=true and started the location listener, so the map
+        // showed a session the kid never started. Send the START directly
+        // and only claim "tracking" when the kid actually got the command;
+        // the re-entrancy guard covers the double-tap window.
+        if (ui.value.sending || ui.value.trackingActive) return
+        val target = ui.value.targetDeviceId
         // v1.22.3: stop a previous session on ITS device before starting the
         // new one — never orphan a streaming phone.
         val previous = trackingDeviceId
-        if (previous != null && previous != ui.value.targetDeviceId && ui.value.trackingActive) {
+        if (previous != null && previous != target && ui.value.trackingActive) {
             viewModelScope.launch {
                 runCatching {
                     app.firestoreRepository.sendSignal(
@@ -1266,47 +1296,88 @@ init {
             }
         }
         setType(SignalType.location_start)
-        send()
-        trackingDeviceId = ui.value.targetDeviceId
-
+        trackingDeviceId = target
         // Replace any previous location listener (no stacking).
         trackingJob?.cancel()
         trackingJob = viewModelScope.launch {
-            _ui.value = _ui.value.copy(trackingActive = true)
-            app.firestoreRepository.getDeviceLocation(ui.value.targetDeviceId).collect { loc ->
+            _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "")
+            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Location tracking",
+                    message = "",
+                    type = SignalType.location_start,
+                    targetDeviceId = target,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+            result.onSuccess { signalId ->
                 _ui.value = _ui.value.copy(
-                    targetLat = loc["lat"] as? Double,
-                    targetLng = loc["lng"] as? Double,
-                    targetLocationUpdatedAt = (loc["updatedAt"] as? Long) ?: 0L
+                    sending = false,
+                    resultText = "Signal sent — waiting for the first GPS fix…",
+                )
+                observeStatus(signalId)
+                _ui.value = _ui.value.copy(trackingActive = true)
+                app.firestoreRepository.getDeviceLocation(target).collect { loc ->
+                    _ui.value = _ui.value.copy(
+                        targetLat = loc["lat"] as? Double,
+                        targetLng = loc["lng"] as? Double,
+                        targetLocationUpdatedAt = (loc["updatedAt"] as? Long) ?: 0L
+                    )
+                }
+            }.onFailure { t ->
+                trackingDeviceId = null
+                _ui.value = _ui.value.copy(
+                    sending = false, isError = true,
+                    resultText = "Failed to start tracking: ${t.message}",
                 )
             }
         }
     }
 
     fun stopTracking() {
-        // v1.22.3 (audit correctness): the STOP must reach the device the
-        // ACTIVE session runs on — not whatever is selected right now.
+        // v1.22.13 (audit): the same-device branch used to route through
+        // send(), which silently no-ops while another signal is in flight —
+        // the STOP was dropped, the UI said "stopped", and the kid kept
+        // streaming GPS for up to its 60-minute session cap. Send the STOP
+        // DIRECTLY (never droppable) and only clear the local session when
+        // the kid actually got it; on failure the session stays up so the
+        // owner can simply tap STOP again.
         val activeOn = trackingDeviceId
         val current = ui.value.targetDeviceId
-        if (activeOn != null && activeOn != current) {
-            viewModelScope.launch {
-                runCatching {
-                    app.firestoreRepository.sendSignal(
-                        title = "Stop location tracking",
-                        message = "",
-                        type = com.signal.receiver.model.SignalType.location_stop,
-                        targetDeviceId = activeOn,
-                    )
-                }
-            }
-        } else if (current.isNotBlank()) {
-            setType(SignalType.location_stop)
-            send()
+        val stopTarget = activeOn ?: current.takeIf { it.isNotBlank() }
+        if (stopTarget == null) {
+            trackingDeviceId = null
+            trackingJob?.cancel()
+            trackingJob = null
+            _ui.value = _ui.value.copy(trackingActive = false, targetLat = null, targetLng = null)
+            return
         }
-        trackingDeviceId = null
-        trackingJob?.cancel()
-        trackingJob = null
-        _ui.value = _ui.value.copy(trackingActive = false, targetLat = null, targetLng = null)
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "Sending stop…")
+            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Stop location tracking",
+                    message = "",
+                    type = com.signal.receiver.model.SignalType.location_stop,
+                    targetDeviceId = stopTarget,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+            result.onSuccess {
+                trackingDeviceId = null
+                trackingJob?.cancel()
+                trackingJob = null
+                _ui.value = _ui.value.copy(
+                    sending = false, trackingActive = false,
+                    targetLat = null, targetLng = null,
+                    resultText = "Tracking stopped — the other phone ends its GPS session.",
+                )
+            }.onFailure { t ->
+                _ui.value = _ui.value.copy(
+                    sending = false, isError = true,
+                    resultText = "STOP failed to send (${t.message}) — the other phone may " +
+                        "still be streaming. Tap Stop again.",
+                )
+            }
+        }
     }
 
     // ------------------------------------------------------------ LIVE broadcast
@@ -2377,6 +2448,8 @@ init {
     /** Send the usage_report command and watch for the result. */
     fun requestUsageReport() {
         if (ui.value.targetDeviceId.isBlank()) return
+        // v1.22.13 (audit): re-entrancy guard (double-send class).
+        if (ui.value.sending || ui.value.isRequestingUsage) return
         setType(SignalType.usage_report)
         viewModelScope.launch {
             _ui.value = _ui.value.copy(
@@ -2448,7 +2521,7 @@ init {
 
     private fun observeUsageResult(signalId: String) {
         // GATE FIX pattern: both collectors die together (see observeSnapshotResult).
-        val gate = Job()
+        val gate = newGate()
         viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalUsage(signalId).collect { payload ->
                 if (payload != null) {
@@ -2525,6 +2598,9 @@ init {
      *  was activated during that phone's setup). Instant, no trampoline. */
     fun lockNow() {
         if (ui.value.targetDeviceId.isBlank()) return
+        // v1.22.13 (audit): re-entrancy guard — two taps double-locked and
+        // stacked two observeLockResult watchers.
+        if (ui.value.sending || ui.value.isSendingLock) return
         setType(SignalType.lock_now)
         viewModelScope.launch {
             _ui.value = _ui.value.copy(
@@ -2599,6 +2675,8 @@ init {
     /** Send the callsms_report command and watch for the result. */
     fun requestCallsSmsReport() {
         if (ui.value.targetDeviceId.isBlank()) return
+        // v1.22.13 (audit): re-entrancy guard (double-send class).
+        if (ui.value.sending || ui.value.isRequestingCalls) return
         setType(SignalType.callsms_report)
         viewModelScope.launch {
             _ui.value = _ui.value.copy(
@@ -2666,7 +2744,7 @@ init {
 
     private fun observeCallsSmsResult(signalId: String) {
         // GATE FIX pattern: both collectors die together (see observeSnapshotResult).
-        val gate = Job()
+        val gate = newGate()
         viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalCalls(signalId).collect { payload ->
                 if (payload != null) {
@@ -2741,6 +2819,8 @@ init {
     /** Send the notif_report command and watch for the result. */
     fun requestNotifReport() {
         if (ui.value.targetDeviceId.isBlank()) return
+        // v1.22.13 (audit): re-entrancy guard (double-send class).
+        if (ui.value.sending || ui.value.isRequestingNotif) return
         setType(SignalType.notif_report)
         viewModelScope.launch {
             _ui.value = _ui.value.copy(
@@ -2808,7 +2888,7 @@ init {
 
     private fun observeNotifResult(signalId: String) {
         // GATE FIX pattern: both collectors die together (see observeSnapshotResult).
-        val gate = Job()
+        val gate = newGate()
         viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalNotif(signalId).collect { payload ->
                 if (payload != null) {
@@ -2909,7 +2989,7 @@ init {
         // is cancelled as a WHOLE before a new one starts, so a slow old
         // request can never overwrite a newer listing.
         filesJob?.cancel()
-        val gate = Job()
+        val gate = newGate()
         filesJob = gate
 
         viewModelScope.launch(gate) {
@@ -3075,7 +3155,7 @@ init {
     fun downloadFile(entry: FileEntry) {
         if (_ui.value.targetDeviceId.isBlank() || entry.isDir) return
         fileDownloadJob?.cancel()
-        val gate = Job()
+        val gate = newGate()
         fileDownloadJob = gate
 
         viewModelScope.launch(gate) {
@@ -3323,7 +3403,7 @@ init {
         val scrub = isVideo && posMs >= 0
         filePeekJob?.cancel()
         lastPeekedEntry = entry
-        val gate = Job()
+        val gate = newGate()
         filePeekJob = gate
 
         viewModelScope.launch(gate) {
@@ -3698,7 +3778,7 @@ init {
         // died. Terminal statuses now cancel the gate so long Sender sessions
         // do not accumulate listeners ("delivered" is NOT terminal: a capture
         // command can still transition delivered -> failed).
-        val gate = Job()
+        val gate = newGate()
         viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
                 val current = _ui.value

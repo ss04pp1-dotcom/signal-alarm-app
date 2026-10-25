@@ -19,21 +19,53 @@ import javax.crypto.spec.GCMParameterSpec
  * the queue directory yields nothing readable. Same protection class as
  * MediaKeyStore's disk cache.
  *
- * File layout: [12-byte IV][AES-256-GCM ciphertext+tag]. Files written by
- * pre-v1.21.5 builds are plaintext — [readDecrypted] returns null for those
- * and the caller falls back to a legacy plaintext read, so an update never
- * strands old queue entries.
+ * File layout: [4-byte marker][12-byte IV][AES-256-GCM ciphertext+tag].
+ * Files written by pre-v1.21.5 builds are plaintext; files written by
+ * v1.21.5–v1.22.12 are marker-less envelopes — [readEnvelope]'s legacy
+ * path handles both, so an update never strands old queue entries.
  *
  * v1.22.3 (audit privacy): generalized with a [keyAlias] parameter so the
  * SAME protection wraps two more at-rest secrets — the kid notification
  * buffer (WhatsApp/Messenger preview text) and the account-link RSA private
  * key. The DEFAULT alias stays "pending_audio_wrap": existing queued files
  * were encrypted with that exact Keystore key and must stay readable.
+ *
+ * v1.22.13 (full-project audit): FORMAT MARKER + tri-state read. The old
+ * binary contract ("null = try plaintext") could not tell a legacy
+ * plaintext file from a marker-less envelope whose decrypt FAILED (lost /
+ * rotated Keystore key) — the caller then read the CIPHERTEXT as plaintext
+ * and, for the audio queue, uploaded garbage to the cloud as "audio",
+ * silently losing a real recording. New writes carry the marker 0x7F'P''A''E'
+ * (a leading 0x7F DEL byte is impossible in any legacy plaintext payload —
+ * they are base64/JSON ASCII), and [readEnvelope] distinguishes
+ * NotEncrypted (legacy ambiguity: caller may fall back to plaintext) from
+ * Corrupt (marked envelope that will not decrypt: a REAL failure the caller
+ * must report, never paper over).
  */
 object PendingAudioCrypto {
     private const val KS_ALIAS = "pending_audio_wrap"
     private const val GCM_TAG_BITS = 128
     private const val IV_LEN = 12
+
+    /** v1.22.13: new-encryption format marker. 0x7F (DEL) can never start a
+     *  legacy plaintext file (base64/JSON ASCII), and the odds of a legacy
+     *  marker-less envelope's random 12-byte IV opening with these exact
+     *  four bytes are 2^-32. */
+    private val MARKER = byteArrayOf(0x7F, 0x50, 0x41, 0x45) // DEL + "PAE"
+
+    /** v1.22.13: unambiguous outcome of reading an at-rest file.
+     *  • [Decrypted] — envelope opened, here are the plaintext bytes.
+     *  • [NotEncrypted] — legacy file (pre-v1.21.5 plaintext, or a
+     *    marker-less envelope that does not decrypt): the caller's legacy
+     *    plaintext fallback applies.
+     *  • [Corrupt] — a MARKED envelope whose decrypt failed (lost/rotated
+     *    Keystore key, truncated file): a genuine failure. Never fall back
+     *    to a plaintext read — that reads ciphertext. */
+    sealed class ReadResult {
+        class Decrypted(val bytes: ByteArray) : ReadResult()
+        object NotEncrypted : ReadResult()
+        object Corrupt : ReadResult()
+    }
 
     private fun key(alias: String): SecretKey? = runCatching {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -56,12 +88,14 @@ object PendingAudioCrypto {
 
     /** Atomic encrypted write (tmp + rename). False when the Keystore or the
      *  disk refused — the caller then falls back to the old plaintext write
-     *  (a queued copy beats a lost recording). */
+     *  (a queued copy beats a lost recording). v1.22.13: the blob now starts
+     *  with [MARKER] so a future decrypt failure can be told apart from a
+     *  legacy plaintext file. */
     fun writeEncrypted(file: File, plain: ByteArray, keyAlias: String = KS_ALIAS): Boolean = runCatching {
         val k = key(keyAlias) ?: return false
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, k)
-        val blob = c.iv + c.doFinal(plain)
+        val blob = MARKER + c.iv + c.doFinal(plain)
         val tmp = File(file.parentFile, file.name + ".tmp")
         tmp.writeBytes(blob)
         if (!tmp.renameTo(file)) {
@@ -74,17 +108,48 @@ object PendingAudioCrypto {
         true
     }.getOrDefault(false)
 
-    /** Decrypt a queue file; null when unreadable OR written by an older
-     *  plaintext-format build (the caller falls back to a plain read). */
-    fun readDecrypted(file: File, keyAlias: String = KS_ALIAS): ByteArray? = runCatching {
+    /** v1.22.13: the unambiguous read. See [ReadResult] for the contract. */
+    fun readEnvelope(file: File, keyAlias: String = KS_ALIAS): ReadResult = runCatching {
         val raw = file.readBytes()
-        if (raw.size <= IV_LEN) return null
-        val k = key(keyAlias) ?: return null
-        val c = Cipher.getInstance("AES/GCM/NoPadding")
-        c.init(
-            Cipher.DECRYPT_MODE, k,
-            GCMParameterSpec(GCM_TAG_BITS, raw.copyOfRange(0, IV_LEN)),
-        )
-        c.doFinal(raw.copyOfRange(IV_LEN, raw.size))
-    }.getOrNull()
+        val marked = raw.size > MARKER.size + IV_LEN &&
+            raw.copyOfRange(0, MARKER.size).contentEquals(MARKER)
+        if (marked) {
+            val k = key(keyAlias) ?: return@runCatching ReadResult.Corrupt
+            val ivStart = MARKER.size
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(
+                Cipher.DECRYPT_MODE, k,
+                GCMParameterSpec(GCM_TAG_BITS, raw.copyOfRange(ivStart, ivStart + IV_LEN)),
+            )
+            // A GCM failure here (lost/rotated key, truncated file) is a
+            // REAL failure — surfaced as Corrupt, never as "plaintext".
+            ReadResult.Decrypted(c.doFinal(raw.copyOfRange(ivStart + IV_LEN, raw.size)))
+        } else {
+            // Legacy path: pre-v1.21.5 plaintext OR a marker-less envelope
+            // written by v1.21.5–v1.22.12. Try the envelope decrypt; when it
+            // does not open, the only remaining possibility is plaintext.
+            val k = key(keyAlias)
+            if (k == null || raw.size <= IV_LEN) return@runCatching ReadResult.NotEncrypted
+            runCatching {
+                val c = Cipher.getInstance("AES/GCM/NoPadding")
+                c.init(
+                    Cipher.DECRYPT_MODE, k,
+                    GCMParameterSpec(GCM_TAG_BITS, raw.copyOfRange(0, IV_LEN)),
+                )
+                ReadResult.Decrypted(c.doFinal(raw.copyOfRange(IV_LEN, raw.size)))
+            }.getOrDefault(ReadResult.NotEncrypted)
+        }
+    }.getOrDefault(ReadResult.Corrupt) // unreadable file (I/O) = corrupt
+
+    /** Legacy binary read — kept for compatibility with call sites that
+     *  have not migrated to [readEnvelope]. Null when the file did not
+     *  decrypt: those callers treat null as "try plaintext". New code MUST
+     *  use [readEnvelope] so a Corrupt result is never mistaken for
+     *  NotEncrypted. */
+    @Deprecated(
+        "Cannot distinguish corrupt from plaintext — use readEnvelope",
+        level = DeprecationLevel.WARNING,
+    )
+    fun readDecrypted(file: File, keyAlias: String = KS_ALIAS): ByteArray? =
+        (readEnvelope(file, keyAlias) as? ReadResult.Decrypted)?.bytes
 }

@@ -156,15 +156,23 @@ class KidNotificationListener : NotificationListenerService() {
         private fun readLocked(context: Context): List<Entry> = runCatching {
             val f = file(context)
             if (!f.exists()) return emptyList()
-            // v1.22.3 (audit privacy): decrypt the encrypted buffer; null =
-            // legacy plaintext file (pre-v1.22.3) or unreadable — the legacy
-            // plain read then applies (same fallback policy as the audio
-            // queue). A genuinely corrupt encrypted file parses to nothing,
-            // exactly like the old corrupt-JSON behavior (empty report).
-            val plain = com.signal.receiver.audio.PendingAudioCrypto
-                .readDecrypted(f, BUFFER_KEY_ALIAS)
-                ?.let { String(it, Charsets.UTF_8) }
-                ?: f.readText()
+            // v1.22.3 (audit privacy): decrypt the encrypted buffer; a
+            // legacy plaintext file (pre-v1.22.3) still reads plain. A
+            // genuinely corrupt encrypted file parses to nothing, exactly
+            // like the old corrupt-JSON behavior (empty report).
+            // v1.22.13: tri-state read — Corrupt (marked envelope, decrypt
+            // failed) short-circuits to an empty list instead of trying to
+            // parse CIPHERTEXT as JSON.
+            val plain = when (val r = com.signal.receiver.audio.PendingAudioCrypto
+                .readEnvelope(f, BUFFER_KEY_ALIAS)
+            ) {
+                is com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Decrypted ->
+                    String(r.bytes, Charsets.UTF_8)
+                com.signal.receiver.audio.PendingAudioCrypto.ReadResult.NotEncrypted ->
+                    f.readText() // legacy plaintext (pre-v1.22.3)
+                com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt ->
+                    return@runCatching emptyList()
+            }
             json.decodeFromString<Envelope>(plain).items
         }.getOrDefault(emptyList())
     }

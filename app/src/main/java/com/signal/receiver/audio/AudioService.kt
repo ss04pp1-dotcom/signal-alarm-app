@@ -58,7 +58,11 @@ class AudioService : LifecycleService() {
     @Volatile private var replacedByNewerCommand = false
 
     private var recordJob: Job? = null
-    private lateinit var tempFile: File
+    // v1.22.13 (audit): assigned on the IO recording coroutine, read on the
+    //  main thread by onDestroy's salvage path — without @Volatile the
+    //  salvage could see an uninitialized tempFile and drop a good partial
+    //  recording (no happens-before edge between the two threads).
+    @Volatile private var tempFile: File? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     companion object {
@@ -207,6 +211,19 @@ class AudioService : LifecycleService() {
             delay(settleMs)
         }
 
+        // v1.22.13 (audit): sweep orphaned recordings — a process death
+        //  mid-recording (OOM kill, force-stop, crash) used to leave its
+        //  record_*.3gp plaintext in cacheDir FOREVER; only the CURRENT
+        //  tempFile was ever deleted. Everything not created in the last
+        //  60 s (an in-flight recording) is stale garbage.
+        runCatching {
+            val cutoff = System.currentTimeMillis() - 60_000L
+            cacheDir.listFiles { f ->
+                f.isFile && f.name.startsWith("record_") && f.name.endsWith(".3gp") &&
+                    f.lastModified() < cutoff
+            }?.forEach { it.delete() }
+        }
+
         tempFile = File(cacheDir, "record_${System.currentTimeMillis()}.3gp")
 
         recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -221,7 +238,7 @@ class AudioService : LifecycleService() {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
                 setOutputFormat(MediaRecorder.OutputFormat.THREE_GPP)
                 setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB)
-                setOutputFile(tempFile.absolutePath)
+                setOutputFile(requireNotNull(tempFile).absolutePath)
                 prepare()
                 start()
             }
@@ -272,7 +289,7 @@ class AudioService : LifecycleService() {
         releaseWakeLock()
 
         val app = application as SignalApp
-        val file = tempFile
+        val file = tempFile ?: return
         val hasUsableAudio = file.exists() && (stoppedCleanly || file.length() > 2048)
 
         if (hasUsableAudio) {
@@ -392,7 +409,7 @@ class AudioService : LifecycleService() {
             isRecording = false
             releaseRecorderSafely()
             val sid = currentSignalId
-            val f = if (::tempFile.isInitialized) tempFile else null
+            val f = tempFile
             val usable = sid != null && f != null && f.exists() && f.length() > 2048
             if (sid != null) {
                 val reason =
@@ -422,13 +439,20 @@ class AudioService : LifecycleService() {
             // upload in flight — e.g. a replacement stop or an FGS kill). The
             // recording itself SUCCEEDED, so queue the temp file for the
             // worker instead of leaving the owner's card to its wait ceiling.
+            // v1.22.13 (audit): the base64 read+encode of up to ~600 KB used
+            // to run on the MAIN thread here — moved into the app-scope
+            // coroutine (no jank / ANR risk during teardown).
             val sid = currentSignalId
-            val f = if (::tempFile.isInitialized) tempFile else null
+            val f = tempFile
             if (sid != null && f != null && f.exists() && f.length() > 0) {
-                runCatching {
-                    val base64 = Base64.encodeToString(f.readBytes(), Base64.DEFAULT)
-                    queueForRetry(sid, base64)
-                    f.delete()
+                SignalApp.get(this).appScope.launch {
+                    runCatching {
+                        val base64 = Base64.encodeToString(f.readBytes(), Base64.DEFAULT)
+                        queueForRetry(sid, base64)
+                        f.delete()
+                    }.onFailure {
+                        android.util.Log.w("AudioService", "onDestroy queue-for-retry failed: ${it.message}")
+                    }
                 }
             }
         }

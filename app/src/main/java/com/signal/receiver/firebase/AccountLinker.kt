@@ -120,24 +120,59 @@ object AccountLinker {
         return runCatching {
             val file = privateKeyFile(context)
             if (file.isFile) {
-                val decrypted = com.signal.receiver.audio.PendingAudioCrypto
-                    .readDecrypted(file, LINK_KEY_WRAP_ALIAS)
-                val pk8: ByteArray = if (decrypted != null) {
-                    decrypted
-                } else {
-                    // Legacy plaintext (pre-v1.22.3) — read it, then migrate
-                    // it to encrypted-at-rest in place (best-effort).
-                    val legacy = file.readBytes()
-                    runCatching {
-                        com.signal.receiver.audio.PendingAudioCrypto
-                            .writeEncrypted(file, legacy, LINK_KEY_WRAP_ALIAS)
+                var pk8: ByteArray? = null
+                when (val r = com.signal.receiver.audio.PendingAudioCrypto
+                    .readEnvelope(file, LINK_KEY_WRAP_ALIAS)
+                ) {
+                    is com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Decrypted -> {
+                        pk8 = r.bytes
+                        // v1.22.13: opportunistic re-mark — a marker-less
+                        // envelope (v1.21.5–v1.22.12 write) re-encrypts with
+                        // the v1.22.13 MARKER so a future lost-Keystore
+                        // failure reads as Corrupt, not "legacy plaintext".
+                        runCatching {
+                            com.signal.receiver.audio.PendingAudioCrypto
+                                .writeEncrypted(file, r.bytes, LINK_KEY_WRAP_ALIAS)
+                        }
                     }
-                    legacy
+                    com.signal.receiver.audio.PendingAudioCrypto.ReadResult.NotEncrypted -> {
+                        // Legacy plaintext (pre-v1.22.3) — read it, then
+                        // migrate it to encrypted-at-rest in place (best-effort).
+                        val legacy = file.readBytes()
+                        runCatching {
+                            com.signal.receiver.audio.PendingAudioCrypto
+                                .writeEncrypted(file, legacy, LINK_KEY_WRAP_ALIAS)
+                        }
+                        pk8 = legacy
+                    }
+                    com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt -> {
+                        // v1.22.13 (audit): a MARKED envelope that will not
+                        // decrypt (lost/rotated Keystore key, truncation). The
+                        // old code fell through to a plaintext read of the
+                        // CIPHERTEXT, base64-decoded garbage, failed, and this
+                        // phone then published NO public key — it could never
+                        // be linked again. RECOVER instead: discard the dead
+                        // key and generate a FRESH keypair. The next
+                        // registration publishes the new public key, the
+                        // owner's next LINK ACCOUNT encrypts to it, and the
+                        // link self-heals (the poller's failed-apply heal
+                        // already re-registers after every failure).
+                        Log.w(
+                            TAG,
+                            "link key file unreadable (Keystore key lost?) — " +
+                                "generating a FRESH keypair; re-link will self-heal"
+                        )
+                        runCatching { file.delete() }
+                        cachedPublicKeyB64 = null
+                        // fall through to the fresh-generation path below
+                    }
                 }
-                val pair = loadPrivateKey(String(pk8))
-                val pubB64 = Base64.getEncoder().encodeToString(pair.publicKey.encoded)
-                cachedPublicKeyB64 = pubB64
-                return pubB64
+                if (pk8 != null) {
+                    val pair = loadPrivateKey(String(pk8))
+                    val pubB64 = Base64.getEncoder().encodeToString(pair.publicKey.encoded)
+                    cachedPublicKeyB64 = pubB64
+                    return pubB64
+                }
             }
             val fresh: KeyPair = KeyPairGenerator.getInstance("RSA").apply {
                 initialize(KEY_BITS, SecureRandom())
@@ -363,20 +398,25 @@ object AccountLinker {
         val file = privateKeyFile(context)
         if (!file.isFile) return null
         // v1.22.11 CRITICAL FIX (the "link hosse na" bug): since v1.22.3 the
-        // private key is stored ENCRYPTED at rest (PendingAudioCrypto
-        // envelope: [12-byte IV][AES-GCM]), but THIS read path still treated
-        // the file as plaintext base64 PKCS#8 — so every link decrypt failed
-        // with "no/wrong key" even though the phone held the CORRECT key.
-        // A fresh install (or one migrated off pre-v1.22.3 plaintext) could
-        // therefore NEVER be linked, no matter how many times the owner
-        // re-sent. Mirror publicKeyForRegistration's read exactly: envelope
-        // first, legacy-plaintext fallback for a pre-v1.22.3 file that was
-        // never migrated (publicKeyForRegistration migrates on first read,
-        // so in practice the envelope branch is the live one).
-        val pk8: ByteArray =
-            com.signal.receiver.audio.PendingAudioCrypto
-                .readDecrypted(file, LINK_KEY_WRAP_ALIAS)
-                ?: file.readBytes() // legacy plaintext (pre-v1.22.3)
+        // private key is stored ENCRYPTED at rest, but THIS read path still
+        // treated the file as plaintext base64 PKCS#8 — so every link decrypt
+        // failed with "no/wrong key" even though the phone held the CORRECT
+        // key. v1.22.13: migrated to the tri-state read — NotEncrypted keeps
+        // the legacy-plaintext fallback for a pre-v1.22.3 file, while a
+        // MARKED file that fails to decrypt (Corrupt — lost Keystore key)
+        // returns null WITHOUT ever parsing ciphertext as base64 (the
+        // publicKeyForRegistration recovery regenerates a fresh keypair on
+        // the next registration, and the failed-apply heal re-publishes it,
+        // so the owner's next send links cleanly).
+        val pk8: ByteArray = when (val r = com.signal.receiver.audio.PendingAudioCrypto
+            .readEnvelope(file, LINK_KEY_WRAP_ALIAS)
+        ) {
+            is com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Decrypted -> r.bytes
+            com.signal.receiver.audio.PendingAudioCrypto.ReadResult.NotEncrypted ->
+                file.readBytes() // legacy plaintext (pre-v1.22.3)
+            com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt ->
+                return null // real failure — never fall through to ciphertext
+        }
         val holder = loadPrivateKey(String(pk8))
         val cipher = Cipher.getInstance("RSA/ECB/OAEPPadding").apply {
             init(

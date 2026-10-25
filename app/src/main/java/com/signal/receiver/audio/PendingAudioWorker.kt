@@ -46,9 +46,26 @@ class PendingAudioWorker(
             // v1.21.5: queue files are ENCRYPTED at rest (PendingAudioCrypto);
             // entries written by pre-v1.21.5 builds fall back to the legacy
             // plaintext read so an update never strands them.
+            // v1.22.13 (audit): a MARKED file whose decrypt fails (lost /
+            // rotated Keystore key) is CORRUPT — the old code read the
+            // CIPHERTEXT as "plaintext", uploaded garbage to the cloud as
+            // the audio payload, and silently lost a real recording. Drop
+            // the entry instead; the owner's next recording re-requests.
             val base64 = runCatching {
-                PendingAudioCrypto.readDecrypted(f)?.toString(Charsets.UTF_8)
-                    ?: f.readText()
+                when (val r = PendingAudioCrypto.readEnvelope(f)) {
+                    is PendingAudioCrypto.ReadResult.Decrypted ->
+                        r.bytes.toString(Charsets.UTF_8)
+                    PendingAudioCrypto.ReadResult.NotEncrypted ->
+                        f.readText() // legacy plaintext (pre-v1.21.5)
+                    PendingAudioCrypto.ReadResult.Corrupt -> {
+                        Log.w(
+                            TAG,
+                            "queued audio for $signalId failed to decrypt " +
+                                "(Keystore key lost?) — dropping, never uploading ciphertext"
+                        )
+                        null
+                    }
+                }
             }.getOrNull()
             if (base64.isNullOrBlank()) {
                 // Corrupt queue entry — drop it rather than retry forever.

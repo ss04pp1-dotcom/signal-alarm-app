@@ -1974,7 +1974,16 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 value = sliderPos,
                                 onValueChange = { sliderPos = it },
                                 onValueChangeFinished = {
-                                    viewModel.scrubVideoPeek((sliderPos * pk.durationMs).toLong())
+                                    // v1.22.13 (audit): sliderPos is ALREADY
+                                    // in milliseconds (valueRange 0..durationMs)
+                                    // — the old code multiplied by durationMs a
+                                    // SECOND time, so every scrub requested a
+                                    // frame at pos*duration (a 60 s video
+                                    // scrubbed halfway asked for ~500 HOURS in)
+                                    // and the kid could only answer with
+                                    // clamped/garbage frames. Feature was
+                                    // effectively broken since v1.17.0.
+                                    viewModel.scrubVideoPeek(sliderPos.toLong())
                                 },
                                 valueRange = 0f..pk.durationMs.toFloat(),
                             )

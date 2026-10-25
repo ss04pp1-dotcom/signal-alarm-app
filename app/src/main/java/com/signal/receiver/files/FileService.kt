@@ -150,6 +150,17 @@ class FileService : LifecycleService() {
                 } else {
                     runBrowse(signalId, path)
                 }
+            } catch (t: Throwable) {
+                // v1.22.13 (full-project audit): runPeek's
+                // MediaMetadataRetriever.setDataSource THROWS on a corrupt
+                // peeked file and BitmapFactory can OOM on huge decodes —
+                // with only try/finally the exception escaped into
+                // lifecycleScope and killed the whole process in the
+                // background (CameraService/LiveStreamService got this catch
+                // in v1.22.3's audit H4; this service was missed). Report an
+                // honest failure the owner's watcher can display.
+                Log.e(TAG, "file action crashed: ${t.message}")
+                runCatching { reportFailure(signalId, "file_read_failed") }
             } finally {
                 if (generation.get() == myGen) {
                     runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
