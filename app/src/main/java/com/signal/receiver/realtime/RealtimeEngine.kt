@@ -1050,16 +1050,24 @@ class RealtimeEngine(
      * sensor view. HALs expose cropped sub-modes like that regularly; there
      * is no API that says which modes are cropped.
      *
-     * The honest heuristic that matches what CameraX/photo mode uses: the
-     * LARGEST 4:3 mode the camera lists (within the 3.1 MP encoder cap) is
-     * the sensor's widest readout — smaller same-aspect modes may be crops,
-     * but a larger mode can never be a crop of a smaller one's view. This
-     * now picks the LARGEST 4:3 (±0.03) size straight from the device's own
-     * supported-format list, capped at 2048x1536 so no weak encoder is
-     * handed a 12 MP stream. Returns null when the camera reports no 4:3
-     * mode at all (rare, e.g. some 16:9-only sensors); the caller then
-     * falls back to the legacy closest-match behavior — the same view as
-     * before, never worse.
+     * The honest heuristic that matches what CameraX/photo mode uses —
+     * refined over three field reports (v1.20.2 → v1.22.2 → v1.22.10 →
+     * v1.22.12): infer the sensor's NATIVE aspect from its single largest
+     * listed mode (the full readout is always the biggest output; a crop
+     * of it is always smaller), then take the LARGEST mode of THAT aspect,
+     * capped at 2048x1536 so no weak encoder is handed a 12 MP stream.
+     *   • 4:3-native sensor → largest in-cap 4:3 mode (full FOV, binned);
+     *     its 16:9 modes are height crops and lose even at higher pixel
+     *     counts (the v1.22.10 blind spot: 1920x1080 = 2.07 MP used to beat
+     *     the true full view 1600x1200 = 1.92 MP when every bigger 4:3 mode
+     *     exceeded the cap).
+     *   • 16:9-native sensor → largest in-cap 16:9 mode; any listed 4:3
+     *     mode is a width crop (the v1.22.2 blind spot).
+     *   • exotic native aspect → plain largest-area fallback (v1.22.10).
+     * Returns null only when the camera lists nothing usable; the caller
+     * then falls back to the legacy closest-match behavior — the same view
+     * as before, never worse. The owner renders SCALE_ASPECT_FIT in a 4:3
+     * box, so a 16:9-native stream letterboxes with ZERO content loss.
      */
     private fun fullFovCaptureSize(
         enumerator: Camera2Enumerator,
@@ -1072,22 +1080,14 @@ class RealtimeEngine(
             ?.takeIf { it.isNotEmpty() }
             ?: return null
         val maxArea = 2048 * 1536
-        // v1.22.10 ("camera area STILL cropped"): the v1.22.2 picker filtered
-        // to 4:3 modes ONLY. On a sensor whose FULL readout is 16:9 (several
-        // cheap Vivo/Oppo/Realme front cameras), every 4:3 mode is a
-        // WIDTH-CROPPED view of that full readout — so "the largest 4:3"
-        // still delivered a zoomed-in picture, exactly the new field report.
-        // The fix: consider BOTH common sensor aspects (4:3 AND 16:9, each
-        // within ±0.03) and pick the mode with the LARGEST AREA. The full
-        // readout always has more pixels than any crop of itself, so
-        // max-area lands on the true full view whichever aspect it is:
-        //   • 4:3-native sensor: its 4:3 mode (2048x1536 = 3.1 MP) beats its
-        //     own 16:9 crops (1920x1080 = 2.1 MP) — unchanged from v1.22.2.
-        //   • 16:9-native sensor: the 16:9 full readout (2048x1152 = 2.4 MP)
-        //     now beats the width-cropped 4:3 (1536x1152 = 1.8 MP).
-        // The owner's renderer is SCALE_ASPECT_FIT in a 4:3 box (v1.21.10),
-        // so a 16:9 stream letterboxes with ZERO content loss — the full
-        // area is visible for every sensor shape.
+        // History: v1.22.2 picked 4:3 only (broke 16:9-native sensors —
+        // every 4:3 mode there is a width crop); v1.22.10 picked plain
+        // max-area across 4:3 + 16:9 (broke 4:3-native sensors whose big
+        // 4:3 modes exceed the cap — the 16:9 crop 1920x1080 out-counted
+        // the true full view 1600x1200). v1.22.12 resolves BOTH by first
+        // inferring the sensor's native aspect from its largest mode, then
+        // taking the largest in-cap mode of that same aspect (details in
+        // the v1.22.12 block below).
         fun aspectNear(f: CameraEnumerationAndroid.CaptureFormat, target: Double) =
             abs(f.width.toDouble() / f.height - target) <= 0.03
         val candidates = formats.filter { f ->
@@ -1095,6 +1095,42 @@ class RealtimeEngine(
             val h = f.height
             if (w <= 0 || h <= 0 || w * h > maxArea) return@filter false
             aspectNear(f, 4.0 / 3.0) || aspectNear(f, 16.0 / 9.0)
+        }
+        // v1.22.12 ("STILL only a tiny area visible"): the v1.22.10 max-area
+        // tie-break had a blind spot. A 4:3-NATIVE sensor whose big 4:3 modes
+        // all exceed the 3.1 MP encoder cap (8 MP selfie cams: 3264x2448 and
+        // 2592x1944 both filtered out, no 2048x1536 listed) leaves the 16:9
+        // CROP mode 1920x1080 (2.07 MP) as the "largest" candidate — beating
+        // the true full-FOV binned 1600x1200 (1.92 MP). Result: the live view
+        // became a WIDTH-FULL, HEIGHT-CROPPED 16:9 window — the field report
+        // ("640x360, koto olpo jayga dekha jay") was exactly this, and the
+        // owner's 4:3 FIT box letterboxed it on top, shrinking the picture
+        // twice over.
+        //
+        // THE FIX — infer the sensor's NATIVE aspect from its LARGEST listed
+        // mode (the full readout is always the biggest output; every smaller
+        // same-aspect mode is a binned/skipped full view, never a crop) and
+        // prefer in-cap modes of THAT aspect:
+        //   • 4:3-native (largest = e.g. 3264x2448): pick the largest in-cap
+        //     4:3 (1600x1200/2048x1536) — full FOV, fills the owner's 4:3 box
+        //     edge-to-edge. The 16:9 crop mode loses even when its pixel
+        //     count is higher.
+        //   • 16:9-native (largest = e.g. 2560x1440): pick the largest in-cap
+        //     16:9 — the full readout; any listed 4:3 would be a width crop.
+        //   • exotic native aspect: fall back to plain max-area (v1.22.10).
+        val largestOverall = formats
+            .filter { it.width > 0 && it.height > 0 }
+            .maxWithOrNull(
+                compareBy(
+                    { it.width.toLong() * it.height.toLong() },
+                    { if (aspectNear(it, 4.0 / 3.0)) 1L else 0L },
+                )
+            )
+        val nativeAspect = when {
+            largestOverall == null -> null
+            aspectNear(largestOverall, 4.0 / 3.0) -> "4:3"
+            aspectNear(largestOverall, 16.0 / 9.0) -> "16:9"
+            else -> null
         }
         if (candidates.isNotEmpty()) {
             // v1.22.2: field-diagnosis log — every full-readout candidate
@@ -1104,15 +1140,23 @@ class RealtimeEngine(
                 TAG,
                 "camera full-FOV candidates (4:3 + 16:9): " + candidates.joinToString(", ") {
                     "${it.width}x${it.height}@≤${it.framerate.max / 1000}"
-                }
+                } + " · sensor native: ${largestOverall?.width}x${largestOverall?.height}" +
+                    " (${nativeAspect ?: "?"})"
             )
         }
-        // THE LARGEST-AREA mode wins — the sensor's widest readout. On
-        // devices where every mode shares the same full FOV this is simply
-        // a sharper picture; on devices with cropped sub-modes it is the
-        // difference between the zoomed live view and the full-area
+        // Native-aspect modes first (full readout of THIS sensor shape);
+        // plain max-area only when none match (exotic sensor).
+        val pool = when (nativeAspect) {
+            "4:3" -> candidates.filter { aspectNear(it, 4.0 / 3.0) }
+            "16:9" -> candidates.filter { aspectNear(it, 16.0 / 9.0) }
+            else -> emptyList()
+        }.ifEmpty { candidates }
+        // THE LARGEST-AREA mode wins within the pool — the sensor's widest
+        // readout. On devices where every mode shares the same full FOV this
+        // is simply a sharper picture; on devices with cropped sub-modes it
+        // is the difference between the zoomed live view and the full-area
         // snapshot view. Area ties prefer 4:3 (matches the UI box).
-        return candidates.maxWithOrNull(
+        return pool.maxWithOrNull(
             compareBy(
                 { it.width.toLong() * it.height.toLong() },
                 { if (aspectNear(it, 4.0 / 3.0)) 1L else 0L },

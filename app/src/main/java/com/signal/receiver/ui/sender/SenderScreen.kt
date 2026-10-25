@@ -1206,7 +1206,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     }
                                     Text(
                                         "Switch the live lens front <-> back any time — " +
-                                            "the back lens streams the widest full-area view (1600x1200).",
+                                            "each lens streams its own widest full-area view.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
