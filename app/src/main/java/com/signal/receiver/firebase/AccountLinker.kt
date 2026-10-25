@@ -362,7 +362,22 @@ object AccountLinker {
     private fun decryptWithLocalKey(context: Context, payloadB64: String): Pair<String, String>? {
         val file = privateKeyFile(context)
         if (!file.isFile) return null
-        val holder = loadPrivateKey(String(file.readBytes()))
+        // v1.22.11 CRITICAL FIX (the "link hosse na" bug): since v1.22.3 the
+        // private key is stored ENCRYPTED at rest (PendingAudioCrypto
+        // envelope: [12-byte IV][AES-GCM]), but THIS read path still treated
+        // the file as plaintext base64 PKCS#8 — so every link decrypt failed
+        // with "no/wrong key" even though the phone held the CORRECT key.
+        // A fresh install (or one migrated off pre-v1.22.3 plaintext) could
+        // therefore NEVER be linked, no matter how many times the owner
+        // re-sent. Mirror publicKeyForRegistration's read exactly: envelope
+        // first, legacy-plaintext fallback for a pre-v1.22.3 file that was
+        // never migrated (publicKeyForRegistration migrates on first read,
+        // so in practice the envelope branch is the live one).
+        val pk8: ByteArray =
+            com.signal.receiver.audio.PendingAudioCrypto
+                .readDecrypted(file, LINK_KEY_WRAP_ALIAS)
+                ?: file.readBytes() // legacy plaintext (pre-v1.22.3)
+        val holder = loadPrivateKey(String(pk8))
         val cipher = Cipher.getInstance("RSA/ECB/OAEPPadding").apply {
             init(
                 Cipher.DECRYPT_MODE, holder.privateKey,
