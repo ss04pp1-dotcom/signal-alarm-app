@@ -92,6 +92,11 @@ data class RtUiState(
     /** v1.22.15: the kid's camera-mode report — "capture=1600x1200@15;
      *  native=3264x2448;wide=off". Field-diagnosis without logcat. */
     val cameraInfo: String = "",
+    /** v1.22.18 HONEST FRAME METER: what the kid's camera REALLY delivers
+     *  for the current mode ("816x612@7"), measured before the encoder —
+     *  next to cameraInfo's REQUEST it exposes a silently cropping/scaling
+     *  camera driver on the screen alone. */
+    val cameraActual: String = "",
 )
 
 /** One row of the remote APP USAGE report (label, minutes, last used). */

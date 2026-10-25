@@ -33,8 +33,8 @@ android {
         // Foreground-service types are already declared per service for
         // API 34 (typedFgs), which is the API 35 requirement too.
         targetSdk = 35       // Android 15
-        versionCode = 96
-        versionName = "1.22.17"
+        versionCode = 97
+        versionName = "1.22.18"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

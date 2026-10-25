@@ -2,6 +2,9 @@ package com.signal.receiver.realtime
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.signal.receiver.BuildConfig
@@ -9,6 +12,7 @@ import org.webrtc.AudioSource
 import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraEnumerationAndroid
 import org.webrtc.CameraVideoCapturer
+import org.webrtc.CapturerObserver
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
@@ -27,6 +31,7 @@ import org.webrtc.RtpTransceiver
 import org.webrtc.SessionDescription
 import org.webrtc.SdpObserver
 import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoFrame
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
@@ -413,9 +418,7 @@ class RealtimeEngine(
                             "rt_cam", eglBase.eglBaseContext
                         )
                         val capturer = enumerator.createCapturer(cameraName, cameraEvents())
-                        capturer.initialize(
-                            surfaceHelper, context, videoSource!!.capturerObserver
-                        )
+                        initCapturer(capturer, surfaceHelper, videoSource!!)
                         // v1.20.1: 24 fps call-grade motion; v1.22.2: the
                         // LARGEST full-FOV 4:3 mode (see fullFovCaptureSize)
                         // — the same full-sensor area the snapshot shows,
@@ -444,9 +447,7 @@ class RealtimeEngine(
                         // null events handler made every camera failure
                         // SILENT (connected session, black video, no error).
                         val capturer = enumerator.createCapturer(cameraName, cameraEvents())
-                        capturer.initialize(
-                            surfaceHelper, context, videoSource!!.capturerObserver
-                        )
+                        initCapturer(capturer, surfaceHelper, videoSource!!)
                         // v1.20.1: 24 fps; v1.22.2: LARGEST full-FOV 4:3
                         // mode — same fix as the voice+camera mode.
                         startCaptureFullFov(capturer, enumerator, cameraName, 1280, 960, 24)
@@ -475,9 +476,7 @@ class RealtimeEngine(
                         // v1.17.0: was createCapturer(cameraName, null) — see
                         // the KIND_CAMERA note; same silent-black fix here.
                         val capturer = enumerator.createCapturer(cameraName, cameraEvents())
-                        capturer.initialize(
-                            surfaceHelper, context, videoSource!!.capturerObserver
-                        )
+                        initCapturer(capturer, surfaceHelper, videoSource!!)
                         // v1.20.0 WIDE AREA: 1280x720 was a 16:9 CROP of the
                         // 4:3 sensor — a third of the vertical view gone.
                         // v1.22.2: fullFovCaptureSize now takes the LARGEST
@@ -866,17 +865,40 @@ class RealtimeEngine(
                 capturer.changeCaptureFormat(native.width, native.height, useFps)
                 Log.i(TAG, "wide view ON: ${native.width}x${native.height}@$useFps")
                 sendText("camwide:on ${native.width}x${native.height}@$useFps")
+                // v1.22.18: a manual toggle now ALSO refreshes caminfo + the
+                // honest frame report — the "Camera mode:" line used to go
+                // STALE after a toggle (it kept the flip-time mode while the
+                // camera had already changed).
+                queueCamInfo(
+                    "capture=${native.width}x${native.height}@$useFps" +
+                        ";native=${native.width}x${native.height};wide=on"
+                )
+                scheduleCamActualReport()
             } else {
                 wideMode = false
                 val f = fullFovCaptureSize(enumerator, name, 1280, 960)
+                // v1.22.18: the OFF report needs the native readout too —
+                // same format as the start/flip reports so the owner's
+                // "Camera mode:" line stays consistent across every path.
+                val nat = nativeReadoutFormat(enumerator, name)
                 if (f != null) {
                     val fpsCap = f.framerate.max / 1000
                     val useFps = if (fpsCap in 1 until 24) fpsCap else 24
                     capturer.changeCaptureFormat(f.width, f.height, useFps)
                     sendText("camwide:off ${f.width}x${f.height}@$useFps")
+                    queueCamInfo(
+                        "capture=${f.width}x${f.height}@$useFps" +
+                            ";native=${nat?.width ?: 0}x${nat?.height ?: 0};wide=off"
+                    )
+                    scheduleCamActualReport()
                 } else {
                     capturer.changeCaptureFormat(1280, 960, 24)
                     sendText("camwide:off 1280x960@24")
+                    queueCamInfo(
+                        "capture=1280x960@24" +
+                            ";native=${nat?.width ?: 0}x${nat?.height ?: 0};wide=off"
+                    )
+                    scheduleCamActualReport()
                 }
             }
         }.onFailure {
@@ -897,6 +919,83 @@ class RealtimeEngine(
         // owner-side old-kid detector relies on caminfo's PRESENCE).
         pendingCamInfo = "$info;v=${BuildConfig.VERSION_NAME}"
         sendText("caminfo:$info;v=${BuildConfig.VERSION_NAME}")
+    }
+
+    // ------------------------------------------------------------------
+    // v1.22.18 HONEST FRAME METER: the field phone's back camera PROMISES
+    // a 3000x3000@15 readout (it is in the format list, the capture request
+    // succeeds) but the wire carries 816x612@7 — the HAL silently scales
+    // and CROPS the square sensor to 4:3 and cannot sustain the listed fps.
+    // "capture=3000x3000" alone is therefore a REQUEST, not a fact. This
+    // pass-through observer measures what the camera REALLY delivers
+    // (frame size on the capturer output + a frame counter) and reports it
+    // once per mode change as "camactual:WxH@fps" — the owner screen then
+    // shows request vs reality side by side, and a "wide kaj kore na"
+    // report on ANY camera becomes answerable from the screen alone.
+    // ------------------------------------------------------------------
+    @Volatile private var meterW = 0
+    @Volatile private var meterH = 0
+    @Volatile private var meterFrames = 0L
+    @Volatile private var meterWindowStart = 0L
+    @Volatile private var camActualReport: Runnable? = null
+    private val camMeterHandler = Handler(Looper.getMainLooper())
+
+    /** Pass-through [CapturerObserver] — every call is forwarded untouched;
+     * it only measures. Must never be able to break the video path. */
+    private inner class FrameMeter(private val delegate: CapturerObserver) :
+        CapturerObserver {
+        override fun onCapturerStarted(success: Boolean) {
+            if (success) {
+                meterFrames = 0
+                meterWindowStart = SystemClock.elapsedRealtime()
+            }
+            delegate.onCapturerStarted(success)
+        }
+
+        override fun onCapturerStopped() {
+            delegate.onCapturerStopped()
+        }
+
+        override fun onFrameCaptured(frame: VideoFrame) {
+            // Single producer (the capturer's thread) — plain writes are safe;
+            // readers see the latest values via the @Volatile fields.
+            meterW = frame.getRotatedWidth()
+            meterH = frame.getRotatedHeight()
+            meterFrames++
+            delegate.onFrameCaptured(frame)
+        }
+    }
+
+    /** One initialize() choke point for every capturer site (start, flip,
+     * flip-revert) — the meter wraps the video source's observer. */
+    private fun initCapturer(
+        capturer: CameraVideoCapturer,
+        helper: SurfaceTextureHelper,
+        src: VideoSource,
+    ) {
+        capturer.initialize(helper, context, FrameMeter(src.capturerObserver))
+    }
+
+    /** 2.5 s after a capture start / mode change, report what the camera is
+     * REALLY delivering. Cancelled by the next schedule and by stop(). */
+    private fun scheduleCamActualReport() {
+        camActualReport?.let { camMeterHandler.removeCallbacks(it) }
+        meterFrames = 0
+        meterWindowStart = SystemClock.elapsedRealtime()
+        val r = Runnable {
+            camActualReport = null
+            val frames = meterFrames
+            val w = meterW
+            val h = meterH
+            if (frames > 0 && w > 0 && h > 0) {
+                val secs =
+                    (SystemClock.elapsedRealtime() - meterWindowStart) / 1000.0
+                val fps = if (secs >= 0.5) (frames / secs).toInt() else 0
+                sendText("camactual:${w}x${h}@$fps")
+            }
+        }
+        camActualReport = r
+        camMeterHandler.postDelayed(r, 2500L)
     }
 
     private fun performCameraSwap() {
@@ -930,7 +1029,7 @@ class RealtimeEngine(
         val swapped = runCatching {
             val capturer = enumerator.createCapturer(cameraName, cameraEvents())
             candidate = capturer
-            capturer.initialize(helper, context, src.capturerObserver)
+            capturer.initialize(helper, context, FrameMeter(src.capturerObserver))
             // v1.22.2: LARGEST full-FOV 4:3 size on both lenses (see
             // fullFovCaptureSize) — a flipped lens shows the same full
             // area as a snapshot; fps clamped to the mode's max.
@@ -962,7 +1061,7 @@ class RealtimeEngine(
             runCatching {
                 val capturer = enumerator.createCapturer(name, cameraEvents())
                 rc = capturer
-                capturer.initialize(helper, context, src.capturerObserver)
+                capturer.initialize(helper, context, FrameMeter(src.capturerObserver))
                 // v1.22.2: largest 4:3 full-FOV size here too.
                 if (enumerator.isFrontFacing(name))
                     startCaptureFullFov(capturer, enumerator, name, 1280, 960, 24)
@@ -989,6 +1088,10 @@ class RealtimeEngine(
     fun stop() {
         if (stopped) return
         stopped = true
+        // v1.22.18: never let a pending frame-meter report fire after the
+        // session is gone (it would sendText into a dead channel).
+        camActualReport?.let { camMeterHandler.removeCallbacks(it) }
+        camActualReport = null
         // v1.22.3 (audit H14): invalidate in-flight SDP callbacks BEFORE
         // the teardown below disposes the pc they may be about to touch.
         pcEpoch.incrementAndGet()
@@ -1391,6 +1494,10 @@ class RealtimeEngine(
                     "$idealWidth x $idealHeight @$fps, wide=$useWide)"
             )
             capturer.startCapture(chosen.width, chosen.height, useFps)
+            // v1.22.18: measure what the camera REALLY delivers for this
+            // mode (the field back camera promises 3000x3000@15 but ships
+            // 816x612@7 — see the FrameMeter block above).
+            scheduleCamActualReport()
             // v1.22.15: owner-visible proof of what the camera is really
             // doing — capture mode, native readout, wide state. One glance
             // from the field answers every future "still cropped?" report.
@@ -1402,6 +1509,7 @@ class RealtimeEngine(
         } else {
             Log.w(TAG, "no 4:3 mode listed for $cameraName — legacy closest-match fallback")
             capturer.startCapture(idealWidth, idealHeight, fps)
+            scheduleCamActualReport()
             queueCamInfo(
                 "capture=${idealWidth}x${idealHeight}@$fps" +
                     ";native=${native?.width ?: 0}x${native?.height ?: 0};wide=off"

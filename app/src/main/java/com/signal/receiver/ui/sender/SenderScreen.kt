@@ -2,6 +2,7 @@ package com.signal.receiver.ui.sender
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -123,6 +124,20 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
     // network / breadcrumb data is what the status + history sections show.
     val selectedDevice = state.devices.find { it.deviceId == state.targetDeviceId }
 
+    // v1.22.18 BIG VIEW (the "oto soto box" report): the live video card
+    // fills only ~35-40% of a portrait screen (a 4:3 landscape stream in a
+    // padded card). This overlay covers the WHOLE screen WhatsApp-call
+    // style: tap the video to open, tap anywhere to close, diagnostics on a
+    // dim strip at the bottom. The manifest has no orientation lock, so
+    // rotating the phone while in BIG VIEW re-lays it out landscape — the
+    // largest picture the phone can show of the same stream.
+    var bigView by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1161,9 +1176,18 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     // 4:3 aspect — zero crop, zero bars; on rare
                                     // 16:9-only kid sensors the FIT scaling above
                                     // letterboxes instead of cropping.
+                                    // v1.22.18 BIG VIEW: tap the live video for
+                                    // the fullscreen overlay (see the root Box).
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .aspectRatio(4f / 3f),
+                                        .aspectRatio(4f / 3f)
+                                        .clickable { bigView = true },
+                                )
+                                Text(
+                                    "Tap the video for FULLSCREEN — rotate the " +
+                                        "phone sideways there for the biggest picture.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 // v1.22.2: the ACTUAL incoming resolution +
                                 // fps (owner's own getStats) — one glance
@@ -1184,6 +1208,18 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 if (state.rt.cameraInfo.isNotBlank()) {
                                     Text(
                                         "Camera mode: " + state.rt.cameraInfo,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                // v1.22.18 HONEST FRAME METER: what the kid's
+                                // camera REALLY delivers vs the requested mode —
+                                // a silently cropping/scaling driver (the field
+                                // back camera: asked 3000x3000@15, ships
+                                // 816x612@7) is now visible on the screen.
+                                if (state.rt.cameraActual.isNotBlank()) {
+                                    Text(
+                                        "Camera really sends: " + state.rt.cameraActual,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -2331,6 +2367,107 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     viewModel.dismissLinkMessage()
                 },
             )
+        }
+    }
+
+        // ------------- v1.22.18 BIG VIEW: fullscreen live-video overlay -------------
+        // Sibling of the whole app Column (child of the root Box) — it covers
+        // the header, tabs AND the bottom bar while open. The SAME track gets
+        // a second sink here (WebRTC tracks allow several sinks; the decode
+        // is shared, only the GPU blit is doubled) so the proven card
+        // renderer's attach logic is never touched.
+        if (bigView) {
+            val track = state.rt.videoTrack
+            val eglCtx = viewModel.rtEglContext
+            // Auto-close when the session/video goes away. Never assign
+            // state during composition — the side effect lives here.
+            LaunchedEffect(track, eglCtx) {
+                if (track == null || eglCtx == null) bigView = false
+            }
+            if (track != null && eglCtx != null) {
+                val mirror = state.rt.cameraSide.ifBlank {
+                    if (state.rt.kind == RealtimeService.KIND_BACK_CAMERA) "back" else "front"
+                } == "front"
+                val bigRenderer = remember { mutableStateOf<SurfaceViewRenderer?>(null) }
+                DisposableEffect(track) {
+                    onDispose {
+                        // The overlay left composition (closed or session
+                        // ended): detach + release our own renderer only.
+                        bigRenderer.value?.let { r ->
+                            runCatching { track.removeSink(r) }
+                            runCatching { r.release() }
+                        }
+                        bigRenderer.value = null
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black)
+                        .clickable { bigView = false },
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            SurfaceViewRenderer(ctx).apply {
+                                runCatching {
+                                    init(eglCtx, null)
+                                    setMirror(mirror)
+                                    setEnableHardwareScaler(true)
+                                    // FIT inside the fullscreen box: the whole
+                                    // frame always visible, never cropped —
+                                    // in portrait it letterboxes, rotated
+                                    // landscape it nearly fills the screen.
+                                    setScalingType(
+                                        org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT
+                                    )
+                                }
+                                runCatching { track.addSink(this) }
+                                bigRenderer.value = this
+                            }
+                        },
+                        update = { renderer ->
+                            runCatching { renderer.setMirror(mirror) }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    // Diagnostics stay readable in fullscreen — the same
+                    // three lines as under the card video, on a dim strip.
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        if (state.rt.videoInfo.isNotBlank()) {
+                            Text(
+                                state.rt.videoInfo,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White,
+                            )
+                        }
+                        if (state.rt.cameraInfo.isNotBlank()) {
+                            Text(
+                                "Camera mode: " + state.rt.cameraInfo,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White,
+                            )
+                        }
+                        if (state.rt.cameraActual.isNotBlank()) {
+                            Text(
+                                "Camera really sends: " + state.rt.cameraActual,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White,
+                            )
+                        }
+                        Text(
+                            "TAP ANYWHERE TO EXIT FULLSCREEN",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.7f),
+                        )
+                    }
+                }
+            }
         }
     }
 }

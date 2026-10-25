@@ -2580,6 +2580,19 @@ init {
                 // the screen alone (capture mode, native readout, wide).
                 // v1.22.17: its arrival also RETRACTS the old-kid warning —
                 // caminfo exists exactly when the kid runs v1.22.15+.
+                // v1.22.18 THE FRONT-WIDE FIX: caminfo is now the SOURCE OF
+                // TRUTH for the wide state. v1.22.17 auto-wide silently put
+                // the KID into wide at session start (front camera: 4:3
+                // 8 MP readout, fps gate passed), but the OWNER's wideOn
+                // stayed false — the button honestly said "WIDE VIEW: OFF",
+                // the user tapped it, and the kid TOGGLED WIDE OFF (the
+                // field report: "front e wide hoy na"). The back camera
+                // never auto-wides (its 3000x3000 readout is 1:1 — the
+                // aspect gate fails), so its first tap really turned wide
+                // ON ("pisone wide hoy") — the exact asymmetry reported.
+                // Parsing wide=on/off here syncs EVERY path: session-start
+                // auto-wide, the flip (each lens re-picks its mode) and the
+                // manual toggle's own caminfo refresh.
                 override fun onCameraInfo(info: String) {
                     _ui.update { cur ->
                         val r = cur.rt
@@ -2587,7 +2600,33 @@ init {
                         val cleanStatus = if (
                             r.statusText.startsWith("The other phone's app is OLD")
                         ) "" else r.statusText
-                        cur.copy(rt = r.copy(cameraInfo = info, statusText = cleanStatus))
+                        val wideNow = info
+                            .split(";")
+                            .firstOrNull { it.startsWith("wide=") }
+                            ?.removePrefix("wide=")
+                        val synced = when (wideNow) {
+                            "on" -> r.copy(wideOn = true, widePending = false)
+                            "off" -> r.copy(wideOn = false, widePending = false)
+                            else -> r
+                        }
+                        cur.copy(
+                            rt = synced.copy(
+                                cameraInfo = info,
+                                statusText = cleanStatus,
+                            )
+                        )
+                    }
+                }
+
+                // v1.22.18 HONEST FRAME METER: the camera's REAL output for
+                // the current mode — displayed next to the requested mode so
+                // a silently cropping/scaling camera driver is visible from
+                // the owner's screen alone.
+                override fun onCameraActual(info: String) {
+                    _ui.update { cur ->
+                        val r = cur.rt
+                        if (!r.active) return@update cur
+                        cur.copy(rt = r.copy(cameraActual = info))
                     }
                 }
                 },

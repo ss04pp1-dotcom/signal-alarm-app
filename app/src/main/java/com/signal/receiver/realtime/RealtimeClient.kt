@@ -118,6 +118,16 @@ class RealtimeClient(private val context: Context) {
         fun onCameraInfo(info: String) {}
 
         /**
+         * v1.22.18 HONEST FRAME METER: what the kid's camera is REALLY
+         * delivering ("816x612@7") 2.5 s after every capture start / mode
+         * change — measured on the capturer output, before the encoder.
+         * Compared with caminfo's "capture=..." (the REQUEST) this exposes
+         * a HAL that silently scales/crops a promised mode, and separates
+         * camera-side cropping from encoder-side downscaling.
+         */
+        fun onCameraActual(info: String) {}
+
+        /**
          * v1.22.0 SCREEN CONTROL: the kid's per-command ack for one of the
          * owner's ctl: messages. outcome is "ok" (the gesture completed /
          * the key ran), "cancelled" (a newer gesture interrupted it — normal)
@@ -948,6 +958,13 @@ class RealtimeClient(private val context: Context) {
                     if (message.startsWith("caminfo:")) {
                         val info = message.removePrefix("caminfo:").take(160)
                         listener?.onCameraInfo(info)
+                        return
+                    }
+                    // v1.22.18: the honest frame meter — the camera's REAL
+                    // output for the current mode (see engine FrameMeter).
+                    if (message.startsWith("camactual:")) {
+                        val info = message.removePrefix("camactual:").take(80)
+                        listener?.onCameraActual(info)
                         return
                     }
                     // v1.22.0 SCREEN CONTROL: the kid's per-command acks
