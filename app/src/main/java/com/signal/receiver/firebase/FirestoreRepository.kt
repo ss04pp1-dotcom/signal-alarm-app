@@ -66,6 +66,19 @@ class FirestoreRepository(
     private fun deviceDocRef(deviceId: String): com.google.firebase.firestore.DocumentReference =
         fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
 
+    /**
+     * v1.22.16: ONE-SHOT device status read (no listener). Feeds the owner's
+     * "command still stuck at Sent" diagnostic — after ~25 s of a signal not
+     * being picked up, the sender reads the target's LAST heartbeat state
+     * (lastSeen / net / wifi) and tells the user whether the other phone is
+     * online-but-slow or offline, instead of an endless "waiting…". Returns
+     * null when the doc is unreadable (offline moment) — the caller then
+     * keeps the plain waiting text.
+     */
+    suspend fun peekDeviceStatus(deviceId: String): Map<String, Any?>? = runCatching {
+        deviceDocRef(deviceId).get().await().data
+    }.getOrNull()
+
     private fun <T> observeDoc(
         docRef: com.google.firebase.firestore.DocumentReference,
         transform: (com.google.firebase.firestore.DocumentSnapshot) -> T?,

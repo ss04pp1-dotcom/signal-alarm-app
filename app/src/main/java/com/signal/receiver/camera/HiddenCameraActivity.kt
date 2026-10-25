@@ -166,9 +166,16 @@ class HiddenCameraActivity : ComponentActivity() {
             runCatching {
                 // v1.18.0 (audit R2): forward the wake signal's creation time
                 // for the stale-stop guard (same extra name LiveStream uses).
+                // v1.22.16: CONTROL sessions started from THIS resumed
+                // activity may legally open the MICROPHONE on Android 14
+                // ("while-in-use") — micOk is what RealtimeService reads to
+                // pick the microphone FGS type + build the audio track. The
+                // mic kinds (audio/cam_audio/screen_audio) type themselves
+                // unconditionally and never needed the flag.
                 RealtimeService.start(
                     this, sessionId, kind,
                     intent.getLongExtra("timestamp", 0L),
+                    micOk = kind == RealtimeService.KIND_CONTROL,
                 )
             }
                 .onFailure {

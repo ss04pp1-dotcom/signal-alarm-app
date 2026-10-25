@@ -1,7 +1,9 @@
 package com.signal.receiver.realtime
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import org.webrtc.AudioSource
 import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraEnumerationAndroid
@@ -51,6 +53,15 @@ class RealtimeEngine(
     private val listener: EngineListener,
     private val extraIceServers: List<PeerConnection.IceServer> = emptyList(),
     private val forceRelay: Boolean = false,
+    /** v1.22.16: KIND_CONTROL's microphone audio track. Best-effort by
+     *  design: true only when the session was started through the overlay
+     *  trampoline (a resumed activity) AND RECORD_AUDIO is granted — the
+     *  two conditions under which a microphone-typed start is legal on
+     *  Android 14's "while-in-use" enforcement. False (background-started
+     *  control, or permission revoked) keeps the session EXACTLY as it was
+     *  before v1.22.16: screen frames only, no audio track, no wasted
+     *  bandwidth on a track that would carry silence. */
+    private val micEnabled: Boolean = false,
 ) {
     interface EngineListener {
         /** Local SDP offer is ready to be published to the session doc. */
@@ -349,6 +360,35 @@ class RealtimeEngine(
                         audioSource = factory!!.createAudioSource(MediaConstraints())
                         val track = factory!!.createAudioTrack("kid_audio", audioSource)
                         pc!!.addTrack(track, listOf("kid_stream"))
+                    }
+                    // v1.22.16 CONTROL + VOICE (field report: "phone control
+                    // er shomoy sound shona jay na"). The control session
+                    // used to ship ZERO media tracks — the owner drove the
+                    // phone deaf. Now the microphone rides the same offer as
+                    // the SCREEN_AUDIO mode (screen frames stay on the data
+                    // channel; the control lanes "rtc"/"rt" are untouched),
+                    // so the owner watches, drives AND hears the room.
+                    // Soft-gated on micEnabled (see the constructor note) so
+                    // a background-started session never wastes a track that
+                    // Android 14 would keep silent anyway.
+                    RealtimeService.KIND_CONTROL -> {
+                        if (micEnabled && ContextCompat.checkSelfPermission(
+                                context, android.Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                        ) {
+                            audioSource = factory!!.createAudioSource(MediaConstraints())
+                            pc!!.addTrack(
+                                factory!!.createAudioTrack("kid_audio", audioSource),
+                                listOf("kid_stream"),
+                            )
+                            Log.i(TAG, "CONTROL session: microphone audio track added")
+                        } else {
+                            Log.i(
+                                TAG,
+                                "CONTROL session: no mic (started from background or " +
+                                    "permission missing) — screen-only, like before v1.22.16"
+                            )
+                        }
                     }
                     // v1.7.4 VIDEO-CALL MODE: microphone + front camera as TWO
                     // tracks in the same stream — the owner sees the video and

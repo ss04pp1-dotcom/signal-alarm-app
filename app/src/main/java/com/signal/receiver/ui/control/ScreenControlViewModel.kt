@@ -149,7 +149,13 @@ class ScreenControlViewModel(
                                 "live" -> cur.copy(
                                     phase = "live", active = true, error = false,
                                     statusText = "Live — your taps land on the other phone. " +
-                                        "Draw its PIN / pattern on the feed to unlock it.",
+                                        "Draw its PIN / pattern on the feed to unlock it. " +
+                                        // v1.22.16: the control session now carries the kid's
+                                        // microphone (when its app is v1.22.16+ AND its start
+                                        // went through the overlay trampoline) — the sound
+                                        // plays on THIS phone's loud speaker automatically.
+                                        "You also HEAR the phone's surroundings (kid app v1.22.16+; " +
+                                        "if silent, update that phone).",
                                 )
                                 "stopped" -> cur.copy(
                                     active = false, phase = "stopped",

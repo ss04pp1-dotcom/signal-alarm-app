@@ -103,7 +103,25 @@ class RealtimeService : LifecycleService() {
          *  layers to light the display before failing honestly. */
         private const val CONTROL_DISPLAY_WAKE_WAIT_MS = 6_000L
 
-        fun start(context: Context, sessionId: String, kind: String, createdAtMs: Long = 0L) {
+        fun start(context: Context, sessionId: String, kind: String, createdAtMs: Long = 0L) =
+            start(context, sessionId, kind, createdAtMs, micOk = false)
+
+        /**
+         * v1.22.16: [micOk] is true ONLY when this start comes from the
+         * overlay TRAMPOLINE (a resumed activity) — the one start path from
+         * which a MICROPHONE-typed foreground service is legal on Android
+         * 14's "while-in-use" enforcement. The direct background path
+         * (FCM window, duplicate cold-wake pushes) passes false and the
+         * CONTROL session then runs screen-only, exactly as it did before
+         * v1.22.16 (see [typedFgs] and RealtimeEngine's micEnabled).
+         */
+        fun start(
+            context: Context,
+            sessionId: String,
+            kind: String,
+            createdAtMs: Long,
+            micOk: Boolean,
+        ) {
             val intent = Intent(context, RealtimeService::class.java)
                 .putExtra(EXTRA_SESSION, sessionId)
                 .putExtra(EXTRA_KIND, kind)
@@ -113,6 +131,7 @@ class RealtimeService : LifecycleService() {
                 // ignored — exactly the guard LiveStreamService and
                 // FileService already have.
                 .putExtra("createdAt", createdAtMs)
+                .putExtra("micOk", micOk)
             ContextCompat.startForegroundService(context, intent)
         }
 
@@ -126,9 +145,13 @@ class RealtimeService : LifecycleService() {
             instance?.stopFromRemote(stopCreatedAtMs)
         }
 
-        /** v1.21.3: kinds that open the microphone (WebRTC audio track). */
+        /** v1.21.3: kinds that open the microphone (WebRTC audio track).
+         *  v1.22.16: KIND_CONTROL joins — its mic is best-effort, but when
+         *  it IS open a concurrent live-audio broadcast must stop it (two
+         *  AudioRecords on one mic deliver silence to both). */
         fun kindUsesMic(kind: String) =
-            kind == KIND_AUDIO || kind == KIND_CAM_AUDIO || kind == KIND_SCREEN_AUDIO
+            kind == KIND_AUDIO || kind == KIND_CAM_AUDIO || kind == KIND_SCREEN_AUDIO ||
+                kind == KIND_CONTROL
 
         /** v1.21.3: kinds that open a camera (Camera2 capturer). */
         fun kindUsesCamera(kind: String) =
@@ -153,7 +176,13 @@ class RealtimeService : LifecycleService() {
             val svc = instance ?: return
             val k = svc.runningKind ?: return
             val matches = when (use) {
-                "mic" -> kindUsesMic(k)
+                // v1.22.16: instance-aware — a CONTROL session only conflicts
+                // with a new mic stream when its own audio track is actually
+                // live (micOpenNow). A SILENT control session (background
+                // start, no overlay) shares the mic with nobody and must
+                // survive a live-audio broadcast, exactly as it did before
+                // control joined kindUsesMic.
+                "mic" -> svc.micOpenNow()
                 "camera" -> kindUsesCamera(k)
                 else -> kindUsesScreen(k)
             }
@@ -194,6 +223,13 @@ class RealtimeService : LifecycleService() {
      *  session that would fight it for the same capture surface. */
     @Volatile private var runningKind: String? = null
 
+    /** v1.22.16: the CURRENT session's mic eligibility (see RealtimeEngine's
+     *  micEnabled). Captured once per session in onStartCommand from the
+     * "micOk" intent extra — set by the trampoline start path only — and
+     * re-read by EVERY buildEngine call so the relay-retry engine rebuild
+     * keeps the audio track the first engine had. */
+    @Volatile private var sessionMicEnabled = false
+
     /** v1.11.0: post-session warm-hold (see [scheduleWarmHold]). */
     private var graceJob: Job? = null
 
@@ -209,6 +245,17 @@ class RealtimeService : LifecycleService() {
      * kill the NEW session.)
      */
     private val generation = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** v1.22.16: is the CURRENTLY-RUNNING session actually holding the
+     *  microphone? True for the mic kinds unconditionally; for a CONTROL
+     *  session only when its trampoline-legal audio track is live
+     *  ([sessionMicEnabled]) — a silent background-started one shares the
+     *  mic with nobody. Read by the companion's stopIfRunningKindUses and
+     *  the new-session concurrent-capture check below. */
+    fun micOpenNow(): Boolean {
+        val k = runningKind ?: return false
+        return kindUsesMic(k) && (k != KIND_CONTROL || sessionMicEnabled)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -244,7 +291,7 @@ class RealtimeService : LifecycleService() {
             else -> null
         }
         if (problem != null) {
-            ForegroundGate.enter(this, NOTIF_ID, buildNotification(), typedFgs(kind))
+            ForegroundGate.enter(this, NOTIF_ID, buildNotification(), typedFgs(kind, false))
             SignalApp.get(this).appScope.launch {
                 RealtimeSignaling.setStatus(sessionId, "failed")
             }
@@ -252,12 +299,45 @@ class RealtimeService : LifecycleService() {
             return START_NOT_STICKY
         }
 
+        // v1.22.16: mic eligibility for THIS session — the trampoline start
+        // path (a resumed activity) is the only one that may open the mic on
+        // Android 14. Stored per-session below (after the duplicate-wake
+        // guard) so a background duplicate push can never downgrade a running
+        // trampoline-started control session.
+        val micLive = intent.getBooleanExtra("micOk", false) &&
+            hasPermission(android.Manifest.permission.RECORD_AUDIO)
+
+        // v1.13.0 COLD-WAKE (hoisted above the FGS gate): the owner re-sends
+        // the wake signal for the SAME session every 25 s while it is still
+        // "connecting". A duplicate wake for the session we are ALREADY
+        // running must be a no-op — the old code cancelled and rebuilt the
+        // engine, which orphaned the owner's answer to the previous offer.
+        // v1.17.3 (audit F5): the guard also covers the post-session
+        // 4-minute warm-hold (`sessionJob != null` holds for the service's
+        // whole lifetime after the first session, while `currentSessionId`
+        // is only cleared when the warm-hold retires — so a late duplicate
+        // push arriving while the session is already TERMINAL no longer
+        // restarts it; the old `sessionJob?.isActive == true` check let that
+        // restart through: it published a fresh offer nobody was waiting for
+        // and burned a full engine build plus the 40 s answer watchdog).
+        // v1.22.16: hoisting the check ABOVE the FGS gate also fixes a
+        // mic downgrade — the duplicate push arrives via the BACKGROUND
+        // (micOk=false), and re-calling startForeground with dataSync on a
+        // running MICROPHONE-typed control session would demote its type and
+        // silence the live mic. A duplicate now re-enters with the RUNNING
+        // session's own mic state (sessionMicEnabled), a no-op re-assert.
+        val duplicateWake = sessionId == currentSessionId && sessionJob != null
+
         // v1.7.2 FIX: a camera/microphone-typed foreground service can be
         // rejected by Android 14's "while-in-use" enforcement (the stream
         // would silently send black frames / silence under the dataSync
         // fallback). Fail the session instead so the owner sees the truth.
+        // v1.22.16: CONTROL only asks for the microphone type when micLive —
+        // a background-started control session keeps dataSync (and ships no
+        // audio track) instead of being failed by while-in-use.
         val entered = ForegroundGate.enter(
-            this, NOTIF_ID, buildNotification(), typedFgs(kind)
+            this, NOTIF_ID, buildNotification(),
+            typedFgs(kind, if (duplicateWake) sessionMicEnabled else micLive)
         )
         if (!entered) {
             SignalApp.get(this).appScope.launch {
@@ -269,24 +349,7 @@ class RealtimeService : LifecycleService() {
         acquireWakeLock()
         instance = this
 
-        // v1.13.0 COLD-WAKE: the owner re-sends the wake signal for the SAME
-        // session every 25 s while it is still "connecting". A duplicate
-        // wake for the session we are ALREADY running must be a no-op — the
-        // old code cancelled and rebuilt the engine, which orphaned the
-        // owner's answer to the previous offer (the push lands, the owner
-        // sees "negotiating", the duplicate restart kills it again).
-        //
-        // v1.17.3 (audit F5): the guard now ALSO covers the post-session
-        // 4-minute warm-hold. `sessionJob != null` holds for the service's
-        // whole lifetime after the first session, while `currentSessionId`
-        // is only cleared when the warm-hold retires (stopSelfClean) — so a
-        // late duplicate push arriving while the session is already
-        // TERMINAL no longer restarts it. The old check
-        // (`sessionJob?.isActive == true`) let that restart through: it
-        // published a fresh offer nobody was waiting for (the owner's brief
-        // "negotiating" flicker) and burned a full engine build plus the
-        // 40 s answer watchdog for nothing.
-        if (sessionId == currentSessionId && sessionJob != null) {
+        if (duplicateWake) {
             Log.i(
                 TAG,
                 "duplicate wake for session $sessionId (running or in warm-hold) — ignoring"
@@ -295,6 +358,12 @@ class RealtimeService : LifecycleService() {
         }
         currentSessionId = sessionId
         runningKind = kind
+        // v1.22.16: mic eligibility — captured here (AFTER the duplicate-wake
+        // guard) so a duplicate background cold-wake push (micOk=false) for
+        // an ALREADY-RUNNING trampoline-started control session cannot
+        // downgrade it, and a genuinely NEW session always starts from THIS
+        // start's intent (an old session's mic state never leaks into it).
+        sessionMicEnabled = micLive
         // v1.21.3 CONCURRENT-CAPTURE FIX: a realtime session that uses a
         // capture surface (mic / camera / screen pump) replaces a RUNNING
         // LIVE broadcast on the same surface. Most camera HALs refuse a
@@ -313,7 +382,11 @@ class RealtimeService : LifecycleService() {
         // failed; same for two readers on one mic. The displaced service
         // reports an honest "replaced" failure for its own signal.
         var stoppedOneShot = false
-        if (kindUsesMic(kind)) {
+        // v1.22.16: mic-conflict is micOpenNow-aware — a CONTROL session that
+        // will NOT hold the mic (background start, no overlay) must not stop a
+        // running live-audio broadcast or one-shot recording it does not
+        // conflict with. Camera / screen checks stay kind-based as before.
+        if (kindUsesMic(kind) && (kind != KIND_CONTROL || micLive)) {
             runCatching {
                 com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("audio")
             }
@@ -626,7 +699,11 @@ class RealtimeService : LifecycleService() {
         ): RealtimeEngine {
             val eng = RealtimeEngine(
                 applicationContext, kind,
-                object : RealtimeEngine.EngineListener {
+                // v1.22.16: mic eligibility survives the relay-retry engine
+                // rebuild — read from the session state, not the intent, so
+                // the second engine keeps the audio track the first had.
+                micEnabled = sessionMicEnabled,
+                listener = object : RealtimeEngine.EngineListener {
                     override fun onLocalOffer(sdp: String) {
                         // v1.21.10 (audit C): the generational answer watchdog
                         // counts THIS engine's 40 s budget from here.
@@ -1408,13 +1485,20 @@ class RealtimeService : LifecycleService() {
     private fun hasPermission(permission: String): Boolean =
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
-    private fun typedFgs(kind: String?): Int = when {
+    private fun typedFgs(kind: String?, micLive: Boolean = false): Int = when {
         kind == KIND_CAM_AUDIO && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         // v1.8.0: screen + voice — microphone-typed service; the screen
         // frames need no FGS type of their own (accessibility capture).
         kind == KIND_SCREEN_AUDIO && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        // v1.22.16: control + voice — microphone-typed ONLY on the trampoline
+        // start (micLive). A background-started mic-typed FGS is REFUSED by
+        // Android 14's while-in-use enforcement and the !entered branch
+        // below would fail the WHOLE session — so the background path keeps
+        // the old dataSync type and simply ships no audio track.
+        kind == KIND_CONTROL && micLive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         (kind == KIND_CAMERA || kind == KIND_BACK_CAMERA) &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->

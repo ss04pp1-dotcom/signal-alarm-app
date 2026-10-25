@@ -593,9 +593,15 @@ class RealtimeClient(private val context: Context) {
                 // v1.14.0 AUDIO ROUTING: kinds that carry sound route the
                 // output BEFORE the answer, so the very first frame is
                 // already on the loud speaker (was: earpiece at call volume).
+                // v1.22.16: KIND_CONTROL joins — the control session now
+                // ships a microphone track from the kid (when its start was
+                // trampoline-legal), so the owner hears the phone while
+                // driving it. On a pre-v1.22.16 kid there is simply no
+                // audio track to route — the call is harmless.
                 if (kind == RealtimeService.KIND_AUDIO ||
                     kind == RealtimeService.KIND_CAM_AUDIO ||
-                    kind == RealtimeService.KIND_SCREEN_AUDIO
+                    kind == RealtimeService.KIND_SCREEN_AUDIO ||
+                    kind == RealtimeService.KIND_CONTROL
                 ) {
                     RtAudioRoute.apply(context, speakerPref)
                     routedAudio = true

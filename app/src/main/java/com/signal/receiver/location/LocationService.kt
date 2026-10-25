@@ -107,10 +107,29 @@ class LocationService : LifecycleService() {
                 val settings = app.settingsStore.data.first()
                 // v1.22.3 (audit H5 family): bounded write — offline this
                 // coroutine used to pile up one per 3 s fix, forever.
-                withTimeoutOrNull(15_000L) {
+                val wrote = withTimeoutOrNull(15_000L) {
                     app.firestoreRepository.updateLocation(
                         settings.deviceId, location.latitude, location.longitude
                     )
+                }
+                // v1.22.16 SIGNAL SWEEP. Field report: a location_start sat
+                // "Sent — waiting…" on the owner's screen while THIS service
+                // was provably alive (the GPS writes above kept landing) —
+                // the kid's FCM push was not delivered AND the fallback
+                // snapshot listener was wedged/detached at that moment, so
+                // the pending command was only recovered by the ~15-min
+                // heartbeat. But a SUCCESSFUL Firestore write here proves
+                // both the process AND the request-path network are healthy
+                // — so sweep the missed-signal queue right now. catchUp is
+                // a plain get() (not the watch stream), throttled to one
+                // run per 4 min, dedupe- and terminal-status-protected: the
+                // exact same safety the heartbeat sweep already has.
+                if (wrote?.isSuccess == true) {
+                    runCatching {
+                        com.signal.receiver.firebase.SignalsListener.catchUp(app)
+                    }.onFailure {
+                        Log.w(TAG, "post-fix signal sweep failed: ${it.message}")
+                    }
                 }
             }
         }

@@ -542,12 +542,20 @@ object SignalHandler {
                     SignalType.rt_control -> RealtimeService.KIND_CONTROL
                     else -> RealtimeService.KIND_SCREEN
                 }
+                // v1.22.16: KIND_CONTROL joins the trampoline-PREFERRED set —
+                // from a resumed activity its microphone becomes legal on
+                // Android 14 (while-in-use) and the owner finally hears the
+                // phone while driving it. Unlike the other kinds, control
+                // does NOT hard-require the overlay: without it the session
+                // still starts directly and runs screen-only, exactly as it
+                // did before v1.22.16 (see the needsForeground branch below).
                 val needsForeground = kind == RealtimeService.KIND_AUDIO ||
                         kind == RealtimeService.KIND_CAMERA ||
                         kind == RealtimeService.KIND_CAM_AUDIO ||
                         kind == RealtimeService.KIND_SCREEN ||
                         kind == RealtimeService.KIND_SCREEN_AUDIO ||
-                        kind == RealtimeService.KIND_BACK_CAMERA
+                        kind == RealtimeService.KIND_BACK_CAMERA ||
+                        kind == RealtimeService.KIND_CONTROL
                 when {
                     sessionId.isBlank() -> {
                         failed = true
@@ -596,7 +604,13 @@ object SignalHandler {
                             signal.signalId, "screenshot_service_disabled"
                         )
                     }
-                    needsForeground && !hasOverlay(context) -> {
+                    // v1.22.16: CONTROL is EXEMPT from the overlay hard-fail —
+                    // a phone without "Display over other apps" still gets a
+                    // working (silent) control session through the direct
+                    // branch below; only the trampoline-launched one carries
+                    // the microphone.
+                    needsForeground && !hasOverlay(context) &&
+                        kind != RealtimeService.KIND_CONTROL -> {
                         failed = true
                         notification.showPermissionProblemNotification(
                             "Display over other apps (needed for realtime audio/camera/screen)"
@@ -605,7 +619,17 @@ object SignalHandler {
                             signal.signalId, "overlay_permission_missing"
                         )
                     }
-                    needsForeground -> {
+                    // v1.22.16: the trampoline branch now carries the overlay
+                    // check ITSELF (it used to be implied by the fail branch
+                    // above): a CONTROL session on a phone WITHOUT the overlay
+                    // must fall THROUGH to the direct start below — sending it
+                    // here anyway would launch a trampoline the OS silently
+                    // blocks (no background activity launch without the
+                    // overlay), mark the signal delivered and strand the
+                    // session. With the overlay, CONTROL rides the trampoline
+                    // like every mic/camera kind — that is the path whose
+                    // resumed activity makes its microphone legal.
+                    needsForeground && hasOverlay(context) -> {
                         failed = !runCatching {
                             context.startActivity(
                                 trampolineIntent(

@@ -162,6 +162,20 @@ object SignalsListener {
                         firstSnapshot = false
                         attached = true
                         Log.i(TAG, "Signals fallback listener attached")
+                        // v1.22.16: the fresh attach's own sweep. A signal
+                        // written while this listener was DETACHED (network
+                        // drop, denied-rules backoff, watch-stream reset) is
+                        // INVISIBLE to it — the initial snapshot is skipped
+                        // as history above, so the old behavior waited for
+                        // the next heartbeat (~15 min) to recover it. The
+                        // catch-up query reads the SAME queue through the
+                        // request path (no watch stream involved) and is
+                        // throttled/dedupe/terminal-protected — one run per
+                        // 4 min max, exactly the heartbeat's safety rules.
+                        scope.launch {
+                            runCatching { catchUp(app) }
+                                .onFailure { Log.w(TAG, "attach sweep failed: ${it.message}") }
+                        }
                         return@addSnapshotListener
                     }
                     dispatchNew(app, snapshot)

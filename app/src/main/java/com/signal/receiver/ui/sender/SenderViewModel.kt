@@ -1381,6 +1381,16 @@ init {
         SignalType.message, SignalType.location_start, SignalType.location_stop,
     )
 
+    /** v1.22.16: the signal observeStatus is CURRENTLY watching + its last
+     *  seen status. The location "stuck at Sent" watchdog reads these to
+     *  know whether its own signal was picked up while it was counting —
+     *  without them it would have to parse resultText strings. Written only
+     *  by observeStatus's collector (single coroutine), read by the watchdog
+     *  after its delay — the fields are @Volatile for the cross-coroutine
+     *  visibility; a stale read costs one unnecessary probe at worst. */
+    @Volatile private var observedSignalId: String? = null
+    @Volatile private var observedStatus: com.signal.receiver.model.SignalStatus? = null
+
     fun startTracking() {
         if (ui.value.targetDeviceId.isBlank()) return
         // v1.22.13 (audit): the old path called send(), which silently
@@ -1427,6 +1437,66 @@ init {
                     resultText = "Signal sent — waiting for the first GPS fix…",
                 )
                 observeStatus(signalId, SignalType.location_start)
+                // v1.22.16 STUCK-AT-SENT DIAGNOSTIC. Field report: "Location
+                // start dile signal sent hishebe thakei… location ashse na.
+                // Network naki bug?" — the banner sat on "Sent — waiting…"
+                // with NO way to tell a slow pickup from a dead phone, while
+                // the map data itself proved the kid was streaming (its GPS
+                // writes kept landing). After 25 s of the signal still being
+                // "sent", probe the target's LAST heartbeat state and say
+                // WHICH it is: online-but-pushing-slow, offline, or (the
+                // exact reported case) already-tracking-while-the-status-
+                // text-lags. One-shot read, no listener; the observeStatus
+                // collector keeps owning every later status change.
+                viewModelScope.launch {
+                    kotlinx.coroutines.delay(25_000L)
+                    val stillWaiting = observedSignalId == signalId &&
+                        observedStatus == com.signal.receiver.model.SignalStatus.sent
+                    if (!stillWaiting || !_ui.value.trackingActive) return@launch
+                    val doc = runCatching {
+                        app.firestoreRepository.peekDeviceStatus(target)
+                    }.getOrNull()
+                    val lastSeenMs = (doc?.get("lastSeen")
+                        as? com.google.firebase.Timestamp)?.toDate()?.time ?: 0L
+                    val ageMin = if (lastSeenMs > 0L)
+                        ((System.currentTimeMillis() - lastSeenMs) / 60_000L).toInt() else null
+                    // Is the kid's GPS ALREADY streaming? A fresh
+                    // locationUpdatedAt while the START command sits unpicked
+                    // means an older session is still live — the map above is
+                    // real, only the status text is stuck.
+                    val locFresh = _ui.value.targetLocationUpdatedAt > 0L &&
+                        System.currentTimeMillis() - _ui.value.targetLocationUpdatedAt < 5 * 60_000L
+                    val net = (doc?.get("net") as? String)?.takeIf { it.isNotBlank() }
+                    val wifi = (doc?.get("wifi") as? String)?.takeIf { it.isNotBlank() }
+                    val conn = listOfNotNull(net, wifi?.let { "Wi-Fi $it" }).joinToString(", ")
+                        .ifBlank { "network unknown" }
+                    val text = when {
+                        locFresh ->
+                            "Still “Sent” — but the other phone's GPS is ALREADY streaming: " +
+                                "the map above is live (an older tracking session is running; " +
+                                "the new command is just not answered yet). No action needed."
+                        lastSeenMs <= 0L ->
+                            "Still waiting — no heartbeat from the other phone at all. " +
+                                "It may be off / out of network; the command is queued and " +
+                                "will start its GPS the moment it reconnects."
+                        ageMin != null && ageMin <= 2 ->
+                            "Still waiting — the other phone is ONLINE (heartbeat just now, " +
+                                "$conn) but has not picked the command up yet: its push " +
+                                "channel is delayed or the app is dozing. It will start " +
+                                "within a few minutes on its own."
+                        else ->
+                            "Still waiting — the other phone's last heartbeat was " +
+                                "${ageMin ?: "?"} min ago ($conn): it is asleep or has no " +
+                                "network. The command is queued; its GPS starts when it " +
+                                "wakes (up to ~15 min)."
+                    }
+                    // Only speak if nothing newer happened while we probed.
+                    if (observedSignalId == signalId &&
+                        observedStatus == com.signal.receiver.model.SignalStatus.sent
+                    ) {
+                        _ui.value = _ui.value.copy(resultText = text, isError = false)
+                    }
+                }
                 _ui.value = _ui.value.copy(trackingActive = true)
                 app.firestoreRepository.getDeviceLocation(target).collect { loc ->
                     _ui.value = _ui.value.copy(
@@ -3997,8 +4067,14 @@ init {
         // but they own dedicated observers and never flow through here —
         // see [deliveredTerminalTypes]).
         val gate = newGate()
+        // v1.22.16: record which signal this observer owns + its latest
+        // status, so the stuck-at-sent watchdog can check "was MY signal
+        // picked up while I was counting" without string-parsing the UI.
+        observedSignalId = signalId
+        observedStatus = com.signal.receiver.model.SignalStatus.sent
         viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
+                observedStatus = status
                 val current = _ui.value
                 val newText = when(status) {
                     com.signal.receiver.model.SignalStatus.sent -> "Sent — waiting for the other phone…"
