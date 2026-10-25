@@ -967,10 +967,14 @@ class RealtimeEngine(
     }
 
     /** One initialize() choke point for every capturer site (start, flip,
-     * flip-revert) — the meter wraps the video source's observer. */
+     * flip-revert) — the meter wraps the video source's observer. The
+     * helper param is NULLABLE on purpose: the three kind sites pass the
+     * just-assigned nullable FIELD (the old direct call compiled because
+     * Java's initialize() param is a platform type; a Kotlin non-null
+     * param would reject it — the v1.22.18 CI catch). */
     private fun initCapturer(
         capturer: CameraVideoCapturer,
-        helper: SurfaceTextureHelper,
+        helper: SurfaceTextureHelper?,
         src: VideoSource,
     ) {
         capturer.initialize(helper, context, FrameMeter(src.capturerObserver))
