@@ -83,6 +83,15 @@ data class RtUiState(
      *  first frame decodes. The field-proof that the full-sensor 4:3 view
      *  is really flowing (a cropped sub-mode would show a small size). */
     val videoInfo: String = "",
+    /** v1.22.15 WIDE VIEW: the kid is capturing the sensor's FULL readout
+     *  mode (the snapshot's view) instead of the in-cap "video" mode —
+     *  the fix for HALs that center-crop every listed smaller mode. */
+    val wideOn: Boolean = false,
+    /** v1.22.15: a wide-view toggle request is in flight (button disabled). */
+    val widePending: Boolean = false,
+    /** v1.22.15: the kid's camera-mode report — "capture=1600x1200@15;
+     *  native=3264x2448;wide=off". Field-diagnosis without logcat. */
+    val cameraInfo: String = "",
 )
 
 /** One row of the remote APP USAGE report (label, minutes, last used). */

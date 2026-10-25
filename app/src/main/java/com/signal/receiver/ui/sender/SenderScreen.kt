@@ -1177,6 +1177,17 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+                                // v1.22.15: the kid's REAL camera mode — capture
+                                // size, native readout, wide state. One glance
+                                // answers "is the crop the mode or the lens?"
+                                // without needing the kid's logcat.
+                                if (state.rt.cameraInfo.isNotBlank()) {
+                                    Text(
+                                        "Camera mode: " + state.rt.cameraInfo,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                                 // v1.20.1 THE SILENT-FLIP FIX: the live camera
                                 // branch NEVER rendered statusText before — every
                                 // flip outcome (switched / failed / timed out /
@@ -1226,6 +1237,42 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     Text(
                                         "Switch the live lens front <-> back any time — " +
                                             "each lens streams its own widest full-area view.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                // v1.22.15 WIDE VIEW: toggle the kid's capture
+                                // between the normal mode and the sensor's FULL
+                                // readout (the snapshot's whole area). For phone
+                                // cameras whose every listed "video" mode is a
+                                // center crop, this is THE button that shows the
+                                // room instead of a zoomed square.
+                                if (state.rt.phase == "live" && (
+                                    state.rt.kind == RealtimeService.KIND_CAM_AUDIO ||
+                                        state.rt.kind == RealtimeService.KIND_CAMERA ||
+                                        state.rt.kind == RealtimeService.KIND_BACK_CAMERA
+                                    )
+                                ) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    OutlinedButton(
+                                        onClick = { viewModel.rtToggleWideView() },
+                                        enabled = !state.rt.widePending,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            when {
+                                                state.rt.widePending -> "SWITCHING VIEW…"
+                                                state.rt.wideOn -> "WIDE VIEW: ON — tap for normal"
+                                                else -> "WIDE VIEW: OFF — tap for widest"
+                                            },
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                    Text(
+                                        "WIDEST = the camera's full sensor area (the same " +
+                                            "view a snapshot takes). If the live picture shows " +
+                                            "less than a snapshot does, turn this ON.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -2212,7 +2259,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
         // is pinned above the bottom edge, visible on EVERY tab, and shows a
         // colored state + a live elapsed timer while the other phone works.
         if (state.resultText.isNotBlank()) {
-            LastCommandBar(state)
+            LastCommandBar(state, onDismiss = { viewModel.clearResultText() })
         }
         // --- Manage devices dialog (remove old / uninstalled phones) ---
         if (showManage) {

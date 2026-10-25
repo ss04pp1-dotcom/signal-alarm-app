@@ -2428,6 +2428,50 @@ init {
                         )
                     }
                 }
+
+                // v1.22.15 WIDE VIEW: the kid applied / refused the live
+                // full-sensor capture toggle. state "on" = the snapshot's
+                // whole area, "off" = normal mode, "failed" = honest reason
+                // (session keeps the previous mode).
+                override fun onCameraWide(state: String, detail: String) {
+                    _ui.update { cur ->
+                        val r = cur.rt
+                        if (!r.active) return@update cur
+                        when (state) {
+                            "on" -> cur.copy(
+                                rt = r.copy(
+                                    wideOn = true, widePending = false,
+                                    statusText = "WIDEST VIEW ON ($detail) — the camera's " +
+                                        "full sensor area, the same view a snapshot takes."
+                                )
+                            )
+                            "off" -> cur.copy(
+                                rt = r.copy(
+                                    wideOn = false, widePending = false,
+                                    statusText = "Normal view ($detail). Tap WIDE VIEW for " +
+                                        "the full sensor area."
+                                )
+                            )
+                            else -> cur.copy(
+                                rt = r.copy(
+                                    widePending = false,
+                                    statusText = "Wide view not possible on that phone ($detail)."
+                                )
+                            )
+                        }
+                    }
+                }
+
+                // v1.22.15: the kid's camera-mode report — shown under the
+                // video so a "still cropped?" report is answerable from
+                // the screen alone (capture mode, native readout, wide).
+                override fun onCameraInfo(info: String) {
+                    _ui.update { cur ->
+                        val r = cur.rt
+                        if (!r.active) return@update cur
+                        cur.copy(rt = r.copy(cameraInfo = info))
+                    }
+                }
                 },
             )
             // v1.13.0 COLD-WAKE LOOP: keep pushing fresh wake signals for the
@@ -2499,6 +2543,65 @@ init {
                 )
             }
         }
+    }
+
+    /**
+     * v1.22.15 WIDE VIEW: ask the kid (over the live data channel) to
+     * toggle its camera capture between the normal mode and the sensor's
+     * FULL readout — the mode the still-photo pipeline uses. This is the
+     * owner-side control for HALs that center-crop every listed "video"
+     * mode (four field reports on the kid phone: 1280x960, 1920x1080 and
+     * 1600x1200 were ALL crops while the snapshot showed the whole area).
+     * The kid replies camwide:on/off/camwide_failed:; an 8 s honest
+     * timeout covers a pre-v1.22.15 kid that ignores the message.
+     */
+    fun rtToggleWideView() {
+        val r = _ui.value.rt
+        if (!r.active || r.phase != "live" || r.widePending) return
+        if (r.kind != RealtimeService.KIND_CAM_AUDIO &&
+            r.kind != RealtimeService.KIND_CAMERA &&
+            r.kind != RealtimeService.KIND_BACK_CAMERA
+        ) return
+        val client = rtClient ?: return
+        if (!client.toggleWideView()) {
+            _ui.value = _ui.value.copy(
+                rt = r.copy(
+                    statusText = "Wide view not sent — the live link's control channel is not open."
+                )
+            )
+            return
+        }
+        _ui.value = _ui.value.copy(
+            rt = r.copy(
+                widePending = true,
+                statusText = "Asking the other phone to switch its camera view…"
+            )
+        )
+        viewModelScope.launch {
+            var waited = 0L
+            while (waited < 8_000L) {
+                kotlinx.coroutines.delay(1_000L)
+                waited += 1_000L
+                if (!_ui.value.rt.widePending) return@launch
+            }
+            val cur = _ui.value.rt
+            if (cur.widePending) {
+                _ui.value = _ui.value.copy(
+                    rt = cur.copy(
+                        widePending = false,
+                        statusText = "No answer to the wide-view request — the other " +
+                            "phone may be on an older version (needs v1.22.15+)."
+                    )
+                )
+            }
+        }
+    }
+
+    /** v1.22.15: clear the pinned LAST COMMAND bar (its new ✕). The bar
+     * is pure status text — the underlying command keeps running; the
+     * next phase update simply re-shows it. */
+    fun clearResultText() {
+        _ui.update { it.copy(resultText = "", isError = false) }
     }
 
     /**

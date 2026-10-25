@@ -212,6 +212,28 @@ class RealtimeEngine(
      *  to the previous lens if a swap fails mid-flight. */
     private var currentCameraName: String? = null
 
+    /** v1.22.15 WIDE VIEW: capture at the sensor's FULL readout mode
+     *  (usually the largest listed size, e.g. 3264x2448) instead of the
+     *  in-cap "video" mode. WHY: four field reports on the user's kid
+     *  phone proved its HAL center-CROPS every listed mode under the old
+     *  3.1 MP encoder cap (1280x960 crop, 1920x1080 height crop, and the
+     *  1600x1200 that v1.22.12 picked) — while the still-photo pipeline
+     *  (CameraX, full readout) shows the whole area ("snapshot e onek
+     *  boro jayga"). The WebRTC adapter downscales whatever comes in to
+     *  the same ~VGA encode target, so capturing the big mode costs only
+     *  camera/GPU bandwidth — the FOV is finally the honest full one.
+     *  Toggled live by the owner ("camwide" data-channel message) and
+     *  auto-enabled at start when the in-cap choice is suspiciously small
+     *  relative to the sensor's native readout (see startCaptureFullFov). */
+    @Volatile
+    private var wideMode = false
+
+    /** v1.22.15: the last camera-mode report destined for the owner
+     *  ("caminfo:…"). At session start the data channel is not OPEN yet,
+     *  so the report is queued here and flushed from onStateChange(OPEN). */
+    @Volatile
+    private var pendingCamInfo: String? = null
+
     private var surfaceHelper: SurfaceTextureHelper? = null
 
     /** v1.22.3 (audit H14): pc is written on the engine executor and read
@@ -746,6 +768,88 @@ class RealtimeEngine(
     }
 
     /** v1.20.0 original swap body — see [handleCameraSwapRequest]. */
+    /**
+     * v1.22.15: the sensor's FULL readout mode — simply the largest listed
+     * output (a crop of the readout is always smaller; this is the same
+     * inference fullFovCaptureSize makes for the native ASPECT, applied to
+     * the mode itself). Null when the camera lists nothing usable.
+     */
+    private fun nativeReadoutFormat(
+        enumerator: Camera2Enumerator,
+        cameraName: String,
+    ): CameraEnumerationAndroid.CaptureFormat? =
+        runCatching { enumerator.getSupportedFormats(cameraName) }
+            .getOrNull()
+            ?.filter { it.width > 0 && it.height > 0 }
+            ?.maxWithOrNull(
+                compareBy { it.width.toLong() * it.height.toLong() }
+            )
+
+    /**
+     * v1.22.15 WIDE VIEW toggle (owner's "camwide" data-channel message).
+     * Restyles the LIVE capture between the full-sensor readout mode and
+     * the normal in-cap choice WITHOUT touching the session — Camera2's
+     * changeCaptureFormat restarts the camera on the new size through the
+     * SAME capturer, so the track, the encoder and the session all keep
+     * running (this is the cheap cousin of performCameraSwap: same lens,
+     * new readout). Any failure is reported honestly ("camwide_failed:…")
+     * and the session CONTINUES on the previous mode.
+     */
+    private fun handleCameraWideRequest() {
+        if (stopped) return
+        runCatching {
+            val capturer = videoCapturer
+                ?: error("wide view needs a live camera session")
+            if (kind != RealtimeService.KIND_CAM_AUDIO &&
+                kind != RealtimeService.KIND_CAMERA &&
+                kind != RealtimeService.KIND_BACK_CAMERA
+            ) {
+                error("wide view is only for camera sessions")
+            }
+            val name = currentCameraName ?: error("camera identity lost")
+            val enumerator = Camera2Enumerator(context)
+            if (!wideMode) {
+                val native = nativeReadoutFormat(enumerator, name)
+                    ?: error("this camera lists no full-sensor mode")
+                val fpsCap = native.framerate.max / 1000
+                if (fpsCap < 10) {
+                    error("the full mode only runs at $fpsCap fps on this phone")
+                }
+                val useFps = minOf(15, fpsCap)
+                wideMode = true
+                capturer.changeCaptureFormat(native.width, native.height, useFps)
+                Log.i(TAG, "wide view ON: ${native.width}x${native.height}@$useFps")
+                sendText("camwide:on ${native.width}x${native.height}@$useFps")
+            } else {
+                wideMode = false
+                val f = fullFovCaptureSize(enumerator, name, 1280, 960)
+                if (f != null) {
+                    val fpsCap = f.framerate.max / 1000
+                    val useFps = if (fpsCap in 1 until 24) fpsCap else 24
+                    capturer.changeCaptureFormat(f.width, f.height, useFps)
+                    sendText("camwide:off ${f.width}x${f.height}@$useFps")
+                } else {
+                    capturer.changeCaptureFormat(1280, 960, 24)
+                    sendText("camwide:off 1280x960@24")
+                }
+            }
+        }.onFailure {
+            Log.e(TAG, "wide toggle failed", it)
+            sendText("camwide_failed:" + (it.message ?: "unexpected error"))
+        }
+    }
+
+    /**
+     * v1.22.15: queue / deliver the owner-facing camera-mode report. At
+     * session start the data channel is not open yet — the text rides
+     * [pendingCamInfo] until onStateChange(OPEN) flushes it; mid-session
+     * (flip, wide toggle) it goes out immediately.
+     */
+    private fun queueCamInfo(info: String) {
+        pendingCamInfo = info
+        sendText("caminfo:$info")
+    }
+
     private fun performCameraSwap() {
         val src = videoSource
         val helper = surfaceHelper
@@ -927,6 +1031,15 @@ class RealtimeEngine(
         override fun onBufferedAmountChange(previousAmount: Long) {}
         override fun onStateChange() {
             Log.i(TAG, "kid data channel: ${dataChannel?.state()}")
+            // v1.22.15: the channel just OPENED — the caminfo report from
+            // session start was queued (the channel did not exist yet) and
+            // is safe to deliver now. sendText itself re-checks OPEN, and
+            // a non-OPEN race simply leaves the report queued for the next
+            // transition (the owner also re-receives it after every flip /
+            // wide toggle, so one missed copy is never fatal).
+            if (dataChannel?.state() == DataChannel.State.OPEN) {
+                pendingCamInfo?.let { sendText("caminfo:$it") }
+            }
         }
 
         override fun onMessage(buffer: DataChannel.Buffer) {
@@ -953,6 +1066,12 @@ class RealtimeEngine(
                 if (message == "camswap") {
                     sendText("camswap_ack")
                     post { handleCameraSwapRequest() }
+                }
+                // v1.22.15 WIDE VIEW: the owner's live full-sensor toggle.
+                // Ack first, then hop to the engine executor so the capture
+                // change serializes with start()/stop()/swap.
+                if (message == "camwide") {
+                    post { handleCameraWideRequest() }
                 }
                 // v1.22.0 SCREEN CONTROL: the owner's control message
                 // (v1.22.1: routed by [routeControlText], shared with the
@@ -1188,19 +1307,56 @@ class RealtimeEngine(
         fps: Int,
     ) {
         val f = fullFovCaptureSize(enumerator, cameraName, idealWidth, idealHeight)
-        if (f != null) {
-            val fpsCap = f.framerate.max / 1000
+        // v1.22.15 WIDE VIEW: capture the sensor's FULL readout instead of
+        // the in-cap mode when there is strong evidence every in-cap mode
+        // is a center crop. The evidence: the best in-cap native-aspect
+        // mode holds less than 40% of the native readout's area while the
+        // native mode itself is video-usable (>=12 fps). On the field-
+        // reported phone (8 MP 4:3 selfie sensor whose 3264x2448 and
+        // 2592x1944 both exceed the 3.1 MP cap) EVERY smaller mode proved
+        // cropped across four reports — 1600x1200 included — while the
+        // CameraX snapshot (full readout) shows the whole area. The WebRTC
+        // adapter downscales to the same encode target either way, so the
+        // only cost is camera/GPU bandwidth. [wideMode] keeps the owner's
+        // live toggle (and the flip path) on the mode the user chose.
+        val native = nativeReadoutFormat(enumerator, cameraName)
+        val nativeFps = (native?.framerate?.max ?: 0) / 1000
+        val nativeArea = native?.let { it.width.toLong() * it.height.toLong() } ?: 0L
+        val capArea = f?.let { it.width.toLong() * it.height.toLong() } ?: 0L
+        val nativeAspectOk = native != null && (
+            abs(native.width.toDouble() / native.height - 4.0 / 3.0) <= 0.03 ||
+                abs(native.width.toDouble() / native.height - 16.0 / 9.0) <= 0.03
+            )
+        val autoWide = !wideMode && f != null && native != null && nativeAspectOk &&
+            nativeFps >= 12 && nativeArea > capArea * 5 / 2
+        val useWide = (wideMode && native != null && nativeFps >= 10) || autoWide
+        val chosen = if (useWide) native else f
+        wideMode = useWide
+        if (chosen != null) {
+            val fpsCap = chosen.framerate.max / 1000
             val useFps = if (fpsCap in 1 until fps) fpsCap else fps
             Log.i(
                 TAG,
-                "full-FOV capture ${f.width}x${f.height} @$useFps fps " +
-                    "(mode max ${f.framerate.max / 1000}, ideal " +
-                    "$idealWidth x $idealHeight @$fps)"
+                "full-FOV capture ${chosen.width}x${chosen.height} @$useFps fps " +
+                    "(mode max ${chosen.framerate.max / 1000}, ideal " +
+                    "$idealWidth x $idealHeight @$fps, wide=$useWide)"
             )
-            capturer.startCapture(f.width, f.height, useFps)
+            capturer.startCapture(chosen.width, chosen.height, useFps)
+            // v1.22.15: owner-visible proof of what the camera is really
+            // doing — capture mode, native readout, wide state. One glance
+            // from the field answers every future "still cropped?" report.
+            queueCamInfo(
+                "capture=${chosen.width}x${chosen.height}@$useFps" +
+                    ";native=${native?.width ?: 0}x${native?.height ?: 0}" +
+                    ";wide=" + (if (useWide) "on" else "off")
+            )
         } else {
             Log.w(TAG, "no 4:3 mode listed for $cameraName — legacy closest-match fallback")
             capturer.startCapture(idealWidth, idealHeight, fps)
+            queueCamInfo(
+                "capture=${idealWidth}x${idealHeight}@$fps" +
+                    ";native=${native?.width ?: 0}x${native?.height ?: 0};wide=off"
+            )
         }
     }
 

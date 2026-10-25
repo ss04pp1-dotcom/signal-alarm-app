@@ -101,6 +101,23 @@ class RealtimeClient(private val context: Context) {
         fun onCameraSideAck() {}
 
         /**
+         * v1.22.15 WIDE VIEW: the kid applied (or refused) the live
+         * full-sensor capture toggle. state is "on" (detail = the new
+         * capture mode, e.g. "3264x2448@15"), "off" (back to the normal
+         * mode) or "failed" (detail = the honest reason; the session keeps
+         * the previous mode). Default no-op for compat.
+         */
+        fun onCameraWide(state: String, detail: String) {}
+
+        /**
+         * v1.22.15: the kid's camera-mode report — "capture=1600x1200@15;
+         * native=3264x2448;wide=off". Sent at session start, after every
+         * flip and after every wide toggle, so the owner can SEE what the
+         * camera is really doing (field-diagnosable without logcat).
+         */
+        fun onCameraInfo(info: String) {}
+
+        /**
          * v1.22.0 SCREEN CONTROL: the kid's per-command ack for one of the
          * owner's ctl: messages. outcome is "ok" (the gesture completed /
          * the key ran), "cancelled" (a newer gesture interrupted it — normal)
@@ -903,6 +920,30 @@ class RealtimeClient(private val context: Context) {
                         listener?.onCameraSideFailed(reason)
                         return
                     }
+                    // v1.22.15 WIDE VIEW: the kid applied / refused the live
+                    // full-sensor capture toggle. "camwide:on 3264x2448@15",
+                    // "camwide:off 1600x1200@24", "camwide_failed:<reason>".
+                    if (message.startsWith("camwide:")) {
+                        val rest = message.removePrefix("camwide:")
+                        val state = if (rest.startsWith("on")) "on" else "off"
+                        val detail = rest.removePrefix("on").removePrefix("off")
+                            .trim().take(40)
+                        listener?.onCameraWide(state, detail)
+                        return
+                    }
+                    if (message.startsWith("camwide_failed:")) {
+                        val reason = message.removePrefix("camwide_failed:").take(140)
+                        listener?.onCameraWide("failed", reason)
+                        return
+                    }
+                    // v1.22.15: the kid's camera-mode report (session start,
+                    // flip, wide toggle) — shown under the live video so a
+                    // "still cropped?" report is answerable from the screen.
+                    if (message.startsWith("caminfo:")) {
+                        val info = message.removePrefix("caminfo:").take(160)
+                        listener?.onCameraInfo(info)
+                        return
+                    }
                     // v1.22.0 SCREEN CONTROL: the kid's per-command acks
                     // (v1.22.1: shared with the reliable "rtc" lane — an
                     // ack riding either lane lands the same way).
@@ -1025,6 +1066,29 @@ class RealtimeClient(private val context: Context) {
             dc.send(
                 DataChannel.Buffer(
                     ByteBuffer.wrap("camswap".toByteArray(Charsets.UTF_8)),
+                    false,
+                )
+            )
+        }.isSuccess
+    }
+
+    /**
+     * v1.22.15 WIDE VIEW: ask the kid to TOGGLE its live capture between
+     * the normal in-cap mode and the sensor's FULL readout mode (the mode
+     * the still-photo pipeline uses — the fix for HALs that center-crop
+     * every listed "video" mode). The request rides the session's data
+     * channel exactly like camswap; the reply arrives as camwide:on/off/
+     * camwide_failed:. A pre-v1.22.15 kid silently ignores the message —
+     * the caller's timeout covers that honestly. Returns false when the
+     * channel is not open (not live yet).
+     */
+    fun toggleWideView(): Boolean {
+        val dc = dataChannel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        return runCatching {
+            dc.send(
+                DataChannel.Buffer(
+                    ByteBuffer.wrap("camwide".toByteArray(Charsets.UTF_8)),
                     false,
                 )
             )

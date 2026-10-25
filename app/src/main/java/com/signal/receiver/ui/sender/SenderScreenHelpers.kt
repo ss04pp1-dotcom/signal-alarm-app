@@ -13,6 +13,7 @@ package com.signal.receiver.ui.sender
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -36,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.model.SignalType
@@ -354,7 +356,10 @@ internal fun TypeRow(
  * mis-classified edge case at worst shows the wrong color for one message.
  */
 @Composable
-internal fun LastCommandBar(state: SenderUiState) {
+internal fun LastCommandBar(
+    state: SenderUiState,
+    onDismiss: () -> Unit,
+) {
     val t = state.resultText
     val waitingWords = listOf(
         "waiting", "requesting", "streaming", "waking", "asking",
@@ -366,6 +371,18 @@ internal fun LastCommandBar(state: SenderUiState) {
             state.isRequestingCalls || state.isRequestingNotif || state.isSendingLock ||
             waitingWords.any { t.contains(it, ignoreCase = true) }
     )
+
+    // v1.22.15 ("ross e chap dile kate na"): the bar had NO way to close —
+    // a multi-line failure report ("The other phone could not start the
+    // connection" + the candidate diagnostics) stayed pinned above the
+    // bottom nav on EVERY tab until some other action overwrote it, and
+    // tapping the ❌ glyph did nothing. Now: long texts COLLAPSE to three
+    // lines (tap the bar to expand/collapse — the diagnostics are still
+    // there when needed) and the ✕ on the right clears the bar for good.
+    // Dismissing is safe at any time: the bar is pure status text, the
+    // command itself keeps running, and the next phase update re-shows it.
+    val isLong = t.length > 140 || t.count { it == '\n' } >= 2
+    var expanded by remember(t) { mutableStateOf(!isLong) }
 
     // Elapsed-seconds ticker: restarts whenever the text moves to a new
     // phase (sent -> delivered -> received), ticks only while waiting.
@@ -389,9 +406,10 @@ internal fun LastCommandBar(state: SenderUiState) {
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+            .padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
+            .clickable(enabled = isLong) { expanded = !expanded },
     ) {
-        Column(modifier = Modifier.padding(start = 14.dp, top = 10.dp, end = 14.dp, bottom = 10.dp)) {
+        Column(modifier = Modifier.padding(start = 14.dp, top = 10.dp, end = 8.dp, bottom = 10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     when {
@@ -406,7 +424,25 @@ internal fun LastCommandBar(state: SenderUiState) {
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color.White,
                     fontWeight = FontWeight.SemiBold,
+                    maxLines = if (expanded) Int.MAX_VALUE else 3,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    "✕",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clickable { onDismiss() }
+                        .padding(start = 6.dp, top = 6.dp, bottom = 6.dp),
+                )
+            }
+            if (isLong && !expanded) {
+                Text(
+                    "tap for the full report",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             if (isWaiting) {
