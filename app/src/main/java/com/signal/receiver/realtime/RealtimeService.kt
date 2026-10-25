@@ -907,7 +907,10 @@ class RealtimeService : LifecycleService() {
                         }
                     }
                 },
-                extraIceServers = iceServers, forceRelay,
+                // v1.22.16 build fix: forceRelay MUST be named — a bare
+                // positional after named arguments lands in the micEnabled
+                // slot (both Boolean!) and the compiler rejects the call.
+                extraIceServers = iceServers, forceRelay = forceRelay,
             )
             engine = eng
             // v1.21.10 (audit C): zero the offer clock BEFORE the swap so the
