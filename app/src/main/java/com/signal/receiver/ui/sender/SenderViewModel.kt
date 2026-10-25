@@ -2349,6 +2349,17 @@ init {
             // v1.13.0: set the moment the kid's offer arrives ("negotiating")
             // or the session ends — the cold-wake loop stops pushing then.
             val phoneAnswered = java.util.concurrent.atomic.AtomicBoolean(false)
+            // v1.22.17 OLD-KID DETECTOR: a v1.22.15+ kid ALWAYS sends a
+            // caminfo report at capture start (queued until the data channel
+            // opens, so it can only be late if the channel itself was late —
+            // and then there would be no video either). A live camera session
+            // with video flowing but NO caminfo after 10 s means the kid runs
+            // a pre-v1.22.15 app: it ignores WIDE VIEW (the 8 s timeout)
+            // AND still uses the old cropped camera picker. Named on screen
+            // instead of failing silently — "wide kaj kore na" answered in
+            // one glance. One check per session; a late caminfo clears the
+            // warning (see onCameraInfo).
+            val oldKidCheckFired = java.util.concurrent.atomic.AtomicBoolean(false)
             val client = RealtimeClient(app)
             rtClient = client
             client.start(
@@ -2447,6 +2458,38 @@ init {
                         if (!r.active) return@update cur
                         cur.copy(rt = r.copy(videoInfo = info))
                     }
+                    // v1.22.17: video is flowing — arm the ONE old-kid check
+                    // for camera kinds (only they have a video track). Fire
+                    // once per session, 10 s later, and only name the problem
+                    // if caminfo still has not arrived by then.
+                    if (oldKidCheckFired.compareAndSet(false, true)) {
+                        val k = _ui.value.rt.kind
+                        if (k == RealtimeService.KIND_CAM_AUDIO ||
+                            k == RealtimeService.KIND_CAMERA ||
+                            k == RealtimeService.KIND_BACK_CAMERA
+                        ) {
+                            viewModelScope.launch {
+                                kotlinx.coroutines.delay(10_000L)
+                                val cur = _ui.value.rt
+                                if (cur.active && cur.phase == "live" &&
+                                    cur.cameraInfo.isBlank()
+                                ) {
+                                    _ui.update { c ->
+                                        val r2 = c.rt
+                                        if (!r2.active || !r2.cameraInfo.isBlank()) c
+                                        else c.copy(
+                                            rt = r2.copy(
+                                                statusText = "The other phone's app is OLD " +
+                                                    "(pre-v1.22.15) — it ignores WIDE VIEW and uses " +
+                                                    "the old cropped camera view. Install the latest " +
+                                                    "APK on THAT phone."
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // v1.20.0: the kid finished the requested camera swap.
@@ -2535,11 +2578,16 @@ init {
                 // v1.22.15: the kid's camera-mode report — shown under the
                 // video so a "still cropped?" report is answerable from
                 // the screen alone (capture mode, native readout, wide).
+                // v1.22.17: its arrival also RETRACTS the old-kid warning —
+                // caminfo exists exactly when the kid runs v1.22.15+.
                 override fun onCameraInfo(info: String) {
                     _ui.update { cur ->
                         val r = cur.rt
                         if (!r.active) return@update cur
-                        cur.copy(rt = r.copy(cameraInfo = info))
+                        val cleanStatus = if (
+                            r.statusText.startsWith("The other phone's app is OLD")
+                        ) "" else r.statusText
+                        cur.copy(rt = r.copy(cameraInfo = info, statusText = cleanStatus))
                     }
                 }
                 },
@@ -2660,7 +2708,8 @@ init {
                     rt = cur.copy(
                         widePending = false,
                         statusText = "No answer to the wide-view request — the other " +
-                            "phone may be on an older version (needs v1.22.15+)."
+                            "phone's app is OLDER than v1.22.15 and ignores WIDE VIEW. " +
+                            "Install the latest APK on THAT (kid) phone, then try again."
                     )
                 )
             }

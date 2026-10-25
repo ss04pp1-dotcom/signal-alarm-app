@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.signal.receiver.BuildConfig
 import org.webrtc.AudioSource
 import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraEnumerationAndroid
@@ -852,7 +853,12 @@ class RealtimeEngine(
                 val native = nativeReadoutFormat(enumerator, name)
                     ?: error("this camera lists no full-sensor mode")
                 val fpsCap = native.framerate.max / 1000
-                if (fpsCap < 10) {
+                // v1.22.17: the gate dropped from 10 to 3 fps — the 8 MP
+                // readout on the field-reported phone lists ~7-10 fps there,
+                // and a 7 fps FULL room beats a 15 fps center crop every
+                // time for a monitoring app. Below 3 fps the view is a broken
+                // slideshow; that stays an honest refusal.
+                if (fpsCap < 3) {
                     error("the full mode only runs at $fpsCap fps on this phone")
                 }
                 val useFps = minOf(15, fpsCap)
@@ -886,8 +892,11 @@ class RealtimeEngine(
      * (flip, wide toggle) it goes out immediately.
      */
     private fun queueCamInfo(info: String) {
-        pendingCamInfo = info
-        sendText("caminfo:$info")
+        // v1.22.17: the kid's app version rides every caminfo report — an
+        // old kid is now visible from the owner's screen alone (and the
+        // owner-side old-kid detector relies on caminfo's PRESENCE).
+        pendingCamInfo = "$info;v=${BuildConfig.VERSION_NAME}"
+        sendText("caminfo:$info;v=${BuildConfig.VERSION_NAME}")
     }
 
     private fun performCameraSwap() {
@@ -1351,14 +1360,14 @@ class RealtimeEngine(
         // the in-cap mode when there is strong evidence every in-cap mode
         // is a center crop. The evidence: the best in-cap native-aspect
         // mode holds less than 40% of the native readout's area while the
-        // native mode itself is video-usable (>=12 fps). On the field-
-        // reported phone (8 MP 4:3 selfie sensor whose 3264x2448 and
-        // 2592x1944 both exceed the 3.1 MP cap) EVERY smaller mode proved
-        // cropped across four reports — 1600x1200 included — while the
-        // CameraX snapshot (full readout) shows the whole area. The WebRTC
-        // adapter downscales to the same encode target either way, so the
-        // only cost is camera/GPU bandwidth. [wideMode] keeps the owner's
-        // live toggle (and the flip path) on the mode the user chose.
+        // native mode itself is video-usable. v1.22.17: "video-usable"
+        // dropped from >=12 to >=5 fps — the field phone's 8 MP readout
+        // lists ~7-10 fps there, which the old gate silently refused, so
+        // auto-wide NEVER engaged ("wide kaj kore na") and the session kept
+        // the cropped in-cap mode. A slow-but-full room view is the product;
+        // MAINTAIN_FRAMERATE keeps what motion there is continuous.
+        // [wideMode] keeps the owner's live toggle (and the flip path) on
+        // the mode the user chose.
         val native = nativeReadoutFormat(enumerator, cameraName)
         val nativeFps = (native?.framerate?.max ?: 0) / 1000
         val nativeArea = native?.let { it.width.toLong() * it.height.toLong() } ?: 0L
@@ -1368,8 +1377,8 @@ class RealtimeEngine(
                 abs(native.width.toDouble() / native.height - 16.0 / 9.0) <= 0.03
             )
         val autoWide = !wideMode && f != null && native != null && nativeAspectOk &&
-            nativeFps >= 12 && nativeArea > capArea * 5 / 2
-        val useWide = (wideMode && native != null && nativeFps >= 10) || autoWide
+            nativeFps >= 5 && nativeArea > capArea * 5 / 2
+        val useWide = (wideMode && native != null && nativeFps >= 5) || autoWide
         val chosen = if (useWide) native else f
         wideMode = useWide
         if (chosen != null) {
