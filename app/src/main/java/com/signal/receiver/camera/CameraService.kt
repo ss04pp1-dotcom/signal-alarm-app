@@ -265,9 +265,17 @@ class CameraService : LifecycleService() {
             // front ladder below can legitimately take ~30 s on a
             // stubborn HAL.
             var backUploaded = false
+            // v1.22.14 (audit A1): opsEnter() is called SYNCHRONOUSLY at the
+            // launch site (NOT as the coroutine's first statement — those run
+            // on the IO pool and can sit unscheduled). The old placement let
+            // pendingOps transiently hit ZERO between this launch being
+            // queued and its body starting: opsLeave() in the lens phase's
+            // finally then stopSelf()'d the service, releasing the wake lock
+            // while uploads were still queued — on a screen-off phone the CPU
+            // dozed mid-upload and photos arrived late or never.
             var backUploadJob = back?.let { photo ->
+                opsEnter()
                 app.appScope.launch {
-                    opsEnter()
                     try {
                         backUploaded = uploadPhotoWithRetry(app, signalId, "backImageBase64", photo)
                     } finally {
@@ -321,8 +329,8 @@ class CameraService : LifecycleService() {
             // back photo remains the first to land.
             val lateBack = back
             if (lateBack != null && backUploadJob == null) {
+                opsEnter() // v1.22.14 (audit A1): synchronous — see back upload above
                 backUploadJob = app.appScope.launch {
-                    opsEnter()
                     try {
                         backUploaded = uploadPhotoWithRetry(app, signalId, "backImageBase64", lateBack)
                     } finally {
@@ -352,8 +360,8 @@ class CameraService : LifecycleService() {
             // concurrently with the back upload, so the total wall time is
             // unchanged.
             val frontUploadJob = front?.let { photo ->
+                opsEnter() // v1.22.14 (audit A1): synchronous — see back upload above
                 app.appScope.launch {
-                    opsEnter()
                     try {
                         backUploadJob?.join()
                         frontUploaded = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo)
@@ -368,8 +376,12 @@ class CameraService : LifecycleService() {
             // launch (the camera is already unbound), so the service's
             // captureJob completes and a NEW snapshot signal can start its
             // own lens phase while these uploads finish in the background.
+            // v1.22.14 (audit A1): opsEnter() BEFORE the launch — this is
+            // the highest-risk site of the race (captureAndUpload returns
+            // immediately after queueing this coroutine, so the lens
+            // phase's opsLeave could hit zero before the body ever ran).
+            opsEnter()
             app.appScope.launch {
-                opsEnter()
                 try {
                     backUploadJob?.join()
                     frontUploadJob?.join()
@@ -422,8 +434,8 @@ class CameraService : LifecycleService() {
             // running and still write their per-lens markers.
             Log.e(TAG, "capture pipeline crashed", t)
             val app = SignalApp.get(this)
+            opsEnter() // v1.22.14 (audit A1): synchronous — never queued
             app.appScope.launch {
-                opsEnter()
                 try {
                     withTimeoutOrNull(8_000L) {
                         app.firestoreRepository.markSignalFailed(signalId, "camera_capture_failed")

@@ -105,12 +105,21 @@ class PendingAudioWorker(
     companion object {
         private const val TAG = "PendingAudioWorker"
 
-        /** Enqueue (or keep) the retry work. Safe to call repeatedly. */
+        /** Enqueue (or refresh) the retry work. Safe to call repeatedly.
+         *
+         *  v1.22.14 (audit): KEEP → REPLACE. KEEP meant a work sitting in a
+         *  LONG exponential backoff (30 s doubling, hours after a few
+         *  failures) kept its stale schedule forever — a freshly saved queue
+         *  file (or a process start with the network back) sat unuploaded
+         *  until the old backoff finally expired. REPLACE re-arms the worker
+         *  immediately; cancelling a mid-flight run is safe: the loop is
+         *  idempotent (a write that already landed server-side just gets
+         *  re-uploaded byte-identically on the next pass). */
         fun enqueue(context: Context) {
             runCatching {
                 WorkManager.getInstance(context).enqueueUniqueWork(
                     Constants.WORK_NAME_PENDING_AUDIO,
-                    ExistingWorkPolicy.KEEP,
+                    ExistingWorkPolicy.REPLACE,
                     OneTimeWorkRequestBuilder<PendingAudioWorker>()
                         .setConstraints(
                             Constraints.Builder()

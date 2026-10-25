@@ -327,9 +327,13 @@ object Constants {
     /** In-memory throttle: several wake paths can fire within seconds of each
      *  other (alarm + FCM + activity resume) — one query per 4 min is plenty. */
     const val CATCHUP_MIN_INTERVAL_MS = 4 * 60 * 1000L
-    /** Newest-N fetched by the catch-up query. Same indexed query shape as
-     *  the History screen (targetDeviceId + createdAt DESC) — no new index. */
-    const val CATCHUP_QUERY_LIMIT = 15L
+    /** Newest-N fetched PER PAGE by the catch-up query (v1.22.14: 15 → 50).
+     *  Same indexed query shape as the History screen (targetDeviceId +
+     *  createdAt DESC) — no new index. One failed realtime session's
+     *  wake-retry storm is ~8 non-terminal docs; the old 15-doc single
+     *  window lost older undelivered commands to two such storms. The
+     *  listener now pages up to 3 × 50 (150 docs, 24 h TTL-bounded). */
+    const val CATCHUP_QUERY_LIMIT = 50L
 
     // --- Build config exposure (so non-Gradle callers can read) ---
     val DEBUG = BuildConfig.DEBUG

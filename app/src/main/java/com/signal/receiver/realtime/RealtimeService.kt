@@ -1274,7 +1274,17 @@ class RealtimeService : LifecycleService() {
             // shared flag here would darken ITS display mid-session.
             // =============================================================
             if (kind == KIND_CONTROL) {
-                if (currentSessionId == sessionId) {
+                // v1.22.14 (audit A2): OWNERSHIP CHECK widened. The old
+                // check only released when WE still owned the service — but
+                // when a NON-control session (rt_camera, rt_audio, …) took
+                // over, the skip branch left the dim wake lock held and
+                // DimWakeActivity up even though NOTHING controlled the
+                // screen anymore: the kid's display glowed at near-zero
+                // brightness for up to the 10.5-minute cap. The takeover
+                // session only reuses/releases the lock when IT is a control
+                // session — so we release whenever the new owner is not.
+                val newOwnerIsControl = runningKind == KIND_CONTROL
+                if (currentSessionId == sessionId || !newOwnerIsControl) {
                     controlDimAwake.value = false
                     runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
                     controlDimWakeLock = null
@@ -1286,12 +1296,13 @@ class RealtimeService : LifecycleService() {
                     Log.i(
                         TAG,
                         "control session ended — display locked back off " +
-                            "(wokeIt=$controlWokeIt)"
+                            "(wokeIt=$controlWokeIt, superseded=${currentSessionId != sessionId})"
                     )
                 } else {
                     Log.i(
                         TAG,
-                        "control teardown skipped — a newer session owns the service"
+                        "control teardown skipped — a newer CONTROL session " +
+                            "owns the dim lock and is reusing it"
                     )
                 }
             }

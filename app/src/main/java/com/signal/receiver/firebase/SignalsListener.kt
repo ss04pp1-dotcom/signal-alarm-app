@@ -4,6 +4,7 @@ import android.util.Log
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentChange
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
@@ -285,22 +286,42 @@ object SignalsListener {
             if (now - lastCatchUpAt < Constants.CATCHUP_MIN_INTERVAL_MS) return
             lastCatchUpAt = now
         }
-        val snapshot = runCatching {
-            FirebaseFirestore.getInstance()
-                .collection(Constants.FS_COLLECTION_SIGNALS)
-                .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, deviceId)
-                .orderBy(Constants.FS_FIELD_CREATED_AT, Query.Direction.DESCENDING)
-                .limit(Constants.CATCHUP_QUERY_LIMIT)
-                .get()
-                .await()
-        }.getOrNull() ?: run {
-            // v1.21.4 (audit B5): the throttle slot is only consumed by a
-            // SUCCESSFUL query — an offline moment must not burn the next
-            // 4 minutes of missed-signal recovery.
-            synchronized(this) { lastCatchUpAt = 0L }
-            return
+        // v1.22.14 (audit B2): PAGINATED catch-up. The old single 15-doc
+        // window was SMALLER than one failed realtime session's wake-retry
+        // storm (~8 non-terminal docs per attempt) — two owner retries
+        // pushed every OLDER undelivered signal out of the window and a
+        // deeply frozen phone could never recover them (permanently lost
+        // commands). Pages of CATCHUP_QUERY_LIMIT (now 50), up to three
+        // (150 docs — the 24 h TTL bounds the real worst case), newest
+        // first; a partial page means this device's queue is exhausted.
+        val allDocs = mutableListOf<DocumentSnapshot>()
+        var lastDoc: DocumentSnapshot? = null
+        for (pageNum in 0 until 3) {
+            val snap = runCatching {
+                var q = FirebaseFirestore.getInstance()
+                    .collection(Constants.FS_COLLECTION_SIGNALS)
+                    .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, deviceId)
+                    .orderBy(Constants.FS_FIELD_CREATED_AT, Query.Direction.DESCENDING)
+                    .limit(Constants.CATCHUP_QUERY_LIMIT)
+                lastDoc?.let { q = q.startAfter(it) }
+                q.get().await()
+            }.getOrNull()
+            if (snap == null) {
+                // v1.21.4 (audit B5): the throttle slot is only consumed by
+                // a SUCCESSFUL query — an offline moment must not burn the
+                // next 4 minutes of missed-signal recovery. (A LATER page
+                // failing keeps everything already collected.)
+                if (pageNum == 0) {
+                    synchronized(this) { lastCatchUpAt = 0L }
+                    return
+                }
+                break
+            }
+            allDocs.addAll(snap.documents)
+            if (snap.documents.size < Constants.CATCHUP_QUERY_LIMIT) break
+            lastDoc = snap.documents.last()
         }
-        for (doc in snapshot.documents) {
+        for (doc in allDocs) {
             // getData() is @Nullable (the doc can vanish between the query
             // snapshot and the read — e.g. the report-wipe cleanup), so
             // extract it once, null-safe.

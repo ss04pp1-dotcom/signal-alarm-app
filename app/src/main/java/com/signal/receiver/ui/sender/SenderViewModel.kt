@@ -284,6 +284,7 @@ init {
                     "${Constants.IDENTIFY_RING_MS / 1000} seconds, then stop by itself. " +
                     "Whichever phone just rang is THIS entry.",
             )
+            var ringId: String? = null
             val ring = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Identify",
@@ -292,6 +293,7 @@ init {
                     targetDeviceId = deviceId,
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+            ring.onSuccess { ringId = it }
             if (ring.isFailure) {
                 _ui.value = _ui.value.copy(
                     identifyBusyFor = null,
@@ -302,6 +304,12 @@ init {
             }
             // Let it ring…
             kotlinx.coroutines.delay(Constants.IDENTIFY_RING_MS)
+            // v1.22.14: cancel-before-pickup — a phone that has not picked
+            // the ring up yet (frozen process, delayed FCM) must never ring
+            // it LATE and orphaned past the 6 s promise. Mark the still-
+            // undelivered ring doc stopped; the kid-side v1.22.14 alarm
+            // guard then skips it when the delayed push finally lands.
+            if (ringId != null) markUnpickedAlarmStopped(ringId!!)
             // …then stop it. Two attempts (network blips are the only failure
             // mode here); a failed stop is honestly reported — the target
             // phone's own STOP action (kid notification / alarm screen) still
@@ -659,15 +667,22 @@ init {
         }
         viewModelScope.launch {
             _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "")
+            val sentType = _ui.value.type
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
                 app.firestoreRepository.sendSignal(
                 title = _ui.value.title.ifBlank { "Signal" },
                 message = _ui.value.message,
-                type = _ui.value.type,
+                type = sentType,
                 targetDeviceId = _ui.value.targetDeviceId,
             )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             result.onSuccess {
+                // v1.22.14: remember ringing-type signals so STOP REMOTE
+                // ALARM can cancel them before pickup on a frozen phone.
+                if (sentType == SignalType.alarm || sentType == SignalType.both) {
+                    if (sentAlarmSignalIds.size >= 8) sentAlarmSignalIds.removeFirst()
+                    sentAlarmSignalIds.addLast(it)
+                }
                 _ui.value = _ui.value.copy(
                     sending = false,
                     isError = false,
@@ -678,7 +693,7 @@ init {
                     title = "",
                     message = "",
                 )
-                observeStatus(it)
+                observeStatus(it, sentType)
             }.onFailure { t ->
                 _ui.value = _ui.value.copy(
                     sending = false,
@@ -686,6 +701,91 @@ init {
                     resultText = "Failed to send signal: ${t.message ?: "unknown error"}",
                 )
             }
+        }
+    }
+
+    /**
+     * v1.22.14: the ALERT tab's red button — "STOP REMOTE ALARM".
+     *
+     * Sends a plain `stop` WITHOUT touching the shared Signal Type
+     * selection. The old button did setType(stop) + send(): after pressing
+     * it once the type row showed nothing selected, and a later "SEND
+     * SIGNAL" re-sent STOP instead of the typed message (the audit's
+     * type-leak footgun, most dangerous form).
+     *
+     * Also performs CANCEL-BEFORE-PICKUP for alarms: every alarm/both
+     * signal still sitting undelivered (status=sent) gets its doc marked
+     * stopped, so a frozen phone that delivers the ALARM push LATE (after
+     * this stop, or even overtaking it) SKIPS the ring instead of playing
+     * it orphaned — the kid-side guard added in v1.22.14 honors the mark.
+     * Pressing STOP when the alarm already stopped stays a harmless no-op
+     * on the phone (its alarm service starts, satisfies the Android
+     * foreground contract for a fraction of a second, and exits).
+     */
+    fun stopRemoteAlarm() {
+        val current = _ui.value
+        if (current.sending) return
+        if (current.targetDeviceId.isBlank()) {
+            _ui.value = _ui.value.copy(
+                isError = true,
+                resultText = "No target device ID. Open the app once to register.",
+            )
+            return
+        }
+        if (!Extensions.isOnline(app)) {
+            _ui.value = _ui.value.copy(
+                isError = true,
+                resultText = "No internet connection.",
+            )
+            return
+        }
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "")
+            // Cancel every still-undelivered alarm this owner sent
+            // (best-effort; already-delivered/failed docs keep their
+            // honest status — read-first inside).
+            val ids = sentAlarmSignalIds.toList()
+            for (sid in ids) markUnpickedAlarmStopped(sid)
+            val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Stop",
+                    message = "Stopping the remote alarm",
+                    type = SignalType.stop,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+            result.onSuccess {
+                _ui.value = _ui.value.copy(
+                    sending = false,
+                    isError = false,
+                    resultText = "Stop sent — waiting for the other phone…",
+                )
+                observeStatus(it, SignalType.stop)
+            }.onFailure { t ->
+                _ui.value = _ui.value.copy(
+                    sending = false,
+                    isError = true,
+                    resultText = "Failed to send stop: ${t.message ?: "unknown error"}",
+                )
+            }
+        }
+    }
+
+    /** v1.22.14: mark ONE still-undelivered alarm doc stopped (read-first —
+     *  a doc already delivered/failed/expired keeps its honest status). An
+     *  unreadable doc (offline) is still marked: Firestore queues the write
+     *  and syncs it later, exactly what a frozen-phone cancel needs. */
+    private suspend fun markUnpickedAlarmStopped(signalId: String) {
+        runCatching {
+            val st = app.firestoreRepository.readSignalStatus(signalId)
+            if (st == null || st == SignalStatus.sent) {
+                app.firestoreRepository.markSignalStopped(signalId)
+            }
+        }.onFailure {
+            android.util.Log.w(
+                "SenderViewModel",
+                "alarm cancel-before-pickup write failed: ${it.message}"
+            )
         }
     }
 
@@ -697,7 +797,6 @@ init {
         // passed the old blank-only check, sent TWO record signals, and the
         // kid recorded twice (second overwriting the first mid-flight).
         if (ui.value.sending || ui.value.isRecordingAudio) return
-        setType(SignalType.record_audio)
         val duration = _ui.value.audioDurationSec
 
         viewModelScope.launch {
@@ -738,8 +837,7 @@ init {
         // startAudioRecording; also stops a re-tap's clearPrevious* sweep
         // from stranding the first attempt's late-uploaded photos.
         if (ui.value.sending || ui.value.isTakingSnapshot) return
-        setType(SignalType.snapshot)
-        
+
         viewModelScope.launch {
             _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "", isTakingSnapshot = true, frontImageBase64 = null, backImageBase64 = null)
             // PRIVACY: only the LATEST photos may exist — drop the previously
@@ -975,7 +1073,6 @@ init {
         if (ui.value.targetDeviceId.isBlank()) return
         // v1.22.13 (audit): re-entrancy guard (double-send class).
         if (ui.value.sending || ui.value.isTakingScreenshot) return
-        setType(SignalType.screenshot)
 
         viewModelScope.launch {
             _ui.value = _ui.value.copy(
@@ -1268,6 +1365,22 @@ init {
      *  to the NEW target, which was never streaming. */
     private var trackingDeviceId: String? = null
 
+    /** v1.22.14: recent alarm/both signal ids (bounded ring buffer) — the
+     *  STOP REMOTE ALARM button and the identify-ring's auto-stop mark the
+     *  still-undelivered ones stopped so a late-delivered alarm is skipped
+     *  on the kid (cancel-before-pickup, the same pattern the LIVE paths
+     *  have had since v1.11.0). */
+    private val sentAlarmSignalIds = ArrayDeque<String>(8)
+
+    /** v1.22.14: signal types whose "delivered" is TERMINAL — nothing ever
+     *  writes that signal doc again afterwards. Used by observeStatus to
+     *  retire its Firestore listener instead of accumulating one per sent
+     *  signal for the rest of the session. */
+    private val deliveredTerminalTypes = setOf(
+        SignalType.stop, SignalType.alarm, SignalType.both,
+        SignalType.message, SignalType.location_start, SignalType.location_stop,
+    )
+
     fun startTracking() {
         if (ui.value.targetDeviceId.isBlank()) return
         // v1.22.13 (audit): the old path called send(), which silently
@@ -1295,7 +1408,6 @@ init {
                 }
             }
         }
-        setType(SignalType.location_start)
         trackingDeviceId = target
         // Replace any previous location listener (no stacking).
         trackingJob?.cancel()
@@ -1314,7 +1426,7 @@ init {
                     sending = false,
                     resultText = "Signal sent — waiting for the first GPS fix…",
                 )
-                observeStatus(signalId)
+                observeStatus(signalId, SignalType.location_start)
                 _ui.value = _ui.value.copy(trackingActive = true)
                 app.firestoreRepository.getDeviceLocation(target).collect { loc ->
                     _ui.value = _ui.value.copy(
@@ -1452,7 +1564,6 @@ init {
     private fun startLiveStream(type: SignalType, title: String, kind: String) {
         if (ui.value.targetDeviceId.isBlank()) return
         if (_ui.value.live.active) return
-        setType(type)
 
         liveWakeJob?.cancel()
         cancelLiveJobs()
@@ -2450,7 +2561,6 @@ init {
         if (ui.value.targetDeviceId.isBlank()) return
         // v1.22.13 (audit): re-entrancy guard (double-send class).
         if (ui.value.sending || ui.value.isRequestingUsage) return
-        setType(SignalType.usage_report)
         viewModelScope.launch {
             _ui.value = _ui.value.copy(
                 sending = true, isError = false, resultText = "",
@@ -2601,7 +2711,6 @@ init {
         // v1.22.13 (audit): re-entrancy guard — two taps double-locked and
         // stacked two observeLockResult watchers.
         if (ui.value.sending || ui.value.isSendingLock) return
-        setType(SignalType.lock_now)
         viewModelScope.launch {
             _ui.value = _ui.value.copy(
                 sending = true, isError = false, resultText = "", isSendingLock = true,
@@ -2677,7 +2786,6 @@ init {
         if (ui.value.targetDeviceId.isBlank()) return
         // v1.22.13 (audit): re-entrancy guard (double-send class).
         if (ui.value.sending || ui.value.isRequestingCalls) return
-        setType(SignalType.callsms_report)
         viewModelScope.launch {
             _ui.value = _ui.value.copy(
                 sending = true, isError = false, resultText = "",
@@ -2821,7 +2929,6 @@ init {
         if (ui.value.targetDeviceId.isBlank()) return
         // v1.22.13 (audit): re-entrancy guard (double-send class).
         if (ui.value.sending || ui.value.isRequestingNotif) return
-        setType(SignalType.notif_report)
         viewModelScope.launch {
             _ui.value = _ui.value.copy(
                 sending = true, isError = false, resultText = "",
@@ -3772,12 +3879,20 @@ init {
         super.onCleared()
     }
 
-    private fun observeStatus(signalId: String) {
+    private fun observeStatus(signalId: String, sentType: SignalType = _ui.value.type) {
+        // v1.22.14: [sentType] is captured AT SEND TIME. The old switch read
+        // _ui.value.type AT DELIVERY TIME — any feature button that had
+        // called setType() in between made the wrong "delivered" text show
+        // (and the type leak meant SEND could dispatch the wrong command
+        // entirely — both fixed together in v1.22.14 by removing every
+        // stray setType call).
         // v1.7.5: the old collector NEVER terminated — every sent signal left
         // one more Firestore snapshot listener attached until the ViewModel
         // died. Terminal statuses now cancel the gate so long Sender sessions
-        // do not accumulate listeners ("delivered" is NOT terminal: a capture
-        // command can still transition delivered -> failed).
+        // do not accumulate listeners ("delivered" is NOT terminal for
+        // capture commands: those can still transition delivered -> failed,
+        // but they own dedicated observers and never flow through here —
+        // see [deliveredTerminalTypes]).
         val gate = newGate()
         viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
@@ -3785,7 +3900,7 @@ init {
                 val newText = when(status) {
                     com.signal.receiver.model.SignalStatus.sent -> "Sent — waiting for the other phone…"
                     com.signal.receiver.model.SignalStatus.delivered -> {
-                        when (_ui.value.type) {
+                        when (sentType) {
                             com.signal.receiver.model.SignalType.stop -> "Done — the alarm was stopped on the other phone!"
                             com.signal.receiver.model.SignalType.location_start -> "Delivered — live tracking started. Updates appear in MONITOR › Live Tracking."
                             com.signal.receiver.model.SignalType.location_stop -> "Done — tracking stopped."
@@ -3823,8 +3938,16 @@ init {
                     isError = status == com.signal.receiver.model.SignalStatus.failed ||
                         status == com.signal.receiver.model.SignalStatus.expired,
                 )
+                // v1.22.14: "delivered" is terminal for the types that
+                // actually flow through observeStatus (alarm / stop /
+                // message / location_*): nothing ever writes that signal
+                // doc again, so retiring the listener here keeps long
+                // sessions from accumulating one snapshot listener per
+                // sent signal.
+                val deliveredDone = status == SignalStatus.delivered &&
+                    sentType in deliveredTerminalTypes
                 if (status == SignalStatus.failed || status == SignalStatus.expired ||
-                    status == SignalStatus.stopped
+                    status == SignalStatus.stopped || deliveredDone
                 ) {
                     gate.cancel()
                 }

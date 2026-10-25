@@ -238,7 +238,16 @@ class FirestoreRepository(
             DeviceInfo(
                 deviceId = s.deviceId,
                 deviceName = s.deviceName,
-                fcmToken = s.fcmToken,
+                // v1.22.14 (audit B3): apply the SAME placeholder rule
+                // FcmTokenRegistrar.ensureRegistered has had since v1.18.0 —
+                // a "direct_<id>" marker is a local "real token still
+                // missing" flag, NEVER publishable. The heartbeat used to
+                // re-publish the dead placeholder straight from settings
+                // every ~15 min, so a phone stuck on the placeholder fought
+                // the push backends' token-clearing in a loop (writer/reader
+                // asymmetry, the v1.22.11 bug class). Empty = the designed
+                // "no token yet" state both backends treat as deferred.
+                fcmToken = if (s.fcmToken.startsWith("direct_")) "" else s.fcmToken,
                 ownerUid = s.ownerUid,
             )
         ).getOrThrow()

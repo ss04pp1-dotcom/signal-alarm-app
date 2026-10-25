@@ -322,19 +322,31 @@ function b64UrlToBytes(s) {
 
 const rateBuckets = new Map(); // key -> array of epoch-ms timestamps (per isolate)
 
-/** KV fixed-window gate. Returns true when the binding is absent. */
+/** KV fixed-window gate. Returns true when the binding is absent.
+ *
+ *  v1.22.14 (audit C3): every KV operation is wrapped — a KV error (quota
+ *  exhaustion, 429/500 from the KV edge, transient namespace issue) used to
+ *  throw straight out of allowRequest and 500 EVERY route that rate-limits,
+ *  turning a best-effort limiter into a hard full outage. Rate limiting is
+ *  best-effort by design: on a KV failure we now FAIL OPEN (log + allow)
+ *  and keep serving; the per-isolate in-memory bucket below still applies. */
 async function kvAllowRequest(env, key, limit, windowMs) {
   const kv = env && env.RATE_LIMIT_KV;
   if (!kv) return true;
-  const now = Date.now();
-  const windowNo = Math.floor(now / windowMs);
-  const kvKey = 'rl:' + key + ':' + windowNo;
-  const current = parseInt((await kv.get(kvKey)) || '0', 10);
-  if (current >= limit) return false;
-  // KV TTL minimum is 60 s; expire the counter one full window after it closes.
-  const ttl = Math.max(60, Math.ceil((windowMs * 2) / 1000));
-  await kv.put(kvKey, String(current + 1), { expirationTtl: ttl });
-  return true;
+  try {
+    const now = Date.now();
+    const windowNo = Math.floor(now / windowMs);
+    const kvKey = 'rl:' + key + ':' + windowNo;
+    const current = parseInt((await kv.get(kvKey)) || '0', 10);
+    if (current >= limit) return false;
+    // KV TTL minimum is 60 s; expire the counter one full window after it closes.
+    const ttl = Math.max(60, Math.ceil((windowMs * 2) / 1000));
+    await kv.put(kvKey, String(current + 1), { expirationTtl: ttl });
+    return true;
+  } catch (e) {
+    console.warn('kvAllowRequest: KV failed, failing open —', e && e.message);
+    return true;
+  }
 }
 
 async function allowRequest(env, key, limit, windowMs) {
@@ -1607,6 +1619,38 @@ async function handlePairReport(request, env) {
 }
 
 // ---------------------------------------------------------------------------
+// /api/health — v1.22.14 (audit C2): a side-effect-free probe that actually
+// exercises the SERVICE_ACCOUNT path. The CI smoke's /api/send probe always
+// stopped at the auth gate (401), so a broken SERVICE_ACCOUNT secret could
+// pass every deploy green and only fail in production on the next real send.
+// This endpoint mints the SA access token (the exact getAccessToken call the
+// send path uses — cached, so repeated probes are free) and reports ok.
+// Rate-limited hard per IP; the response never contains secret material.
+// ---------------------------------------------------------------------------
+
+async function handleHealth(request, env) {
+  if (request.method !== 'GET') {
+    return json({ error: 'Method not allowed' }, 405);
+  }
+  const ip = (request.headers.get('CF-Connecting-IP') || 'unknown').slice(0, 64);
+  if (!(await allowRequest(env, 'health/' + ip, 10, 5 * 60 * 1000))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  const sa = serviceAccount(env);
+  if (!sa) {
+    return json({ ok: false, error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  }
+  try {
+    await getAccessToken(sa);
+    return json({ ok: true, project: sa.project_id }, 200);
+  } catch (e) {
+    const reason = ((e && e.message) || 'unknown').slice(0, 120);
+    console.error('health: SA token mint failed —', reason);
+    return json({ ok: false, error: reason }, 500);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // /api/send — FCM push for a signal doc
 // ---------------------------------------------------------------------------
 
@@ -1621,6 +1665,9 @@ export default {
 
   async fetch(request, env) {
     const path = new URL(request.url).pathname.toLowerCase();
+    if (path === '/api/health' || path.endsWith('/health')) {
+      return handleHealth(request, env);
+    }
     if (path === '/api/turn' || path.endsWith('/turn')) {
       return handleTurn(request, env);
     }

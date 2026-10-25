@@ -75,6 +75,21 @@ function check(name, cond, detail = '') {
     `got ${res.status} ${JSON.stringify(body)}`);
 }
 
+// --- 2b. /api/health (v1.22.14): GET mints the REAL SA access token and
+//         reports ok — the exact path the CI deploy smoke now probes, so a
+//         broken SERVICE_ACCOUNT secret fails at deploy time. ---
+{
+  const res = await worker.fetch(new Request(BASE + '/api/health', { method: 'GET' }), env);
+  const body = await res.json();
+  check('GET /api/health returns 200 ok (SA token minted)',
+    res.status === 200 && body.ok === true && typeof body.project === 'string',
+    `got ${res.status} ${JSON.stringify(body)}`);
+  const res405 = await worker.fetch(new Request(BASE + '/api/health', { method: 'POST' }), env);
+  check('POST /api/health returns 405 Method not allowed',
+    res405.status === 405,
+    `got ${res405.status}`);
+}
+
 // --- 3. POST without signalId -> 400 ---
 {
   const res = await worker.fetch(new Request(BASE + '/api/send', {

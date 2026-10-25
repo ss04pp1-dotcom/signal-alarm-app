@@ -443,10 +443,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
         Spacer(modifier = Modifier.height(16.dp))
         
         Button(
-            onClick = { 
-                viewModel.setType(SignalType.stop)
-                viewModel.send()
-            },
+            onClick = { viewModel.stopRemoteAlarm() },
             enabled = !state.sending,
             colors = ButtonDefaults.buttonColors(containerColor = Error),
             shape = RoundedCornerShape(12.dp),
@@ -639,8 +636,17 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             
             DisposableEffect(Unit) {
                 onDispose {
-                    if (mediaPlayer.isPlaying) mediaPlayer.stop()
-                    mediaPlayer.release()
+                    // v1.22.14: runCatching — stop() throws when the player
+                    // sits in a state that cannot be stopped (idle/error).
+                    runCatching { if (mediaPlayer.isPlaying) mediaPlayer.stop() }
+                    runCatching { mediaPlayer.release() }
+                    // v1.22.14 PRIVACY: the temp playback file was only
+                    // deleted on natural completion — leaving the screen
+                    // mid-playback (or after a decode error) kept the whole
+                    // recording in cacheDir forever, breaking the
+                    // "nothing of the recording stays on this phone"
+                    // promise. Wipe it on every dispose.
+                    runCatching { File(context.cacheDir, "temp_playback.3gp").delete() }
                 }
             }
             
@@ -667,13 +673,25 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     val bytes = Base64.decode(state.audioBase64, Base64.DEFAULT)
                                     val tempFile = File(context.cacheDir, "temp_playback.3gp")
                                     tempFile.writeBytes(bytes)
-                                    
+
                                     mediaPlayer.reset()
                                     mediaPlayer.setDataSource(tempFile.absolutePath)
-                                    mediaPlayer.prepare()
-                                    mediaPlayer.start()
+                                    // v1.22.14: prepareAsync — prepare() on the
+                                    // main thread janked/ANR'd on longer
+                                    // recordings; the async prepare starts
+                                    // playback from OnPreparedListener instead.
+                                    mediaPlayer.setOnPreparedListener { it.start() }
+                                    mediaPlayer.setOnErrorListener { mp, _, _ ->
+                                        isPlaying = false
+                                        // PRIVACY: a failed playback must not
+                                        // leave the temp file behind either.
+                                        runCatching { tempFile.delete() }
+                                        runCatching { mp.reset() }
+                                        true
+                                    }
+                                    mediaPlayer.prepareAsync()
                                     isPlaying = true
-                                    
+
                                     mediaPlayer.setOnCompletionListener {
                                         isPlaying = false
                                         // PRIVACY: nothing of the recording may
@@ -683,6 +701,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     }
                                 } catch(e: Exception) {
                                     e.printStackTrace()
+                                    isPlaying = false
                                 }
                             }
                         },

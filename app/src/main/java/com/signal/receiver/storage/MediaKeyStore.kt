@@ -170,25 +170,43 @@ class MediaKeyStore(
         out
     }.getOrNull()
 
+    private val persistMutex = Any()
+
     private fun persistToCache(keys: Map<String, DevKey>) {
-        runCatching {
-            val json = JSONObject()
-            for ((did, k) in keys) {
-                json.put(did, JSONObject().put("keyId", k.keyId).put("key", Base64.getEncoder().encodeToString(k.raw)))
-            }
-            val plain = json.toString().toByteArray(Charsets.UTF_8)
-            val wk = obtainWrapKey()
-            val out = if (wk != null) {
-                val iv = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
-                val c = Cipher.getInstance("AES/GCM/NoPadding")
-                c.init(Cipher.ENCRYPT_MODE, wk, GCMParameterSpec(128, iv))
-                byteArrayOf(WRAP_KEYSTORE.toByte()) + iv + c.doFinal(plain)
-            } else {
-                byteArrayOf(WRAP_PLAIN.toByte()) + plain
-            }
-            cacheFile.parentFile?.mkdirs()
-            cacheFile.writeBytes(out)
-        }.onFailure { Log.w(TAG, "cache persist failed: ${it.message}") }
+        // v1.22.14 (audit): serialized + atomic (tmp + rename). ensureOwnKey
+        // and ensureAllKeys can persist from different threads (startup
+        // chain vs owner refresh), and a crash mid-write used to leave a
+        // truncated cache — recoverable (loadFromCache null → re-fetch) but
+        // avoidable; concurrent writes could also interleave. The Signal/
+        // History stores have had this exact treatment since v1.22.3.
+        synchronized(persistMutex) {
+            runCatching {
+                val json = JSONObject()
+                for ((did, k) in keys) {
+                    json.put(did, JSONObject().put("keyId", k.keyId).put("key", Base64.getEncoder().encodeToString(k.raw)))
+                }
+                val plain = json.toString().toByteArray(Charsets.UTF_8)
+                val wk = obtainWrapKey()
+                val out = if (wk != null) {
+                    val iv = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+                    val c = Cipher.getInstance("AES/GCM/NoPadding")
+                    c.init(Cipher.ENCRYPT_MODE, wk, GCMParameterSpec(128, iv))
+                    byteArrayOf(WRAP_KEYSTORE.toByte()) + iv + c.doFinal(plain)
+                } else {
+                    byteArrayOf(WRAP_PLAIN.toByte()) + plain
+                }
+                cacheFile.parentFile?.mkdirs()
+                val tmp = File(cacheFile.parentFile, cacheFile.name + ".tmp")
+                tmp.writeBytes(out)
+                if (!tmp.renameTo(cacheFile)) {
+                    // Cross-filesystem rename can fail on exotic mounts —
+                    // fall back to the direct write (old behavior) so a
+                    // persistence NEVER silently no-ops.
+                    cacheFile.writeBytes(out)
+                    runCatching { tmp.delete() }
+                }
+            }.onFailure { Log.w(TAG, "cache persist failed: ${it.message}") }
+        }
     }
 
     private fun registerAll(keys: Map<String, DevKey>) {

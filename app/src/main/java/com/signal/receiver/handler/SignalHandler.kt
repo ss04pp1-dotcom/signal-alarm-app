@@ -991,6 +991,35 @@ object SignalHandler {
             }
 
             SignalType.alarm, SignalType.both -> {
+                // v1.22.14 CANCEL-GUARD (the race the owner hit): the owner
+                // can press STOP REMOTE ALARM (or the identify-ring's 6 s
+                // auto-stop fires) BEFORE a frozen phone picked the ALARM
+                // signal up. FCM does not guarantee ordering, and the stop
+                // can even overtake the alarm through the fallback listener
+                // — without this guard the late-landing alarm then rang
+                // ORPHANED (nobody was going to stop it; on Android 13+ the
+                // kid cannot even stop it locally). The owner's STOP marks
+                // the still-undelivered alarm doc status=stopped (the same
+                // cancel-before-pickup the LIVE paths have had since
+                // v1.11.0) — honor it here: skip the ring entirely. An
+                // unreadable doc (offline) stays optimistic, exactly like
+                // the live_* branches.
+                val cancelled = runCatching {
+                    app.firestoreRepository.readSignalStatus(signal.signalId)
+                }.getOrNull()
+                if (cancelled == SignalStatus.stopped) {
+                    Log.i(
+                        TAG,
+                        "Alarm signal ${signal.signalId} cancelled by owner before " +
+                            "pickup — not ringing"
+                    )
+                    // The wake WAS processed (correctly declined) — delivered
+                    // is the honest terminal, so the owner's watcher does not
+                    // sit on "waiting…" for the 24 h TTL.
+                    runCatching { app.firestoreRepository.markSignalDelivered(signal.signalId) }
+                        .onFailure { Log.w(TAG, "Could not mark delivered: ${it.message}") }
+                    return
+                }
                 // v1.7.5: a direct background FGS start throws on Android 12+
                 // when the signal arrived via the fallback listener (no FCM
                 // window). Fall back to the overlay trampoline — from a resumed

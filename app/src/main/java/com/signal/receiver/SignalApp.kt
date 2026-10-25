@@ -305,12 +305,48 @@ class SignalApp : Application(), Configuration.Provider {
             Log.i(TAG, "presenceTick: account setup still pending on this phone")
         }
         val s = settingsStore.data.first()
+        // v1.22.14 (audit B1): re-validate the paired flag on every tick.
+        // `paired` means "this session carries the kid custom-token claims".
+        // A revoked session (owner changed the account password — Firebase
+        // invalidates every refresh token for the uid) silently fell back
+        // to the ANONYMOUS sign-in from startupChain while paired stayed
+        // true: every Firestore write was PERMISSION_DENIED forever, the
+        // self-heal never triggered, and the phone stayed half-deaf with no
+        // honest state. The flag is cleared the moment the session no
+        // longer carries kid claims; the next tick then re-attempts
+        // pairing (and picks up a fresh account_link through the worker
+        // poll channel when the owner relinks).
+        if (com.signal.receiver.util.AppMode.KID && s.paired) {
+            val u = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
+            if (u == null || u.isAnonymous) {
+                runCatching { settingsStore.setPaired(false) }
+                    .onFailure { Log.w(TAG, "paired-flag clear failed: ${it.message}") }
+                Log.w(TAG, "paired flag cleared — session lost its kid claims (revoked or replaced)")
+            }
+        }
         if (s.deviceId.isBlank() || !s.fcmRegistered) {
             runCatching { fcmRegistrar.ensureRegistered() }
                 .onFailure { Log.w(TAG, "Registration retry deferred: ${it.message}") }
         } else {
             firestoreRepository.heartbeat()
-                .onFailure { Log.w(TAG, "Heartbeat failed: ${it.message}") }
+                .onFailure { e ->
+                    Log.w(TAG, "Heartbeat failed: ${e.message}")
+                    // v1.22.14 (audit B1, second half): a LIVE session the
+                    // rules still refuse means the claims are no longer
+                    // honored (revoked kid token, or the doc's pairing
+                    // identity was healed/re-targeted by the worker) — clear
+                    // the flag so the next tick re-pairs instead of burning
+                    // a denied write every 15 minutes.
+                    if (com.signal.receiver.util.AppMode.KID && s.paired) {
+                        val fsErr = e as? com.google.firebase.firestore.FirebaseFirestoreException
+                        if (fsErr?.code ==
+                            com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED
+                        ) {
+                            runCatching { settingsStore.setPaired(false) }
+                            Log.w(TAG, "paired flag cleared — rules refused the heartbeat (claims not honored)")
+                        }
+                    }
+                }
         }
         // v1.10.1 — missed-signal catch-up: re-check the newest signals for
         // this device on every wake. If the push shortcut (Vercel) was

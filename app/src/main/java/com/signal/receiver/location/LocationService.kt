@@ -77,6 +77,15 @@ class LocationService : LifecycleService() {
             super.onLocationResult(locationResult)
             val location: Location? = locationResult.lastLocation
             if (location == null) return
+            // v1.22.14 (audit): refresh the wake lock on every fix. It was
+            // acquired ONCE with a 10-min cap while the session cap is 60
+            // minutes — after minute 10 the CPU could doze mid-session on
+            // aggressive ROMs and the Firestore upload writes stalled
+            // until the next wake. acquireWakeLock() early-returns while
+            // still held, so this is a no-op until the lock is about to
+            // expire; when GPS stops flowing the lock then lapses naturally
+            // instead of being held for the whole hour.
+            acquireWakeLock()
             // v1.22.3 (audit M/privacy): GPS coordinates used to go to
             // logcat on every fix — a parental-monitoring app leaking the
             // child's live position to any attached log reader. Never again.
