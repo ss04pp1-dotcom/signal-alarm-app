@@ -104,6 +104,22 @@ data class RtUiState(
      *  live picture's edges are cut). Field case: wide off on the 8 MP
      *  front camera = 1440x1080 crop vs the 3264x2448 readout. */
     val fovFull: Boolean? = null,
+    /** v1.22.20 SMOOTH VIDEO: the camera phone's uplink level from its
+     *  5 s netinfo reports — "good|weak|bad" ("" = no report yet: the
+     *  first seconds of the session, or a pre-v1.22.20 kid). Capacity-
+     *  based (its own bandwidth estimate + RTT) — the SOFT-but-smooth
+     *  side of the verdict. */
+    val netKidLevel: String = "",
+    /** v1.22.20: the kid report's raw numbers ("up=310|bw=350|rtt=210|
+     *  fps=15|816x612") for the detail line under the video. */
+    val netKidText: String = "",
+    /** v1.22.20: THIS phone's own arrival level ("good|weak|bad", "" =
+     *  not measured yet) — EXPERIENCE-based (inbound loss / freezes /
+     *  decode fps), the packets-died-on-arrival side of the verdict. */
+    val netOwnLevel: String = "",
+    /** v1.22.20: this phone's arrival numbers ("in=2300|loss=0.4|rtt=
+     *  120|fps=24") for the detail line under the video. */
+    val netOwnText: String = "",
 )
 
 /** One row of the remote APP USAGE report (label, minutes, last used). */

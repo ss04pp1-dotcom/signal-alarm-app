@@ -128,6 +128,26 @@ class RealtimeClient(private val context: Context) {
         fun onCameraActual(info: String) {}
 
         /**
+         * v1.22.20 SMOOTH VIDEO / WHOSE NETWORK: the camera phone's 5-second
+         * uplink report — level "good|weak|bad" for ITS send capacity (the
+         * bandwidth estimate the encoder obeys + RTT), detail
+         * "up=310|bw=350|rtt=210|fps=15|816x612". The owner combines it with
+         * [onLocalNet] to name whose network is the bottleneck on screen.
+         * Default no-op for compat (an old owner ignores the kid's texts;
+         * an old kid simply never sends them).
+         */
+        fun onRemoteNet(level: String, detail: String) {}
+
+        /**
+         * v1.22.20: THIS phone's own arrival quality every 5 s — level
+         * "good|weak|bad" from inbound loss / freezes / decode fps (what
+         * the owner's eyes actually experience; a soft-but-continuous
+         * picture is the kid's report to make, not this one), detail
+         * "in=2300|loss=0.4|rtt=120|fps=24". Default no-op for compat.
+         */
+        fun onLocalNet(level: String, detail: String) {}
+
+        /**
          * v1.22.0 SCREEN CONTROL: the kid's per-command ack for one of the
          * owner's ctl: messages. outcome is "ok" (the gesture completed /
          * the key ran), "cancelled" (a newer gesture interrupted it — normal)
@@ -217,6 +237,21 @@ class RealtimeClient(private val context: Context) {
      *  reported to the listener for the CURRENT pc — re-armed on a
      *  relay-retry rebuild so the retry's first decoded frame reports too. */
     @Volatile private var videoFormatReported = false
+
+    /** v1.22.20: the inbound net-quality monitor runs at most once per
+     *  client (re-armed on a relay-retry rebuild like [videoFormatReported]). */
+    @Volatile private var netMonitorStarted = false
+
+    /** v1.22.20: deltas for the owner-side receive-rate / loss math —
+     *  ONLY the monitor coroutine touches them (single reader/writer,
+     *  sequenced by the 5 s delay between rounds). */
+    private var netLastInBytes = -1L
+    private var netLastInTs = 0L
+    private var netLastRecv = -1L
+    private var netLastLost = -1L
+    private var netLastDecoded = -1L
+    private var netLastDropped = -1L
+    private var netLastFrozen = -1L
 
     /** v1.21.4 (audit M10): the SCTP data channel reached OPEN at least
      *  once. In CHECK mode the ping (and its pong watchdog) only arm on
@@ -540,6 +575,17 @@ class RealtimeClient(private val context: Context) {
                 // pc is a fresh receiver whose first decoded frame must be
                 // reported again (the owner's live status line refreshes).
                 videoFormatReported = false
+                // v1.22.20: the net-quality monitor re-arms the same way,
+                // and its rate/loss deltas restart from the new pc's
+                // counters (cumulative stats reset with the receiver).
+                netMonitorStarted = false
+                netLastInBytes = -1L
+                netLastInTs = 0L
+                netLastRecv = -1L
+                netLastLost = -1L
+                netLastDecoded = -1L
+                netLastDropped = -1L
+                netLastFrozen = -1L
                 gotDataChannelFrame = false
                 // v1.21.5 (audit N3): dcOpened too — after a relay-retry
                 // rebuild in CHECK mode the old flag kept
@@ -751,6 +797,12 @@ class RealtimeClient(private val context: Context) {
                             // owner's verification that the full-sensor
                             // 4:3 view (not a cropped sub-mode) is live.
                             startVideoFormatReport()
+                            // v1.22.20 SMOOTH VIDEO: watch THIS side's
+                            // arrival quality every 5 s (loss / freezes /
+                            // decode fps) — the owner-side half of the
+                            // "whose network is bad" verdict, next to the
+                            // kid's netinfo reports.
+                            startNetMonitor()
                         }
                         // v1.17.3 (audit F1): the screen kinds stream JPEGs
                         // over the DATA CHANNEL, so framesDecodedNow() (RTP
@@ -965,6 +1017,22 @@ class RealtimeClient(private val context: Context) {
                     if (message.startsWith("camactual:")) {
                         val info = message.removePrefix("camactual:").take(80)
                         listener?.onCameraActual(info)
+                        return
+                    }
+                    // v1.22.20 SMOOTH VIDEO: the kid's 5 s uplink report —
+                    // "netinfo:weak|up=310|bw=350|rtt=210|fps=15|816x612".
+                    // The level names the CAMERA phone's send capacity; this
+                    // phone's own arrival stats (onLocalNet) complete the
+                    // "whose network is bad" verdict on screen.
+                    if (message.startsWith("netinfo:")) {
+                        val body = message.removePrefix("netinfo:").take(120)
+                        val level = body.substringBefore('|')
+                        if (level == "good" || level == "weak" || level == "bad") {
+                            val detail = if (body.contains('|')) {
+                                body.substringAfter('|')
+                            } else ""
+                            listener?.onRemoteNet(level, detail)
+                        }
                         return
                     }
                     // v1.22.0 SCREEN CONTROL: the kid's per-command acks
@@ -1583,6 +1651,211 @@ class RealtimeClient(private val context: Context) {
                             return@runCatching Triple(w.toInt(), h.toInt(), fps)
                         }
                         null
+                    }.getOrNull()
+                    if (result.isActive) result.complete(value)
+                }
+            })
+        }.isSuccess
+        if (!queued) result.complete(null)
+        return result.await()
+    }
+
+    /** v1.22.20: one inbound-video stats snapshot (cumulative counters
+     *  where the spec counts cumulatively; -1 = this build does not
+     *  expose the member — every consumer must treat -1 as unknown). */
+    private data class InboundNetSnapshot(
+        val bytesReceived: Long,
+        val packetsReceived: Long,
+        val packetsLost: Long,
+        val framesDecoded: Long,
+        val framesDropped: Long,
+        val freezeCount: Long,
+        val framesPerSecond: Double,
+        val rttMs: Double,
+        val bwBps: Double,
+    )
+
+    /**
+     * v1.22.20 SMOOTH VIDEO / WHOSE NETWORK — the owner-side half of the
+     * verdict. Every 5 s while live, read the inbound video's ARRIVAL
+     * quality (packet loss, receive rate, decode fps, dropped frames and
+     * freeze counter where this webrtc build exposes them) and hand it to
+     * the listener.
+     *
+     * The level is deliberately EXPERIENCE-based, not capacity-based: a
+     * soft-but-continuous picture means the kid's uplink throttled (the
+     * kid's own netinfo already says "weak" — its report, its name), so
+     * THIS side only cries when packets die ON ARRIVAL or the picture
+     * stutters, which is what the owner's eyes actually suffer. That
+     * split is what lets the screen name the honest side: clean arrival +
+     * weak kid = CAMERA phone; loss/freeze on arrival = THIS phone.
+     * Best-effort at every layer — a diagnostics path can never break a
+     * live session.
+     */
+    private fun startNetMonitor() {
+        if (netMonitorStarted) return
+        netMonitorStarted = true
+        // v1.22.3-style epoch tie: a relay-retry rebuild bumps pcEpoch,
+        // which retires THIS coroutine on its next round (the rebuild also
+        // re-arms netMonitorStarted, so the new pc's CONNECTED starts a
+        // fresh one). Without the tie, two monitors would share the delta
+        // baselines below and garble each other's rates.
+        val epoch = pcEpoch.get()
+        scope.launch {
+            while (!stopped && pcEpoch.get() == epoch) {
+                delay(5_000L)
+                if (stopped || pcEpoch.get() != epoch) return@launch
+                val snap = inboundNetNow() ?: continue
+                val now = SystemClock.elapsedRealtime()
+                // Receive rate over the window (cumulative bytes).
+                var inKbps = -1
+                if (netLastInBytes >= 0 && snap.bytesReceived > netLastInBytes &&
+                    netLastInTs > 0
+                ) {
+                    val dt = (now - netLastInTs) / 1000.0
+                    if (dt >= 1.0) {
+                        inKbps = (
+                            (snap.bytesReceived - netLastInBytes) * 8 /
+                                dt / 1000.0
+                            ).toInt()
+                    }
+                }
+                // Loss over the window (lost / (received + lost)); a
+                // negative delta (spec allows counter corrections) is
+                // clamped to 0, never trusted as evidence.
+                var lossPct = -1.0
+                if (netLastRecv >= 0 && snap.packetsReceived >= 0 &&
+                    snap.packetsLost >= 0
+                ) {
+                    val dRecv = snap.packetsReceived - netLastRecv
+                    val dLost = (snap.packetsLost - netLastLost).coerceAtLeast(0)
+                    val denom = dRecv + dLost
+                    if (denom > 0) lossPct = dLost * 100.0 / denom
+                }
+                // Dropped-frame ratio over the window (decode-side
+                // congestion evidence; unknown on builds without the
+                // counter — -1 stays -1, never mistaken for 0%).
+                var dropPct = -1.0
+                if (netLastDropped >= 0 && snap.framesDropped >= 0 &&
+                    netLastDecoded >= 0 && snap.framesDecoded >= 0
+                ) {
+                    val dDrop = (snap.framesDropped - netLastDropped).coerceAtLeast(0)
+                    val dDec = (snap.framesDecoded - netLastDecoded).coerceAtLeast(0)
+                    val denom = dDrop + dDec
+                    if (denom > 0) dropPct = dDrop * 100.0 / denom
+                }
+                // Freeze events this window (freezeCount is cumulative
+                // where exposed; 0 delta = none).
+                val dFrozen = if (netLastFrozen >= 0 && snap.freezeCount >= 0) {
+                    (snap.freezeCount - netLastFrozen).coerceAtLeast(0)
+                } else -1L
+                // Advance the baselines.
+                if (snap.bytesReceived >= 0) {
+                    netLastInBytes = snap.bytesReceived
+                    netLastInTs = now
+                }
+                if (snap.packetsReceived >= 0) netLastRecv = snap.packetsReceived
+                if (snap.packetsLost >= 0) netLastLost = snap.packetsLost
+                if (snap.framesDecoded >= 0) netLastDecoded = snap.framesDecoded
+                if (snap.framesDropped >= 0) netLastDropped = snap.framesDropped
+                if (snap.freezeCount >= 0) netLastFrozen = snap.freezeCount
+
+                // EXPERIENCE-based level: loss on arrival, freezes, or a
+                // decode rate that has all but stopped. fps 0.0 exactly is
+                // IGNORED (a sampling gap between stats rounds, not proof
+                // of a freeze — the no-frames watchdog owns real silence).
+                val fps = snap.framesPerSecond
+                val bad = lossPct > 8.0 || (fps in 0.1..2.4)
+                val weak = lossPct > 2.5 || dropPct > 15.0 ||
+                    (fps in 0.1..4.9) || (dFrozen > 2)
+                val level = when {
+                    bad -> "bad"
+                    weak -> "weak"
+                    else -> "good"
+                }
+                val detail = buildString {
+                    if (inKbps >= 0) append("in=").append(inKbps)
+                    if (lossPct >= 0) {
+                        append("|loss=").append(Math.round(lossPct * 10) / 10.0)
+                    }
+                    if (snap.rttMs >= 0) {
+                        append("|rtt=").append(Math.round(snap.rttMs))
+                    }
+                    if (fps > 0) append("|fps=").append(Math.round(fps))
+                    if (dropPct >= 0) append("|drop=").append(Math.round(dropPct))
+                    if (dFrozen > 0) append("|frz=").append(dFrozen)
+                    if (snap.bwBps > 0) {
+                        append("|bw=").append((snap.bwBps / 1000).toInt())
+                    }
+                }
+                Log.i(TAG, "owner net: $level $detail")
+                listener?.onLocalNet(level, detail)
+            }
+        }
+    }
+
+    /**
+     * v1.22.20: the inbound video track's ARRIVAL counters from
+     * pc.getStats (inbound-rtp + the selected candidate pair), or null
+     * when stats cannot be read yet. Same callback-bridging pattern as
+     * [inboundVideoFormatNow]. Members absent on a given webrtc build
+     * stay -1 — never mistaken for a zero.
+     */
+    private suspend fun inboundNetNow(): InboundNetSnapshot? {
+        val p = pc ?: return null
+        val result = CompletableDeferred<InboundNetSnapshot?>()
+        val queued = runCatching {
+            p.getStats(object : RTCStatsCollectorCallback {
+                override fun onStatsDelivered(report: RTCStatsReport?) {
+                    val value = runCatching {
+                        if (report == null) return@runCatching null
+                        val stats =
+                            report.getStatsMap() as? Map<String, Any?> ?: return@runCatching null
+                        var snap: InboundNetSnapshot? = null
+                        var bw = -1.0
+                        var rtt = -1.0
+                        for (anyS in stats.values) {
+                            val s = anyS as? RTCStats ?: continue
+                            val m = s.getMembers() as? Map<String, Any?> ?: continue
+                            when (s.getType()) {
+                                "inbound-rtp" -> {
+                                    // Only the VIDEO receiver carries
+                                    // frameWidth; the kind member is checked
+                                    // when the build exposes it.
+                                    val mediaKind = m["kind"] as? String
+                                    if (mediaKind == "audio") continue
+                                    if (mediaKind == null &&
+                                        m["frameWidth"] == null
+                                    ) continue
+                                    if (snap == null) {
+                                        snap = InboundNetSnapshot(
+                                            bytesReceived = (m["bytesReceived"] as? Number)?.toLong() ?: -1L,
+                                            packetsReceived = (m["packetsReceived"] as? Number)?.toLong() ?: -1L,
+                                            packetsLost = (m["packetsLost"] as? Number)?.toLong() ?: -1L,
+                                            framesDecoded = (m["framesDecoded"] as? Number)?.toLong() ?: -1L,
+                                            framesDropped = (m["framesDropped"] as? Number)?.toLong() ?: -1L,
+                                            freezeCount = (m["freezeCount"] as? Number)?.toLong() ?: -1L,
+                                            framesPerSecond = (m["framesPerSecond"] as? Number)?.toDouble() ?: 0.0,
+                                            rttMs = -1.0,
+                                            bwBps = -1.0,
+                                        )
+                                    }
+                                }
+                                "candidate-pair" -> {
+                                    val selected = m["selected"] as? Boolean
+                                    val nominated = m["nominated"] as? Boolean
+                                    val state = m["state"] as? String
+                                    if (selected != true &&
+                                        !(nominated == true && state == "succeeded")
+                                    ) continue
+                                    (m["availableIncomingBitrate"] as? Number)
+                                        ?.let { bw = it.toDouble() }
+                                    (m["currentRoundTripTime"] as? Number)
+                                        ?.let { rtt = it.toDouble() * 1000 }
+                                }
+                            }
+                        }
+                        snap?.copy(rttMs = rtt, bwBps = bw)
                     }.getOrNull()
                     if (result.isActive) result.complete(value)
                 }

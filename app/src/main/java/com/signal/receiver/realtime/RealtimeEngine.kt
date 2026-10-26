@@ -1132,6 +1132,11 @@ class RealtimeEngine(
         // session is gone (it would sendText into a dead channel).
         camActualReport?.let { camMeterHandler.removeCallbacks(it) }
         camActualReport = null
+        // v1.22.20: same for the periodic network monitor — a late tick
+        // must never sendText into a dead channel (and must not leak a
+        // self-reposting runnable past the engine it belonged to).
+        netReportTick?.let { netHandler.removeCallbacks(it) }
+        netReportTick = null
         // v1.22.3 (audit H14): invalidate in-flight SDP callbacks BEFORE
         // the teardown below disposes the pc they may be about to touch.
         pcEpoch.incrementAndGet()
@@ -1189,6 +1194,13 @@ class RealtimeEngine(
                     // negotiated — some builds reject setParameters before
                     // the answer exists, and this one must not be missable.
                     post { applyPreferFramerate() }
+                    // v1.22.20 SMOOTH VIDEO: camera kinds also start the
+                    // 5 s uplink monitor — the kid-side half of the "whose
+                    // network is bad" verdict (see startNetMonitor).
+                    if (kind == RealtimeService.KIND_CAMERA ||
+                        kind == RealtimeService.KIND_CAM_AUDIO ||
+                        kind == RealtimeService.KIND_BACK_CAMERA
+                    ) startNetMonitor()
                 }
                 PeerConnection.PeerConnectionState.FAILED ->
                     listener.onStateChanged("failed")
@@ -1565,6 +1577,22 @@ class RealtimeEngine(
      * frames on a weak link, so live video stays in motion. Safe on audio
      * kinds (no video senders -> no-op) and on any failure (best-effort,
      * logged, never fatal).
+     *
+     * v1.22.20 SMOOTH VIDEO: the same call now also writes the EXPLICIT
+     * adaptation ladder on the video encoding — minBitrateBps 150 kbps,
+     * maxBitrateBps 3 Mbps. Why this matters: with no bounds the encoder
+     * adapts somewhere between its conservative start (~300 kbps) and the
+     * media-engine default ceiling, ramping slowly and rarely probing high
+     * — the user's field ask is "clear when the network is good, softer
+     * but SMOOTH when it is bad, automatic both ways". The floor keeps a
+     * genuinely weak uplink from collapsing the picture into blocks (the
+     * encoder has a sane minimum to shed TO), the ceiling gives a healthy
+     * link real headroom to sharpen into (the full-sensor wide modes carry
+     * real detail), and MAINTAIN_FRAMERATE above decides WHICH dimension
+     * is shed on the way down — always pixels, never motion. Pre-negotiation
+     * the encodings list can be empty (Unified Plan fills it at the m-line);
+     * the CONNECTED retry is guaranteed to see it, which is why the retry
+     * exists.
      */
     private fun applyPreferFramerate() {
         val p = pc ?: return
@@ -1575,11 +1603,175 @@ class RealtimeEngine(
                 val params = sender.parameters ?: continue
                 params.degradationPreference =
                     RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+                // v1.22.20: the explicit bitrate ladder — see kdoc.
+                val enc = params.encodings.firstOrNull()
+                if (enc != null) {
+                    enc.minBitrateBps = 150_000
+                    enc.maxBitrateBps = 3_000_000
+                }
                 if (!sender.setParameters(params)) {
                     Log.w(TAG, "degradationPreference not accepted yet (will retry on CONNECTED)")
                 }
             }
         }.onFailure { Log.w(TAG, "degradation preference skip: ${it.message}") }
+    }
+
+    // ------------------------------------------------------------------
+    // v1.22.20 SMOOTH VIDEO / WHOSE NETWORK — the kid-side half of the
+    // adaptive-quality story. The encoder side (MAINTAIN_FRAMERATE + the
+    // explicit 150 kbps..3 Mbps ladder above) already delivers the user's
+    // contract: a weak link makes the picture SOFTER, never choppier, and
+    // recovery is automatic. This monitor adds the ANSWERABILITY the user
+    // asked for ("kar network kharap dekha jabe") — every 5 s it reads
+    // THIS phone's uplink truth from pc.getStats (the bandwidth estimate
+    // the encoder itself obeys, the measured send rate, the encoder's
+    // live fps + size, the path RTT) and ships a tiny text to the owner:
+    //   netinfo:weak|up=310|bw=350|rtt=210|fps=15|816x612
+    // The OWNER cross-references it with its OWN arrival stats (loss /
+    // freezes — RealtimeClient.startNetMonitor) and names the side on
+    // screen: clean arrival + weak kid uplink = "camera phone's net",
+    // loss/freeze on arrival = "this phone's net". Deliberately NO loss
+    // member in the kid's LEVEL — the loss the owner measures (and echoes
+    // back via RTCP) belongs to the owner's verdict, not this one, or the
+    // two halves would double-count the same packets and blur the name.
+    // ------------------------------------------------------------------
+    @Volatile private var netReportTick: Runnable? = null
+    private val netHandler = Handler(Looper.getMainLooper())
+
+    /** Deltas for the send-rate computation (cumulative bytes over the
+     *  5 s window). Written from the getStats callback, read on the next
+     *  round — @Volatile keeps the latest pair visible across threads. */
+    @Volatile private var netLastOutBytes = -1L
+    @Volatile private var netLastOutTs = 0L
+
+    /** Self-reposting 5 s monitor — started once per CONNECTED camera
+     *  session, cancelled by stop() and by any tick that sees [stopped].
+     *  Idempotent (a relay-retry CONNECTED must not stack a second tick). */
+    private fun startNetMonitor() {
+        if (netReportTick != null) return
+        netLastOutBytes = -1L
+        netLastOutTs = 0L
+        val tick = object : Runnable {
+            override fun run() {
+                if (stopped) {
+                    netReportTick = null
+                    return
+                }
+                collectNetStats()
+                if (!stopped) netHandler.postDelayed(this, 5_000L)
+            }
+        }
+        netReportTick = tick
+        netHandler.postDelayed(tick, 5_000L)
+    }
+
+    /** One stats round -> level + compact report to the owner. The level
+     *  is CAPACITY-based (this is the only side that can see the uplink's
+     *  bandwidth estimate): bad below 200 kbps (even the 150 kbps floor is
+     *  unreachable — stutters are likely), weak below 700 kbps (noticeably
+     *  soft but still continuous) or a genuinely awful RTT; good otherwise.
+     *  Every layer best-effort: a diagnostics path must never break a live
+     *  session. */
+    private fun collectNetStats() {
+        val p = pc ?: return
+        runCatching {
+            p.getStats(object : RTCStatsCollectorCallback {
+                override fun onStatsDelivered(report: RTCStatsReport?) {
+                    runCatching {
+                        if (stopped || report == null) return
+                        val stats =
+                            report.getStatsMap() as? Map<String, Any?> ?: return
+                        var outBytes = -1L
+                        var encFps = 0.0
+                        var encW = 0
+                        var encH = 0
+                        var bwBps = -1.0
+                        var rttMs = -1.0
+                        for (anyS in stats.values) {
+                            val s = anyS as? RTCStats ?: continue
+                            val m = s.getMembers() as? Map<String, Any?> ?: continue
+                            when (s.getType()) {
+                                "outbound-rtp" -> {
+                                    // Only the VIDEO sender carries
+                                    // framesPerSecond; the kind member is
+                                    // checked when the build exposes it.
+                                    val mediaKind = m["kind"] as? String
+                                    if (mediaKind == "audio") continue
+                                    if (mediaKind == null &&
+                                        m["framesPerSecond"] == null
+                                    ) continue
+                                    (m["bytesSent"] as? Number)
+                                        ?.let { outBytes = it.toLong() }
+                                    (m["framesPerSecond"] as? Number)
+                                        ?.let { encFps = it.toDouble() }
+                                    (m["frameWidth"] as? Number)
+                                        ?.let { encW = it.toInt() }
+                                    (m["frameHeight"] as? Number)
+                                        ?.let { encH = it.toInt() }
+                                }
+                                "candidate-pair" -> {
+                                    val selected = m["selected"] as? Boolean
+                                    val nominated = m["nominated"] as? Boolean
+                                    val state = m["state"] as? String
+                                    if (selected != true &&
+                                        !(nominated == true && state == "succeeded")
+                                    ) continue
+                                    (m["availableOutgoingBitrate"] as? Number)
+                                        ?.let { bwBps = it.toDouble() }
+                                    (m["currentRoundTripTime"] as? Number)
+                                        ?.let { rttMs = it.toDouble() * 1000 }
+                                }
+                            }
+                        }
+                        // Send rate over the window (cumulative bytes).
+                        val now = SystemClock.elapsedRealtime()
+                        var upKbps = -1
+                        if (netLastOutBytes >= 0 && outBytes > netLastOutBytes &&
+                            netLastOutTs > 0
+                        ) {
+                            val dt = (now - netLastOutTs) / 1000.0
+                            if (dt >= 1.0) {
+                                upKbps = (
+                                    (outBytes - netLastOutBytes) * 8 /
+                                        dt / 1000.0
+                                    ).toInt()
+                            }
+                        }
+                        if (outBytes >= 0) {
+                            netLastOutBytes = outBytes
+                            netLastOutTs = now
+                        }
+                        val bad = (bwBps > 0 && bwBps < 200_000) || rttMs > 1_000
+                        val weak = (bwBps > 0 && bwBps < 700_000) || rttMs > 500
+                        val level = when {
+                            bad -> "bad"
+                            weak -> "weak"
+                            else -> "good"
+                        }
+                        val msg = buildString {
+                            append("netinfo:").append(level)
+                            if (upKbps >= 0) append("|up=").append(upKbps)
+                            if (bwBps > 0) {
+                                append("|bw=").append((bwBps / 1000).toInt())
+                            }
+                            if (rttMs >= 0) {
+                                append("|rtt=").append(Math.round(rttMs))
+                            }
+                            if (encFps > 0) {
+                                append("|fps=").append(Math.round(encFps))
+                            }
+                            if (encW > 0 && encH > 0) {
+                                append("|").append(encW).append("x").append(encH)
+                            }
+                        }
+                        Log.i(TAG, "kid net: $msg")
+                        sendText(msg)
+                    }.onFailure {
+                        Log.w(TAG, "net stats parse failed: ${it.message}")
+                    }
+                }
+            })
+        }.onFailure { Log.w(TAG, "net getStats failed: ${it.message}") }
     }
 
     /**

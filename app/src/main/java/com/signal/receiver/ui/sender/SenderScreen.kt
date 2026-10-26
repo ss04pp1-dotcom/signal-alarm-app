@@ -88,6 +88,86 @@ import com.signal.receiver.ui.theme.Success
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
 
+// =============================================================================
+// v1.22.20 SMOOTH VIDEO / WHOSE NETWORK — the "kar network kharap"
+// helpers. Two 5-second reports meet here: the KID's uplink capacity
+// (RtUiState.netKidLevel, from its netinfo texts — CAPACITY-based: its
+// own bandwidth estimate + RTT) and THIS phone's arrival quality
+// (netOwnLevel — EXPERIENCE-based: inbound loss / freezes / decode
+// fps). The honest attribution rule mirrors how the halves are
+// classified on the wire:
+//   * loss/freeze ON ARRIVAL  -> evidence against THIS phone (packets
+//     die before they get here);
+//   * clean arrival + a weak kid uplink -> the CAMERA phone (its link
+//     is the throttle — the picture goes soft but stays in motion,
+//     which is exactly the v1.22.20 encoder contract);
+//   * a kid that never reports (pre-v1.22.20 app) is never guessed at.
+// =============================================================================
+
+/** "up=310|bw=350|rtt=210|fps=15|816x612" ->
+ *  "up 310 kbps · bw 350 kbps · rtt 210 ms · 15 fps · 816x612". */
+private fun netPretty(detail: String): String =
+    detail.split('|').mapNotNull { part ->
+        when {
+            part.isBlank() -> null
+            !part.contains('=') -> part
+            else -> {
+                val k = part.substringBefore('=')
+                val v = part.substringAfter('=')
+                when (k) {
+                    "up", "in", "bw" -> "$k $v kbps"
+                    "rtt" -> "rtt $v ms"
+                    "loss", "drop" -> "$k $v%"
+                    "fps" -> "$v fps"
+                    "frz" -> "$v freezes"
+                    else -> "$k $v"
+                }
+            }
+        }
+    }.joinToString(" · ")
+
+/** The on-video badge when either side is weak/bad; null = all clear
+ *  (no badge for a GOOD link — the video itself is the good news). */
+private data class NetBadge(val text: String, val severe: Boolean)
+
+private fun netBadgeFor(kid: String, own: String): NetBadge? {
+    val ownHit = own == "weak" || own == "bad"
+    val kidHit = kid == "weak" || kid == "bad"
+    if (!ownHit && !kidHit) return null
+    val severe = own == "bad" || kid == "bad"
+    val who = when {
+        ownHit && kidHit -> "BOTH PHONES"
+        ownHit -> "THIS PHONE"
+        else -> "CAMERA PHONE"
+    }
+    return NetBadge(
+        (if (severe) "⚠ VERY WEAK NET — " else "⚠ WEAK NET — ") + who,
+        severe,
+    )
+}
+
+/** Theme color for a net level (unknown / no report = neutral gray). */
+private fun netLevelColor(level: String): Color = when (level) {
+    "good" -> Success
+    "weak" -> Amber
+    "bad" -> Error
+    else -> Color(0xFF9E9E9E)
+}
+
+/** The camera phone's uplink line (kid side of the verdict). */
+private fun netKidLine(level: String, detail: String): String =
+    if (level.isBlank()) {
+        "Camera phone's net: no report (old app?)"
+    } else {
+        "Camera phone's net: " + level.uppercase() +
+            (if (detail.isBlank()) "" else " — ${netPretty(detail)}")
+    }
+
+/** This phone's arrival line (owner side of the verdict). */
+private fun netOwnLine(level: String, detail: String): String =
+    "Your net (receiving): " + level.uppercase() +
+        (if (detail.isBlank()) "" else " — ${netPretty(detail)}")
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
@@ -1212,6 +1292,29 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                                 .padding(horizontal = 8.dp, vertical = 3.dp),
                                         )
                                     }
+                                    // v1.22.20 SMOOTH VIDEO: the whose-network
+                                    // badge — amber/red the moment either
+                                    // side's 5 s report goes weak/bad, naming
+                                    // the side (mirror of the crop badge).
+                                    val netB = netBadgeFor(
+                                        state.rt.netKidLevel, state.rt.netOwnLevel
+                                    )
+                                    if (state.rt.phase == "live" && netB != null) {
+                                        Text(
+                                            netB.text,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            modifier = Modifier
+                                                .align(Alignment.TopStart)
+                                                .padding(8.dp)
+                                                .background(
+                                                    if (netB.severe) Error else Amber,
+                                                    RoundedCornerShape(6.dp),
+                                                )
+                                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        )
+                                    }
                                 }
                                 Text(
                                     "Tap the video for FULLSCREEN — rotate the " +
@@ -1230,6 +1333,34 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                }
+                                // v1.22.20 SMOOTH VIDEO / WHOSE NETWORK: the
+                                // two live network lines — whose link is the
+                                // bottleneck, with the numbers, refreshed
+                                // every 5 s. The kid line is its uplink
+                                // capacity (a soft-but-smooth picture is ITS
+                                // report to make); the own line is THIS
+                                // phone's arrival quality (loss/freeze on
+                                // arrival names THIS phone).
+                                if (state.rt.phase == "live") {
+                                    Text(
+                                        netKidLine(
+                                            state.rt.netKidLevel,
+                                            state.rt.netKidText
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = netLevelColor(state.rt.netKidLevel),
+                                    )
+                                    if (state.rt.netOwnLevel.isNotBlank()) {
+                                        Text(
+                                            netOwnLine(
+                                                state.rt.netOwnLevel,
+                                                state.rt.netOwnText
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = netLevelColor(state.rt.netOwnLevel),
+                                        )
+                                    }
                                 }
                                 // v1.22.15: the kid's REAL camera mode — capture
                                 // size, native readout, wide state. One glance
@@ -2492,6 +2623,28 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 .padding(horizontal = 8.dp, vertical = 3.dp),
                         )
                     }
+                    // v1.22.20: the whose-network badge in fullscreen too —
+                    // the verdict must be visible wherever the video is
+                    // watched, same as the crop badge above.
+                    val netB = netBadgeFor(
+                        state.rt.netKidLevel, state.rt.netOwnLevel
+                    )
+                    if (state.rt.phase == "live" && netB != null) {
+                        Text(
+                            netB.text,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(10.dp)
+                                .background(
+                                    if (netB.severe) Error else Amber,
+                                    RoundedCornerShape(6.dp),
+                                )
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
                     // Diagnostics stay readable in fullscreen — the same
                     // three lines as under the card video, on a dim strip.
                     Column(
@@ -2507,6 +2660,23 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color.White,
                             )
+                        }
+                        // v1.22.20 SMOOTH VIDEO / WHOSE NETWORK: the same two
+                        // live network lines as under the card video — the
+                        // bottleneck side, with the numbers, every 5 s.
+                        if (state.rt.phase == "live") {
+                            Text(
+                                netKidLine(state.rt.netKidLevel, state.rt.netKidText),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = netLevelColor(state.rt.netKidLevel),
+                            )
+                            if (state.rt.netOwnLevel.isNotBlank()) {
+                                Text(
+                                    netOwnLine(state.rt.netOwnLevel, state.rt.netOwnText),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = netLevelColor(state.rt.netOwnLevel),
+                                )
+                            }
                         }
                         if (state.rt.cameraInfo.isNotBlank()) {
                             Text(

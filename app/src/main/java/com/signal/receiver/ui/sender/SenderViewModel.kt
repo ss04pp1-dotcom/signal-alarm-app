@@ -2492,6 +2492,35 @@ init {
                     }
                 }
 
+                // v1.22.20 SMOOTH VIDEO / WHOSE NETWORK: the kid's 5 s
+                // uplink report (level + "up=…|bw=…|rtt=…"). Combined with
+                // onLocalNet below, this is the "whose network is bad"
+                // verdict the owner reads on screen: clean arrival here +
+                // weak kid uplink = camera phone's net.
+                override fun onRemoteNet(level: String, detail: String) {
+                    _ui.update { cur ->
+                        val r = cur.rt
+                        if (!r.active) return@update cur
+                        cur.copy(
+                            rt = r.copy(netKidLevel = level, netKidText = detail)
+                        )
+                    }
+                }
+
+                // v1.22.20: THIS phone's own arrival quality every 5 s
+                // (inbound loss / freezes / decode fps) — loss on arrival
+                // names THIS phone's side; a soft-but-continuous picture
+                // stays the kid's report to make.
+                override fun onLocalNet(level: String, detail: String) {
+                    _ui.update { cur ->
+                        val r = cur.rt
+                        if (!r.active) return@update cur
+                        cur.copy(
+                            rt = r.copy(netOwnLevel = level, netOwnText = detail)
+                        )
+                    }
+                }
+
                 // v1.20.0: the kid finished the requested camera swap.
                 override fun onCameraSide(side: String) {
                     _ui.update { cur ->

@@ -1,184 +1,175 @@
 #!/usr/bin/env python3
-"""v1.22.0 pre-flight checks — SCREEN CONTROL (the user's request: a fully
-standalone CONTROL tab in the bottom bar; remote control while the display
-looks off; PIN/pattern unlock through the visual loop).
-
-Feature map this release must ship COMPLETE:
-  owner tab -> rt_control signal -> kid wake (FCM) -> dim-lit display
-  (SCREEN_DIM lock + WATCH_CONTROL DimWake) -> frames over the existing
-  data-channel pump -> owner feed + touch overlay -> ctl: JSON commands ->
-  accessibility dispatchGesture / global actions -> per-command acks ->
-  session end: display locked back off (stealth), 10-min cap, honest
-  failure codes everywhere.
-
-Checks in this file (16):
-  version, accessibility capability flag (+ the two capabilities that must
-  STILL be absent), protocol bounds, kid-side injection entry points, the
-  honest-refusal paths, the dim-wake management (two layers + ownership
-  guard + lock-back), engine/client routing, SignalHandler gating, the
-  standalone tab, the UI's honest-warning texts, the unit tests, and the
-  org.json test dependency.
+"""v1.22.20 pre-push checks: SMOOTH VIDEO / adaptive quality / whose
+network — (A) the encoder bitrate ladder (150 kbps floor, 3 Mbps ceiling)
+on top of MAINTAIN_FRAMERATE, (B) the kid-side 5 s uplink monitor
+(netinfo:level|up=...|bw=...|rtt=...|fps=...|WxH) with stop() cleanup,
+(C) the owner-side arrival monitor (loss / freezes / decode fps ->
+onLocalNet) + netinfo parse -> onRemoteNet, (D) the UI verdict: badge on
+the video (small card + BIG VIEW) naming CAMERA PHONE / THIS PHONE /
+BOTH PHONES, plus the two colored detail lines, (E) the relay-retry
+re-arm of the owner monitor, (F) version bump.
 """
-import re
 import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-APP = ROOT / "app" / "src" / "main" / "java" / "com" / "signal" / "receiver"
-TESTS = ROOT / "app" / "src" / "test" / "java" / "com" / "signal" / "receiver"
+FILES = {
+    "engine": "app/src/main/java/com/signal/receiver/realtime/RealtimeEngine.kt",
+    "client": "app/src/main/java/com/signal/receiver/realtime/RealtimeClient.kt",
+    "models": "app/src/main/java/com/signal/receiver/ui/sender/SenderUiModels.kt",
+    "vm": "app/src/main/java/com/signal/receiver/ui/sender/SenderViewModel.kt",
+    "screen": "app/src/main/java/com/signal/receiver/ui/sender/SenderScreen.kt",
+    "gradle": "app/build.gradle.kts",
+}
 
-results = []
+def balanced(path):
+    src = open(path, encoding="utf-8").read()
+    out, i, n = [], 0, len(src)
+    in_line = in_block = in_str = False
+    while i < n:
+        c = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if in_line:
+            if c == "\n":
+                in_line = False
+                out.append(c)
+        elif in_block:
+            if c == "*" and nxt == "/":
+                in_block = False
+                i += 1
+        elif in_str:
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                in_str = False
+        else:
+            if c == "/" and nxt == "/":
+                in_line = True
+                i += 1
+            elif c == "/" and nxt == "*":
+                in_block = True
+                i += 1
+            elif c == '"':
+                in_str = True
+            else:
+                out.append(c)
+        i += 1
+    clean = "".join(out)
+    problems = []
+    if clean.count("{") != clean.count("}"):
+        problems.append(f"braces {clean.count('{')} vs {clean.count('}')}")
+    if clean.count("(") != clean.count(")"):
+        problems.append(f"parens {clean.count('(')} vs {clean.count(')')}")
+    return problems, src
 
+def expect(src, needle, count=None, at_least=1):
+    got = src.count(needle)
+    if count is not None and got != count:
+        return [f"expected {needle!r} exactly {count}x, found {got}"]
+    if count is None and got < at_least:
+        return [f"expected {needle!r} >= {at_least}x, found {got}"]
+    return []
 
-def check(name, ok, detail=""):
-    results.append((ok, name, detail))
-    print(("  OK " if ok else "FAIL ") + name + (f"  [{detail}]" if detail else ""))
+def main():
+    errors = []
+    srcs = {}
+    for key, path in FILES.items():
+        probs, src = balanced(path)
+        srcs[key] = src
+        if probs:
+            errors.append(f"{path}: " + "; ".join(probs))
 
+    src_e = srcs["engine"]
+    src_c = srcs["client"]
+    src_m = srcs["models"]
+    src_v = srcs["vm"]
+    src_s = srcs["screen"]
+    src_g = srcs["gradle"]
 
-def has(path, needle):
-    return needle in path.read_text(encoding="utf-8")
+    # (A) encoder ladder on top of the v1.20.1 degradation preference.
+    errors += expect(src_e, "RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE", count=1)
+    errors += expect(src_e, "params.encodings.firstOrNull()", count=1)
+    errors += expect(src_e, "enc.minBitrateBps = 150_000", count=1)
+    errors += expect(src_e, "enc.maxBitrateBps = 3_000_000", count=1)
+    # the ladder must live INSIDE applyPreferFramerate (applied at start
+    # AND re-applied on CONNECTED — the pre-negotiation encodings list can
+    # be empty, the retry is the guaranteed site).
+    if "enc.maxBitrateBps = 3_000_000" in src_e and \
+            src_e.index("enc.maxBitrateBps = 3_000_000") < src_e.index("private fun applyPreferFramerate()"):
+        errors.append("engine: bitrate ladder must be inside applyPreferFramerate (after its declaration)")
 
+    # (B) kid-side monitor: fields, idempotent start, stats parse, report,
+    # CONNECTED hook for camera kinds only, stop() cleanup.
+    errors += expect(src_e, "private fun startNetMonitor()", count=1)
+    errors += expect(src_e, "private fun collectNetStats()", count=1)
+    errors += expect(src_e, 'append("netinfo:")', count=1)
+    errors += expect(src_e, '"availableOutgoingBitrate"', count=1)
+    errors += expect(src_e, "netReportTick?.let { netHandler.removeCallbacks(it) }", count=1)
+    errors += expect(src_e, ") startNetMonitor()", count=1)
+    errors += expect(src_e, "kind == RealtimeService.KIND_BACK_CAMERA\n                    ) startNetMonitor()", count=1)
+    # the tick must stop itself when the engine is stopped (no leak past stop()).
+    errors += expect(src_e, "if (stopped) {\n                    netReportTick = null\n                    return\n                }", count=1)
+    # levels on the wire.
+    for lvl in ('bad -> "bad"', 'weak -> "weak"', 'else -> "good"'):
+        errors += expect(src_e, lvl, count=1)
 
-def count(path, needle):
-    return path.read_text(encoding="utf-8").count(needle)
+    # (C) owner side: listener defaults, netinfo parse, arrival monitor,
+    # relay-retry re-arm, CONNECTED hook inside the camera-kind branch.
+    errors += expect(src_c, "fun onRemoteNet(level: String, detail: String) {}", count=1)
+    errors += expect(src_c, "fun onLocalNet(level: String, detail: String) {}", count=1)
+    errors += expect(src_c, 'message.startsWith("netinfo:")', count=1)
+    errors += expect(src_c, "listener?.onRemoteNet(level, detail)", count=1)
+    errors += expect(src_c, "private fun startNetMonitor()", count=1)
+    # the monitor must be tied to the pc epoch (a relay-retry rebuild must
+    # retire the old coroutine, not share its delta baselines with a new one).
+    errors += expect(src_c, "while (!stopped && pcEpoch.get() == epoch)", count=1)
+    errors += expect(src_c, "if (stopped || pcEpoch.get() != epoch) return@launch", count=1)
+    errors += expect(src_c, "private suspend fun inboundNetNow()", count=1)
+    errors += expect(src_c, "listener?.onLocalNet(level, detail)", count=1)
+    errors += expect(src_c, '"availableIncomingBitrate"', count=1)
+    errors += expect(src_c, '"freezeCount"', count=1)
+    errors += expect(src_c, "startNetMonitor()", at_least=2)  # call + def
+    # re-arm on relay-retry rebuild, next to videoFormatReported = false
+    # (declaration + rebuild reset = 2 occurrences of "= false").
+    errors += expect(src_c, "netMonitorStarted = false", count=2)
+    if "netMonitorStarted = false" in src_c and \
+            abs(src_c.index("netMonitorStarted = false") - src_c.index("videoFormatReported = false")) > 400:
+        errors.append("client: netMonitorStarted re-arm must sit with the videoFormatReported rebuild reset")
+    # experience-based level must NOT use the incoming bandwidth estimate
+    # as evidence (that is the kid's capacity story, double-counted here).
+    for bad_ev in ("lossPct > 8.0", "lossPct > 2.5"):
+        errors += expect(src_c, bad_ev, count=1)
 
+    # (D) UI state fields, VM overrides, screen verdict helpers + both
+    # badge sites (small card TopStart + BIG VIEW TopStart) + both line
+    # sites.
+    for f in ("netKidLevel", "netKidText", "netOwnLevel", "netOwnText"):
+        errors += expect(src_m, f"val {f}: String = \"\"", count=1)
+    errors += expect(src_v, "override fun onRemoteNet(level: String, detail: String)", count=1)
+    errors += expect(src_v, "override fun onLocalNet(level: String, detail: String)", count=1)
+    # the botched-edit guard: the neighbors my edits touched must be intact.
+    errors += expect(src_v, "override fun onCameraSide(side: String)", count=1)
+    errors += expect(src_v, "override fun onCameraSideAck()", count=1)
+    errors += expect(src_s, "private fun netBadgeFor(kid: String, own: String): NetBadge?", count=1)
+    errors += expect(src_s, "private fun netLevelColor(level: String): Color", count=1)
+    errors += expect(src_s, "private fun netKidLine(level: String, detail: String): String", count=1)
+    errors += expect(src_s, "private fun netOwnLine(level: String, detail: String): String", count=1)
+    errors += expect(src_s, "Alignment.TopStart", count=2)
+    errors += expect(src_s, "netBadgeFor(", at_least=3)  # def + 2 call sites
+    errors += expect(src_s, "netKidLine(", at_least=3)   # def + card + BIG VIEW
+    errors += expect(src_s, '"BOTH PHONES"', count=1)
+    errors += expect(src_s, '"THIS PHONE"', count=1)
+    errors += expect(src_s, '"CAMERA PHONE"', count=1)
 
-gradle = ROOT / "app" / "build.gradle.kts"
-proto = APP / "realtime" / "ControlProtocol.kt"
-svc = APP / "realtime" / "RealtimeService.kt"
-eng = APP / "realtime" / "RealtimeEngine.kt"
-cli = APP / "realtime" / "RealtimeClient.kt"
-shot = APP / "screenshot" / "ScreenshotService.kt"
-dim = APP / "camera" / "DimWakeActivity.kt"
-handler = APP / "handler" / "SignalHandler.kt"
-stype = APP / "model" / "SignalType.kt"
-nav = APP / "ui" / "nav" / "AppNavHost.kt"
-scr = APP / "ui" / "control" / "ScreenControlScreen.kt"
-vm = APP / "ui" / "control" / "ScreenControlViewModel.kt"
-axml = ROOT / "app" / "src" / "main" / "res" / "xml" / "screenshot_service_config.xml"
-test = TESTS / "realtime" / "ControlProtocolTest.kt"
+    # (F) version bump.
+    errors += expect(src_g, "versionCode = 99", count=1)
+    errors += expect(src_g, 'versionName = "1.22.20"', count=1)
 
-print("== v1.22.0 — SCREEN CONTROL (standalone tab, dim display, injected hand) ==")
+    if errors:
+        print("FAILED:")
+        for e in errors:
+            print("  -", e)
+        sys.exit(1)
+    print("OK: v1.22.20 checks passed (bitrate ladder, netinfo monitor, "
+          "owner arrival monitor, whose-network verdict UI, version bump)")
 
-# ---------------------------------------------------------------- version
-txt = gradle.read_text(encoding="utf-8")
-check("version bumped to 1.22.0 / 79",
-      'versionCode = 79' in txt and 'versionName = "1.22.0"' in txt)
-check("org.json available to JVM unit tests (ControlProtocolTest parses real JSON)",
-      'testImplementation("org.json:json:20240303")' in txt)
-
-# ------------------------------------------------- accessibility capability
-axml_txt = axml.read_text(encoding="utf-8")
-check("accessibility config declares canPerformGestures",
-      'canPerformGestures="true"' in axml_txt)
-check("accessibility config STILL lacks canRetrieveWindowContent (no screen-text reading — the security promise)",
-      "canRetrieveWindowContent" not in axml_txt.replace(
-          "NO canRetrieveWindowContent", ""))
-check("accessibility config STILL lacks accessibilityEventTypes (no event listening added)",
-      "accessibilityEventTypes" not in axml_txt.replace(
-          "NO accessibilityEventTypes", ""))
-
-# ---------------------------------------------------------------- protocol
-p = proto.read_text(encoding="utf-8")
-check("protocol: ctl: message prefix + ctrlerr: error prefix",
-      'const val MSG_PREFIX = "ctl:"' in p and 'const val ERR_PREFIX = "ctrlerr:"' in p)
-check("protocol: normalized coords + hard bounds (2048 len, 2..64 points, 40..10000 ms)",
-      "MAX_COMMAND_JSON = 2048" in p and "MAX_PATH_POINTS = 64" in p
-      and "MIN_DURATION_MS = 40L" in p and "MAX_DURATION_MS = 10_000L" in p)
-check("protocol: exactly the 5 navigation keys",
-      'setOf("home", "back", "recents", "lock", "notifs")' in p)
-
-# --------------------------------------------------- kid injection surface
-s = shot.read_text(encoding="utf-8")
-check("ScreenshotService exposes requestControlGesture + requestLockScreen",
-      "fun requestControlGesture(" in s and "fun requestLockScreen(): Boolean" in s)
-check("injection refuses a dark display honestly (display_off ack)",
-      'Ack.Failed("display_off")' in s)
-check("lock key honestly gated to Android 9+ (API 28 GLOBAL_ACTION_LOCK_SCREEN)",
-      'Ack.Failed("lock_requires_android_9")' in s
-      and "GLOBAL_ACTION_LOCK_SCREEN" in s)
-check("gestures use the REAL display size (getRealSize, never a hardcoded grid)",
-      "display.getRealSize(p)" in s)
-check("malformed payload gets a bad_message ack, never a crash",
-      'Ack.Failed("bad_gesture")' in s and 'Ack.Failed("dispatch_refused")' in s)
-
-# ------------------------------------------------- control session (kid side)
-v = svc.read_text(encoding="utf-8")
-check("RealtimeService: KIND_CONTROL + kindUsesScreen covers it (capture-surface conflict rules)",
-      'const val KIND_CONTROL = "control"' in v
-      and "kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO || kind == KIND_CONTROL" in v)
-check("two-layer dim wake: SCREEN_DIM lock + WATCH_CONTROL DimWake, session length",
-      "SCREEN_DIM_WAKE_LOCK" in v and "DimWakeActivity.WATCH_CONTROL" in v
-      and "SignalReceiver::RtControlDim" in v)
-check("honest failure when the display refuses to light (6 s wait -> failed + ctrlerr)",
-      "CONTROL_DISPLAY_WAKE_WAIT_MS" in v
-      and 'sendControlError("display_wake_failed")' in v)
-check("teardown is OWNERSHIP-GUARDED (a superseding session's dim never stolen)",
-      "if (currentSessionId == sessionId) {" in v
-      and "control teardown skipped" in v)
-check("lock-back fires only when THIS session lit the display (wokeIt rule)",
-      "if (controlWokeIt) {" in v and "ScreenshotService.requestLockScreen()" in v)
-check("frame pump + honest failure codes extended to control (problem gate)",
-      'kind == KIND_CONTROL) &&\n                !ScreenshotService.isRunning' in v
-      or '"screenshot_service_disabled"' in v)
-
-# ------------------------------------------------------------- engine/client
-e = eng.read_text(encoding="utf-8")
-check("engine routes ctl: messages; garbage -> bad_message ack (seq 0), never a kill",
-      "ControlProtocol.MSG_PREFIX" in e
-      and 'Ack.Failed("bad_message"), 0' in e)
-check("engine listener default no-op keeps older call sites compiling",
-      "fun onControlCommand(cmd: ControlProtocol.Command) {}" in e)
-c = cli.read_text(encoding="utf-8")
-check("client: per-command acks surfaced + session-level ctrlerr fails the phase",
-      "ControlProtocol.parseAck(message)" in c and "ControlProtocol.ERR_PREFIX" in c)
-check("client: sendControl() rides the same channel; screen-frames watchdog covers control",
-      "fun sendControl(commandJson: String): Boolean" in c
-      and "kind == RealtimeService.KIND_CONTROL" in c)
-
-# ------------------------------------------------------------ signal routing
-h = handler.read_text(encoding="utf-8")
-t = stype.read_text(encoding="utf-8")
-check("SignalType.rt_control exists and SignalHandler routes it to KIND_CONTROL",
-      "rt_control," in t and "SignalType.rt_control -> RealtimeService.KIND_CONTROL" in h)
-check("handler gates control on Android 11 + accessibility service (same as rt_screen)",
-      "SignalType.rt_back_camera, SignalType.rt_control -> {" in h
-      and 'kind == RealtimeService.KIND_CONTROL) &&' in h)
-
-# ------------------------------------------------------------- standalone tab
-n = nav.read_text(encoding="utf-8")
-check("bottom bar: CONTROL is its own 5th tab (after History, before Settings)",
-      'Routes.CONTROL, "Control", Icons.Filled.ScreenShare' in n)
-check("kid build still has NO control tab (owner-only feature)",
-      "composable(Routes.CONTROL) { ScreenControlScreen() }" in n
-      and 'if (!AppMode.KID) {' in n)
-sc = scr.read_text(encoding="utf-8")
-check("UI: TOUCH/DRAW modes + quick keys + END button",
-      'vm.setMode("touch")' in sc and 'vm.setMode("draw")' in sc
-      and 'vm.sendKey("recents")' in sc and "vm.stopControl()" in sc)
-check("UI warns about wrong-PIN lockout + FLAG_SECURE black screens (honest limits, in plain sight)",
-      "Wrong PIN attempts count" in sc and "FLAG_SECURE" in sc)
-w = vm.read_text(encoding="utf-8")
-check("ViewModel: standalone driver (own session, own wake-retry loop, per-command seq)",
-      "SignalType.rt_control" in w and "RealtimeService.KIND_CONTROL" in w
-      and "rtWakeRetryLoop" in w)
-
-# ------------------------------------------------------------------- tests
-tt = test.read_text(encoding="utf-8")
-ntests = len(re.findall(r"@Test", tt))
-check("ControlProtocolTest covers round-trips + rejections (>= 10 tests)",
-      ntests >= 10, f"{ntests} @Test methods")
-check("tests exercise the exact security-relevant rejections",
-      "rejectsOutOfRangeCoordinates" in tt and "rejectsGarbageAndOversize" in tt
-      and "parseAckIgnoresUnrelatedText" in tt)
-
-# ----------------------------------------------------------------- summary
-fails = [r for r in results if not r[0]]
-print()
-print(f"v1.22.0 checks: {len(results) - len(fails)}/{len(results)} OK")
-if fails:
-    print("FAILED:")
-    for _, name, detail in fails:
-        print(f"  - {name}  [{detail}]")
-    sys.exit(1)
-print("ALL OK — ready to commit + push")
+if __name__ == "__main__":
+    main()
