@@ -2752,68 +2752,14 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                             }
                         }
                     }
-                    // Diagnostics stay readable in fullscreen — the same
-                    // three lines as under the card video, on a dim strip.
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .background(Color.Black.copy(alpha = 0.55f))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        if (state.rt.videoInfo.isNotBlank()) {
-                            Text(
-                                state.rt.videoInfo,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White,
-                            )
-                        }
-                        // v1.22.20 SMOOTH VIDEO / WHOSE NETWORK: the same two
-                        // live network lines as under the card video — the
-                        // bottleneck side, with the numbers, every 5 s.
-                        // v1.22.21: the PATH line first — DIRECT / TURN RELAY
-                        // in plain words (the quota story).
-                        if (state.rt.phase == "live") {
-                            state.rt.netViaRelay?.let { relay ->
-                                Text(
-                                    netViaLine(relay),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (relay) ViaRelayColor else Success,
-                                )
-                            }
-                            Text(
-                                netKidLine(state.rt.netKidLevel, state.rt.netKidText),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = netLevelColor(state.rt.netKidLevel),
-                            )
-                            if (state.rt.netOwnLevel.isNotBlank()) {
-                                Text(
-                                    netOwnLine(state.rt.netOwnLevel, state.rt.netOwnText),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = netLevelColor(state.rt.netOwnLevel),
-                                )
-                            }
-                        }
-                        if (state.rt.cameraInfo.isNotBlank()) {
-                            Text(
-                                "Camera mode: " + state.rt.cameraInfo,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White,
-                            )
-                        }
-                        if (state.rt.cameraActual.isNotBlank()) {
-                            Text(
-                                "Camera really sends: " + state.rt.cameraActual,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White,
-                            )
-                        }
-                        Text(
-                            "TAP ANYWHERE TO EXIT FULLSCREEN",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(alpha = 0.7f),
-                        )
-                    }
+                    // v1.22.22 PURE FULLSCREEN: the bottom diagnostics strip
+                    // is GONE from BIG VIEW (the field report — the black
+                    // shadow block was eating the bottom of the picture).
+                    // The video now runs edge to edge; the only overlays
+                    // left are the small top-corner badges (crop verdict /
+                    // whose-net / DIRECT-vs-TURN). Tapping anywhere still
+                    // exits, and the full numbers stay under the SMALL card
+                    // video for anyone who wants them.
                 }
             }
         }
