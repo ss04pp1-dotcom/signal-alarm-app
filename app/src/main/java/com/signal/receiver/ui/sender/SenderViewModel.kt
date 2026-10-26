@@ -2555,14 +2555,22 @@ init {
                                 rt = r.copy(
                                     wideOn = true, widePending = false,
                                     statusText = "WIDEST VIEW ON ($detail) — the camera's " +
-                                        "full sensor area, the same view a snapshot takes."
+                                        "full sensor area, the same view a snapshot takes. " +
+                                        "The small card and FULLSCREEN both show this " +
+                                        "whole area."
                                 )
                             )
                             "off" -> cur.copy(
                                 rt = r.copy(
                                     wideOn = false, widePending = false,
-                                    statusText = "Normal view ($detail). Tap WIDE VIEW for " +
-                                        "the full sensor area."
+                                    // v1.22.19: "Normal view" was the misleading
+                                    // word — the field report read a cropped
+                                    // card as a view-size bug because "normal"
+                                    // sounded healthy. The caminfo that follows
+                                    // milliseconds later refines this line with
+                                    // the kid's ;fov= verdict (see onCameraInfo).
+                                    statusText = "Wide view OFF ($detail) — tap " +
+                                        "WIDE VIEW any time for the full sensor area."
                                 )
                             )
                             else -> cur.copy(
@@ -2609,10 +2617,37 @@ init {
                             "off" -> r.copy(wideOn = false, widePending = false)
                             else -> r
                         }
+                        // v1.22.19 CROP VERDICT: the kid appends ";fov=full|crop"
+                        // to every caminfo (absent on pre-v1.22.19 kids -> null,
+                        // badge hidden). false = the current mode is a suspected
+                        // center crop — the field report compared FULLSCREEN
+                        // (wide on, whole room) with the small card (wide off,
+                        // edges cut) and read the difference as a view-SIZE bug;
+                        // the badge + refined status line make the truth visible
+                        // on the screen alone.
+                        val fovTok = info
+                            .split(";")
+                            .firstOrNull { it.startsWith("fov=") }
+                            ?.removePrefix("fov=")
+                        val fovFull = when (fovTok) {
+                            "full" -> true
+                            "crop" -> false
+                            else -> null
+                        }
+                        // Upgrade ONLY our own "Wide view OFF" line once the
+                        // verdict proves the edges are really cut — flip /
+                        // timeout / old-kid messages are never touched.
+                        val status = if (
+                            fovFull == false && synced.statusText.startsWith("Wide view OFF")
+                        ) {
+                            "⚠ CROPPED view — the picture's edges are cut off. " +
+                                "Tap WIDE VIEW for the FULL area."
+                        } else cleanStatus
                         cur.copy(
                             rt = synced.copy(
                                 cameraInfo = info,
-                                statusText = cleanStatus,
+                                fovFull = fovFull,
+                                statusText = status,
                             )
                         )
                     }

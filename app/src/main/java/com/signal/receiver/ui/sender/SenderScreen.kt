@@ -1131,58 +1131,88 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 val mirror = state.rt.cameraSide.ifBlank {
                                     if (state.rt.kind == RealtimeService.KIND_BACK_CAMERA) "back" else "front"
                                 } == "front"
-                                AndroidView(
-                                    factory = { ctx ->
-                                        SurfaceViewRenderer(ctx).apply {
-                                            runCatching {
-                                                init(eglCtx, null)
-                                                setMirror(mirror)
-                                                setEnableHardwareScaler(true)
-                                                // v1.21.10 "পুরো এড়িয়া": the
-                                                // kid streams an EXACT 4:3
-                                                // full-sensor frame (v1.20.2
-                                                // fullFovCaptureSize). FIT +
-                                                // the 4:3 box below guarantee
-                                                // the WHOLE frame is visible —
-                                                // the old fixed 320 dp height
-                                                // with default BALANCED scaling
-                                                // center-cropped the edges on
-                                                // every screen whose width/
-                                                // 320dp was not exactly 4:3.
-                                                setScalingType(
-                                                    org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT
+                                // v1.22.19 CROP BADGE: the kid's ";fov=" verdict
+                                // rides ON the video itself — "FULL AREA ✓"
+                                // (green) when the whole sensor is streaming,
+                                // "⚠ CROPPED VIEW" (red) when the current mode
+                                // is a suspected center crop. The field report
+                                // compared FULLSCREEN (wide on) with the small
+                                // card (wide off) and read the cut edges as a
+                                // view-SIZE bug; with the badge the cropped
+                                // state is visible at a glance in BOTH places.
+                                // Hidden until a v1.22.19+ kid reports (null).
+                                Box {
+                                    AndroidView(
+                                        factory = { ctx ->
+                                            SurfaceViewRenderer(ctx).apply {
+                                                runCatching {
+                                                    init(eglCtx, null)
+                                                    setMirror(mirror)
+                                                    setEnableHardwareScaler(true)
+                                                    // v1.21.10 "পুরো এড়িয়া": the
+                                                    // kid streams an EXACT 4:3
+                                                    // full-sensor frame (v1.20.2
+                                                    // fullFovCaptureSize). FIT +
+                                                    // the 4:3 box below guarantee
+                                                    // the WHOLE frame is visible —
+                                                    // the old fixed 320 dp height
+                                                    // with default BALANCED scaling
+                                                    // center-cropped the edges on
+                                                    // every screen whose width/
+                                                    // 320dp was not exactly 4:3.
+                                                    setScalingType(
+                                                        org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT
+                                                    )
+                                                }
+                                                runCatching { track.addSink(this) }
+                                                sinkTrack.value = track
+                                                rendererRef.value = this
+                                            }
+                                        },
+                                        update = { renderer ->
+                                            if (sinkTrack.value !== track) {
+                                                sinkTrack.value?.let { old ->
+                                                    runCatching { old.removeSink(renderer) }
+                                                }
+                                                runCatching { track.addSink(renderer) }
+                                                sinkTrack.value = track
+                                            }
+                                            // v1.20.0: a mid-session FLIP to the back
+                                            // lens un-mirrors the live view (real-world
+                                            // text stays readable); back to front
+                                            // re-mirrors it like a selfie call.
+                                            runCatching { renderer.setMirror(mirror) }
+                                        },
+                                        // v1.21.10 "পুরো এড়িয়া": match the streamed
+                                        // 4:3 aspect — zero crop, zero bars; on rare
+                                        // 16:9-only kid sensors the FIT scaling above
+                                        // letterboxes instead of cropping.
+                                        // v1.22.18 BIG VIEW: tap the live video for
+                                        // the fullscreen overlay (see the root Box).
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(4f / 3f)
+                                            .clickable { bigView = true },
+                                    )
+                                    val fovNow = state.rt.fovFull
+                                    if (state.rt.phase == "live" && fovNow != null) {
+                                        Text(
+                                            if (fovNow == true) "FULL AREA ✓" else "⚠ CROPPED VIEW",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(8.dp)
+                                                .background(
+                                                    if (fovNow == true) Color(0xFF2E7D32)
+                                                    else MaterialTheme.colorScheme.error,
+                                                    RoundedCornerShape(6.dp),
                                                 )
-                                            }
-                                            runCatching { track.addSink(this) }
-                                            sinkTrack.value = track
-                                            rendererRef.value = this
-                                        }
-                                    },
-                                    update = { renderer ->
-                                        if (sinkTrack.value !== track) {
-                                            sinkTrack.value?.let { old ->
-                                                runCatching { old.removeSink(renderer) }
-                                            }
-                                            runCatching { track.addSink(renderer) }
-                                            sinkTrack.value = track
-                                        }
-                                        // v1.20.0: a mid-session FLIP to the back
-                                        // lens un-mirrors the live view (real-world
-                                        // text stays readable); back to front
-                                        // re-mirrors it like a selfie call.
-                                        runCatching { renderer.setMirror(mirror) }
-                                    },
-                                    // v1.21.10 "পুরো এড়িয়া": match the streamed
-                                    // 4:3 aspect — zero crop, zero bars; on rare
-                                    // 16:9-only kid sensors the FIT scaling above
-                                    // letterboxes instead of cropping.
-                                    // v1.22.18 BIG VIEW: tap the live video for
-                                    // the fullscreen overlay (see the root Box).
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .aspectRatio(4f / 3f)
-                                        .clickable { bigView = true },
-                                )
+                                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                }
                                 Text(
                                     "Tap the video for FULLSCREEN — rotate the " +
                                         "phone sideways there for the biggest picture.",
@@ -1299,7 +1329,14 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                         Text(
                                             when {
                                                 state.rt.widePending -> "SWITCHING VIEW…"
-                                                state.rt.wideOn -> "WIDE VIEW: ON — tap for normal"
+                                                state.rt.wideOn ->
+                                                    "WIDE VIEW: ON ✓ full sensor — tap for normal"
+                                                // v1.22.19: with the kid's ;fov=crop
+                                                // verdict the OFF button names the
+                                                // cut openly instead of implying a
+                                                // healthy "normal" state.
+                                                state.rt.fovFull == false ->
+                                                    "WIDE VIEW: OFF ⚠ CROPPED — tap for FULL area"
                                                 else -> "WIDE VIEW: OFF — tap for widest"
                                             },
                                             fontWeight = FontWeight.Bold,
@@ -1307,8 +1344,10 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     }
                                     Text(
                                         "WIDEST = the camera's full sensor area (the same " +
-                                            "view a snapshot takes). If the live picture shows " +
-                                            "less than a snapshot does, turn this ON.",
+                                            "view a snapshot takes). The small card and " +
+                                            "FULLSCREEN always show the SAME area — only " +
+                                            "this setting changes it. If the live picture " +
+                                            "shows less than a snapshot does, turn this ON.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -2430,6 +2469,29 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         },
                         modifier = Modifier.fillMaxSize(),
                     )
+                    // v1.22.19 CROP BADGE in fullscreen too — the verdict
+                    // must be visible wherever the video is watched (the
+                    // field report compared this fullscreen view with the
+                    // small card and misread the wide-off crop as a size
+                    // bug). Hidden until a v1.22.19+ kid reports (null).
+                    val fovNow = state.rt.fovFull
+                    if (state.rt.phase == "live" && fovNow != null) {
+                        Text(
+                            if (fovNow == true) "FULL AREA ✓" else "⚠ CROPPED VIEW",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp)
+                                .background(
+                                    if (fovNow == true) Color(0xFF2E7D32)
+                                    else MaterialTheme.colorScheme.error,
+                                    RoundedCornerShape(6.dp),
+                                )
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
                     // Diagnostics stay readable in fullscreen — the same
                     // three lines as under the card video, on a dim strip.
                     Column(

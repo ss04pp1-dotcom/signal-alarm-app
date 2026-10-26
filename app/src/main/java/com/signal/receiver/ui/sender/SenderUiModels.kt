@@ -97,6 +97,13 @@ data class RtUiState(
      *  next to cameraInfo's REQUEST it exposes a silently cropping/scaling
      *  camera driver on the screen alone. */
     val cameraActual: String = "",
+    /** v1.22.19 CROP BADGE: the kid's caminfo verdict (";fov=full|crop").
+     *  null = pre-v1.22.19 kid / not reported yet (badge hidden — never
+     *  cry wolf without evidence), true = the whole sensor area is being
+     *  streamed, false = the current mode is a suspected CENTER CROP (the
+     *  live picture's edges are cut). Field case: wide off on the 8 MP
+     *  front camera = 1440x1080 crop vs the 3264x2448 readout. */
+    val fovFull: Boolean? = null,
 )
 
 /** One row of the remote APP USAGE report (label, minutes, last used). */

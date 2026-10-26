@@ -826,6 +826,39 @@ class RealtimeEngine(
             )
 
     /**
+     * v1.22.19 CROP VERDICT — the ";fov=full|crop" token every caminfo
+     * now carries. It mirrors the auto-wide evidence in
+     * [startCaptureFullFov] exactly: with wide OFF, the in-cap mode is a
+     * SUSPECTED center crop when the native readout is a sane 4:3/16:9
+     * aspect, runs >=5 fps and holds >2.5x the chosen mode's area. The
+     * field report behind this: the owner compared FULLSCREEN (wide on,
+     * the whole room) with the small card (wide off, same room minus the
+     * roof / floor / left edge) and read the cut as a view-SIZE bug —
+     * "Normal view" sounded healthy, so nothing on the screen said the
+     * camera was cropping. ";fov=" lets the owner UI badge the truth ON
+     * the video itself. Honest HALs (in-cap modes = full FOV, the 2.5x
+     * area gap absent) report "full" and never see a scary badge; 1:1
+     * square natives (the field back camera) stay "full" too — their
+     * crop story is told by the camactual frame meter instead.
+     */
+    private fun fovVerdict(
+        native: CameraEnumerationAndroid.CaptureFormat?,
+        capW: Int,
+        capH: Int,
+        wide: Boolean,
+    ): String {
+        if (wide) return "full"
+        val nat = native ?: return "full"
+        val natFps = nat.framerate.max / 1000
+        val aspect = nat.width.toDouble() / nat.height
+        val aspectOk = abs(aspect - 4.0 / 3.0) <= 0.03 ||
+            abs(aspect - 16.0 / 9.0) <= 0.03
+        val natArea = nat.width.toLong() * nat.height
+        val capArea = capW.toLong() * capH
+        return if (aspectOk && natFps >= 5 && natArea > capArea * 5 / 2) "crop" else "full"
+    }
+
+    /**
      * v1.22.15 WIDE VIEW toggle (owner's "camwide" data-channel message).
      * Restyles the LIVE capture between the full-sensor readout mode and
      * the normal in-cap choice WITHOUT touching the session — Camera2's
@@ -871,7 +904,8 @@ class RealtimeEngine(
                 // camera had already changed).
                 queueCamInfo(
                     "capture=${native.width}x${native.height}@$useFps" +
-                        ";native=${native.width}x${native.height};wide=on"
+                        ";native=${native.width}x${native.height};wide=on" +
+                        ";fov=full"
                 )
                 scheduleCamActualReport()
             } else {
@@ -888,7 +922,8 @@ class RealtimeEngine(
                     sendText("camwide:off ${f.width}x${f.height}@$useFps")
                     queueCamInfo(
                         "capture=${f.width}x${f.height}@$useFps" +
-                            ";native=${nat?.width ?: 0}x${nat?.height ?: 0};wide=off"
+                            ";native=${nat?.width ?: 0}x${nat?.height ?: 0};wide=off" +
+                            ";fov=" + fovVerdict(nat, f.width, f.height, false)
                     )
                     scheduleCamActualReport()
                 } else {
@@ -896,7 +931,8 @@ class RealtimeEngine(
                     sendText("camwide:off 1280x960@24")
                     queueCamInfo(
                         "capture=1280x960@24" +
-                            ";native=${nat?.width ?: 0}x${nat?.height ?: 0};wide=off"
+                            ";native=${nat?.width ?: 0}x${nat?.height ?: 0};wide=off" +
+                            ";fov=" + fovVerdict(nat, 1280, 960, false)
                     )
                     scheduleCamActualReport()
                 }
@@ -1508,7 +1544,8 @@ class RealtimeEngine(
             queueCamInfo(
                 "capture=${chosen.width}x${chosen.height}@$useFps" +
                     ";native=${native?.width ?: 0}x${native?.height ?: 0}" +
-                    ";wide=" + (if (useWide) "on" else "off")
+                    ";wide=" + (if (useWide) "on" else "off") +
+                    ";fov=" + fovVerdict(native, chosen.width, chosen.height, useWide)
             )
         } else {
             Log.w(TAG, "no 4:3 mode listed for $cameraName — legacy closest-match fallback")
@@ -1516,7 +1553,8 @@ class RealtimeEngine(
             scheduleCamActualReport()
             queueCamInfo(
                 "capture=${idealWidth}x${idealHeight}@$fps" +
-                    ";native=${native?.width ?: 0}x${native?.height ?: 0};wide=off"
+                    ";native=${native?.width ?: 0}x${native?.height ?: 0};wide=off" +
+                    ";fov=" + fovVerdict(native, idealWidth, idealHeight, false)
             )
         }
     }
