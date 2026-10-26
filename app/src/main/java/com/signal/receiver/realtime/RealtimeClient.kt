@@ -1662,7 +1662,9 @@ class RealtimeClient(private val context: Context) {
 
     /** v1.22.20: one inbound-video stats snapshot (cumulative counters
      *  where the spec counts cumulatively; -1 = this build does not
-     *  expose the member — every consumer must treat -1 as unknown). */
+     *  expose the member — every consumer must treat -1 as unknown).
+     *  v1.22.21: [viaRelay] — the selected candidate pair's ride (true =
+     *  TURN relay, false = direct, null = this round could not tell). */
     private data class InboundNetSnapshot(
         val bytesReceived: Long,
         val packetsReceived: Long,
@@ -1673,6 +1675,7 @@ class RealtimeClient(private val context: Context) {
         val framesPerSecond: Double,
         val rttMs: Double,
         val bwBps: Double,
+        val viaRelay: Boolean? = null,
     )
 
     /**
@@ -1787,6 +1790,16 @@ class RealtimeClient(private val context: Context) {
                     if (snap.bwBps > 0) {
                         append("|bw=").append((snap.bwBps / 1000).toInt())
                     }
+                    // v1.22.21 PATH VERDICT: this phone's OWN read of the
+                    // selected pair — the kid's netinfo carries the same
+                    // "via=" member, and the two must agree (they look at
+                    // the same pair from opposite ends). Either landing
+                    // first is fine; the UI keeps the newest.
+                    when (snap.viaRelay) {
+                        true -> append("|via=relay")
+                        false -> append("|via=direct")
+                        null -> Unit
+                    }
                 }
                 Log.i(TAG, "owner net: $level $detail")
                 listener?.onLocalNet(level, detail)
@@ -1814,6 +1827,12 @@ class RealtimeClient(private val context: Context) {
                         var snap: InboundNetSnapshot? = null
                         var bw = -1.0
                         var rtt = -1.0
+                        // v1.22.21 PATH VERDICT: same single-pass map trick
+                        // as the kid's monitor — candidate types collected
+                        // wherever they appear, resolved after the loop.
+                        val candTypes = HashMap<String, String>()
+                        var localCandId: String? = null
+                        var remoteCandId: String? = null
                         for (anyS in stats.values) {
                             val s = anyS as? RTCStats ?: continue
                             val m = s.getMembers() as? Map<String, Any?> ?: continue
@@ -1841,6 +1860,10 @@ class RealtimeClient(private val context: Context) {
                                         )
                                     }
                                 }
+                                "local-candidate", "remote-candidate" -> {
+                                    val typ = m["candidateType"] as? String
+                                    if (typ != null) candTypes[s.getId()] = typ
+                                }
                                 "candidate-pair" -> {
                                     val selected = m["selected"] as? Boolean
                                     val nominated = m["nominated"] as? Boolean
@@ -1852,10 +1875,25 @@ class RealtimeClient(private val context: Context) {
                                         ?.let { bw = it.toDouble() }
                                     (m["currentRoundTripTime"] as? Number)
                                         ?.let { rtt = it.toDouble() * 1000 }
+                                    (m["localCandidateId"] as? String)
+                                        ?.let { localCandId = it }
+                                    (m["remoteCandidateId"] as? String)
+                                        ?.let { remoteCandId = it }
                                 }
                             }
                         }
-                        snap?.copy(rttMs = rtt, bwBps = bw)
+                        // v1.22.21: relay on EITHER end of the selected pair
+                        // = a TURN allocation carries the bytes (ours or the
+                        // kid's — the cloud bills either way); both ends
+                        // readable and neither relay = DIRECT phone-to-phone.
+                        val lTyp = localCandId?.let { candTypes[it] }
+                        val rTyp = remoteCandId?.let { candTypes[it] }
+                        val viaRelay = when {
+                            lTyp == "relay" || rTyp == "relay" -> true
+                            lTyp != null || rTyp != null -> false
+                            else -> null
+                        }
+                        snap?.copy(rttMs = rtt, bwBps = bw, viaRelay = viaRelay)
                     }.getOrNull()
                     if (result.isActive) result.complete(value)
                 }

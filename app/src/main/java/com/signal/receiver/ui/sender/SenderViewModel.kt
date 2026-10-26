@@ -2497,12 +2497,20 @@ init {
                 // onLocalNet below, this is the "whose network is bad"
                 // verdict the owner reads on screen: clean arrival here +
                 // weak kid uplink = camera phone's net.
+                // v1.22.21: the report may also carry "|via=relay|direct"
+                // (the kid's read of the selected candidate pair — the
+                // same pair this phone's own onLocalNet reads from the
+                // other end; either landing first sets the path verdict).
                 override fun onRemoteNet(level: String, detail: String) {
+                    val via = viaFromDetail(detail)
                     _ui.update { cur ->
                         val r = cur.rt
                         if (!r.active) return@update cur
                         cur.copy(
-                            rt = r.copy(netKidLevel = level, netKidText = detail)
+                            rt = r.copy(
+                                netKidLevel = level, netKidText = detail,
+                                netViaRelay = via ?: r.netViaRelay,
+                            )
                         )
                     }
                 }
@@ -2510,13 +2518,20 @@ init {
                 // v1.22.20: THIS phone's own arrival quality every 5 s
                 // (inbound loss / freezes / decode fps) — loss on arrival
                 // names THIS phone's side; a soft-but-continuous picture
-                // stays the kid's report to make.
+                // stays the kid's report to make. v1.22.21: the detail also
+                // carries this phone's OWN path verdict ("|via=…" from the
+                // selected candidate pair) — the DIRECT / TURN RELAY badge
+                // on screen.
                 override fun onLocalNet(level: String, detail: String) {
+                    val via = viaFromDetail(detail)
                     _ui.update { cur ->
                         val r = cur.rt
                         if (!r.active) return@update cur
                         cur.copy(
-                            rt = r.copy(netOwnLevel = level, netOwnText = detail)
+                            rt = r.copy(
+                                netOwnLevel = level, netOwnText = detail,
+                                netViaRelay = via ?: r.netViaRelay,
+                            )
                         )
                     }
                 }
@@ -2876,6 +2891,18 @@ init {
     private fun rtWakeBudgetMs(): Long =
         (Constants.WAKE_RETRY_MAX_PUSHES - 1) * Constants.WAKE_RETRY_INTERVAL_MS +
             Constants.RT_CHECK_TIMEOUT_MS
+
+    /** v1.22.21 PATH VERDICT: pull the "via=" member out of either side's
+     *  5 s report detail ("up=310|bw=350|…|via=relay"). Both halves of the
+     *  session read the SAME selected candidate pair (this phone via its
+     *  inbound stats, the kid via its netinfo text), so the two agree; a
+     *  report without the member (old app / stats gap) returns null and
+     *  the last known verdict stands — never guessed at. */
+    private fun viaFromDetail(detail: String): Boolean? = when {
+        detail.contains("via=relay") -> true
+        detail.contains("via=direct") -> false
+        else -> null
+    }
 
     // =====================================================================
     // v1.7.4 APP USAGE — remote app-usage report (Usage access on the kid)

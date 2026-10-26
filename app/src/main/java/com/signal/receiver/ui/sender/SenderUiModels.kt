@@ -120,6 +120,15 @@ data class RtUiState(
     /** v1.22.20: this phone's arrival numbers ("in=2300|loss=0.4|rtt=
      *  120|fps=24") for the detail line under the video. */
     val netOwnText: String = "",
+    /** v1.22.21 PATH VERDICT: true = the live session rides a TURN relay
+     *  (a cloud server carries the video bytes — its quota/data is being
+     *  spent, and a v1.22.21+ camera phone also caps itself at 2 Mbps to
+     *  spare it), false = DIRECT phone-to-phone (no cloud server, no
+     *  quota), null = not measured yet (the first seconds). Fed by BOTH
+     *  5 s reports — this phone's own candidate-pair read and the kid's
+     *  netinfo via= member describe the same pair and agree; either may
+     *  land first and the newest wins. */
+    val netViaRelay: Boolean? = null,
 )
 
 /** One row of the remote APP USAGE report (label, minutes, last used). */

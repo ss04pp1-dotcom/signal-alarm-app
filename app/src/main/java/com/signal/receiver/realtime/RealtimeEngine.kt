@@ -1579,18 +1579,27 @@ class RealtimeEngine(
      * logged, never fatal).
      *
      * v1.22.20 SMOOTH VIDEO: the same call now also writes the EXPLICIT
-     * adaptation ladder on the video encoding — minBitrateBps 150 kbps,
-     * maxBitrateBps 3 Mbps. Why this matters: with no bounds the encoder
-     * adapts somewhere between its conservative start (~300 kbps) and the
-     * media-engine default ceiling, ramping slowly and rarely probing high
-     * — the user's field ask is "clear when the network is good, softer
-     * but SMOOTH when it is bad, automatic both ways". The floor keeps a
-     * genuinely weak uplink from collapsing the picture into blocks (the
-     * encoder has a sane minimum to shed TO), the ceiling gives a healthy
-     * link real headroom to sharpen into (the full-sensor wide modes carry
-     * real detail), and MAINTAIN_FRAMERATE above decides WHICH dimension
-     * is shed on the way down — always pixels, never motion. Pre-negotiation
-     * the encodings list can be empty (Unified Plan fills it at the m-line);
+     * adaptation ladder on the video encoding. Why this matters: with no
+     * bounds the encoder adapts somewhere between its conservative start
+     * (~300 kbps) and the media-engine default ceiling, ramping slowly and
+     * rarely probing high — the user's field ask is "clear when the network
+     * is good, softer but SMOOTH when it is bad, automatic both ways".
+     *
+     * v1.22.21 SHARPER + QUOTA-AWARE LADDER: floor 150 -> 250 kbps (the
+     * field complaint "একদম খারাপ" — at 150 kbps a weak link sheds to a
+     * mushy 320x240-ish picture; 250 keeps the "softer but still
+     * watchable" promise), and the ceiling is now PATH-AWARE: 5 Mbps on a
+     * DIRECT path (the full-sensor wide modes carry real detail worth the
+     * bits — the old 3 Mbps flat cap was the ceiling a healthy link hit
+     * and could not sharpen past), 2 Mbps while a TURN relay carries the
+     * bytes (Cloudflare bills the quota per GB — 2 Mbps is still a crisp
+     * picture at roughly a third of the quota burn). [relayingNow] is the
+     * verdict the 5 s net monitor reads from the selected candidate pair;
+     * null (not known yet) keeps the full 5 Mbps headroom — a healthy
+     * link deserves the benefit of the doubt for the first seconds.
+     * MAINTAIN_FRAMERATE above still decides WHICH dimension is shed on
+     * the way down — always pixels, never motion. Pre-negotiation the
+     * encodings list can be empty (Unified Plan fills it at the m-line);
      * the CONNECTED retry is guaranteed to see it, which is why the retry
      * exists.
      */
@@ -1603,11 +1612,15 @@ class RealtimeEngine(
                 val params = sender.parameters ?: continue
                 params.degradationPreference =
                     RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
-                // v1.22.20: the explicit bitrate ladder — see kdoc.
+                // v1.22.20/21: the explicit bitrate ladder — see kdoc.
                 val enc = params.encodings.firstOrNull()
                 if (enc != null) {
-                    enc.minBitrateBps = 150_000
-                    enc.maxBitrateBps = 3_000_000
+                    enc.minBitrateBps = 250_000
+                    // v1.22.21: relay-aware ceiling — 2 Mbps while a TURN
+                    // allocation carries the bytes (quota is billed per
+                    // GB), the full 5 Mbps on a direct path.
+                    enc.maxBitrateBps =
+                        if (relayingNow == true) 2_000_000 else 5_000_000
                 }
                 if (!sender.setParameters(params)) {
                     Log.w(TAG, "degradationPreference not accepted yet (will retry on CONNECTED)")
@@ -1643,6 +1656,13 @@ class RealtimeEngine(
      *  round — @Volatile keeps the latest pair visible across threads. */
     @Volatile private var netLastOutBytes = -1L
     @Volatile private var netLastOutTs = 0L
+
+    /** v1.22.21 PATH VERDICT: the selected candidate pair's ride — true =
+     *  a TURN relay carries the bytes (this side's or the owner's
+     *  allocation; the cloud bills either way), false = DIRECT
+     *  phone-to-phone, null = not measured yet. Written by the 5 s stats
+     *  round, read by [applyPreferFramerate]'s relay-aware ceiling. */
+    @Volatile private var relayingNow: Boolean? = null
 
     /** Self-reposting 5 s monitor — started once per CONNECTED camera
      *  session, cancelled by stop() and by any tick that sees [stopped].
@@ -1687,6 +1707,14 @@ class RealtimeEngine(
                         var encH = 0
                         var bwBps = -1.0
                         var rttMs = -1.0
+                        // v1.22.21 PATH VERDICT: id -> candidateType for
+                        // every gathered local/remote candidate, plus the
+                        // selected pair's two ends — read AFTER the loop
+                        // (map order is unspecified, so the pair can show
+                        // up before its candidates).
+                        val candTypes = HashMap<String, String>()
+                        var localCandId: String? = null
+                        var remoteCandId: String? = null
                         for (anyS in stats.values) {
                             val s = anyS as? RTCStats ?: continue
                             val m = s.getMembers() as? Map<String, Any?> ?: continue
@@ -1709,6 +1737,10 @@ class RealtimeEngine(
                                     (m["frameHeight"] as? Number)
                                         ?.let { encH = it.toInt() }
                                 }
+                                "local-candidate", "remote-candidate" -> {
+                                    val typ = m["candidateType"] as? String
+                                    if (typ != null) candTypes[s.getId()] = typ
+                                }
                                 "candidate-pair" -> {
                                     val selected = m["selected"] as? Boolean
                                     val nominated = m["nominated"] as? Boolean
@@ -1720,6 +1752,10 @@ class RealtimeEngine(
                                         ?.let { bwBps = it.toDouble() }
                                     (m["currentRoundTripTime"] as? Number)
                                         ?.let { rttMs = it.toDouble() * 1000 }
+                                    (m["localCandidateId"] as? String)
+                                        ?.let { localCandId = it }
+                                    (m["remoteCandidateId"] as? String)
+                                        ?.let { remoteCandId = it }
                                 }
                             }
                         }
@@ -1748,6 +1784,37 @@ class RealtimeEngine(
                             weak -> "weak"
                             else -> "good"
                         }
+                        // v1.22.21 PATH VERDICT / QUOTA GUARD: a relay
+                        // candidate on EITHER end of the selected pair
+                        // means the bytes transit a TURN allocation (this
+                        // side's or the owner's — the cloud bills either
+                        // way). The verdict rides the netinfo report
+                        // ("|via=relay|direct") so the owner can put it on
+                        // screen, AND flips the encoder ladder's ceiling:
+                        // 2 Mbps while relaying (a crisp picture that
+                        // spares the quota), the full 5 Mbps on a direct
+                        // path. Only a CHANGE re-applies the ladder — a
+                        // steady state never churns setParameters. Unknown
+                        // types (a build that hides them) keep the last
+                        // verdict instead of crying wolf.
+                        val lTyp = localCandId?.let { candTypes[it] }
+                        val rTyp = remoteCandId?.let { candTypes[it] }
+                        val via = when {
+                            lTyp == "relay" || rTyp == "relay" -> "relay"
+                            lTyp != null || rTyp != null -> "direct"
+                            else -> null
+                        }
+                        if (via != null) {
+                            val relayNow = via == "relay"
+                            if (relayingNow != relayNow) {
+                                relayingNow = relayNow
+                                Log.i(
+                                    TAG,
+                                    "net path: $via (local=$lTyp remote=$rTyp)"
+                                )
+                                post { applyPreferFramerate() }
+                            }
+                        }
                         val msg = buildString {
                             append("netinfo:").append(level)
                             if (upKbps >= 0) append("|up=").append(upKbps)
@@ -1763,6 +1830,7 @@ class RealtimeEngine(
                             if (encW > 0 && encH > 0) {
                                 append("|").append(encW).append("x").append(encH)
                             }
+                            if (via != null) append("|via=").append(via)
                         }
                         Log.i(TAG, "kid net: $msg")
                         sendText(msg)

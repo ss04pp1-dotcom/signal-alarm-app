@@ -120,6 +120,7 @@ private fun netPretty(detail: String): String =
                     "loss", "drop" -> "$k $v%"
                     "fps" -> "$v fps"
                     "frz" -> "$v freezes"
+                    "via" -> if (v == "relay") "via TURN relay" else "direct P2P"
                     else -> "$k $v"
                 }
             }
@@ -152,6 +153,27 @@ private fun netLevelColor(level: String): Color = when (level) {
     "weak" -> Amber
     "bad" -> Error
     else -> Color(0xFF9E9E9E)
+}
+
+// v1.22.21 PATH VERDICT colors — the DIRECT / TURN RELAY story is INFO
+// (blue = the cloud is carrying the bytes), not an error: a relayed
+// session is still a working session, it just spends the TURN quota.
+/** Blue for the relay state (cloud in the path), green for direct. */
+private val ViaRelayColor = Color(0xFF1565C0)
+private val ViaDirectColor = Color(0xFF2E7D32)
+
+/** v1.22.21: the connection-path line under the video — the user's
+ *  "am I spending cloud quota right now?" answered in plain words.
+ *  DIRECT: the two phones talk phone-to-phone, no cloud server, no
+ *  TURN quota. RELAY: a cloud TURN server carries every video byte, so
+ *  its quota / data is being spent for as long as the session runs
+ *  (and a v1.22.21+ camera phone caps itself at 2 Mbps to spare it). */
+private fun netViaLine(relay: Boolean): String = if (relay) {
+    "Connection: TURN RELAY (cloud) — a cloud server is carrying the " +
+        "video, so its quota/data is being spent while you watch"
+} else {
+    "Connection: DIRECT (phone-to-phone) — no cloud server, no TURN " +
+        "quota used"
 }
 
 /** The camera phone's uplink line (kid side of the verdict). */
@@ -1296,24 +1318,66 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     // badge — amber/red the moment either
                                     // side's 5 s report goes weak/bad, naming
                                     // the side (mirror of the crop badge).
+                                    // v1.22.21: the TopStart badges stack in a
+                                    // Column so the new PATH badge (DIRECT /
+                                    // TURN RELAY) sits right under it.
                                     val netB = netBadgeFor(
                                         state.rt.netKidLevel, state.rt.netOwnLevel
                                     )
-                                    if (state.rt.phase == "live" && netB != null) {
-                                        Text(
-                                            netB.text,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color.White,
+                                    if (state.rt.phase == "live" &&
+                                        (netB != null || state.rt.netViaRelay != null)
+                                    ) {
+                                        Column(
                                             modifier = Modifier
                                                 .align(Alignment.TopStart)
-                                                .padding(8.dp)
-                                                .background(
-                                                    if (netB.severe) Error else Amber,
-                                                    RoundedCornerShape(6.dp),
+                                                .padding(8.dp),
+                                            verticalArrangement =
+                                                Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            if (netB != null) {
+                                                Text(
+                                                    netB.text,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color.White,
+                                                    modifier = Modifier
+                                                        .background(
+                                                            if (netB.severe) Error else Amber,
+                                                            RoundedCornerShape(6.dp),
+                                                        )
+                                                        .padding(
+                                                            horizontal = 8.dp,
+                                                            vertical = 3.dp,
+                                                        ),
                                                 )
-                                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                                        )
+                                            }
+                                            // v1.22.21 PATH BADGE: the persistent
+                                            // DIRECT / TURN RELAY verdict the
+                                            // user asked for — visible from the
+                                            // first 5 s report for the whole
+                                            // session, blue when the cloud is
+                                            // carrying the bytes (quota in use),
+                                            // green when it is pure P2P.
+                                            state.rt.netViaRelay?.let { relay ->
+                                                Text(
+                                                    if (relay) "☁ TURN RELAY"
+                                                    else "DIRECT P2P ✓",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color.White,
+                                                    modifier = Modifier
+                                                        .background(
+                                                            if (relay) ViaRelayColor
+                                                            else ViaDirectColor,
+                                                            RoundedCornerShape(6.dp),
+                                                        )
+                                                        .padding(
+                                                            horizontal = 8.dp,
+                                                            vertical = 3.dp,
+                                                        ),
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                                 Text(
@@ -1343,6 +1407,18 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 // phone's arrival quality (loss/freeze on
                                 // arrival names THIS phone).
                                 if (state.rt.phase == "live") {
+                                    // v1.22.21 PATH LINE: the connection's ride
+                                    // in plain words — DIRECT = no cloud quota,
+                                    // TURN RELAY = the cloud quota is being
+                                    // spent while you watch (the badge's story
+                                    // spelled out with the numbers' line).
+                                    state.rt.netViaRelay?.let { relay ->
+                                        Text(
+                                            netViaLine(relay),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (relay) ViaRelayColor else Success,
+                                        )
+                                    }
                                     Text(
                                         netKidLine(
                                             state.rt.netKidLevel,
@@ -2625,25 +2701,56 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     }
                     // v1.22.20: the whose-network badge in fullscreen too —
                     // the verdict must be visible wherever the video is
-                    // watched, same as the crop badge above.
+                    // watched, same as the crop badge above. v1.22.21: the
+                    // TopStart badges stack in a Column with the new PATH
+                    // badge (DIRECT / TURN RELAY) under it.
                     val netB = netBadgeFor(
                         state.rt.netKidLevel, state.rt.netOwnLevel
                     )
-                    if (state.rt.phase == "live" && netB != null) {
-                        Text(
-                            netB.text,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White,
+                    if (state.rt.phase == "live" &&
+                        (netB != null || state.rt.netViaRelay != null)
+                    ) {
+                        Column(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
-                                .padding(10.dp)
-                                .background(
-                                    if (netB.severe) Error else Amber,
-                                    RoundedCornerShape(6.dp),
+                                .padding(10.dp),
+                            verticalArrangement =
+                                Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (netB != null) {
+                                Text(
+                                    netB.text,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    modifier = Modifier
+                                        .background(
+                                            if (netB.severe) Error else Amber,
+                                            RoundedCornerShape(6.dp),
+                                        )
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
                                 )
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
+                            }
+                            // v1.22.21 PATH BADGE in fullscreen too — the
+                            // quota story must be visible wherever the
+                            // video is watched (mirror of the crop badge).
+                            state.rt.netViaRelay?.let { relay ->
+                                Text(
+                                    if (relay) "☁ TURN RELAY"
+                                    else "DIRECT P2P ✓",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    modifier = Modifier
+                                        .background(
+                                            if (relay) ViaRelayColor
+                                            else ViaDirectColor,
+                                            RoundedCornerShape(6.dp),
+                                        )
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
                     }
                     // Diagnostics stay readable in fullscreen — the same
                     // three lines as under the card video, on a dim strip.
@@ -2664,7 +2771,16 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         // v1.22.20 SMOOTH VIDEO / WHOSE NETWORK: the same two
                         // live network lines as under the card video — the
                         // bottleneck side, with the numbers, every 5 s.
+                        // v1.22.21: the PATH line first — DIRECT / TURN RELAY
+                        // in plain words (the quota story).
                         if (state.rt.phase == "live") {
+                            state.rt.netViaRelay?.let { relay ->
+                                Text(
+                                    netViaLine(relay),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (relay) ViaRelayColor else Success,
+                                )
+                            }
                             Text(
                                 netKidLine(state.rt.netKidLevel, state.rt.netKidText),
                                 style = MaterialTheme.typography.bodySmall,
