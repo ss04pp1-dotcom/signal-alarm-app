@@ -57,6 +57,14 @@ class AlarmEngine(
 
     /** Stop any running alarm immediately. */
     fun stop() {
+        // v1.22.25 (audit 1.2): routine teardown signals (stop live audio /
+        // realtime / file / location) used to cold-start the alarm service
+        // just to be told to stop — flashing a CHANNEL_ALARM notification
+        // for a fraction of a second and, on the Android 12+ fallback-listener
+        // path, bouncing through the overlay trampoline for nothing. Only
+        // dispatch the stop when there IS something to stop: a ringing alarm
+        // or an armed snooze.
+        if (!AlarmService.needsStop()) return
         // Send a stop intent to the service.
         val stopIntent = Intent(context, AlarmService::class.java).apply {
             action = Constants.ACTION_STOP_ALARM

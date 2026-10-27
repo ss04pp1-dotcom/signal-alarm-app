@@ -16,6 +16,11 @@ import com.signal.receiver.util.Constants
  * instead of the original signal text.
  */
 private val PAYLOAD_EXTRAS = listOf(
+    // v1.22.25 (audit 1.5): EXTRA_SIGNAL_ID was missing — the snooze re-fire
+    // carried title/message/type through this list but LOST the original
+    // signalId, so the re-rung alarm fell back to "local_<ts>" and a
+    // subsequent remote STOP / status write targeted a ghost id.
+    Constants.EXTRA_SIGNAL_ID,
     Constants.EXTRA_TITLE,
     Constants.EXTRA_MESSAGE,
     Constants.EXTRA_SIGNAL_TYPE,

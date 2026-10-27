@@ -4,7 +4,9 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.getSystemService
@@ -19,6 +21,7 @@ import com.signal.receiver.receiver.AlarmActionReceiver
 import com.signal.receiver.storage.SettingsStore
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.ForegroundGate
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -59,9 +62,43 @@ class AlarmService : LifecycleService() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var currentSignal: Signal? = null
 
+    // v1.22.25 (audit 1.7): the settings-load coroutine in startAlarm was
+    // fire-and-forget — an ACTION_STOP arriving inside its suspension window
+    // finished first, then the continuation started audio/vibration AFTER
+    // the service had already stopped. Track it so stop paths can cancel it.
+    private var startJob: Job? = null
+
+    // v1.22.25 (audit 1.1): the auto-stop safety clock (see
+    // scheduleAutoStop).
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var autoStopRunnable: Runnable? = null
+
     // Exposed for testing/inspector.
     private val _running = MutableStateFlow(false)
     val running: StateFlow<Boolean> = _running
+
+    companion object {
+        @Volatile private var instance: AlarmService? = null
+
+        // True while a snooze re-fire is scheduled in AlarmManager but has
+        // not yet been consumed by a START (see snoozeAlarm /
+        // cancelScheduledSnooze).
+        @Volatile private var snoozeArmed = false
+
+        private fun isRunning(): Boolean = instance?._running?.value == true
+
+        /**
+         * v1.22.25 (audit 1.2): whether dispatching ACTION_STOP_ALARM would
+         * actually stop anything — the ringing alarm OR an armed snooze.
+         * AlarmEngine.stop() consults this so a routine SignalType.stop
+         * (live audio / realtime / file / location teardown) never
+         * cold-starts this service just to be told to stop, which flashed a
+         * CHANNEL_ALARM notification for a fraction of a second (and on the
+         * Android 12+ fallback-listener path bounced through the overlay
+         * trampoline for nothing).
+         */
+        fun needsStop(): Boolean = isRunning() || snoozeArmed
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -70,6 +107,7 @@ class AlarmService : LifecycleService() {
         vibration = app.alarmEngine.vibrationManager
         notificationHelper = app.notificationHelper
         settingsStore = app.settingsStore
+        instance = this
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -82,7 +120,14 @@ class AlarmService : LifecycleService() {
         }
         when (intent.action) {
             Constants.ACTION_START_ALARM -> startAlarm(intent)
-            Constants.ACTION_STOP_ALARM -> { satisfyForegroundContract(); stopSelfSafely() }
+            // v1.22.25 (audit 1.5): a STOP must also kill an ARMED snooze —
+            // it used to leave the 5-minute re-fire scheduled, so a remotely
+            // stopped alarm rang again.
+            Constants.ACTION_STOP_ALARM -> {
+                satisfyForegroundContract()
+                cancelScheduledSnooze()
+                stopSelfSafely()
+            }
             // v1.22.3 (audit H6): a fresh-service snooze (AlarmActivity up,
             // service killed, user taps SNOOZE -> startForegroundService)
             // skipped the contract satisfaction the STOP/default branches
@@ -119,6 +164,9 @@ class AlarmService : LifecycleService() {
     }
 
     private fun startAlarm(intent: Intent) {
+        // A START consumes any armed snooze (this IS the re-fire, or a fresh
+        // alarm superseding one).
+        snoozeArmed = false
         val signal = Signal(
             signalId = intent.getStringExtra(Constants.EXTRA_SIGNAL_ID)
                 ?: "local_${System.currentTimeMillis()}",
@@ -153,8 +201,9 @@ class AlarmService : LifecycleService() {
             return
         }
 
-        // Run audio + vibration.
-        lifecycleScope.launch {
+        // Run audio + vibration. Tracked (audit 1.7) so stop paths can
+        // cancel a start that is still suspended on the settings read.
+        startJob = lifecycleScope.launch {
             val settings = settingsStore.data.first()
             // v1.22.3 (audit correctness): the persisted Alarm Volume setting
             // is finally APPLIED (it used to be ignored — every alarm forced
@@ -163,6 +212,8 @@ class AlarmService : LifecycleService() {
             vibration.start(settings.vibrationEnabled)
         }
         _running.value = true
+        // v1.22.25 (audit 1.1): arm the safety cap.
+        scheduleAutoStop()
     }
 
     private fun snoozeAlarm() {
@@ -195,12 +246,57 @@ class AlarmService : LifecycleService() {
             )
         }
         Log.i(tag, "Snoozed; will re-fire at $triggerAt")
+        snoozeArmed = true
+        cancelAutoStop()
         _running.value = false
         stopSelfSafely()
     }
 
+    /**
+     * v1.22.25 (audit 1.5): remove an ARMED snooze from AlarmManager.
+     * AlarmManager.cancel matches on the Intent (action + component) and
+     * the request code — NOT on extras — so the pending intent rebuilt
+     * here cancels the one scheduled in snoozeAlarm() even though this
+     * service instance never saw it (the service dies between snooze and
+     * stop; a fresh instance serves the STOP).
+     */
+    private fun cancelScheduledSnooze() {
+        snoozeArmed = false
+        val am = getSystemService<android.app.AlarmManager>() ?: return
+        am.cancel(AlarmActionReceiver.pendingIntent(this, Constants.ACTION_START_ALARM))
+    }
+
+    /**
+     * v1.22.25 (audit 1.1): the siren's hard safety cap. Kid (sold-device)
+     * builds deliberately show NO alarm notification and NO full-screen
+     * activity (stealth, v1.22.6/7) — when such a phone loses connectivity
+     * mid-alarm there is no on-device stop path and the owner's STOP cannot
+     * arrive. [Constants.ALARM_AUTO_STOP_MS] in, the service stops itself.
+     * The cap sits under the 10-minute wake lock so this Handler always
+     * runs with the CPU held.
+     */
+    private fun scheduleAutoStop() {
+        cancelAutoStop()
+        val r = Runnable {
+            Log.i(tag, "Auto-stop safety timeout (${Constants.ALARM_AUTO_STOP_MS} ms) — stopping the siren")
+            stopSelfSafely()
+        }
+        autoStopRunnable = r
+        mainHandler.postDelayed(r, Constants.ALARM_AUTO_STOP_MS)
+    }
+
+    private fun cancelAutoStop() {
+        autoStopRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoStopRunnable = null
+    }
+
     private fun stopSelfSafely() {
         sendBroadcast(Intent(Constants.ACTION_ALARM_STOPPED).setPackage(packageName))
+        // v1.22.25 (audit 1.7): a start still suspended on the settings read
+        // must never fire audio/vibration after this point.
+        startJob?.cancel()
+        startJob = null
+        cancelAutoStop()
         runCatching { audio.stop() }
         runCatching { vibration.stop() }
         runCatching { wakeLock?.release() }
@@ -224,6 +320,8 @@ class AlarmService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        instance = null
+        cancelAutoStop()
         runCatching { audio.stop() }
         runCatching { vibration.stop() }
         runCatching { wakeLock?.let { if (it.isHeld) it.release() } }

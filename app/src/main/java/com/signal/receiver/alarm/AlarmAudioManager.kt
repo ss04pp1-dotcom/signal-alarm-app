@@ -53,6 +53,12 @@ class AlarmAudioManager(
     private var toneGenerator: ToneGenerator? = null
     @Volatile private var running = false
 
+    // v1.22.25 (audit 1.6): the pre-alarm STREAM_ALARM volume, restored on
+    // stop — the alarm used to leave the stream forced to the alarm setting
+    // forever after ringing (RtAudioRoute saves/restores music+voice the
+    // same way).
+    @Volatile private var savedStreamVolume = -1
+
     /** Begin playing the alarm sound on a loop. Idempotent — calling twice is safe.
      *
      *  v1.22.3 (audit correctness): [volumePercent] (0..100) is the OWNER'S
@@ -66,30 +72,35 @@ class AlarmAudioManager(
         try {
             stopInternal()
             applyAlarmStreamVolume(volumePercent)
-            val uri = resolveAlarmUri(preferredUri)
-            if (uri != null) {
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-                val mp = MediaPlayer().apply {
-                    setAudioAttributes(attrs)
-                    setDataSource(context, uri)
-                    isLooping = true
-                    setVolume(1f, 1f)
-                    prepare()
-                    start()
-                    setOnErrorListener { _, what, extra ->
-                        Log.w(TAG, "MediaPlayer error what=$what extra=$extra — switching to ToneGenerator")
-                        fallbackTone()
-                        true
-                    }
+            // v1.22.25 (audit 1.6): a stale/deleted custom ringtone URI used
+            // to fall STRAIGHT to the 30 s ToneGenerator beep — the system
+            // alarm URI and the bundled fallback were unreachable, because
+            // Uri.parse() itself never throws for a dead URI (the failure
+            // only surfaces at setDataSource/prepare). Try every candidate
+            // in order until one actually prepares.
+            val candidates = buildList {
+                if (!preferredUri.isNullOrBlank()) {
+                    add(runCatching { Uri.parse(preferredUri) }.getOrNull())
                 }
-                player = mp
-                running = true
-            } else {
-                fallbackTone()
+                add(runCatching {
+                    RingtoneManager.getActualDefaultRingtoneUri(
+                        context, RingtoneManager.TYPE_ALARM
+                    )
+                }.getOrNull())
+                add(bundledFallbackUri())
             }
+            var started = false
+            for (uri in candidates) {
+                if (uri == null) continue
+                try {
+                    playWith(uri)
+                    started = true
+                    break
+                } catch (t: Throwable) {
+                    Log.w(TAG, "alarm source $uri failed (${t.message}) — trying next candidate")
+                }
+            }
+            if (!started) fallbackTone()
         } catch (t: Throwable) {
             Log.e(TAG, "start() failed: ${t.message}")
             fallbackTone()
@@ -111,6 +122,19 @@ class AlarmAudioManager(
         runCatching { toneGenerator?.stopTone() }
         runCatching { toneGenerator?.release() }
         toneGenerator = null
+        // v1.22.25 (audit 1.6): give the user's pre-alarm alarm-stream volume
+        // back (see applyAlarmStreamVolume). Best-effort: if the process dies
+        // mid-alarm the level simply stays — exactly the old behavior, never
+        // worse.
+        if (savedStreamVolume >= 0) {
+            val restore = savedStreamVolume
+            savedStreamVolume = -1
+            runCatching {
+                context.getSystemService<AudioManager>()?.setStreamVolume(
+                    AudioManager.STREAM_ALARM, restore, 0,
+                )
+            }
+        }
     }
 
     /**
@@ -123,6 +147,11 @@ class AlarmAudioManager(
         val am = audioManager
         val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
         if (max > 0) {
+            // v1.22.25 (audit 1.6): remember the pre-alarm level so
+            // stopInternal() can put it back.
+            savedStreamVolume = runCatching {
+                am.getStreamVolume(AudioManager.STREAM_ALARM)
+            }.getOrDefault(-1)
             val target = ((max * volumePercent.coerceIn(0, 100)) / 100).coerceIn(0, max)
             runCatching {
                 am.setStreamVolume(
@@ -134,22 +163,34 @@ class AlarmAudioManager(
         }
     }
 
-    /** Resolve which sound to play, in order: user-preferred > system alarm > bundled raw. */
-    private fun resolveAlarmUri(preferred: String?): Uri? {
-        if (!preferred.isNullOrBlank()) {
-            runCatching { return Uri.parse(preferred) }
+    /** The bundled 2 s looping emergency beep (res/raw/alarm_fallback.wav). */
+    private fun bundledFallbackUri(): Uri? = runCatching {
+        val id = R.raw::class.java.getDeclaredField("alarm_fallback").getInt(null)
+        Uri.parse("android.resource://${context.packageName}/$id")
+    }.getOrNull()
+
+    /** Prepare + start the looping MediaPlayer for ONE candidate URI.
+     *  Throws on failure so the caller can try the next candidate. */
+    private fun playWith(uri: Uri) {
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ALARM)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        val mp = MediaPlayer().apply {
+            setAudioAttributes(attrs)
+            setDataSource(context, uri)
+            isLooping = true
+            setVolume(1f, 1f)
+            prepare()
+            start()
+            setOnErrorListener { _, what, extra ->
+                Log.w(TAG, "MediaPlayer error what=$what extra=$extra — switching to ToneGenerator")
+                fallbackTone()
+                true
+            }
         }
-        val sys = runCatching {
-            RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_ALARM)
-        }.getOrNull()
-        if (sys != null) return sys
-        // Bundled fallback: a real 2 s looping emergency beep shipped as
-        // res/raw/alarm_fallback.wav ( MediaPlayer-safe PCM WAV ). The lookup
-        // is reflective so the file can be swapped for any same-named clip.
-        return runCatching {
-            val id = R.raw::class.java.getDeclaredField("alarm_fallback").getInt(null)
-            Uri.parse("android.resource://${context.packageName}/$id")
-        }.getOrNull()
+        player = mp
+        running = true
     }
 
     private fun fallbackTone() {

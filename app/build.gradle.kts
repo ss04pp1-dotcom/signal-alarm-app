@@ -33,8 +33,15 @@ android {
         // Foreground-service types are already declared per service for
         // API 34 (typedFgs), which is the API 35 requirement too.
         targetSdk = 35       // Android 15
-        versionCode = 103
-        versionName = "1.22.24"
+        // v1.22.25 (2026-10-27, alert/alarm deep audit): siren auto-stop
+        // safety cap (5 min), snooze cancel on remote STOP + EXTRA_SIGNAL_ID
+        // passthrough, no more alarm-service cold start on routine stop
+        // signals, trampoline finishAfterResume for start/stop_alarm,
+        // rt setup-vs-stop race + wake-loop guards, wavToPcm hardening,
+        // usage/calls/notif upload-failure honesty, baseNid Int.MIN_VALUE
+        // fix, alarm volume restore + ringtone fallback chain.
+        versionCode = 104
+        versionName = "1.22.25"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

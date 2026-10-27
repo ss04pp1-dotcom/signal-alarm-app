@@ -699,9 +699,19 @@ object SignalHandler {
                                 signal.signalId, "usage_report_failed"
                             )
                         } else {
-                            app.firestoreRepository.updateSignalUsage(
+                            // v1.22.25 (audit 3.1): a network-failed upload used
+                            // to fall through to "delivered" — the owner saw an
+                            // empty report with a ✓. Mirror the report==null
+                            // failure path instead.
+                            val uploaded = app.firestoreRepository.updateSignalUsage(
                                 signal.signalId, report
                             )
+                            if (uploaded.isFailure) {
+                                failed = true
+                                app.firestoreRepository.markSignalFailed(
+                                    signal.signalId, "usage_upload_failed"
+                                )
+                            }
                         }
                     }
                 }
@@ -773,9 +783,16 @@ object SignalHandler {
                                 signal.signalId, "callsms_report_failed"
                             )
                         } else {
-                            app.firestoreRepository.updateSignalCalls(
+                            // v1.22.25 (audit 3.1): see the usage_report branch.
+                            val uploaded = app.firestoreRepository.updateSignalCalls(
                                 signal.signalId, report
                             )
+                            if (uploaded.isFailure) {
+                                failed = true
+                                app.firestoreRepository.markSignalFailed(
+                                    signal.signalId, "callsms_upload_failed"
+                                )
+                            }
                         }
                     }
                 }
@@ -806,9 +823,16 @@ object SignalHandler {
                                 signal.signalId, "notif_report_failed"
                             )
                         } else {
-                            app.firestoreRepository.updateSignalNotif(
+                            // v1.22.25 (audit 3.1): see the usage_report branch.
+                            val uploaded = app.firestoreRepository.updateSignalNotif(
                                 signal.signalId, report
                             )
+                            if (uploaded.isFailure) {
+                                failed = true
+                                app.firestoreRepository.markSignalFailed(
+                                    signal.signalId, "notif_upload_failed"
+                                )
+                            }
                         }
                     }
                 }

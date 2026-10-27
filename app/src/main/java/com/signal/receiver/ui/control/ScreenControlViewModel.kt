@@ -135,6 +135,14 @@ class ScreenControlViewModel(
                 }
                 return@launch
             }
+            // v1.22.25 (audit 2.1): cancelled while the session doc was being
+            // created (stopControl found rtClient == null and did nothing) —
+            // tear the doc down so the already-sent wake signal dead-ends at
+            // the kid instead of waking it into a 45 s timeout.
+            if (!_ui.value.active) {
+                runCatching { RealtimeSignaling.deleteSession(sid) }
+                return@launch
+            }
             val phoneAnswered = java.util.concurrent.atomic.AtomicBoolean(false)
             val client = RealtimeClient(app)
             rtClient = client

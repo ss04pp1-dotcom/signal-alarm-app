@@ -231,7 +231,10 @@ class NotificationHelper(
     private fun baseNid(seed: Int): Int {
         // Map negative hashCode to positive, and combine with a counter so two
         // different signals with same hashCode do not overwrite each other.
-        val positive = if (seed < 0) -seed else seed
+        // v1.22.25 (audit 3.3): `if (seed < 0) -seed` overflows at
+        // Int.MIN_VALUE (-Int.MIN_VALUE == Int.MIN_VALUE, still negative) —
+        // mask instead, which is exact for every Int.
+        val positive = seed and 0x7fffffff
         return Constants.NID_MESSAGE_BASE + (positive % 0x0FFF) + counter.getAndIncrement()
     }
 

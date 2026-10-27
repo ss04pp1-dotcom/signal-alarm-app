@@ -2063,10 +2063,15 @@ init {
         while (off + 8 <= bytes.size) {
             val id = ascii(off, 4)
             val len = le32(off + 4)
+            // v1.22.25 (audit 2.3): a corrupted chunk header can carry a
+            // negative length — `off += 8 + len + (len and 1)` then stalls
+            // (len == -8) or runs backwards, and the parser spins forever
+            // on the caller's thread. Bail to the graceful null path.
+            if (len < 0) return null
             // Chunk DATA starts at off+8; fmt layout (16-byte PCM form):
             // audioFormat@+0, channels@+2, sampleRate@+4, bitsPerSample@+14.
             when (id) {
-                "fmt " -> if (len >= 16) {
+                "fmt " -> if (len >= 16 && off + 24 <= bytes.size) {
                     val d = off + 8
                     if (le16(d) == 1 && le16(d + 2) == 1 && le16(d + 14) == 16) {
                         le32(d + 4).takeIf { it in 4000..48000 }?.let {
@@ -2230,6 +2235,15 @@ init {
                 )
                 return@launch
             }
+            // v1.22.25 (audit 2.1): the user may have tapped STOP while the
+            // session doc was still being created — rtStop() found rtClient
+            // == null and did nothing. Do not start a session nobody is
+            // waiting for; delete the doc so the wake signal that already
+            // left dead-ends at the kid instead of waking it into a timeout.
+            if (!_ui.value.rt.active && !_ui.value.rt.checking) {
+                runCatching { RealtimeSignaling.deleteSession(sid) }
+                return@launch
+            }
             // v1.13.0: any phase change beyond "connecting" means the phone
             // answered (negotiating/live/stopped/failed) — stop re-pushing.
             // Atomic: the listener fires on the client's IO threads, the
@@ -2344,6 +2358,14 @@ init {
                     resultText = "Could not start the realtime $label — network problem. Try again.",
                     isError = true
                 )
+                return@launch
+            }
+            // v1.22.25 (audit 2.1): cancelled while the session doc was being
+            // created (rtStop found rtClient == null and did nothing) — tear
+            // the doc down quietly instead of starting an unstoppable session.
+            if (!_ui.value.rt.active && !_ui.value.rt.checking) {
+                clearRtFrame()
+                runCatching { RealtimeSignaling.deleteSession(sid) }
                 return@launch
             }
             // v1.13.0: set the moment the kid's offer arrives ("negotiating")
@@ -2860,6 +2882,11 @@ init {
         while (pushes < Constants.WAKE_RETRY_MAX_PUSHES) {
             kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
             if (answered()) return
+            // v1.22.25 (audit 2.2): the owner stopped the session while the
+            // kid had not answered — keep pushing would wake the kid into a
+            // session that no longer exists. ScreenControlViewModel's loop
+            // has had exactly this guard since birth; this one now matches.
+            if (!_ui.value.rt.active && !_ui.value.rt.checking) return
             pushes++
             val sent = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(

@@ -210,7 +210,12 @@ class HiddenCameraActivity : ComponentActivity() {
             // From this resumed (invisible) activity the stop is legal.
             runCatching { SignalApp.get(this).alarmEngine.stop() }
                 .onFailure { Log.e(TAG, "Could not stop the alarm", it) }
-            finish()
+            // v1.22.25 (audit 1.3): finish AFTER onResume like the six other
+            // trampoline branches — finishing inside onCreate can destroy the
+            // activity before it reaches RESUMED, and a foreground service
+            // started from a non-resumed activity is exactly the Android 14/15
+            // background-start violation this trampoline exists to avoid.
+            finishAfterResume = true
             return
         } else if (action == "start_alarm") {
             // v1.7.5: remote ALARM that could not be started as a direct
@@ -241,7 +246,10 @@ class HiddenCameraActivity : ComponentActivity() {
                         }
                     }
                 }
-            finish()
+            // v1.22.25 (audit 1.3): same as the stop_alarm branch above —
+            // keep the activity resumed for a beat so the engine's
+            // startForegroundService lands legally on Android 14/15.
+            finishAfterResume = true
             return
         } else if (action == "start_location") {
             // Location permission is re-checked inside LocationService.

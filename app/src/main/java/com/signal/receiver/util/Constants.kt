@@ -70,6 +70,15 @@ object Constants {
     const val DEDUP_KEEP_N = 200                          // ring buffer cap
     const val SIGNAL_TTL_MS = 24 * 60 * 60 * 1000L        // 24h
     const val SNOOZE_DURATION_MS = 5 * 60 * 1000L        // 5 min
+    // v1.22.25 (audit 1.1): hard safety cap for the siren. A kid
+    // (sold-device) phone that loses connectivity mid-alarm has NO
+    // on-device way to stop the sound (stealth: no alarm notification,
+    // no full-screen activity) and the owner's STOP signal cannot arrive
+    // without network. Five minutes of siren is ample for the owner to
+    // notice; the cap must stay UNDER the 10-minute wake lock in
+    // AlarmService.acquireWakeLock so the auto-stop Handler always fires
+    // while the CPU is held.
+    const val ALARM_AUTO_STOP_MS = 5 * 60 * 1000L        // 5 min
 
     // --- Local storage file names ---
     const val DIR_PROCESSED = "processed_signals"
