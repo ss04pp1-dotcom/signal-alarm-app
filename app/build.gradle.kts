@@ -33,15 +33,14 @@ android {
         // Foreground-service types are already declared per service for
         // API 34 (typedFgs), which is the API 35 requirement too.
         targetSdk = 35       // Android 15
-        // v1.22.25 (2026-10-27, alert/alarm deep audit): siren auto-stop
-        // safety cap (5 min), snooze cancel on remote STOP + EXTRA_SIGNAL_ID
-        // passthrough, no more alarm-service cold start on routine stop
-        // signals, trampoline finishAfterResume for start/stop_alarm,
-        // rt setup-vs-stop race + wake-loop guards, wavToPcm hardening,
-        // usage/calls/notif upload-failure honesty, baseNid Int.MIN_VALUE
-        // fix, alarm volume restore + ringtone fallback chain.
-        versionCode = 104
-        versionName = "1.22.25"
+        // v1.22.26 (2026-10-27, user request "let the kid stop it"):
+        // KID builds now show a full-screen STOP activity while the siren
+        // rings (launched by AlarmService under the overlay exemption; no
+        // snooze, back gesture = stop) — the stealth build's Android 13+
+        // phones had NO visible stop path since POST_NOTIFICATIONS stays
+        // ungranted. Pairs with the v1.22.25 5-minute auto-stop cap.
+        versionCode = 105
+        versionName = "1.22.26"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

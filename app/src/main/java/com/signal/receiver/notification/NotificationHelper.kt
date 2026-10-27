@@ -121,10 +121,18 @@ class NotificationHelper(
         if (AppMode.KID) {
             // KID (sold-device) build: the holder must ONLY ever see this
             // notification and its STOP action — never the full-screen
-            // AlarmActivity overlay and never the lock-screen takeover.
-            // Sound + vibration still run through the alarm stream via
-            // AlarmService, so the alarm is fully audible; it is just
-            // surfaced in the notification bar, exactly as specified.
+            // AlarmActivity overlay via a full-screen INTENT and never the
+            // lock-screen takeover. Sound + vibration still run through the
+            // alarm stream via AlarmService, so the alarm is fully audible.
+            //
+            // v1.22.26 (kid stop): on Android 13+ this notification is
+            // INVISIBLE — the stealth contract keeps POST_NOTIFICATIONS
+            // ungranted (granting it would surface every silent capture FGS
+            // in the shade), so the on-device STOP path is now the
+            // full-screen activity AlarmService itself launches
+            // (see AlarmService.launchKidStopUi). This notification remains
+            // the stop path on Android <= 12, where it shows with no runtime
+            // permission, and a harmless extra on 13+.
             val openPi = PendingIntent.getActivity(
                 context, 0,
                 Intent(context, MainActivity::class.java).apply {

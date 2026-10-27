@@ -38,6 +38,10 @@ object Constants {
     const val EXTRA_TIMESTAMP = "extra.timestamp"
     const val EXTRA_FROM_NOTIFICATION = "extra.from_notification"
     const val EXTRA_TEST = "extra.test"
+    /** v1.22.26 (kid stop): set when AlarmService launches AlarmActivity on a
+     *  KID build as the on-device STOP UI — hides snooze, back gesture stops
+     *  the siren (see AlarmService.launchKidStopUi). */
+    const val EXTRA_KID_STOP_UI = "extra.kid_stop_ui"
 
     // --- Firestore collections / docs ---
     const val FS_COLLECTION_DEVICES = "devices"

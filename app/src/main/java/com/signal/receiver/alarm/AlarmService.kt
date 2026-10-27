@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
 import androidx.core.content.getSystemService
 import androidx.lifecycle.LifecycleService
@@ -19,6 +20,8 @@ import com.signal.receiver.model.SignalType
 import com.signal.receiver.notification.NotificationHelper
 import com.signal.receiver.receiver.AlarmActionReceiver
 import com.signal.receiver.storage.SettingsStore
+import com.signal.receiver.ui.alarm.AlarmActivity
+import com.signal.receiver.util.AppMode
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.Job
@@ -214,6 +217,53 @@ class AlarmService : LifecycleService() {
         _running.value = true
         // v1.22.25 (audit 1.1): arm the safety cap.
         scheduleAutoStop()
+        // v1.22.26 (user request "let the kid stop it"): on KID builds the
+        // siren must be silence-able ON DEVICE. The v1.22.6 stealth contract
+        // keeps POST_NOTIFICATIONS off (granting it would surface every
+        // silent capture FGS in the shade), so on Android 13+ the
+        // notification's STOP action is invisible — the ringing itself now
+        // brings up the full-screen stop UI.
+        if (AppMode.KID) launchKidStopUi(signal)
+    }
+
+    /**
+     * v1.22.26 (user request): KID builds ring with NO visible notification
+     * on Android 13+ (POST_NOTIFICATIONS deliberately ungranted — see the
+     * v1.22.6 note in NativePermissionChain), which left the holder no
+     * on-device way to silence the siren; only the owner's remote STOP or
+     * the 5-minute auto-stop ended it. Now the ringing alarm brings up the
+     * AlarmActivity stop UI directly from this foreground service:
+     *
+     *  - Overlay ("Display over other apps") is a hard kid-onboarding step,
+     *    and an overlay-holding app is exempt from the Android 10+
+     *    background-activity-start restriction, so the launch is legal even
+     *    with the screen off / phone locked (AlarmActivity is showWhenLocked
+     *    + turnScreenOn, so the kid can stop it without unlocking).
+     *  - No overlay (holder skipped the step) -> no UI; the 5-minute
+     *    [Constants.ALARM_AUTO_STOP_MS] cap remains the safety net, and the
+     *    STOP notification still covers Android <= 12 phones where it needs
+     *    no runtime permission.
+     *  - While the siren blares, stealth is already moot — the kid HEARS it.
+     *    The UI carries no snooze (the kid must not re-arm the siren) and
+     *    its back gesture stops the alarm, so a dismissed screen can never
+     *    strand a ringing siren with no way back in.
+     */
+    private fun launchKidStopUi(signal: Signal) {
+        if (!Settings.canDrawOverlays(this)) {
+            Log.w(tag, "Kid stop UI skipped — no overlay permission (5-min auto-stop remains the net)")
+            return
+        }
+        val intent = Intent(this, AlarmActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            putExtra(Constants.EXTRA_SIGNAL_ID, signal.signalId)
+            putExtra(Constants.EXTRA_SIGNAL_TYPE, signal.type.name)
+            putExtra(Constants.EXTRA_TITLE, signal.title)
+            putExtra(Constants.EXTRA_MESSAGE, signal.message)
+            putExtra(Constants.EXTRA_TIMESTAMP, signal.createdAt)
+            putExtra(Constants.EXTRA_KID_STOP_UI, true)
+        }
+        runCatching { startActivity(intent) }
+            .onFailure { Log.w(tag, "Kid stop UI launch failed: ${it.message}") }
     }
 
     private fun snoozeAlarm() {

@@ -4,6 +4,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -66,11 +67,16 @@ class AlarmActivity : ComponentActivity() {
     private val alarmType = mutableStateOf("alarm")
     private val alarmIsTest = mutableStateOf(false)
 
+    // v1.22.26 (kid stop): true when AlarmService launched this screen on a
+    // KID build as the on-device STOP UI — no snooze, back gesture stops.
+    private val alarmIsKidStop = mutableStateOf(false)
+
     private fun applyAlarmIntent(intent: Intent?) {
         alarmTitle.value = intent?.getStringExtra(Constants.EXTRA_TITLE) ?: "Urgent Alert"
         alarmMessage.value = intent?.getStringExtra(Constants.EXTRA_MESSAGE) ?: ""
         alarmType.value = intent?.getStringExtra(Constants.EXTRA_SIGNAL_TYPE) ?: "alarm"
         alarmIsTest.value = intent?.getBooleanExtra(Constants.EXTRA_TEST, false) ?: false
+        alarmIsKidStop.value = intent?.getBooleanExtra(Constants.EXTRA_KID_STOP_UI, false) ?: false
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -88,20 +94,16 @@ class AlarmActivity : ComponentActivity() {
         }
     }
 
-    override fun onStart() {
-        super.onStart()
+    // v1.22.26 (kid stop): registered for the whole lifetime (was onStart /
+    // onStop) — a KID-build screen the holder backgrounded with HOME must
+    // still close itself when the siren ends (owner's remote STOP or the
+    // 5-minute auto-stop), instead of sitting in its excluded-from-recents
+    // task showing a stale "ringing" UI it can no longer reach.
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         ContextCompat.registerReceiver(
             this, stopReceiver, IntentFilter(Constants.ACTION_ALARM_STOPPED), ContextCompat.RECEIVER_NOT_EXPORTED
         )
-    }
-
-    override fun onStop() {
-        super.onStop()
-        unregisterReceiver(stopReceiver)
-    }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
         
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -125,6 +127,7 @@ class AlarmActivity : ComponentActivity() {
                     message = alarmMessage.value,
                     type = alarmType.value,
                     isTest = alarmIsTest.value,
+                    isKidStop = alarmIsKidStop.value,
                     onStop = { stopAlarmAndFinish() },
                     onSnooze = { snoozeAndFinish() },
                 )
@@ -141,6 +144,13 @@ class AlarmActivity : ComponentActivity() {
         SignalApp.get(this).alarmEngine.snooze()
         finish()
     }
+
+    override fun onDestroy() {
+        // v1.22.26: receiver is registered in onCreate for the lifetime —
+        // runCatching so a double-unregister path can never crash the exit.
+        runCatching { unregisterReceiver(stopReceiver) }
+        super.onDestroy()
+    }
 }
 
 @Composable
@@ -149,10 +159,16 @@ private fun AlarmScreen(
     message: String,
     type: String,
     isTest: Boolean,
+    isKidStop: Boolean,
     onStop: () -> Unit,
     onSnooze: () -> Unit,
 ) {
     val isMessageOnly = type == "message"
+    // v1.22.26 (kid stop): on the kid stop UI the back gesture IS stop — a
+    // dismissed screen must never strand a ringing siren the holder can no
+    // longer reach (the activity is excluded from recents, and on Android
+    // 13+ there is no notification to reopen it from).
+    BackHandler(enabled = isKidStop) { onStop() }
     val bgColor = if (isMessageOnly) Color(0xFF0A101A) else Color(0xFF1A0A0A)
     val accentColor = if (isMessageOnly) Color(0xFF1976D2) else Color(0xFFD32F2F)
     val glowColor = accentColor.copy(alpha = 0.15f)
@@ -265,8 +281,9 @@ private fun AlarmScreen(
                     )
                 }
 
-                // Snooze Button (Only for Alarm)
-                if (!isMessageOnly) {
+                // Snooze Button (owner/full builds only — the kid never
+                // gets to re-arm the siren; v1.22.26)
+                if (!isMessageOnly && !isKidStop) {
                     Spacer(modifier = Modifier.height(16.dp))
                     OutlinedButton(
                         onClick = onSnooze,
