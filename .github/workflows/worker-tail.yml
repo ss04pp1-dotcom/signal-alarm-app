@@ -1,0 +1,67 @@
+name: Worker Tail (diagnostics)
+
+# =============================================================================
+# Live `wrangler tail` on the production Worker — the ground-truth tool for
+# rollout questions the DATABASE cannot answer (e.g. after the 2026-10-27
+# C4 fix: are the kid phones still CALLING /api/pair/token? A swapped phone
+# with s.paired=true never calls it again, so absence of pair/token traffic
+# while the devices docs keep updating == already swapped).
+#
+# Manual only (workflow_dispatch), read-only, no repo writes. Requires the
+# CLOUDFLARE_API_TOKEN to carry the "Workers Tail Logs Read" permission.
+# Secrets: CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID (same as deploy).
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: 'How long to tail (seconds, 30-240)'
+        required: false
+        default: '120'
+      search:
+        description: 'Optional wrangler --search filter (e.g. "pair/token")'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: worker-tail
+
+jobs:
+  tail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+
+      - name: Tail the production Worker
+        working-directory: cloudflare-backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TAIL_SECONDS: ${{ github.event.inputs.seconds }}
+          TAIL_SEARCH: ${{ github.event.inputs.search }}
+        run: |
+          set -u
+          S="${TAIL_SECONDS:-120}"
+          case "$S" in ''|*[!0-9]*) S=120;; esac
+          if [ "$S" -lt 30 ] || [ "$S" -gt 240 ]; then S=120; fi
+          ARGS=(--format pretty)
+          if [ -n "$TAIL_SEARCH" ]; then
+            ARGS+=(--search "$TAIL_SEARCH")
+          fi
+          echo "Tailing signal-alarm-push for ${S}s (search: '${TAIL_SEARCH:-none}')..."
+          # timeout(1) exit 124 is the NORMAL end of a tail window.
+          timeout "$S" npx wrangler tail signal-alarm-push "${ARGS[@]}" 2>&1 | tee /tmp/tail.log || true
+          echo '--- tail window closed ---'
+          if rg -n "pair/token" /tmp/tail.log; then
+            echo '::notice::pair/token traffic OBSERVED in the window'
+          else
+            echo '::notice::NO pair/token traffic in the window (phones either idle, offline, or already swapped)'
+          fi

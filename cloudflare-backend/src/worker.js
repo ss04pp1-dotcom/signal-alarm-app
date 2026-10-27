@@ -1214,7 +1214,7 @@ async function mintCustomToken(sa, uid, claims) {
   return unsigned + '.' + b64UrlEncode(signature);
 }
 
-async function handlePairToken(request, env) {
+async function handlePairToken(request, env, ctx) {
   if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
   // ROLLOUT GATE (docs/SECURITY.md step 3): a swapped session is only legal
   // under the kid-aware Firestore rules. Until the operator confirms those
@@ -1300,7 +1300,23 @@ async function handlePairToken(request, env) {
     if (device.pairAnonUid === undefined) {
       mintStamp.pairAnonUid = { stringValue: id.uid };
     }
-    fsPatchFields(pid, token, 'devices/' + encodeURIComponent(deviceId), mintStamp).catch(() => {});
+    // v1.22.24 hotfix (audit C4 — CONFIRMED LIVE 2026-10-27): the twin
+    // rollout_watch stamp in handleKey's did=all branch has NEVER landed
+    // since v1.21.1 despite did=all provably working (the Oct 23–25
+    // media_key creation batches ran on the v1.21.1+ worker) — a
+    // fire-and-forget fsPatchFields promise is CANCELLED by the Workers
+    // runtime once the response returns. This mint stamp is the SAME
+    // pattern, so successful kid swaps left NO pairedAt behind and the
+    // whole RULES_KID_READY rollout verification read a dead signal
+    // ("pairedAt stamped: 0" while the phones may already be swapped).
+    // Route the write through ctx.waitUntil so the runtime keeps it alive
+    // past the response. Still best-effort: a failed stamp never fails
+    // the mint (the .catch stays).
+    const stampP = fsPatchFields(pid, token, 'devices/' + encodeURIComponent(deviceId), mintStamp)
+      .catch((e) => console.error('pair/token: mint stamp failed:', e && e.message));
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(stampP);
+    }
     console.log('pair/token: minted kid token for', deviceId, '(uid', id.uid + ')');
     return json({ token: jwt }, 200);
   } catch (error) {
@@ -1381,7 +1397,7 @@ async function getOrCreateMediaKey(pid, token, did) {
 
 const KEY_LIMIT = 30; // per 5 min per identity
 
-async function handleKey(request, env) {
+async function handleKey(request, env, ctx) {
   if (request.method !== 'GET' && request.method !== 'POST') {
     return json({ error: 'Method not allowed' }, 405);
   }
@@ -1448,14 +1464,21 @@ async function handleKey(request, env) {
       // this call carried a VERIFIED X-Firebase-AppCheck header. Read by
       // scripts/rollout-status.mjs; the operator flips ENFORCE_APP_CHECK
       // only while this shows header-verified. Best-effort only.
-      fsPatchFields(pid, token, 'config/rollout_watch', {
+      // v1.22.24 hotfix (audit C4 — CONFIRMED LIVE 2026-10-27): this stamp
+      // never landed once since v1.21.1 (see handlePairToken for the full
+      // post-mortem) because a fire-and-forget promise is cancelled when
+      // the response returns. ctx.waitUntil keeps it alive.
+      const watchP = fsPatchFields(pid, token, 'config/rollout_watch', {
         keyAllAt: { timestampValue: new Date().toISOString() },
         keyAllAppCheck: {
           stringValue: request.headers.get('x-firebase-appcheck')
             ? 'header-verified'
             : 'no-header',
         },
-      }).catch(() => {});
+      }).catch((e) => console.error('key: rollout_watch stamp failed:', e && e.message));
+      if (ctx && typeof ctx.waitUntil === 'function') {
+        ctx.waitUntil(watchP);
+      }
       return json({ keys }, 200);
     }
     const did = kidOk ? verdict.did : (wantDid || '');
@@ -1691,7 +1714,7 @@ export default {
     );
   },
 
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const path = new URL(request.url).pathname.toLowerCase();
     if (path === '/api/health' || path.endsWith('/health')) {
       return handleHealth(request, env);
@@ -1710,10 +1733,10 @@ export default {
     }
     // v1.21.0 security routes (all observation mode — see the header).
     if (path === '/api/pair/token') {
-      return handlePairToken(request, env);
+      return handlePairToken(request, env, ctx);
     }
     if (path === '/api/key') {
-      return handleKey(request, env);
+      return handleKey(request, env, ctx);
     }
     if (request.method !== 'POST') {
       return json({ error: 'Method not allowed' }, 405);
