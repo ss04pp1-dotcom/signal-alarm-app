@@ -178,7 +178,27 @@ async function main() {
     console.log('  lastPollAt   : ' + (f.lastPollAt ? f.lastPollAt + ' (' + ageMin(f.lastPollAt) + 'm ago)' : 'never'));
     console.log('  rebindAt     : ' + (f.rebindAt ? f.rebindAt + ' (' + ageMin(f.rebindAt) + 'm ago)' : 'never'));
     console.log('  fcmToken     : ' + (f.fcmToken ? 'set (' + String(f.fcmToken).length + ' chars)' : (f.fcmToken === '' ? 'EMPTY STRING' : 'missing')));
+    console.log('  linkedEmail  : ' + (f.linkedEmail || 'missing'));
+    console.log('  createdAt    : ' + (f.createdAt || 'missing'));
     console.log('  doc fields   : ' + Object.keys(f).sort().join(', '));
+  }
+
+  // ---- 1c. media-key docs (when did /api/key last WORK?) --------------------
+  // The owner phone calls /api/key?did=all on every presence tick; a working
+  // call (re)writes config/rollout_watch. If rollout_watch is missing while
+  // the owner phone ticks, the /api/key owner-email check is failing — and
+  // /api/pair/token has the SAME check. The media_key_* docs' updateTimes
+  // tell us when /api/key last succeeded.
+  console.log('\n=== 1c. config docs (media keys + rollout_watch) ===');
+  const cfg = await runQuery(token, { from: [{ collectionId: 'config' }], limit: 500 });
+  for (const d of cfg) {
+    const f = d.fields;
+    const updated = f.updatedAt || f.keyAllAt || null;
+    console.log(
+      d.id.padEnd(34) + ' | updatedAt: ' +
+      String(updated ? (updated + ' (' + ageMin(updated) + 'm ago)') : 'n/a').padEnd(34) +
+      ' | fields: ' + Object.keys(f).sort().join(', ')
+    );
   }
 
   // ---- 2. rollout_watch ----------------------------------------------------
