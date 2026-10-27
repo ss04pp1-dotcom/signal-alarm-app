@@ -29,13 +29,21 @@ compatibility_date = "2024-12-01"
 [triggers]
 crons = ["*/30 * * * *"]
 
-# v1.21.0 — security rollout TOGGLES (both ship OFF; see docs/SECURITY.md).
+# v1.21.0 — security rollout TOGGLES (see docs/SECURITY.md).
 # These are vars, NOT secrets: they are deployment flags, not sensitive.
 #   RULES_KID_READY   '1' = /api/pair/token may start swapping kid sessions.
-#                      Flip ONLY after the kid-aware Firestore rules are
-#                      deployed (workflow "Deploy Backends" with
-#                      deploy_rules=true). An early swap under the old
-#                      owner-only rules locks the kid phone out.
+#                      FLIPPED '1' on 2026-10-27, in the documented order:
+#                      the kid-aware-6 rules were deployed FIRST (CI run
+#                      40468628161, deploy_rules=true, 54/54 emulator
+#                      tests green) and only then this flag. Kid phones now
+#                      swap for the paired {role:"kid", did} token within
+#                      one presence tick (<=15 min); new and re-installed
+#                      phones keep linking through the Worker pairing
+#                      channel exactly as before (owner session first —
+#                      isOwner() keeps accepting it — then the auto-swap on
+#                      the next tick). An early swap under owner-only rules
+#                      would have locked the kid phone out; that order was
+#                      kept and is recorded in docs/SECURITY.md.
 #   ENFORCE_APP_CHECK '1' = X-Firebase-AppCheck becomes REQUIRED on
 #                      /api/pair/token + /api/key. ⚠ v1.22.7: DO NOT flip
 #                      while the app is sideloaded (GitHub releases) —
@@ -45,7 +53,7 @@ crons = ["*/30 * * * *"]
 #                      See docs/SECURITY.md step 3. Only meaningful if the
 #                      app ever ships via Google Play.
 [vars]
-RULES_KID_READY = ""
+RULES_KID_READY = "1"
 ENFORCE_APP_CHECK = ""
 # v1.21.1: public project number (also embedded in every APK). Used by the
 # Worker's LOCAL App Check JWKS verification to bind tokens to this project

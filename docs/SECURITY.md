@@ -1,9 +1,12 @@
 # Security Rollout Guide (v1.21.0)
 
-## Deployed rules state (v1.22.10 — CLOSED)
+## Deployed rules state (v1.22.24 — kid-aware-6 LIVE, RULES_KID_READY flipped)
 
-**The gap is CLOSED: production runs `kid-aware-5` since 2026-10-24
-14:22 UTC.** Timeline for the record:
+**Production runs `kid-aware-6` since 2026-10-27 (CI run 40468628161,
+`deploy_rules=true`, 54/54 emulator tests green), and `RULES_KID_READY='1'`
+is LIVE since 2026-10-27 — every kid phone swaps its shared owner session
+for the paired `{role:"kid", did}` token within one presence tick (≤15 min)
+of the flip.** Timeline for the record:
 
 - Every CI rules deploy before 2026-10-24 failed with
   `firebaserules.googleapis.com ... 403 The caller does not have
@@ -22,15 +25,35 @@
   matched). The deploy itself HAD succeeded; v1.22.10 fixes the check
   (`set -o pipefail` + a precise `Error:|HTTP Error` grep), so future
   deploys report honestly.
-- Verify what is live any time: Firebase console → Firestore → Rules —
-  the CI deploy stamps a `DEPLOYED_RULES_VERSION` footer with the
-  version, source commit and timestamp. Future rules changes: push the
+- 2026-10-27 (v1.22.24, audit Phase 2): CI run 40468628161
+  (`deploy_rules=true`, rules-tests 54/54 first) deployed **kid-aware-6**:
+  kid signals LIST is now QUERY-SCOPED (`targetDeviceId == myDid()` for the
+  listener/catch-up, `did == myDid()` for the chunk sweep — unfiltered or
+  foreign-filter kid queries are PERMISSION_DENIED) and `chunkForKid()`
+  pins chunk doc ids to `{liveStreamId}__c{seq}` with `liveStreamId`
+  constrained to `[A-Za-z0-9_-]{1,64}` (no id-collision sabotage).
+- 2026-10-27: **`RULES_KID_READY='1'` flipped** (wrangler.toml + this doc,
+  one commit) — the documented order was kept: rules first, worker flag
+  second. Post-flip: owner phones are untouched (`isOwner`); kid phones
+  swap on their next tick and keep full function under the kid branches
+  (own device doc, own-targeted commands, did-stamped chunks,
+  targetDid-bound rt_sessions, `/api/turn` + `/api/key` kid acceptance);
+  a pre-v1.22.24 kid app only loses the OLD chunk-sweep query (leftover
+  chunk docs linger, TTL-swept by the Worker cron — cosmetic, never
+  delivery). New and re-installed phones keep linking through the Worker
+  pairing channel exactly as before (owner session first, auto-swap on
+  the next tick).
+- Verify what is live any time: workflow "Rollout Status" (devices'
+  `pairedAt` swap stamps + the unauthenticated `/api/pair/token` probe:
+  503 = gate OFF, 401 = gate ON) or Firebase console → Firestore → Rules —
+  the CI deploy stamps a `DEPLOYED_RULES_VERSION` footer with the version,
+  source commit and timestamp. Future rules changes: push the
   `firestore-rules/` change, then run "Deploy Backends" with
-  `deploy_rules=true` — CI runs the 52-test emulator suite first and
+  `deploy_rules=true` — CI runs the 54-test emulator suite first and
   refuses to deploy a failing or unversioned file.
-- App-version requirement while kid-aware-5 is live: every phone should
-  run v1.22.9+ (the rules' `senderUid`/`targetDid` expectations match
-  that app generation).
+- App-version requirement: every phone should run v1.22.9+ (the rules'
+  `senderUid`/`targetDid` expectations match that app generation);
+  v1.22.24+ recommended on kid phones (the did-filtered chunk sweep).
 
 ---
 
