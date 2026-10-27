@@ -171,6 +171,7 @@ def main():
     errors += expect(hca, "delay(300)", count=1)
     errors += expect(hca, "import kotlinx.coroutines.delay", count=1)
     errors += expect(hca, "import kotlinx.coroutines.launch", count=1)
+    errors += expect(hca, "import androidx.lifecycle.lifecycleScope", count=1)
     # error paths still finish immediately.
     errors += expect(hca, "markFailedAndFinish(", at_least=7)  # defs + call sites
 
@@ -182,14 +183,30 @@ def main():
     errors += expect(lv, "delay(5 * 60_000L)", count=1)
     errors += gone(lv, "delay(60_000L)")
 
-    # (E) deleteAllLiveChunks — field-mask + batched delete.
-    errors += expect(repo, '.select("seq")', count=1)
+    # (E) deleteAllLiveChunks — deterministic zero-download delete (the
+    # Android SDK has no select() field mask — the first CI attempt proved
+    # it: Unresolved 'select'), plus the query fallback when the count is
+    # unknown.
+    errors += expect(repo, "suspend fun deleteAllLiveChunks(streamSignalId: String, chunkCount: Int? = null)", count=1)
+    errors += expect(repo, "if (chunkCount != null && chunkCount > 0) {", count=1)
+    errors += expect(repo, '.document("${streamSignalId}__c$i")', count=1)
     errors += expect(repo, "var batch = fs.batch()", count=1)
-    errors += expect(repo, "batch.delete(doc.reference)", count=1)
     errors += expect(repo, "if (++ops == 400) {", count=1)
     errors += expect(repo, "batch.commit().await()", count=2)
-    # the old full-body query + per-doc delete loop is gone.
-    errors += gone(repo, ".forEach { doc -> runCatching { doc.reference.delete().await() } }")
+    # the query fallback survives for the count-unknown paths.
+    errors += expect(repo, ".whereEqualTo(Constants.LIVE_FIELD_STREAM_ID, streamSignalId)", at_least=1)
+    errors += expect(repo, ".forEach { doc -> runCatching { doc.reference.delete().await() } }", count=1)
+    errors += gone(repo, '.select("seq")')
+    # the kid-side writers feed the count: FileService + LiveStreamService.
+    errors += expect(fs, "@Volatile private var writtenChunkCount = 0", count=1)
+    errors += expect(fs, "writtenChunkCount = seq", count=1)
+    errors += expect(fs, "writtenChunkCount = 1", count=1)
+    errors += expect(fs, "val count = if (generation.get() == gen) {", count=1)
+    errors += expect(fs, "deleteAllLiveChunks(signalId, count)", count=1)
+    errors += expect(lv, "@Volatile private var writtenChunkCount = 0", count=1)
+    errors += expect(lv, "writtenChunkCount = mySeq + 1", count=3)
+    errors += expect(lv, "val count = if (generation.get() == gen) {", count=1)
+    errors += expect(lv, "deleteAllLiveChunks(streamId, count)", count=1)
 
     # (F) ScreenshotService — hardware bitmap recycle.
     errors += expect(shot, "hardware?.recycle()", count=1)

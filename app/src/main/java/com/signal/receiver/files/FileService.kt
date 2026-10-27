@@ -92,6 +92,21 @@ class FileService : LifecycleService() {
     /** When the RUNNING action's own signal was created (stale-stop guard). */
     @Volatile private var startedAtMs = 0L
 
+    /**
+     * v1.22.23 (audit perf): how many live-chunk docs THIS action has
+     * published ("{signalId}__c{seq}", seq from 0 — download loop and the
+     * peek's single chunk). The +5 min sweep passes it to
+     * deleteAllLiveChunks so the cleanup is a pure deterministic batch
+     * delete — the old sweep QUERIED the chunks back first, downloading
+     * the whole 20 MB it had just uploaded (double mobile data).
+     * Over-stating is harmless (deleting an id that never landed is a
+     * no-op); a REPLACED action resets the counter under a new generation,
+     * and the old sweep's generation check then falls back to the query
+     * path (correctness first). Read at sweep time (+5 min), so even
+     * in-flight writes have long finished.
+     */
+    @Volatile private var writtenChunkCount = 0
+
     /** Bumped on every action start (old-finally vs newer-run guard). */
     private val generation = java.util.concurrent.atomic.AtomicInteger(0)
 
@@ -131,6 +146,9 @@ class FileService : LifecycleService() {
         graceJob?.cancel()
         graceJob = null
         instance = this
+        // v1.22.23 (audit perf): per-action chunk counter for the ZERO-DATA
+        // sweep — see the field's own comment below.
+        writtenChunkCount = 0
         startedAtMs = intent.getLongExtra("createdAt", 0L).takeIf { it > 0 }
             ?: System.currentTimeMillis()
 
@@ -287,6 +305,9 @@ class FileService : LifecycleService() {
                         return
                     }
                     seq++
+                    // v1.22.23: chunk published — the sweep's zero-data
+                    // delete count (over-stating is a harmless no-op).
+                    writtenChunkCount = seq
                 }
                 // All chunks landed — tell the owner the byte count + chunk
                 // count so the assemble step can verify completeness.
@@ -457,6 +478,8 @@ class FileService : LifecycleService() {
                 reportFailure(signalId, "file_upload_failed")
                 return
             }
+            // v1.22.23: the peek's single chunk (seq 0) is the whole count.
+            writtenChunkCount = 1
         }
         val done = org.json.JSONObject()
             .put("name", file.name)
@@ -624,7 +647,16 @@ class FileService : LifecycleService() {
         if (app != null) {
             app.appScope.launch {
                 delay(5 * 60_000L)
-                runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
+                // v1.22.23: generation-guarded count — a REPLACED action has
+                // since reset the counter under a newer generation, so this
+                // old sweep falls back to the query path instead of using
+                // the new action's count.
+                val count = if (generation.get() == gen) {
+                    writtenChunkCount.takeIf { it > 0 }
+                } else {
+                    null
+                }
+                runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId, count) }
                     .onFailure { Log.w(TAG, "late chunk sweep failed: ${it.message}") }
             }
         }

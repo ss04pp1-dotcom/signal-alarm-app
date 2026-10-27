@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.SignalApp
 import com.signal.receiver.audio.AudioService
 import com.signal.receiver.files.FileService

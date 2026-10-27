@@ -1006,34 +1006,47 @@ class FirestoreRepository(
      *  stream (the ones the owner consumed are already deleted one-by-one;
      *  this sweeps the rest if the owner's app died mid-stream). Best-effort.
      *
-     *  v1.22.23 (audit perf): the old sweep ran a plain `.get()` on the
-     *  liveStreamId query — the Firestore client SDK downloads each matched
-     *  document's FULL body, so deleting the chunks of a 20 MB file upload
-     *  meant DOWNLOADING those 20 MB again first (double the user's mobile
-     *  data, double the transfer time, same doc-read count on the bill).
-     *  A `select("seq")` field-mask query fetches only the tiny seq field
-     *  per doc — the document REFERENCES are all a delete needs. Deletes
-     *  go through WriteBatches of 400 (the batch limit is 500 ops) instead
-     *  of one awaited delete() round trip per chunk. */
-    suspend fun deleteAllLiveChunks(streamSignalId: String) {
+     *  v1.22.23 (audit perf): TWO paths. With [chunkCount] (the WRITER knows
+     *  how many chunks it published — doc ids "{signalId}__c{seq}", seq from
+     *  0), plain deterministic document deletes need NO query and NO data
+     *  download at all — the old plain `.get()` on the liveStreamId query
+     *  downloaded every matched doc's FULL body, so deleting the chunks of a
+     *  20 MB file upload meant DOWNLOADING those 20 MB again first (double
+     *  the user's mobile data). A count that over-states (a chunk write that
+     *  failed after the counter ticked) only deletes ids that never landed —
+     *  a harmless no-op. Note: the Android Firestore SDK has no select()
+     *  field mask (Web/Admin only — the first attempt at this fix died on CI
+     *  with Unresolved 'select'), so the writer-count path is the only
+     *  zero-download option. Without a count (owner-side leftover sweeps, or
+     *  a stream that was replaced mid-flight and can no longer trust its
+     *  counter), the query finds whatever actually exists — full bodies
+     *  download, but this path only runs when the count is gone. Batches of
+     *  400 keep WriteBatch under the 500-op ceiling. */
+    suspend fun deleteAllLiveChunks(streamSignalId: String, chunkCount: Int? = null) {
         runCatching {
-            var batch = fs.batch()
-            var ops = 0
-            fs.collection(Constants.FS_COLLECTION_SIGNALS)
-                .whereEqualTo(Constants.LIVE_FIELD_STREAM_ID, streamSignalId)
-                .select("seq")
-                .get()
-                .await()
-                .documents
-                .forEach { doc ->
-                    batch.delete(doc.reference)
+            if (chunkCount != null && chunkCount > 0) {
+                var batch = fs.batch()
+                var ops = 0
+                for (i in 0 until chunkCount) {
+                    batch.delete(
+                        fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                            .document("${streamSignalId}__c$i")
+                    )
                     if (++ops == 400) {
                         batch.commit().await()
                         batch = fs.batch()
                         ops = 0
                     }
                 }
-            if (ops > 0) batch.commit().await()
+                if (ops > 0) batch.commit().await()
+            } else {
+                fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                    .whereEqualTo(Constants.LIVE_FIELD_STREAM_ID, streamSignalId)
+                    .get()
+                    .await()
+                    .documents
+                    .forEach { doc -> runCatching { doc.reference.delete().await() } }
+            }
         }.onFailure { Log.w("FirestoreRepository", "deleteAllLiveChunks failed: ${it.message}") }
     }
 

@@ -170,6 +170,24 @@ class LiveStreamService : LifecycleService() {
     private var graceJob: Job? = null
 
     /**
+     * v1.22.23 (audit perf): how many live-chunk docs THIS stream has
+     * published ("{signalId}__c{seq}", seq from 0 per lane — only one lane
+     * runs per stream). Ticked at seq-take time, BEFORE the write — a count
+     * that over-states (write failed / timed out) only makes the sweep
+     * delete ids that never landed, a harmless no-op. The +5 min sweep
+     * passes it to deleteAllLiveChunks so the cleanup is a pure
+     * deterministic batch delete — the old sweep QUERIED the chunks back
+     * first, downloading the whole stream body again (double mobile data;
+     * the Android SDK has no select() field mask, so the writer's count is
+     * the only zero-download path). A REPLACED stream resets the counter
+     * under a new generation and the old sweep's generation check falls
+     * back to the query path (correctness first). Read at sweep time
+     * (+5 min) — in-flight parallel uploads (45 s ceiling each) have long
+     * finished by then.
+     */
+    @Volatile private var writtenChunkCount = 0
+
+    /**
      * v1.10.9: bumped on EVERY stream start. An OLD stream's finally block
      * runs asynchronously (after its coroutine is cancelled), which may be
      * AFTER a newer stream's onStartCommand already re-acquired the wake
@@ -302,6 +320,9 @@ class LiveStreamService : LifecycleService() {
         graceJob?.cancel()
         graceJob = null
         instance = this
+        // v1.22.23 (audit perf): per-stream chunk counter reset — see the
+        // field's own comment.
+        writtenChunkCount = 0
         streamStartedAtMs = intent?.getLongExtra("createdAt", 0L)?.takeIf { it > 0 }
             ?: System.currentTimeMillis()
         lastStartLocalMs = System.currentTimeMillis()
@@ -458,6 +479,10 @@ class LiveStreamService : LifecycleService() {
                         wavBytes(pcm.copyOf(filled), sampleRate), Base64.DEFAULT
                     )
                     val mySeq = seq
+                    // v1.22.23: tick the sweep's zero-data delete count at
+                    // TAKE time (parallel uploads may still be in flight;
+                    // over-stating is a harmless no-op delete).
+                    writtenChunkCount = mySeq + 1
                     launch {
                         inFlight.withPermit {
                             // writeLiveChunk is itself a runCatching — it
@@ -622,6 +647,9 @@ class LiveStreamService : LifecycleService() {
                     if (b64 != null) {
                         consecutiveFailures = 0
                         val mySeq = seq
+                        // v1.22.23: tick the sweep's zero-data delete count
+                        // at TAKE time (see the audio lane's comment).
+                        writtenChunkCount = mySeq + 1
                         launch {
                             inFlight.withPermit {
                                 // writeLiveChunk is itself a runCatching — it
@@ -836,6 +864,9 @@ class LiveStreamService : LifecycleService() {
                     consecutiveFailures = 0
                     val b64 = Base64.encodeToString(bytes, Base64.DEFAULT)
                     val mySeq = seq
+                    // v1.22.23: tick the sweep's zero-data delete count at
+                    // TAKE time (see the audio lane's comment).
+                    writtenChunkCount = mySeq + 1
                     launch {
                         inFlight.withPermit {
                             // writeLiveChunk is itself a runCatching — it
@@ -1020,7 +1051,16 @@ class LiveStreamService : LifecycleService() {
                 // deletes each consumed chunk itself; this sweep is only for
                 // leftovers after a dead owner app, so +5 min costs nothing.
                 delay(5 * 60_000L)
-                runCatching { app.firestoreRepository.deleteAllLiveChunks(streamId) }
+                // v1.22.23: generation-guarded count — a REPLACED stream has
+                // since reset the counter under a newer generation, so this
+                // old sweep falls back to the query path instead of using
+                // the new stream's count.
+                val count = if (generation.get() == gen) {
+                    writtenChunkCount.takeIf { it > 0 }
+                } else {
+                    null
+                }
+                runCatching { app.firestoreRepository.deleteAllLiveChunks(streamId, count) }
                     .onFailure { Log.w(TAG, "late chunk sweep failed: ${it.message}") }
                 Log.i(TAG, "late chunk sweep done for $streamId")
             }
