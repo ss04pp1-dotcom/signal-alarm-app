@@ -161,6 +161,26 @@ async function main() {
     );
   }
 
+  // ---- 1b. per-device pairing diagnostics (v1.22.24) ------------------------
+  // WHY: after the RULES_KID_READY flip, "pairedAt stamped: 0" on linked kid
+  // phones needs a root cause from the DOC side: which linking model the doc
+  // carries (pairing channel vs old direct-account model), whether the mint
+  // stamp fields exist at all, and how fresh the pairing-channel poll is.
+  console.log('\n=== 1b. pairing diagnostics (per device) ===');
+  for (const d of devices) {
+    const f = d.fields;
+    if (f.appType !== 'kid') continue;
+    console.log('--- ' + (f.name || f.deviceName || d.id) + ' (id ' + d.id + ') ---');
+    console.log('  pairAnonUid  : ' + (f.pairAnonUid ? 'present (' + String(f.pairAnonUid).slice(0, 10) + '...)' : 'MISSING (pre-channel doc: old direct-account model)'));
+    console.log('  ownerUid     : ' + (f.ownerUid ? 'present (' + String(f.ownerUid).slice(0, 10) + '...)' : 'missing'));
+    console.log('  pairedAt     : ' + (f.pairedAt || 'never'));
+    console.log('  pairAppCheck : ' + (f.pairAppCheck || 'never minted'));
+    console.log('  lastPollAt   : ' + (f.lastPollAt ? f.lastPollAt + ' (' + ageMin(f.lastPollAt) + 'm ago)' : 'never'));
+    console.log('  rebindAt     : ' + (f.rebindAt ? f.rebindAt + ' (' + ageMin(f.rebindAt) + 'm ago)' : 'never'));
+    console.log('  fcmToken     : ' + (f.fcmToken ? 'set (' + String(f.fcmToken).length + ' chars)' : (f.fcmToken === '' ? 'EMPTY STRING' : 'missing')));
+    console.log('  doc fields   : ' + Object.keys(f).sort().join(', '));
+  }
+
   // ---- 2. rollout_watch ----------------------------------------------------
   console.log('\n=== 2. rollout_watch (Worker did=all App Check heartbeat) ===');
   const watch = await fetch(
