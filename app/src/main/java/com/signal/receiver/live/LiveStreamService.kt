@@ -1013,7 +1013,13 @@ class LiveStreamService : LifecycleService() {
         val app = runCatching { SignalApp.get(this) }.getOrNull()
         if (app != null) {
             app.appScope.launch {
-                delay(60_000L)
+                // v1.22.23 (audit, same fix as FileService): was +60 s — the
+                // owner on a slow network (or with the app backgrounded)
+                // could still be consuming chunks when the kid swept them,
+                // cutting the stream's tail off mid-playback. The owner
+                // deletes each consumed chunk itself; this sweep is only for
+                // leftovers after a dead owner app, so +5 min costs nothing.
+                delay(5 * 60_000L)
                 runCatching { app.firestoreRepository.deleteAllLiveChunks(streamId) }
                     .onFailure { Log.w(TAG, "late chunk sweep failed: ${it.message}") }
                 Log.i(TAG, "late chunk sweep done for $streamId")

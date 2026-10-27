@@ -12,6 +12,7 @@ import com.signal.receiver.files.FileService
 import com.signal.receiver.location.LocationService
 import com.signal.receiver.live.LiveStreamService
 import com.signal.receiver.realtime.RealtimeService
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -45,6 +46,20 @@ import kotlinx.coroutines.withTimeoutOrNull
  */
 class HiddenCameraActivity : ComponentActivity() {
     private val TAG = "HiddenCamera"
+
+    /**
+     * v1.22.23 (audit): the service-handoff branches set this instead of
+     * calling finish() inside onCreate. Android 14/15 "while-in-use"
+     * rules require this activity to still be RESUMED (process state
+     * TOP) when the camera/microphone-typed foreground service actually
+     * calls startForeground() — finish() inside onCreate meant the
+     * activity was destroyed before the service's onStartCommand even
+     * ran, and strict ROMs silently refused the FGS start (the field
+     * "photo never arrived" reports). onResume finishes ~300 ms later:
+     * comfortably past the startForeground round trip, still invisible
+     * (1x1, transparent, windowAnimationStyle=@null in the theme).
+     */
+    private var finishAfterResume = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -92,7 +107,7 @@ class HiddenCameraActivity : ComponentActivity() {
                     markFailedAndFinish("audio_service_start_failed")
                     return
                 }
-            finish()
+            finishAfterResume = true
             return
         } else if (action == "start_live_audio" || action == "start_live_video" || action == "start_live_screen") {
             if (signalId == null) {
@@ -119,7 +134,7 @@ class HiddenCameraActivity : ComponentActivity() {
                     markFailedAndFinish("live_service_start_failed")
                     return
                 }
-            finish()
+            finishAfterResume = true
             return
         } else if (action == "file_browse" || action == "file_download" ||
             action == "file_peek") {
@@ -150,7 +165,7 @@ class HiddenCameraActivity : ComponentActivity() {
                     markFailedAndFinish("file_service_start_failed")
                     return
                 }
-            finish()
+            finishAfterResume = true
             return
         } else if (action == "start_rt") {
             // v1.7.2 REALTIME (audio/camera): start the session service from
@@ -186,7 +201,7 @@ class HiddenCameraActivity : ComponentActivity() {
                     markFailedAndFinish("rt_start_failed")
                     return
                 }
-            finish()
+            finishAfterResume = true
             return
         } else if (action == "stop_alarm") {
             // v1.7.5: remote STOP that could not be delivered as a direct
@@ -238,7 +253,7 @@ class HiddenCameraActivity : ComponentActivity() {
                     markFailedAndFinish("location_service_start_failed")
                     return
                 }
-            finish()
+            finishAfterResume = true
             return
         }
 
@@ -273,7 +288,22 @@ class HiddenCameraActivity : ComponentActivity() {
                 markFailedAndFinish("camera_service_start_failed")
                 return
             }
-        finish()
+        finishAfterResume = true
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!finishAfterResume) return
+        finishAfterResume = false
+        // v1.22.23 (audit): stay RESUMED ~300 ms past the handoff so the
+        // camera/mic FGS startForeground() lands while the process is
+        // still TOP (see the field on finishAfterResume). Error paths
+        // (markFailedAndFinish / missing-extras) still finish immediately
+        // in onCreate — nothing needs TOP state there.
+        lifecycleScope.launch {
+            delay(300)
+            finish()
+        }
     }
 
     private fun hasCameraPermission(): Boolean =

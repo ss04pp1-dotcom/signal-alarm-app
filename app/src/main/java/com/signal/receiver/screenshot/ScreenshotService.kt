@@ -361,6 +361,15 @@ class ScreenshotService : AccessibilityService() {
                 Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
             }.getOrNull()
             val software = hardware?.copy(Bitmap.Config.ARGB_8888, false)
+            // v1.22.23 (audit leak): the HARDWARE bitmap carries its own
+            // native allocation independent of the HardwareBuffer — the old
+            // code closed only the buffer (the finally below), so every
+            // wrapped frame leaked its graphic memory for the process
+            // lifetime. Screen/control sessions capture multiple frames per
+            // second, so this piled up in native graphics memory until the
+            // long session got slow or died. Recycle as soon as the
+            // software copy exists — the copy is independent of both.
+            hardware?.recycle()
             return software
         } catch (t: Throwable) {
             Log.e(TAG, "Hardware→software bitmap conversion failed", t)

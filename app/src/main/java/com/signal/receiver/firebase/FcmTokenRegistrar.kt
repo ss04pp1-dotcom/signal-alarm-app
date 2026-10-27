@@ -8,24 +8,27 @@ import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.storage.SettingsStore
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.tasks.await
-import kotlinx.coroutines.withContext
-import java.net.InetSocketAddress
-import java.net.Socket
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Manages the FCM registration token: get it, persist it locally, push it to
  * Firestore (under devices/{deviceId}) so the Cloud Function can address this
  * device by deviceId.
  *
- * FCM token lifecycle:
- *  - Checks network reachability to Google FCM servers (mtalk.google.com:5228) before
- *    attempting token retrieval to completely prevent hard failure exceptions on emulators
- *    or restricted network environments.
- *  - On physical devices with open Google connectivity, fetches the token via Firebase.
- *  - Gracefully falls back to direct Firestore signaling on emulators.
+ * FCM token lifecycle (v1.22.23 audit rewrite):
+ *  - The old raw-TCP probe to mtalk.google.com:5228 is GONE — FCM token
+ *    generation rides HTTPS/443 through Play Services, so the probe could
+ *    only ever produce false negatives (carrier / campus / VPN networks
+ *    that filter 5228 while 443 is wide open) and permanently sentenced
+ *    real phones to the dead "direct_" placeholder = late or no push.
+ *  - On physical devices with Play Services available, the real token is
+ *    fetched directly with a 10 s ceiling; any failure simply retries on
+ *    the next presence tick (~15 min), as before.
+ *  - True emulators (goldfish/ranchu/vbox fingerprints only — NOT
+ *    "test-keys", which countless budget MediaTek/Unisoc phones and
+ *    custom ROMs carry on RELEASE builds) quietly stay on the placeholder.
  */
 class FcmTokenRegistrar(
     private val context: Context,
@@ -78,36 +81,26 @@ class FcmTokenRegistrar(
                     .isGooglePlayServicesAvailable(context) == com.google.android.gms.common.ConnectionResult.SUCCESS
             }.getOrDefault(false)
 
-            // Verify TCP connectivity to Google FCM servers before invoking FCM token API
-            val fcmReachable = if (!isEmulator && playServicesAvailable) {
-                canReachFcmServers()
-            } else {
-                false
-            }
-
-            if (fcmReachable) {
-                // v1.18.0 (N1): no permanent latch — one failure just means
-                // "try again on the next pass" (presenceTick every ~15 min).
+            if (!isEmulator && playServicesAvailable) {
+                // v1.22.23 (audit): no 5228 pre-probe anymore — just TRY the
+                // real fetch with a timeout. v1.18.0 (N1) semantics keep:
+                // no permanent latch, one failure means "try again on the
+                // next pass" (presenceTick every ~15 min).
                 try {
-                    val t = fcm.token.await()
+                    val t = withTimeoutOrNull(10_000L) { fcm.token.await() }
                     if (!t.isNullOrBlank()) {
                         settingsStore.setFcmToken(t)
                         token = t
                     }
                 } catch (e: Exception) {
                     Log.w(tag, "FCM token fetch failed this pass (${e.message}) — retrying next heartbeat.")
-                    if (token.isBlank()) {
-                        token = "direct_${deviceId}"
-                        settingsStore.setFcmToken(token)
-                    }
                 }
-            } else {
-                // Not reachable RIGHT NOW (or emulator): keep the internal
-                // placeholder marker and retry next pass.
-                if (token.isBlank()) {
-                    token = "direct_${deviceId}"
-                    settingsStore.setFcmToken(token)
-                }
+            }
+            // Emulator, Play Services missing, fetch failure or timeout: keep
+            // the internal placeholder marker and retry next pass.
+            if (token.isBlank()) {
+                token = "direct_${deviceId}"
+                settingsStore.setFcmToken(token)
             }
         }
 
@@ -144,19 +137,16 @@ class FcmTokenRegistrar(
         token
     }
 
-    private suspend fun canReachFcmServers(): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
-            Socket().use { socket ->
-                // 2.5 s: 1.2 s was too tight for 2G/3G handshakes (DNS + TCP
-                // can take 2+ s on slow mobile networks) — a false negative
-                // here needlessly delayed the real-token recovery.
-                socket.connect(InetSocketAddress("mtalk.google.com", 5228), 2_500)
-                true
-            }
-        }.getOrDefault(false)
-    }
-
     private fun isProbablyEmulator(): Boolean {
+        // v1.22.23 (audit): the "test-keys" checks (Build.TAGS and
+        // FINGERPRINT) are REMOVED — countless budget MediaTek/Unisoc
+        // phones, custom ROMs and some Chinese OEM release builds carry
+        // test-keys, and the old check permanently banned them from the
+        // real FCM token (silent "direct_" placeholder forever = the
+        // "notification arrives late on some phones" field report). The
+        // generic model/product "sdk" substring checks are gone too
+        // ("google_sdk"/"android sdk" remain — those are emulator-only).
+        // What survives are fingerprints NO real phone hardware has.
         val fp = Build.FINGERPRINT.lowercase()
         val model = Build.MODEL.lowercase()
         val brand = Build.BRAND.lowercase()
@@ -164,21 +154,16 @@ class FcmTokenRegistrar(
         val product = Build.PRODUCT.lowercase()
         val hardware = Build.HARDWARE.lowercase()
         val board = Build.BOARD.lowercase()
-        val tags = Build.TAGS?.lowercase().orEmpty()
 
-        return tags.contains("test-keys")
-                || fp.startsWith("generic")
+        return fp.startsWith("generic")
                 || fp.startsWith("unknown")
-                || fp.contains("test-keys")
                 || model.contains("google_sdk")
                 || model.contains("emulator")
                 || model.contains("android sdk")
-                || model.contains("sdk")
                 || brand.startsWith("generic")
                 || device.startsWith("generic")
                 || device.contains("vsoc")
                 || device.contains("emulator")
-                || product.contains("sdk")
                 || product.contains("emulator")
                 || product.contains("cf_")
                 || product.contains("cutf")

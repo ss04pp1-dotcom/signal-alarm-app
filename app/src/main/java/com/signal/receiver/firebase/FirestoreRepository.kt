@@ -282,9 +282,27 @@ class FirestoreRepository(
             .await()
     }
 
-    /** Cheap connectivity probe: a 1-doc read. True = Firestore reachable AND signed in. */
+    /** Cheap connectivity probe: a 1-doc read. True = Firestore reachable AND signed in.
+     *
+     *  v1.22.23 (audit): two fixes. (1) Source.SERVER — the default source
+     *  happily serves the LOCAL offline cache, so the old probe reported
+     *  "Firestore reachable" with airplane mode on; a server-sourced read
+     *  only succeeds through a real round trip. (2) it now reads THIS
+     *  device's OWN doc instead of a /devices list query — under the
+     *  kid-aware rules a kid session may get exactly its own doc while the
+     *  list is owner-only, so the old probe would permanently answer
+     *  "broken" on every swapped kid phone. No deviceId yet (brand-new
+     *  install before registration): fall back to the owner-only list
+     *  probe, same as before. */
     suspend fun pingFirestore(): Boolean = runCatching {
-        fs.collection(Constants.FS_COLLECTION_DEVICES).limit(1).get().await()
+        val did = runCatching { settingsStore.data.first().deviceId }.getOrNull().orEmpty()
+        if (did.isBlank()) {
+            fs.collection(Constants.FS_COLLECTION_DEVICES).limit(1)
+                .get(com.google.firebase.firestore.Source.SERVER).await()
+        } else {
+            fs.collection(Constants.FS_COLLECTION_DEVICES).document(did)
+                .get(com.google.firebase.firestore.Source.SERVER).await()
+        }
         true
     }.getOrDefault(false)
 
@@ -986,15 +1004,36 @@ class FirestoreRepository(
 
     /** End-of-stream cleanup: remove EVERY leftover chunk doc of this live
      *  stream (the ones the owner consumed are already deleted one-by-one;
-     *  this sweeps the rest if the owner's app died mid-stream). Best-effort. */
+     *  this sweeps the rest if the owner's app died mid-stream). Best-effort.
+     *
+     *  v1.22.23 (audit perf): the old sweep ran a plain `.get()` on the
+     *  liveStreamId query — the Firestore client SDK downloads each matched
+     *  document's FULL body, so deleting the chunks of a 20 MB file upload
+     *  meant DOWNLOADING those 20 MB again first (double the user's mobile
+     *  data, double the transfer time, same doc-read count on the bill).
+     *  A `select("seq")` field-mask query fetches only the tiny seq field
+     *  per doc — the document REFERENCES are all a delete needs. Deletes
+     *  go through WriteBatches of 400 (the batch limit is 500 ops) instead
+     *  of one awaited delete() round trip per chunk. */
     suspend fun deleteAllLiveChunks(streamSignalId: String) {
         runCatching {
+            var batch = fs.batch()
+            var ops = 0
             fs.collection(Constants.FS_COLLECTION_SIGNALS)
                 .whereEqualTo(Constants.LIVE_FIELD_STREAM_ID, streamSignalId)
+                .select("seq")
                 .get()
                 .await()
                 .documents
-                .forEach { doc -> runCatching { doc.reference.delete().await() } }
+                .forEach { doc ->
+                    batch.delete(doc.reference)
+                    if (++ops == 400) {
+                        batch.commit().await()
+                        batch = fs.batch()
+                        ops = 0
+                    }
+                }
+            if (ops > 0) batch.commit().await()
         }.onFailure { Log.w("FirestoreRepository", "deleteAllLiveChunks failed: ${it.message}") }
     }
 

@@ -17,6 +17,7 @@ import com.signal.receiver.R
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.ForegroundGate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -151,6 +152,13 @@ class FileService : LifecycleService() {
                     runBrowse(signalId, path)
                 }
             } catch (t: Throwable) {
+                // v1.22.23 (audit): a CANCELLED action is NOT a failure — the
+                // owner tapping into another folder (or a stop signal)
+                // cancels the previous actionJob, and the old catch wrote a
+                // bogus "file_read_failed" onto THAT action's signal doc.
+                // Rethrow so the coroutine ends as normal cancellation;
+                // only genuine crashes take the honest-failure path.
+                if (t is CancellationException) throw t
                 // v1.22.13 (full-project audit): runPeek's
                 // MediaMetadataRetriever.setDataSource THROWS on a corrupt
                 // peeked file and BitmapFactory can OOM on huge decodes —
@@ -603,15 +611,19 @@ class FileService : LifecycleService() {
 
     /**
      * Same end-of-action hygiene as LiveStreamService: late chunk sweep at
-     * +60 s (orphaned download chunks never pile up) and the 4-minute
-     * grace warm-hold that keeps the process responsive for the owner's
-     * NEXT command (the v1.10.9 restart fix, applied to file browsing).
+     * +5 min (v1.22.23 audit: was +60 s — a 20 MB download on a slow
+     * network or a backgrounded owner app routinely outlived 60 s, and the
+     * kid then deleted chunks the owner was STILL downloading, killing the
+     * transfer mid-flight; 5 min matches the wake-lock ceiling comment
+     * above) and the 4-minute grace warm-hold that keeps the process
+     * responsive for the owner's NEXT command (the v1.10.9 restart fix,
+     * applied to file browsing).
      */
     private fun scheduleEndOfAction(signalId: String, gen: Int) {
         val app = runCatching { SignalApp.get(this) }.getOrNull()
         if (app != null) {
             app.appScope.launch {
-                delay(60_000L)
+                delay(5 * 60_000L)
                 runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
                     .onFailure { Log.w(TAG, "late chunk sweep failed: ${it.message}") }
             }

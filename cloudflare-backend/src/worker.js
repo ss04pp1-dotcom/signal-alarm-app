@@ -1065,7 +1065,9 @@ async function handlePairRegister(request, env) {
 //   header PRESENT  -> verified LOCALLY against Firebase's PUBLIC App Check
 //                      JWKS (https://firebaseappcheck.googleapis.com/v1/jwks —
 //                      the same public Google keys the Admin SDK verifies
-//                      with). Invalid signature/claims = 403.
+//                      with). Signature/claims invalid + ENFORCE_APP_CHECK
+//                      = 403; invalid while NOT enforcing = logged + allowed
+//                      (v1.22.23 — see appCheckOk).
 //   header ABSENT   -> allowed, EXCEPT when env.ENFORCE_APP_CHECK === '1'
 //                      (the post-rollout switch — flip it only after every
 //                      phone runs v1.21.0+, else old versions get locked out).
@@ -1098,6 +1100,24 @@ async function appCheckKeys() {
 async function appCheckOk(request, env) {
   const appToken = request.headers.get('x-firebase-appcheck');
   if (!appToken) return env.ENFORCE_APP_CHECK !== '1';
+  if (await verifyAppCheckToken(appToken, env)) return true;
+  // v1.22.23 (audit bug 2): observation mode must OBSERVE, not block. The
+  // old code 403'd any request whose (present) token failed verification
+  // even with ENFORCE_APP_CHECK off — and since the aud check below could
+  // never match an ARRAY audience, that meant ANY honest client sending a
+  // token got locked out of every API. The only clients that ever attach
+  // the header are our own APKs (a stale cached token past its exp, or a
+  // Play Integrity hiccup on a sideloaded install); an attacker gains
+  // nothing from this allowance — omitting the header was always allowed
+  // in this mode. Logged so the rollout stats still see failures.
+  if (env.ENFORCE_APP_CHECK !== '1') {
+    console.warn('appcheck observation-mode: token failed verification, allowing (ENFORCE_APP_CHECK off)');
+    return true;
+  }
+  return false;
+}
+
+async function verifyAppCheckToken(appToken, env) {
   try {
     const parts = appToken.split('.');
     if (parts.length !== 3) return false;
@@ -1105,7 +1125,9 @@ async function appCheckOk(request, env) {
     const payload = JSON.parse(new TextDecoder().decode(b64UrlToBytes(parts[1])));
     if (header.alg !== 'RS256') return false;
     const now = Math.floor(Date.now() / 1000);
-    if (typeof payload.exp === 'number' && payload.exp < now - 30) return false;
+    // v1.22.23 (audit bug 3): fail CLOSED — a missing or non-numeric exp
+    // used to slip through (the typeof check was &&, not ||).
+    if (typeof payload.exp !== 'number' || payload.exp < now - 30) return false;
     // Project binding: iss must be this project's App Check issuer, aud the
     // project number. PROJECT_NUMBER is a [vars] entry (public value — it
     // is embedded in every APK anyway). A missing var degrades to
@@ -1113,7 +1135,13 @@ async function appCheckOk(request, env) {
     const pn = env.PROJECT_NUMBER || '';
     if (pn) {
       if (payload.iss !== 'https://firebaseappcheck.googleapis.com/' + pn) return false;
-      if (String(payload.aud) !== pn) return false;
+      // v1.22.23 (audit bug 1): App Check's aud claim is a JSON ARRAY
+      // (["projects/1042705255107", "projects/signalalarm"]) —
+      // String(payload.aud) glued it into
+      // "projects/1042705255107,projects/signalalarm", which could NEVER
+      // equal the bare project number, so every honest token failed here.
+      const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+      if (!aud.includes('projects/' + pn) && !aud.includes(pn)) return false;
     }
     let set = await appCheckKeys();
     let jwk = set.keys.find((k) => k.kid === header.kid);

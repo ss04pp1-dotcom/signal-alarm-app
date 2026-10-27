@@ -188,9 +188,25 @@ class MediaKeyStore(
                 val plain = json.toString().toByteArray(Charsets.UTF_8)
                 val wk = obtainWrapKey()
                 val out = if (wk != null) {
-                    val iv = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+                    // v1.22.23 (audit): AndroidKeyStore keys are generated
+                    // with setRandomizedEncryptionRequired(true) (the
+                    // DEFAULT — we never disable it), so the Keystore itself
+                    // creates and cryptographically binds a fresh random IV
+                    // on every encryption init. A CALLER-supplied
+                    // GCMParameterSpec IV is rejected with
+                    // InvalidAlgorithmParameterException ("Caller-provided
+                    // IV not permitted") — the old code hit exactly that on
+                    // EVERY persist, and this runCatching swallowed it, so
+                    // media_keys.bin was NEVER written: every cold start
+                    // re-fetched over the network and an OFFLINE cold start
+                    // downgraded new captures to the weaker enc2/enc1 keys.
+                    // PendingAudioCrypto had the correct pattern all along:
+                    // init WITHOUT an IV, then read the Keystore's own
+                    // c.iv back and store it — the load path's [flag][12
+                    // bytes iv][ct] layout already expects exactly this.
                     val c = Cipher.getInstance("AES/GCM/NoPadding")
-                    c.init(Cipher.ENCRYPT_MODE, wk, GCMParameterSpec(128, iv))
+                    c.init(Cipher.ENCRYPT_MODE, wk)
+                    val iv = c.iv
                     byteArrayOf(WRAP_KEYSTORE.toByte()) + iv + c.doFinal(plain)
                 } else {
                     byteArrayOf(WRAP_PLAIN.toByte()) + plain

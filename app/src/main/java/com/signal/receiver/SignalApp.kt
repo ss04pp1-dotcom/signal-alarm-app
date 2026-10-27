@@ -28,6 +28,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import com.signal.receiver.firebase.HeartbeatWorker
@@ -229,34 +231,67 @@ class SignalApp : Application(), Configuration.Provider {
     }
 
     /**
+     * v1.22.23 (audit): the startup chain mutex — app open, MainActivity
+     * resume, an FCM wake and the exact heartbeat alarm can all fire
+     * startupChain within the same second on a cold start, and two parallel
+     * chains used to race the DataStore read-modify-write steps (deviceId
+     * creation, paired-flag transitions) with no happens-between. Every
+     * caller now serializes here; the chain is idempotent, so a queued
+     * second run is just a cheap no-op pass.
+     */
+    private val startupMutex = Mutex()
+
+    /**
      * v1.21.0 STARTUP ORDER — the sequence itself is the security fix. Every
      * step is idempotent and deferred-safe; an offline first launch behaves
      * exactly like v1.20.4 and the next presence tick retries.
      *
+     *  v1.22.23 (audit ordering fix): FCM registration moved to the FRONT
+     *  (right after sign-in) — it is the step that CREATES this install's
+     *  deviceId, and the old order read settings ONCE at the top, saw a
+     *  BLANK deviceId on a fresh install, and skipped BOTH the kid pairing
+     *  and the enc3 media-key fetch (their isNotBlank guards) until the
+     *  next 15-min presence tick: a fresh kid phone stayed unpaired and
+     *  every early capture downgraded to enc2/enc1. Settings are re-read
+     *  AFTER registration so the fresh deviceId flows into the steps that
+     *  need it. The whole chain holds [startupMutex].
+     *
      *   1. silent sign-in (account session if linked; anonymous otherwise)
      *   2. restore the enc2 derived key from DataStore (no-op if absent)
-     *   3. KID FLAVOR + not yet paired: try /api/pair/token — 503 (the
-     *      RULES_KID_READY rollout gate) and every other failure defers
-     *      quietly; on success the session becomes { role:"kid", did }
-     *   4. load THIS device's enc3 media key (memory -> Keystore-wrapped
+     *   3. FCM registration — CREATES the deviceId (fresh installs), fetches
+     *      the push token, writes the device doc
+     *   4. re-read settings; KID FLAVOR + not yet paired: try /api/pair/token
+     *      — 503 (the RULES_KID_READY rollout gate) and every other failure
+     *      defers quietly; on success the session becomes { role:"kid", did }
+     *   5. load THIS device's enc3 media key (memory -> Keystore-wrapped
      *      cache -> /api/key); fallback to enc2/enc1 writes meanwhile
-     *   5. OWNER (full) FLAVOR: refresh ALL device keys (did=all) so the
+     *   6. OWNER (full) FLAVOR: refresh ALL device keys (did=all) so the
      *      owner decodes every kid's enc3 payloads
-     *   6. ensure FCM registration (unchanged, self-healing)
      */
-    private suspend fun startupChain() {
+    private suspend fun startupChain() = startupMutex.withLock {
         authGate.silentSignIn()
 
         // (2) derived-key restore: quick local read, no network.
-        val s = settingsStore.data.first()
-        if (s.mediaKeyB64.isNotBlank()) {
+        val s0 = settingsStore.data.first()
+        if (s0.mediaKeyB64.isNotBlank()) {
             runCatching {
-                val bytes = java.util.Base64.getDecoder().decode(s.mediaKeyB64)
+                val bytes = java.util.Base64.getDecoder().decode(s0.mediaKeyB64)
                 com.signal.receiver.util.PayloadCrypto.setDerivedKey(bytes)
             }.onFailure { Log.w(TAG, "Media key restore failed: ${it.message}") }
         }
 
-        // (3) kid pairing — deferred-safe by design (see PairingGate).
+        // (3) v1.22.23 (audit): registration FIRST — ensureRegistered is
+        // what CREATES this install's deviceId (ensureDeviceId inside), so
+        // the steps below can rely on it existing even on a brand-new
+        // install's very first run. Its own failure (offline first boot)
+        // defers quietly like every step here.
+        runCatching { fcmRegistrar.ensureRegistered() }
+            .onFailure { Log.w(TAG, "FCM registration deferred: ${it.message}") }
+
+        // (4) re-read — a fresh install NOW has its deviceId.
+        val s = settingsStore.data.first()
+
+        // (5) kid pairing — deferred-safe by design (see PairingGate).
         if (com.signal.receiver.util.AppMode.KID && !s.paired) {
             val did = s.deviceId
             if (did.isNotBlank()) {
@@ -265,20 +300,17 @@ class SignalApp : Application(), Configuration.Provider {
             }
         }
 
-        // (4) this device's own media key.
+        // (6) this device's own media key.
         if (s.deviceId.isNotBlank()) {
             runCatching { mediaKeyStore.ensureOwnKey(s.deviceId) }
                 .onFailure { Log.w(TAG, "Own media key deferred: ${it.message}") }
         }
 
-        // (5) owner phone: every device's key (decode path for kids' enc3).
+        // (7) owner phone: every device's key (decode path for kids' enc3).
         if (!com.signal.receiver.util.AppMode.KID) {
             runCatching { mediaKeyStore.ensureAllKeys() }
                 .onFailure { Log.w(TAG, "All-keys refresh deferred: ${it.message}") }
         }
-
-        // (6) FCM registration as before.
-        fcmRegistrar.ensureRegistered()
     }
 
     /**

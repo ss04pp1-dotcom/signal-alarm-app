@@ -30,7 +30,18 @@ import java.io.File
 
 class AudioService : LifecycleService() {
     private val TAG = "AudioService"
-    private var recorder: MediaRecorder? = null
+
+    /**
+     * v1.22.23 (audit race): written on the IO recording coroutine and
+     * stopped/released from BOTH that coroutine and the main-thread
+     * onDestroy — @Volatile closes the visibility hole (same treatment
+     * isRecording/busy/currentSignalId already had), and every ownership
+     * transfer goes through [recorderLock] so exactly ONE caller ever
+     * stop()s + release()s a given MediaRecorder instance (it is not
+     * thread-safe; a double-release race could crash the process).
+     */
+    @Volatile private var recorder: MediaRecorder? = null
+    private val recorderLock = Any()
 
     /** v1.21.4 (audit B3): read+written from the main thread AND the IO
      *  recording coroutine — volatile closes the visibility hole that let
@@ -270,8 +281,14 @@ class AudioService : LifecycleService() {
         if (!isRecording) return
         isRecording = false
 
-        val r = recorder
-        recorder = null
+        // v1.22.23 (audit race): take the recorder under the lock — a
+        // concurrent onDestroy salvage must never stop/release the instance
+        // this path is about to stop itself.
+        val r = synchronized(recorderLock) {
+            val cur = recorder
+            recorder = null
+            cur
+        }
         var stoppedCleanly = true
         try {
             r?.stop()
@@ -361,15 +378,26 @@ class AudioService : LifecycleService() {
     }
 
     private fun releaseRecorderSafely() {
+        // v1.22.23 (audit race): onDestroy (main thread) and the recording
+        // coroutine's cancellation path (IO) can BOTH land here for the same
+        // recorder. The lock serializes them: whoever gets the instance
+        // nulls it first, the other caller sees null and no-ops. stop() on
+        // an already-stopped recorder throws (swallowed), release() on an
+        // already-released one is the dangerous one for some OEM builds —
+        // the take-once pattern makes both impossible.
+        val r = synchronized(recorderLock) {
+            val cur = recorder ?: return
+            recorder = null
+            cur
+        }
         try {
-            recorder?.stop()
+            r.stop()
         } catch (_: Exception) {
         }
         try {
-            recorder?.release()
+            r.release()
         } catch (_: Exception) {
         }
-        recorder = null
     }
 
     private fun acquireWakeLock(durationSec: Int = Constants.AUDIO_DURATION_DEFAULT_SEC) {
