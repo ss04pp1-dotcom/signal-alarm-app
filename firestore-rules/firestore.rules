@@ -28,18 +28,20 @@ rules_version = '2';
 // payload fields stay string-typed and size-bounded so a compromised client
 // cannot smuggle non-string garbage into the doc.
 //
-// v1.21.0 RESIDUALS (documented, accepted — see docs/SECURITY.md):
-//   • signals LIST is allowed for kid sessions (the fallback listener /
-//     catch-up query needs it; rules cannot filter list results). Payload
-//     secrecy across devices is enforced by PER-DEVICE enc3 media keys
-//     instead: a compromised kid phone can list other devices' docs but can
-//     never decrypt their media (it only holds its own device's key).
+// v1.21.0 RESIDUALS (documented — see docs/SECURITY.md):
+//   • signals LIST for kid sessions is CLOSED in v1.22.24 (audit Phase 2):
+//     list is now QUERY-SCOPED — a kid list must filter targetDeviceId ==
+//     myDid() (the fallback listener + catch-up query, filtered since
+//     v1.19.x) or did == myDid() (the kid's chunk sweep, filtered since
+//     v1.22.24; the deterministic count-based sweep needs no query).
+//     Payload secrecy across devices remains enforced by PER-DEVICE enc3
+//     media keys as defense in depth.
 //   • rt_sessions signaling docs are small, carry no media, live 2 h.
 //     Since v1.22.3 (audit H1) kid access to them is BOUND to the session's
 //     targetDid with the owner-owned fields frozen — the pre-H1 shared-
 //     writable residual is CLOSED in this file.
 //
-// RULES_VERSION: kid-aware-5
+// RULES_VERSION: kid-aware-6
 // v1.22.5 (audit R4): the version line above is machine-checked by
 // firestore-rules/check_rules_version.mjs on every rules change and
 // stamped into every deployment (see the "Deploy Backends" workflow),
@@ -55,16 +57,18 @@ rules_version = '2';
 // lastSeen/fcmToken freeze. diff() treats absent-and-staying-absent as
 // unchanged while still denying every add/remove/change of the identity
 // fields. The freeze also now covers pairedAt / linkedEmail / linkedAt,
-// which were never kid-writable in the first place.)
+// which were never kid-writable in the first place.), kid-aware-6 =
+// v1.22.24 (audit Phase 2: kid signals LIST is query-scoped to
+// targetDeviceId/did — the "any kid can list every device's command
+// metadata" residual is closed; chunkForKid() additionally pins the doc
+// id to "{liveStreamId}__c{seq}" so a compromised kid can no longer
+// create arbitrary-id docs in /signals).
 //
-// DEPLOYMENT GAP (v1.22.9 rules audit, IMPORTANT): CI rules deploys die
-// on firebaserules 403 — the SERVICE_ACCOUNT lacks the Firebase Rules API
-// permission (roles/firebaserules.admin). The rules live in production
-// were last deployed MANUALLY (console paste) around v1.21.5 = kid-aware-3
-// and pre-date the v1.21.10 kid-delete change and the v1.22.3 H1 binding.
-// Until the SA gets the role (or the file is console-pasted again), the
-// fixes in THIS file are not live. See docs/SECURITY.md "Deployed rules
-// state".
+// DEPLOYMENT GAP — CLOSED 2026-10-24 (see docs/SECURITY.md "Deployed rules
+// state"): the owner granted roles/firebaserules.admin to the CI service
+// account and workflow run #39 (deploy_rules=true) deployed kid-aware-5.
+// CI rules deploys work again — push the rules change, then run "Deploy
+// Backends" with deploy_rules=true (the emulator test suite gates it).
 // =============================================================================
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -173,6 +177,14 @@ service cloud.firestore {
       // kid — one kid can never inject chunks into another owner's stream.
       // The field set mirrors the existing chunk-shape branch exactly so
       // the app's hybrid writeLiveChunk (v1.19.9) passes either branch.
+      // v1.22.24 (audit Phase 2): the doc ID is pinned to the stream —
+      // "^" + liveStreamId + "__c[0-9]+$". Without this a compromised kid
+      // could create ARBITRARY-id docs in /signals (id-collision sabotage
+      // against future owner signal ids, metadata pollution). The
+      // liveStreamId is first constrained to the id-safe alphabet
+      // [A-Za-z0-9_-]{1,64} (Firestore auto-ids and the rt session ids are
+      // both inside it) so the concatenated matches() pattern can never be
+      // smuggled regex metacharacters through the field.
       function chunkForKid() {
         return isKid()
           && request.resource.data.did is string
@@ -181,6 +193,8 @@ service cloud.firestore {
           && request.resource.data.liveStreamId is string
           && request.resource.data.liveStreamId.size() > 0
           && request.resource.data.liveStreamId.size() < 128
+          && request.resource.data.liveStreamId.matches('^[A-Za-z0-9_-]{1,64}$')
+          && signalId.matches('^' + request.resource.data.liveStreamId + '__c[0-9]+$')
           && request.resource.data.kind is string
           && request.resource.data.kind.size() < 16
           && request.resource.data.data is string
@@ -196,12 +210,30 @@ service cloud.firestore {
             && request.resource.data.type == resource.data.type;
       }
 
-      // Split v1.21.0: get is doc-scoped (kid: only its own commands);
-      // list stays open to kid sessions for the fallback listener + catch-up
-      // (rules cannot filter list output — payload secrecy across devices
-      // is enforced by per-device enc3 keys instead; see the header).
+      // Split v1.21.0: get is doc-scoped (kid: only its own commands).
+      // v1.22.24 (audit Phase 2): LIST is now QUERY-SCOPED for kid
+      // sessions. Both kid branches reference resource.data, so a kid
+      // list is only provable when the query itself carries the matching
+      // where() filter:
+      //   • targetDeviceId == myDid() — the fallback listener + catch-up
+      //     query (SignalsListener has filtered exactly this way since
+      //     v1.19.x, targetDeviceId + optional orderBy/limit stay
+      //     provable);
+      //   • did == myDid() — the kid's end-of-stream chunk sweep
+      //     (v1.22.24 app adds the did filter; the deterministic
+      //     count-based sweep issues no query at all).
+      // This closes the v1.21.0 residual "any kid session can LIST every
+      // device's command metadata": an unfiltered / whole-collection
+      // query is now PERMISSION_DENIED. Owner list stays unconditional
+      // (the owner's History / report-recovery / chunk-observer queries
+      // are untouched). A pre-v1.22.24 kid app's liveStreamId-only sweep
+      // query is denied — that degrades to leftover chunk docs (cosmetic,
+      // TTL-swept), never delivery; the kid listener + catch-up paths
+      // were already filtered, so old kid apps keep receiving commands.
       allow get: if isOwner() || targetsKid();
-      allow list: if isOwner() || isKid();
+      allow list: if isOwner()
+        || (isKid() && resource.data.targetDeviceId == myDid())
+        || (isKid() && resource.data.did == myDid());
 
       // v1.19.3: a create into /signals is either a FULL signal doc OR a
       // LIVE-STREAM CHUNK doc (id "{streamId}__c{seq}", fields liveStreamId /

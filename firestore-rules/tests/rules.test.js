@@ -476,7 +476,7 @@ describe('v1.21.0 kid sessions — signals + live chunks', () => {
     ...overrides,
   });
 
-  it('kid can GET its own command and LIST signals (delivery paths)', async () => {
+  it('kid can GET its own command and LIST with the targetDeviceId filter (delivery paths)', async () => {
     const db = ownerDb();
     await assertSucceeds(db.collection('signals').doc('sig_parent_kid').set(parentForKid));
     const kid = kidDb();
@@ -484,6 +484,72 @@ describe('v1.21.0 kid sessions — signals + live chunks', () => {
     await assertSucceeds(
       kid.collection('signals').where('targetDeviceId', '==', 'dev_kid1').get()
     ); // catch-up + fallback listener query
+    // v1.22.24 (audit Phase 2): the kid list is now QUERY-SCOPED. An
+    // unfiltered / whole-collection list — the v1.21.0 residual that let
+    // any paired kid enumerate EVERY device's command metadata — is
+    // PERMISSION_DENIED under kid-aware-6.
+    await assertFails(kid.collection('signals').get());
+    // A targetDeviceId filter for ANOTHER device is not provable for this
+    // kid either (the equality does not match myDid()).
+    await assertFails(
+      kid.collection('signals').where('targetDeviceId', '==', 'dev_other_kid').get()
+    );
+  });
+
+  it('v1.22.24: kid can LIST its OWN chunk leftovers (did filter — the end-of-stream sweep)', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    const kid = kidDb();
+    await assertSucceeds(kid.collection('signals').doc('sig_parent_kid__c0').set(kidHybrid(0)));
+    await assertSucceeds(kid.collection('signals').doc('sig_parent_kid__c1').set(kidHybrid(1)));
+    // The v1.22.24 sweep query: liveStreamId + did. Provable under the
+    // did == myDid() list branch.
+    await assertSucceeds(
+      kid.collection('signals')
+        .where('liveStreamId', '==', 'sig_parent_kid')
+        .where('did', '==', 'dev_kid1')
+        .get()
+    );
+    // The did filter alone (no liveStreamId) is equally provable.
+    await assertSucceeds(
+      kid.collection('signals').where('did', '==', 'dev_kid1').get()
+    );
+    // The PRE-v1.22.24 sweep query (liveStreamId only, no did) is denied —
+    // an old kid app's sweep degrades to leaving leftovers, never delivery.
+    await assertFails(
+      kid.collection('signals').where('liveStreamId', '==', 'sig_parent_kid').get()
+    );
+    // A did filter for ANOTHER did is denied too — the rules engine
+    // substitutes the query's equality into the branch, 'dev_other_kid' ==
+    // myDid() evaluates FALSE (there is no "empty result is allowed"
+    // escape; rules are not filters). Cross-kid enumeration stays dead
+    // from every angle.
+    await assertFails(
+      kid.collection('signals').where('did', '==', 'dev_other_kid').get()
+    );
+  });
+
+  it('v1.22.24: kid chunk create is PINNED to the {liveStreamId}__c{seq} doc id (no arbitrary-id docs)', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    const kid = kidDb();
+    // Valid pattern still passes (regression: the app's writeLiveChunk
+    // builds exactly this id).
+    await assertSucceeds(kid.collection('signals').doc('sig_parent_kid__c0').set(kidHybrid(0)));
+    // An arbitrary doc id (id-collision sabotage against future owner
+    // signal ids) is denied even though did + parent gate would pass.
+    await assertFails(
+      kid.collection('signals').doc('evil_collision_id').set(kidHybrid(0, { signalId: 'evil_collision_id' }))
+    );
+    // A doc id that PRETENDS to chain onto the stream with a wrong infix
+    // is denied too.
+    await assertFails(
+      kid.collection('signals').doc('sig_parent_kid__x0').set(kidHybrid(0, { signalId: 'sig_parent_kid__x0' }))
+    );
+    // A liveStreamId carrying regex metacharacters cannot smuggle a
+    // pattern past the pin (the id-safe alphabet guard fires first).
+    await assertFails(
+      kid.collection('signals').doc('sig_parent_kidx__c0')
+        .set(kidHybrid(0, { liveStreamId: 'sig_parent_ki.' }))
+    );
   });
 
   it('kid can UPDATE its own command (status/result) but NOT its target/sender/type', async () => {
@@ -546,6 +612,12 @@ describe('v1.21.0 kid sessions — signals + live chunks', () => {
     await assertFails(otherKid.collection('signals').doc('sig_parent_kid').get());
     await assertFails(otherKid.collection('signals').doc('sig_parent_kid').update({ status: 'x' }));
     await assertFails(otherKid.collection('signals').doc('sig_parent_kid__c9').set(kidHybrid(9)));
+    // v1.22.24: the other kid cannot even LIST this kid's commands
+    // (unfiltered list + foreign targetDeviceId filter both denied).
+    await assertFails(otherKid.collection('signals').get());
+    await assertFails(
+      otherKid.collection('signals').where('targetDeviceId', '==', 'dev_kid1').get()
+    );
   });
 });
 

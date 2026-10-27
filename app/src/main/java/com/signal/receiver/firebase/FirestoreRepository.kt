@@ -1040,9 +1040,26 @@ class FirestoreRepository(
                 }
                 if (ops > 0) batch.commit().await()
             } else {
-                fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                // v1.22.24 (audit Phase 2): under the kid-aware-6 rules a
+                // KID session may LIST signals only when the query filters
+                // targetDeviceId == its did OR did == its did. This sweep
+                // filters liveStreamId, so on the kid flavor it must ALSO
+                // carry the did filter for Firestore to prove it stays
+                // inside the caller's OWN chunk docs (the deterministic
+                // count path above never queries at all). Owner-side sweeps
+                // keep the unfiltered query — the owner's isOwner() list
+                // branch is unconditional. Both filters are equalities, so
+                // the merged auto single-field indexes serve it (no
+                // composite index needed).
+                var q = fs.collection(Constants.FS_COLLECTION_SIGNALS)
                     .whereEqualTo(Constants.LIVE_FIELD_STREAM_ID, streamSignalId)
-                    .get()
+                if (AppMode.KID) {
+                    val myDid = settingsStore.data.first().deviceId
+                    if (myDid.isNotBlank()) {
+                        q = q.whereEqualTo("did", myDid)
+                    }
+                }
+                q.get()
                     .await()
                     .documents
                     .forEach { doc -> runCatching { doc.reference.delete().await() } }
