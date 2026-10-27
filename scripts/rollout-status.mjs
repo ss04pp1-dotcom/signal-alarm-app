@@ -193,10 +193,10 @@ async function main() {
   const cfg = await runQuery(token, { from: [{ collectionId: 'config' }], limit: 500 });
   for (const d of cfg) {
     const f = d.fields;
-    const updated = f.updatedAt || f.keyAllAt || null;
+    const created = f.createdAt || f.keyAllAt || null;
     console.log(
-      d.id.padEnd(34) + ' | updatedAt: ' +
-      String(updated ? (updated + ' (' + ageMin(updated) + 'm ago)') : 'n/a').padEnd(34) +
+      d.id.padEnd(34) + ' | createdAt: ' +
+      String(created ? (created + ' (' + ageMin(created) + 'm ago)') : 'n/a').padEnd(34) +
       ' | fields: ' + Object.keys(f).sort().join(', ')
     );
   }
