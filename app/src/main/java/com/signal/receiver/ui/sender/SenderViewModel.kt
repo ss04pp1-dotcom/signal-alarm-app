@@ -314,6 +314,10 @@ init {
             // mode here); a failed stop is honestly reported — the target
             // phone's own STOP action (kid notification / alarm screen) still
             // works as the manual fallback.
+            // v1.22.27 (scope): the message MUST keep containing "alarm" —
+            // the kid's v1.22.27 stop handler scopes by keyword, so this
+            // auto-stop silences ONLY the ring and never a concurrently
+            // running LIVE broadcast / realtime session / file download.
             var stopped = false
             for (attempt in 0..1) {
                 if (stopped) break
@@ -321,7 +325,7 @@ init {
                     kotlinx.coroutines.withTimeoutOrNull(8_000L) {
                         app.firestoreRepository.sendSignal(
                             title = "Stop",
-                            message = "Identification ring finished",
+                            message = "Identification ring finished — stopping the alarm",
                             type = SignalType.stop,
                             targetDeviceId = deviceId,
                         )
@@ -721,6 +725,11 @@ init {
      * Pressing STOP when the alarm already stopped stays a harmless no-op
      * on the phone (its alarm service starts, satisfies the Android
      * foreground contract for a fraction of a second, and exits).
+     *
+     * v1.22.27 (scope): the message below MUST keep containing "alarm" —
+     * the kid's stop handler scopes by keyword, so this button silences
+     * ONLY the siren and leaves a concurrently running LIVE broadcast /
+     * realtime session / file download alone (it used to kill them too).
      */
     fun stopRemoteAlarm() {
         val current = _ui.value

@@ -33,14 +33,18 @@ android {
         // Foreground-service types are already declared per service for
         // API 34 (typedFgs), which is the API 35 requirement too.
         targetSdk = 35       // Android 15
-        // v1.22.26 (2026-10-27, user request "let the kid stop it"):
-        // KID builds now show a full-screen STOP activity while the siren
-        // rings (launched by AlarmService under the overlay exemption; no
-        // snooze, back gesture = stop) — the stealth build's Android 13+
-        // phones had NO visible stop path since POST_NOTIFICATIONS stays
-        // ungranted. Pairs with the v1.22.25 5-minute auto-stop cap.
-        versionCode = 105
-        versionName = "1.22.26"
+        // v1.22.27 (2026-10-27, user report): (1) STOP ALARM no longer kills
+        // a concurrently running LIVE broadcast / realtime session / file
+        // download — the stop signal now carries a keyword scope the kid
+        // side honors (alarm-only / live-only / everything). (2) Capture
+        // commands (snapshot / audio / live / rt / files / location) start
+        // their foreground services DIRECTLY below Android 14 instead of
+        // always launching the invisible trampoline activity — any activity
+        // launch on top of YouTube kicks it into picture-in-picture, the
+        // stealth leak the owner reported. Trampoline stays the Android 14+
+        // default (while-in-use) and the fallback-listener fallback.
+        versionCode = 106
+        versionName = "1.22.27"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
