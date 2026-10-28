@@ -33,18 +33,25 @@ android {
         // Foreground-service types are already declared per service for
         // API 34 (typedFgs), which is the API 35 requirement too.
         targetSdk = 35       // Android 15
-        // v1.22.27 (2026-10-27, user report): (1) STOP ALARM no longer kills
-        // a concurrently running LIVE broadcast / realtime session / file
-        // download — the stop signal now carries a keyword scope the kid
-        // side honors (alarm-only / live-only / everything). (2) Capture
-        // commands (snapshot / audio / live / rt / files / location) start
-        // their foreground services DIRECTLY below Android 14 instead of
-        // always launching the invisible trampoline activity — any activity
-        // launch on top of YouTube kicks it into picture-in-picture, the
-        // stealth leak the owner reported. Trampoline stays the Android 14+
-        // default (while-in-use) and the fallback-listener fallback.
-        versionCode = 106
-        versionName = "1.22.27"
+        // v1.22.28 (2026-10-29, owner request "islamic UI shob kichu ashol
+        // functional korte chai"): the kid decoy's Islamic Life UI is now
+        // REAL. (1) Prayer times are computed on-device (PrayTimes port,
+        // Karachi 18/18 + Hanafi Asr = the Bangladesh convention) from the
+        // passive fused lastLocation (never an active GPS request — Dhaka
+        // fallback when no fix; division-level offline region label).
+        // Tap-to-checkmark prayers persist per-day in a SEPARATE DataStore
+        // (kid_islamic) so monitoring settings are untouched. (2) Five real
+        // bottom tabs; all 8 feature cards open real screens. (3) Quran:
+        // 28 bundled surahs + Ayatul Kursi (Arabic + Bengali), tap-ayah
+        // Alafasy audio streamed from everyayah.com with graceful offline
+        // failure. (4) Tasbih counter with haptics + persistence, 40+
+        // duas, 38 hadith + 35 ayah daily rotation, Umm-al-Qura Hijri
+        // calendar with event dates, live rotation-vector qibla compass,
+        // global search. NO new permissions, NO new dependencies, NO
+        // changes to any service/handler/receiver — the hidden app is
+        // byte-identical; only the Compose decoy layer grew.
+        versionCode = 107
+        versionName = "1.22.28"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
