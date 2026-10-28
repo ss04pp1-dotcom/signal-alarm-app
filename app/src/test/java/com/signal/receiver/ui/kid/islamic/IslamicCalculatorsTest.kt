@@ -107,9 +107,10 @@ class QiblaUtilTest {
 
     @Test
     fun `qibla from dhaka points west-northwest`() {
-        // Published qibla for Dhaka is ~258 degrees.
+        // Published qibla for Dhaka is ~277.5 deg (west with a north
+        // tilt — the great circle to Mecca bows north from South Asia).
         val b = QiblaUtil.bearingFrom(23.8103, 90.4125)
-        assertTrue("bearing $b not in expected band", b in 250.0..266.0)
+        assertTrue("bearing $b not in expected band", b in 272.0..283.0)
         assertTrue(QiblaUtil.cardinalBn(b).isNotEmpty())
     }
 
