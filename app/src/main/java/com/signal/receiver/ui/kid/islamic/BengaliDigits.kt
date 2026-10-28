@@ -19,6 +19,8 @@ object BengaliDigits {
 
     fun Int.toBn(): String = toString().toBn()
 
+    fun Long.toBn(): String = toString().toBn()
+
     /**
      * Hours-as-double (24h, e.g. 16.75) -> Bengali 12-hour string like
      * "৪:৪৫". Purely visual; the AM/PM is implied by the prayer name.
