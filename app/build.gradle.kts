@@ -59,8 +59,23 @@ android {
         // ayah markers) and whole-surah audio that auto-advances with a
         // live progress line; solo tap-to-play unchanged. Still NO new
         // permissions, dependencies or service/handler changes.
-        versionCode = 108
-        versionName = "1.22.29"
+        // v1.22.30 FULL 114-SURAH QURAN (owner: "114 suras without
+        // pressuring the app, free, from a server"): the Quran tab now
+        // lists ALL 114 surahs. 27 surahs keep their bundled offline
+        // text; the other 87 stream Arabic (Uthmani) + Bengali from the
+        // free key-less api.alquran.cloud on FIRST open, then live in a
+        // per-surah on-device cache (atomic tmp+rename) — so nothing is
+        // added to the APK and everything reads offline after one
+        // download. Audio still streams per-ayah from everyayah.com;
+        // both reading modes + both playback granularities work on
+        // every surah. Long surahs (>60 ayahs) flow across ~30-ayah
+        // stacked mushaf pages; At-Tawbah correctly gets no bismillah
+        // header. Ayatul-Kursi stays pinned as its own golden card
+        // (AYATUL_KURSI_ROUTE=0) so real Al-Baqarah can route to the
+        // cloud copy. Search now covers all 114 names + AK. Still NO
+        // new permissions/dependencies/service changes — decoy-only.
+        versionCode = 109
+        versionName = "1.22.30"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

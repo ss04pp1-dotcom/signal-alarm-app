@@ -395,19 +395,32 @@ fun SearchScreen(onOpenSurah: (Int) -> Unit, onBack: (() -> Unit)? = null) {
                 }
             } else {
                 val q = query.trim()
-                val surahHits = com.signal.receiver.ui.kid.islamic.data.quranSurahs.filter {
-                    it.nameBn.contains(q) || it.meaningBn.contains(q)
+                // v1.22.30: search covers the FULL 114-surah index (cloud
+                // surahs open + download on tap), plus the pinned AK card.
+                val surahHits = com.signal.receiver.ui.kid.islamic.data.surahIndex.filter {
+                    it.nameBn.contains(q) || it.meaningBn.contains(q) || it.nameAr.contains(q)
                 }
+                val akHit = "আয়াতুল কুরসি".contains(q) || "কুরসি".contains(q)
                 val duaHits = com.signal.receiver.ui.kid.islamic.data.duaCategories.flatMap { c ->
                     c.duas.filter { it.bn.contains(q) }.map { c.titleBn to it }
                 }
                 val hadithHits = com.signal.receiver.ui.kid.islamic.data.hadithList.filter {
                     it.bn.contains(q)
                 }
-                if (surahHits.isEmpty() && duaHits.isEmpty() && hadithHits.isEmpty()) {
+                if (!akHit && surahHits.isEmpty() && duaHits.isEmpty() && hadithHits.isEmpty()) {
                     item { EmptyHint("কিছু পাওয়া যায়নি") }
                 }
-                items(surahHits) { s ->
+                if (akHit) {
+                    item(key = "ak") {
+                        SearchResultRow(
+                            title = "আয়াতুল কুরসি",
+                            subtitle = "কুরআন • সূরা বাকারা, আয়াত ২৫৫",
+                        ) {
+                            onOpenSurah(com.signal.receiver.ui.kid.islamic.data.AYATUL_KURSI_ROUTE)
+                        }
+                    }
+                }
+                items(surahHits, key = { "s${it.number}" }) { s ->
                     SearchResultRow(title = s.nameBn, subtitle = "কুরআন • ${s.meaningBn}") {
                         onOpenSurah(s.number)
                     }

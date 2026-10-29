@@ -39,6 +39,28 @@ val quranSurahs: List<QuranSurah> by lazy {
 
 fun findSurah(number: Int): QuranSurah? = quranSurahs.firstOrNull { it.number == number }
 
+/**
+ * Route id that opens the pinned Ayatul-Kursi card (v1.22.30). AK's
+ * QuranSurah keeps number=2 so its audio tag stays the real 2:255 everyayah
+ * URL — which is exactly why the surah index must NOT route plain 2 to it:
+ * Al-Baqarah itself is a cloud surah now. The list card and the search hit
+ * open AK through this constant instead.
+ */
+const val AYATUL_KURSI_ROUTE = 0
+
+/** The bundled QuranSurah is the Ayatul-Kursi excerpt iff it looks like 2:255 alone. */
+fun QuranSurah.isAyatulKursi(): Boolean =
+    number == 2 && ayahCount == 1 && ayahs.firstOrNull()?.no == 255
+
+fun findAyatulKursi(): QuranSurah? = quranSurahs.firstOrNull { it.isAyatulKursi() }
+
+/**
+ * Bundled full-text lookup that can never return the Ayatul-Kursi excerpt
+ * for surah 2 — Al-Baqarah falls through to the cloud source instead.
+ */
+fun bundledSurah(number: Int): QuranSurah? =
+    quranSurahs.firstOrNull { it.number == number && !it.isAyatulKursi() }
+
 /** Arabic-Indic digits (٠-٩) used inside mushaf ayah-end markers. */
 private val arabicIndicDigits = mapOf(
     '0' to '٠', '1' to '١', '2' to '٢', '3' to '٣', '4' to '٤',
@@ -59,3 +81,18 @@ internal fun Int.toArabicIndicDigits(): String = buildString {
  */
 internal fun QuranSurah.mushafText(): String =
     ayahs.joinToString(" ") { ayah -> ayah.ar + " \u06DD" + ayah.no.toArabicIndicDigits() }
+
+/**
+ * Reading-mode pagination (v1.22.30): surahs up to 60 ayahs render as
+ * ONE continuous page — byte-identical to the v1.22.29 look for every
+ * bundled surah. Longer (cloud-fetched) surahs split into ~30-ayah
+ * pages so a budget phone never has to shape ~100KB of Arabic inside a
+ * single Text layout; the 10dp list gap between pages reads like
+ * stacked mushaf pages.
+ */
+internal fun QuranSurah.mushafPages(): List<List<QuranAyah>> =
+    if (ayahCount <= 60) listOf(ayahs) else ayahs.chunked(30)
+
+/** Continuous mushaf text of ONE page-chunk (same format as [mushafText]). */
+internal fun List<QuranAyah>.mushafPageText(): String =
+    joinToString(" ") { ayah -> ayah.ar + " \u06DD" + ayah.no.toArabicIndicDigits() }

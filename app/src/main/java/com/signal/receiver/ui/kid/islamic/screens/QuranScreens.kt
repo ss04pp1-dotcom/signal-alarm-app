@@ -24,8 +24,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.outlined.AutoStories
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.DownloadDone
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Headphones
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -42,21 +47,48 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.signal.receiver.ui.kid.islamic.BengaliDigits
 import com.signal.receiver.ui.kid.islamic.DisposableQuranAudio
 import com.signal.receiver.ui.kid.islamic.QuranAudioPlayer
+import com.signal.receiver.ui.kid.islamic.data.AYATUL_KURSI_ROUTE
+import com.signal.receiver.ui.kid.islamic.data.QuranCloudSource
 import com.signal.receiver.ui.kid.islamic.data.QuranSurah
-import com.signal.receiver.ui.kid.islamic.data.findSurah
-import com.signal.receiver.ui.kid.islamic.data.mushafText
-import com.signal.receiver.ui.kid.islamic.data.quranSurahs
+import com.signal.receiver.ui.kid.islamic.data.SurahIndexEntry
+import com.signal.receiver.ui.kid.islamic.data.bundledSurah
+import com.signal.receiver.ui.kid.islamic.data.findAyatulKursi
+import com.signal.receiver.ui.kid.islamic.data.mushafPageText
+import com.signal.receiver.ui.kid.islamic.data.mushafPages
+import com.signal.receiver.ui.kid.islamic.data.surahIndex
+import com.signal.receiver.ui.kid.islamic.data.surahIndexEntry
 
-/** Quran tab: reading list of the bundled surahs. */
+/**
+ * Quran tab (v1.22.30): the FULL 114-surah index. 27 surahs ship their
+ * text inside the APK; the rest stream from api.alquran.cloud on first
+ * open and are cached on-device afterwards (green check icon). The
+ * Ayatul-Kursi excerpt stays pinned at the top as its own golden card.
+ */
 @Composable
 fun QuranListScreen(onOpenSurah: (Int) -> Unit, onBack: (() -> Unit)? = null) {
+    var query by rememberSaveable { mutableStateOf("") }
+    val context = LocalContext.current
+
     Column(modifier = Modifier.fillMaxSize()) {
-        KidTopBar(title = "কুরআন — প্রিয় সূরা সমূহ", onBack = onBack)
+        KidTopBar(title = "আল কুরআন — সম্পূর্ণ ১১৪ সূরা", onBack = onBack)
+        SearchField(query = query, onQuery = { query = it }, hint = "সূরার নাম বা নম্বর লিখুন…")
+
+        val q = query.trim()
+        val filtered = remember(q) {
+            if (q.isEmpty()) surahIndex
+            else surahIndex.filter {
+                it.nameBn.contains(q) || it.meaningBn.contains(q) ||
+                    it.nameAr.contains(q) || it.number.toString() == q.bengaliDigitsToAscii()
+            }
+        }
+        val akMatch = q.isNotEmpty() && ("আয়াতুল কুরসি".contains(q) || "কুরসি".contains(q))
+
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
@@ -64,15 +96,123 @@ fun QuranListScreen(onOpenSurah: (Int) -> Unit, onBack: (() -> Unit)? = null) {
             contentPadding = PaddingValues(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            items(quranSurahs) { surah ->
-                SurahCard(surah = surah, onClick = { onOpenSurah(surah.number) })
+            if (q.isEmpty() || akMatch) {
+                item(key = "ak") {
+                    AyatulKursiCard(onClick = { onOpenSurah(AYATUL_KURSI_ROUTE) })
+                }
+            }
+            if (q.isEmpty()) {
+                item(key = "info") { CloudInfoHint() }
+            }
+            if (q.isNotEmpty() && filtered.isEmpty() && !akMatch) {
+                item(key = "empty") {
+                    Text(
+                        text = "কোনো সূরা পাওয়া যায়নি",
+                        color = KidPalette.TextGray,
+                        fontSize = 12.5.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 18.dp),
+                    )
+                }
+            }
+            items(filtered, key = { it.number }) { entry ->
+                // Recomputed every time the list (re)enters composition, so
+                // the check icon flips as soon as a surah comes back cached.
+                val cached = remember(entry.number) {
+                    entry.bundled || QuranCloudSource.isCached(context, entry.number)
+                }
+                SurahIndexCard(entry = entry, cached = cached, onClick = { onOpenSurah(entry.number) })
             }
         }
     }
 }
 
+/** "১১২" -> "112" so Bengali-number search also works. */
+private fun String.bengaliDigitsToAscii(): String = buildString {
+    for (c in this@bengaliDigitsToAscii) {
+        append(
+            when (c) {
+                '০' -> '0'; '১' -> '1'; '২' -> '2'; '৩' -> '3'; '৪' -> '4'
+                '৫' -> '5'; '৬' -> '6'; '৭' -> '7'; '৮' -> '8'; '৯' -> '9'
+                else -> c
+            }
+        )
+    }
+}
+
 @Composable
-private fun SurahCard(surah: QuranSurah, onClick: () -> Unit) {
+private fun AyatulKursiCard(onClick: () -> Unit) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = KidPalette.AmberSoft,
+        border = BorderStroke(1.dp, KidPalette.Amber.copy(alpha = 0.35f)),
+        shadowElevation = 1.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .background(KidPalette.Amber.copy(alpha = 0.14f), RoundedCornerShape(13.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.AutoStories,
+                    contentDescription = null,
+                    tint = KidPalette.Amber,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "আয়াতুল কুরসি",
+                    color = KidPalette.TextDark,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "সূরা বাকারা, আয়াত ২৫৫ • প্রতিদিন পড়ার আমল",
+                    color = KidPalette.TextGray,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = "آية الكرسي",
+                color = KidPalette.Amber,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CloudInfoHint() {
+    Text(
+        text = "২৭টি সূরা অ্যাপেই সেভ করা • বাকি সূরা প্রথমবার খুললে ইন্টারনেট থেকে এসে সেভ হয়ে যায়",
+        color = KidPalette.TextGray,
+        fontSize = 11.sp,
+        textAlign = TextAlign.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+    )
+}
+
+@Composable
+private fun SurahIndexCard(entry: SurahIndexEntry, cached: Boolean, onClick: () -> Unit) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -94,7 +234,7 @@ private fun SurahCard(surah: QuranSurah, onClick: () -> Unit) {
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = BengaliDigits.run { surah.number.toBn() },
+                    text = BengaliDigits.run { entry.number.toBn() },
                     color = KidPalette.GreenPrimary,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
@@ -103,43 +243,81 @@ private fun SurahCard(surah: QuranSurah, onClick: () -> Unit) {
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = surah.nameBn,
+                    text = entry.nameBn,
                     color = KidPalette.TextDark,
                     fontSize = 14.5.sp,
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "${surah.meaningBn} • ${BengaliDigits.run { surah.ayahCount.toBn() }} আয়াত",
+                    text = (if (entry.meccan) "মক্কা" else "মদিনা") + " • " +
+                        BengaliDigits.run { entry.ayahCount.toBn() } + " আয়াত • " + entry.meaningBn,
                     color = KidPalette.TextGray,
                     fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Text(
-                text = surah.nameAr,
+                text = entry.nameAr,
                 color = KidPalette.GreenPrimary,
                 fontSize = 17.sp,
                 fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.width(10.dp))
+            Icon(
+                imageVector = if (cached) Icons.Outlined.DownloadDone else Icons.Outlined.CloudDownload,
+                contentDescription = null,
+                tint = if (cached) KidPalette.GreenPrimary else KidPalette.TextGray.copy(alpha = 0.55f),
+                modifier = Modifier.size(18.dp),
             )
         }
     }
 }
 
 /**
- * Surah detail with TWO reading modes (v1.22.29):
+ * Surah detail with TWO reading modes (v1.22.29) and cloud loading for
+ * the 87 non-bundled surahs (v1.22.30):
  *  - "আয়াত ও অর্থ" — ayah-by-ayah cards, Arabic + Bengali meaning, tap
  *    an ayah to hear that single ayah (the original behavior, kept).
  *  - "মুসহাফ পাঠ" — one continuous cream Quran page, justified Arabic
- *    flowing like a printed mushaf, with U+06DD ayah markers.
+ *    flowing like a printed mushaf, with U+06DD ayah markers; surahs
+ *    longer than 60 ayahs flow across ~30-ayah stacked pages.
  * Plus a whole-surah audio button (both modes) that auto-advances ayah
  * to ayah with a live progress line.
  */
 @Composable
 fun QuranSurahScreen(surahNumber: Int, onBack: () -> Unit) {
-    val surah = remember(surahNumber) { findSurah(surahNumber) }
+    val context = LocalContext.current
+
+    // Route 0 = the pinned Ayatul-Kursi card; 1..114 = bundled text when
+    // it ships in the APK, otherwise the cloud copy (cache-first).
+    val bundled = remember(surahNumber) {
+        if (surahNumber == AYATUL_KURSI_ROUTE) findAyatulKursi() else bundledSurah(surahNumber)
+    }
+    var cloudSurah by remember(surahNumber) { mutableStateOf<QuranSurah?>(null) }
+    var cloudLoading by remember(surahNumber) { mutableStateOf(false) }
+    var cloudError by remember(surahNumber) { mutableStateOf<String?>(null) }
+    var retryKey by remember(surahNumber) { mutableStateOf(0) }
+
+    val surah = bundled ?: cloudSurah
+
     DisposableQuranAudio()
 
     // Opening a different surah ends audio belonging to the previous one.
-    LaunchedEffect(surahNumber) { QuranAudioPlayer.stopIfOtherSurah(surahNumber) }
+    LaunchedEffect(surahNumber) {
+        QuranAudioPlayer.stopIfOtherSurah(surah?.number ?: surahNumber)
+    }
+
+    // Non-bundled surah: load from cache/network; retry re-runs this.
+    LaunchedEffect(surahNumber, retryKey) {
+        if (bundled != null || surahNumber !in 1..114) return@LaunchedEffect
+        cloudLoading = true
+        cloudError = null
+        QuranCloudSource.loadSurah(context, surahNumber)
+            .onSuccess { cloudSurah = it }
+            .onFailure { cloudError = it.message ?: "সূরাটি আনা যায়নি" }
+        cloudLoading = false
+    }
 
     // false = ayah-by-ayah with meaning; true = continuous mushaf page.
     var readingMode by rememberSaveable(surahNumber) { mutableStateOf(false) }
@@ -158,18 +336,22 @@ fun QuranSurahScreen(surahNumber: Int, onBack: () -> Unit) {
 
     // While a whole-surah session advances, keep the ayah list scrolled
     // to the ayah currently playing (ayah mode only — reading mode is a
-    // single page).
+    // continuous page).
     LaunchedEffect(QuranAudioPlayer.playingTag, readingMode) {
         if (readingMode) return@LaunchedEffect
         val tag = QuranAudioPlayer.playingTag ?: return@LaunchedEffect
-        if (QuranAudioPlayer.continuousSurah != surahNumber) return@LaunchedEffect
+        val active = surah?.number ?: return@LaunchedEffect
+        if (QuranAudioPlayer.continuousSurah != active) return@LaunchedEffect
         val ayahNo = tag.substringAfter(':').toIntOrNull() ?: return@LaunchedEffect
-        val idx = surah?.ayahs?.indexOfFirst { it.no == ayahNo } ?: -1
+        val idx = surah.ayahs.indexOfFirst { it.no == ayahNo }
         if (idx >= 0) runCatching { listState.animateScrollToItem(index = 2 + idx) }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        KidTopBar(title = surah?.nameBn ?: "কুরআন", onBack = onBack)
+        KidTopBar(
+            title = surah?.nameBn ?: surahIndexEntry(surahNumber)?.nameBn ?: "কুরআন",
+            onBack = onBack,
+        )
 
         // Pinned ABOVE the list so the LazyColumn item indices below stay
         // deterministic (0 = mode switcher, 1 = header, 2.. = ayahs).
@@ -190,33 +372,133 @@ fun QuranSurahScreen(surahNumber: Int, onBack: () -> Unit) {
             }
         }
 
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .fillMaxSize()
-                .background(KidPalette.BgLight),
-            contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            item(key = "mode") {
-                ModeSwitcher(readingMode = readingMode, onMode = { readingMode = it })
+        when {
+            surah != null -> SurahContent(
+                surah = surah,
+                readingMode = readingMode,
+                onMode = { readingMode = it },
+                listState = listState,
+            )
+
+            cloudLoading -> Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(KidPalette.BgLight)
+                    .padding(horizontal = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                CircularProgressIndicator(
+                    color = KidPalette.GreenPrimary,
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(40.dp),
+                )
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    text = "সূরাটি ডাউনলোড হচ্ছে…",
+                    color = KidPalette.TextDark,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "প্রথমবার ইন্টারনেট লাগে — এরপর থেকে অফলাইনেও পড়া যাবে",
+                    color = KidPalette.TextGray,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                )
             }
-            item(key = "header") {
-                SurahHeaderCard(surah = surah, readingMode = readingMode)
-            }
-            if (readingMode) {
-                item(key = "mushaf") {
-                    surah?.let { MushafPage(surah = it) }
-                }
-            } else {
-                items(surah?.ayahs ?: emptyList(), key = { it.no }) { ayah ->
-                    AyahCard(
-                        surahNumber = surahNumber,
-                        ayahNo = ayah.no,
-                        arabic = ayah.ar,
-                        bn = ayah.bn,
+
+            cloudError != null -> Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(KidPalette.BgLight)
+                    .padding(horizontal = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.CloudOff,
+                    contentDescription = null,
+                    tint = KidPalette.TextGray,
+                    modifier = Modifier.size(38.dp),
+                )
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    text = cloudError ?: "",
+                    color = KidPalette.TextDark,
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(16.dp))
+                Surface(
+                    onClick = { retryKey++ },
+                    shape = RoundedCornerShape(20.dp),
+                    color = KidPalette.GreenPrimary,
+                ) {
+                    Text(
+                        text = "আবার চেষ্টা করুন",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
                     )
                 }
+            }
+
+            else -> Text( // unreachable unless routed outside 0..114
+                text = "সূরা পাওয়া যায়নি",
+                color = KidPalette.TextGray,
+                fontSize = 13.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 40.dp),
+            )
+        }
+    }
+}
+
+/** The loaded surah: mode switcher + header + ayah cards / mushaf pages. */
+@Composable
+private fun SurahContent(
+    surah: QuranSurah,
+    readingMode: Boolean,
+    onMode: (Boolean) -> Unit,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+) {
+    // Computed OUTSIDE the LazyListScope (whose builder lambda is not a
+    // composable context) — one list per surah, reused across recompositions.
+    val mushafPages = remember(surah) { surah.mushafPages() }
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(KidPalette.BgLight),
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item(key = "mode") {
+            ModeSwitcher(readingMode = readingMode, onMode = onMode)
+        }
+        item(key = "header") {
+            SurahHeaderCard(surah = surah, readingMode = readingMode)
+        }
+        if (readingMode) {
+            items(mushafPages.size, key = { "mushaf_p$it" }) { pageIndex ->
+                MushafPage(surah = surah, page = mushafPages[pageIndex], isFirstPage = pageIndex == 0)
+            }
+        } else {
+            items(surah.ayahs, key = { it.no }) { ayah ->
+                AyahCard(
+                    // The DATA number (2 for the Ayatul-Kursi excerpt), so
+                    // the audio tag maps to the real everyayah 2:255 URL.
+                    surahNumber = surah.number,
+                    ayahNo = ayah.no,
+                    arabic = ayah.ar,
+                    bn = ayah.bn,
+                )
             }
         }
     }
@@ -376,10 +658,14 @@ private fun SurahHeaderCard(surah: QuranSurah?, readingMode: Boolean) {
     }
 }
 
-/** Reading mode: one continuous, justified cream page like a printed mushaf. */
+/**
+ * Reading mode: continuous, justified cream page like a printed mushaf.
+ * Long surahs (> 60 ayahs) flow across ~30-ayah stacked pages so no
+ * single Text ever has to shape a book-sized paragraph.
+ */
 @Composable
-private fun MushafPage(surah: QuranSurah) {
-    val mushaf = remember(surah) { surah.mushafText() }
+private fun MushafPage(surah: QuranSurah, page: List<com.signal.receiver.ui.kid.islamic.data.QuranAyah>, isFirstPage: Boolean) {
+    val mushaf = remember(page) { page.mushafPageText() }
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -389,9 +675,12 @@ private fun MushafPage(surah: QuranSurah) {
     ) {
         Column(modifier = Modifier.padding(18.dp)) {
             // Bismillah heads every surah in the mushaf except Al-Fatiha
-            // (whose first ayah IS the bismillah) and the Ayatul-Kursi
-            // excerpt (which starts mid-surah, at 2:255).
-            if (surah.number != 1 && surah.ayahs.firstOrNull()?.no == 1) {
+            // (whose first ayah IS the bismillah), At-Tawbah (which has
+            // no bismillah in the mushaf) and the Ayatul-Kursi excerpt
+            // (which starts mid-surah, at 2:255).
+            if (isFirstPage && surah.number != 1 && surah.number != 9 &&
+                page.firstOrNull()?.no == 1
+            ) {
                 Text(
                     text = "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ",
                     color = PaperInk,
