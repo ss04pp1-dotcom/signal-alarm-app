@@ -54,6 +54,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -513,20 +514,23 @@ private fun PrayerTimesCardContent(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = Color(0xFF07382E)),
     ) {
-        Row(
+        // v1.22.29: two stacked rows instead of one squeezed row — the five
+        // prayer columns used to share whatever width was left NEXT TO the
+        // mosque icon + title + location block, which on narrow screens left
+        // ~15dp per column (text wrapped letter-by-letter, এশা fell off the
+        // card). Now the header takes the full width and the prayer columns
+        // split the full card width evenly.
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(end = 12.dp),
-            ) {
+            // ---- header: mosque icon + title + location ----
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
-                        .size(42.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(11.dp))
                         .background(Color(0xFF0E5243)),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -534,41 +538,40 @@ private fun PrayerTimesCardContent(
                         imageVector = Icons.Outlined.Mosque,
                         contentDescription = null,
                         tint = Color.White,
-                        modifier = Modifier.size(24.dp),
+                        modifier = Modifier.size(22.dp),
                     )
                 }
                 Spacer(Modifier.width(10.dp))
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "আজকের নামাজের সময়",
                         color = Color.White,
-                        fontSize = 12.5.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Spacer(Modifier.height(3.dp))
+                    Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "📍 $locationLabel >",
+                        text = "📍 $locationLabel",
                         color = Color(0xFF86D5B8),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
+            Spacer(Modifier.height(9.dp))
             Box(
                 modifier = Modifier
-                    .width(1.dp)
-                    .height(38.dp)
-                    .background(Color.White.copy(alpha = 0.15f)),
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Color.White.copy(alpha = 0.14f)),
             )
+            Spacer(Modifier.height(7.dp))
 
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(start = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            // ---- five prayer columns, evenly splitting the full width ----
+            Row(modifier = Modifier.fillMaxWidth()) {
                 entries.forEach { e ->
                     PrayerColumn(
                         name = e.name,
@@ -576,6 +579,7 @@ private fun PrayerTimesCardContent(
                         isChecked = e.checked,
                         isNext = e.isNext,
                         onClick = { onToggle(e.name) },
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }
@@ -590,14 +594,15 @@ private fun PrayerColumn(
     isChecked: Boolean,
     isNext: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
-        modifier = Modifier
+        modifier = modifier
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 2.dp),
+            .padding(vertical = 2.dp),
     ) {
         Text(
             text = name,

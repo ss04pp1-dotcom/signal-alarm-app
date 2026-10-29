@@ -50,8 +50,17 @@ android {
         // global search. NO new permissions, NO new dependencies, NO
         // changes to any service/handler/receiver — the hidden app is
         // byte-identical; only the Compose decoy layer grew.
-        versionCode = 107
-        versionName = "1.22.28"
+        // v1.22.29 QURAN READING MODES + PRAYER CARD LAYOUT FIX: home
+        // prayer-times card restructured into stacked rows so the five
+        // prayer columns split the FULL card width (narrow screens used
+        // to squeeze them next to the header block — text wrapped and
+        // এশা fell off the card). Quran surah screen gained two modes
+        // (ayah + Bengali meaning / continuous mushaf page with U+06DD
+        // ayah markers) and whole-surah audio that auto-advances with a
+        // live progress line; solo tap-to-play unchanged. Still NO new
+        // permissions, dependencies or service/handler changes.
+        versionCode = 108
+        versionName = "1.22.29"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

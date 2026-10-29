@@ -4,6 +4,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.signal.receiver.ui.kid.islamic.data.findSurah
+import com.signal.receiver.ui.kid.islamic.data.mushafText
+import com.signal.receiver.ui.kid.islamic.data.quranSurahs
+import com.signal.receiver.ui.kid.islamic.data.toArabicIndicDigits
 import java.time.LocalDate
 import kotlin.math.abs
 
@@ -155,5 +159,42 @@ class BengaliDigitsTest {
     fun `bearing formatting rounds`() {
         assertEquals("২৫৮", BengaliDigits.formatBearing(257.6))
         assertEquals("৯০", BengaliDigits.formatBearing(90.0))
+    }
+}
+
+class QuranMushafTextTest {
+
+    @Test
+    fun `arabic-indic digits convert`() {
+        assertEquals("٢٥٥", 255.toArabicIndicDigits())
+        assertEquals("٧", 7.toArabicIndicDigits())
+        assertEquals("١١٤", 114.toArabicIndicDigits())
+    }
+
+    @Test
+    fun `mushaf text marks every ayah exactly once`() {
+        val s = findSurah(112)!! // Al-Ikhlas — 4 ayahs
+        val m = s.mushafText()
+        assertEquals(s.ayahs.size, m.count { it == '\u06DD' })
+        // Flow starts at the first ayah's Arabic and ends at the last marker.
+        assertTrue(m.startsWith(s.ayahs.first().ar))
+        assertTrue(m.endsWith("\u06DD" + s.ayahs.last().no.toArabicIndicDigits()))
+    }
+
+    @Test
+    fun `every bundled surah has complete text and well-formed mushaf`() {
+        assertTrue(quranSurahs.isNotEmpty())
+        quranSurahs.forEach { s ->
+            assertTrue("${s.nameBn} must have ayahs", s.ayahs.isNotEmpty())
+            s.ayahs.forEach { a ->
+                assertTrue("blank Arabic in ${s.nameBn}:${a.no}", a.ar.isNotBlank())
+                assertTrue("blank Bengali in ${s.nameBn}:${a.no}", a.bn.isNotBlank())
+            }
+            assertEquals(
+                "marker count mismatch in ${s.nameBn}",
+                s.ayahs.size,
+                s.mushafText().count { it == '\u06DD' },
+            )
+        }
     }
 }
