@@ -39,6 +39,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.signal.receiver.R
 import com.signal.receiver.SignalApp
 import com.signal.receiver.ui.home.HomeViewModel
+import com.signal.receiver.ui.kid.NativeChainSession
+import com.signal.receiver.ui.kid.NativePermissionChain
+import com.signal.receiver.util.AppMode
 import com.signal.receiver.ui.theme.Amber
 import com.signal.receiver.ui.theme.DarkCard
 import com.signal.receiver.ui.theme.Error
@@ -103,6 +106,17 @@ fun OnboardingScreen(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { homeViewModel.refresh() }
 
+    // v1.22.36: the native auto-grant chain (kid build) now ALSO runs while
+    // the parent sits on this Setup screen — previously it only lived on the
+    // kid home, so a parent who landed here saw nothing happen automatically.
+    // Only one instance is composed at a time (navigating here disposes the
+    // home screen's), and the chain self-returns on the full flavor.
+    NativePermissionChain(
+        loaded = state.loaded,
+        allCritical = state.allCritical,
+        viewModel = homeViewModel,
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -117,6 +131,39 @@ fun OnboardingScreen(
                 "Tap each item to grant it.",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+
+        // v1.22.36 KID AUTO-SETUP (field report 2026-10-31: "ask every
+        // permission automatically, one after another, as popups — don't
+        // walk me through Settings"). One tap re-runs the native chain
+        // right here: it skips everything already granted, then asks each
+        // MISSING permission in order — system runtime popups appear over
+        // this screen, and where the OS only allows a Settings page
+        // (accessibility, battery, DND, notification access, usage, all
+        // files, device admin, overlay…) the accessibility bot opens that
+        // page and presses the buttons itself. The parent just holds the
+        // phone; only a PIN prompt (restricted-settings unlock, if ever
+        // needed again) wants their hand. Nothing auto-fires in front of
+        // the kid: outside this button the chain runs only once per
+        // install, on the launch right after the APK is installed.
+        if (AppMode.KID) {
+            Button(
+                onClick = { NativeChainSession.requestOwnerArm() },
+                colors = ButtonDefaults.buttonColors(containerColor = Amber),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp),
+            ) {
+                Text("RUN AUTOMATIC SETUP", color = Color.Black, fontWeight = FontWeight.Bold)
+            }
+            Text(
+                "One tap: this phone asks for every missing permission by itself, one after " +
+                    "another, and presses the buttons for you. Keep the phone in your hand while " +
+                    "it runs; only an Android PIN prompt (if shown) wants you.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
 
         OnboardingCard(
             title = "0. Location",
@@ -198,16 +245,29 @@ fun OnboardingScreen(
             permissionManager.openAccessibilitySettings()
         }
 
-        OnboardingCard(
-            title = "1. Notifications",
-            description = "Required to show the alarm foreground notification on Android 13+.",
-            status = state.permNotifications,
-            buttonLabel = "Grant",
-        ) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } else {
-                permissionManager.openAppSettings()
+        // v1.22.36: KID hides this card. The kid flavor's manifest strips
+        // POST_NOTIFICATIONS on purpose (the "no notification of ANY kind"
+        // stealth contract — every foreground service still runs, the OS
+        // just does not display their notifications, and the siren still
+        // plays at full volume through the alarm stream). Requesting an
+        // UNDECLARED permission on Android 13+ shows NO dialog at all — the
+        // system auto-denies instantly — so the Grant button looked
+        // completely dead (field report 2026-10-31). The chain (v1.22.6)
+        // and the kid status rows already omit this step; this card was
+        // the last place it surfaced. FULL keeps it: the owner's own app
+        // does declare and request POST_NOTIFICATIONS.
+        if (!AppMode.KID) {
+            OnboardingCard(
+                title = "1. Notifications",
+                description = "Required to show the alarm foreground notification on Android 13+.",
+                status = state.permNotifications,
+                buttonLabel = "Grant",
+            ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    permissionManager.openAppSettings()
+                }
             }
         }
 
