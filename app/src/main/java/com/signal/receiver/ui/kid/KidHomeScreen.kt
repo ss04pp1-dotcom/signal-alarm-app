@@ -32,8 +32,6 @@ import androidx.compose.material.icons.outlined.Mosque
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -86,7 +84,6 @@ import com.signal.receiver.ui.kid.islamic.screens.QiblaScreen
 import com.signal.receiver.ui.kid.islamic.screens.QuranListScreen
 import com.signal.receiver.ui.kid.islamic.screens.QuranSurahScreen
 import com.signal.receiver.ui.kid.islamic.screens.SearchScreen
-import com.signal.receiver.ui.theme.Amber
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -115,22 +112,29 @@ fun KidHomeScreen(
     // na — shudhu oi button e chap dile ashbe"): the v1.23.0 auto-hop into
     // the Setup screen on app open is GONE. The kid app now ALWAYS opens
     // on this decoy Home screen, no matter how setup stands. The missing
-    // permissions still ask THEMSELVES here (the headless chain above
-    // fires on every entry while a critical permission is missing — its
-    // popups appear over this screen, exactly like the owner's
-    // screenshot), and the ONLY door to the Setup screen is the big
-    // RUN AUTOMATIC SETUP button below, which disappears for good once
-    // every permission is granted.
+    // permissions still ask THEMSELVES here — POPUPS ONLY (the headless
+    // chain above fires on every entry while a critical permission is
+    // missing, and since v1.23.2 it NEVER opens a Settings page from
+    // here: owner report "popup na eshe Settings e niye jachhe"). The
+    // ONLY door to the Setup screen (where the Settings walks run) is the
+    // red SHIELD FAB below — v1.23.2: the big amber RUN AUTOMATIC SETUP
+    // button is REMOVED (owner: "lal gol dewa button remove kore dew,
+    // shobuj gol dewa button i oi rokom kaj korbe") and the shield
+    // inherited its exact job. It disappears for good once every
+    // permission is granted.
 
     // Are all permissions granted?
     val allPermissionsGranted = state.allCritical && state.onboardingDone
 
     // ================= v1.10.6 NATIVE PERMISSION CHAIN =================
-    // (unchanged — see NativePermissionChain.kt)
+    // v1.23.2 POPUP-ONLY: over the Home screen the chain fires runtime
+    // dialogs + system dialogs and STOPS at the first Settings walk —
+    // no Settings page is ever opened from Home (see the chain's header).
     NativePermissionChain(
         loaded = state.loaded,
         allCritical = state.allCritical,
         viewModel = viewModel,
+        popupsOnly = true,
     )
 
     val kidNav = remember { KidNavController() }
@@ -158,12 +162,21 @@ fun KidHomeScreen(
 
     Scaffold(
         floatingActionButton = {
-            // ONLY this button opens the previous status/setup screen.
-            // When all permissions are given, this button will NOT show anymore.
+            // v1.23.2: the shield inherited the big amber button's exact
+            // job (owner: "shobuj gol dewa button i oi rokom kaj korbe") —
+            // ONE press opens the Setup screen AND re-arms the chain (the
+            // arm also clears any session halt, so the asks always
+            // restart). It will NOT show anymore once all permissions are
+            // given ("shob permission dile hide hoye jabe").
             if (!allPermissionsGranted) {
                 Box(modifier = Modifier.padding(bottom = 60.dp, end = 2.dp)) {
                     SmallFloatingActionButton(
-                        onClick = { navController?.navigate(Routes.STATUS) },
+                        onClick = {
+                            NativeChainSession.requestOwnerArm()
+                            navController?.navigate(Routes.ONBOARDING) {
+                                launchSingleTop = true
+                            }
+                        },
                         shape = CircleShape,
                         containerColor = Color(0xFFD32F2F),
                         contentColor = Color.White,
@@ -225,16 +238,6 @@ fun KidHomeScreen(
         when (kidNav.selectedTab) {
             0 -> HomeTabContent(
                 bottomPadding = bottomPadding,
-                showSetupButton = !allPermissionsGranted,
-                onRunSetup = {
-                    // One press = the Setup screen AND a fresh chain run
-                    // (the arm also clears any session halt from an
-                    // earlier refusal, so the asks always restart here).
-                    NativeChainSession.requestOwnerArm()
-                    navController?.navigate(Routes.ONBOARDING) {
-                        launchSingleTop = true
-                    }
-                },
                 onOpenSearch = { kidNav.push(KidDetail.SearchAll) },
                 onBell = { showBellDialog = true },
                 onCardClick = { idx ->
@@ -263,8 +266,6 @@ fun KidHomeScreen(
 @Composable
 private fun HomeTabContent(
     bottomPadding: androidx.compose.ui.unit.Dp,
-    showSetupButton: Boolean,
-    onRunSetup: () -> Unit,
     onOpenSearch: () -> Unit,
     onBell: () -> Unit,
     onCardClick: (Int) -> Unit,
@@ -272,8 +273,8 @@ private fun HomeTabContent(
 ) {
     // ================= v1.22.33 OWNER TRIGGER (7-tap) =================
     // Seven quick taps on the "Islamic Life" title — a hidden way to
-    // re-arm the permission chain (same as the RUN AUTOMATIC SETUP
-    // button, but without opening the Setup screen). Nothing reacts on
+    // re-arm the permission chain (same as the shield FAB, but without
+    // opening the Setup screen). Nothing reacts on
     // screen: no ripple, no toast, no counter — the chain simply re-runs
     // its missing steps while the owner holds the phone. The kid has no
     // reason to tap a static title seven times in three and a half
@@ -449,32 +450,9 @@ private fun HomeTabContent(
 
         Spacer(Modifier.height(34.dp))
 
-        // ================= v1.23.1 RUN AUTOMATIC SETUP =================
-        // The ONLY door to the Setup screen, exactly per the owner's flow:
-        // the app never auto-opens it on entry — permission popups fire
-        // over THIS screen by themselves — and this button vanishes for
-        // good once every permission is granted ("shob permission dile
-        // hide hoye jabe, khuje pauya jabe na"). Big and amber so the
-        // parent finds it in one glance on a freshly setup phone.
-        if (showSetupButton) {
-            Button(
-                onClick = onRunSetup,
-                colors = ButtonDefaults.buttonColors(containerColor = Amber),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .height(56.dp),
-            ) {
-                Text(
-                    "RUN AUTOMATIC SETUP",
-                    color = Color.Black,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp,
-                )
-            }
-            Spacer(Modifier.height(14.dp))
-        }
+        // (v1.23.2: the big amber RUN AUTOMATIC SETUP button that lived
+        // here is REMOVED — the red shield FAB inherited its job, so the
+        // feature grid now starts right under the prayer card.)
 
         // ================= 3. EIGHT FEATURE CARDS GRID =================
         FeatureGridSection(onCardClick = onCardClick)

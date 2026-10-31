@@ -223,14 +223,18 @@ intent or component; on those phones the owner must set them once by hand
 everything else). After that the foreground services +
 heartbeat worker keep the process alive.
 
-**The chain itself fires on every entry since v1.23.1**: while any
-important permission is missing, each open of the kid app re-runs the
-chain by itself over the decoy HOME screen (the popups appear over it —
-never a Setup screen on entry; the owner's "kono vabei app e dhukle
-setup screen ashbe na"). Within one process a single refusal parks the
-chain quietly; the big RUN AUTOMATIC SETUP button on the Home screen
-(and the hidden 7-tap on the decoy title) always re-arms it — and that
-button disappears for good once every permission is granted. Since
+**The chain itself fires on every entry since v1.23.1** (popups-only
+since v1.23.2): while any important permission is missing, each open of
+the kid app re-runs the chain by itself over the decoy HOME screen —
+POPUPS AND SYSTEM DIALOGS ONLY (never a Setup screen on entry; never a
+Settings page either — the owner's "kono vabei app e dhukle setup
+screen ashbe na" + "popup na eshe Settings e niye jachhe"). The
+Settings walks run on the Setup screen, opened only by the red shield
+FAB (v1.23.2: the big amber RUN AUTOMATIC SETUP button is removed; the
+shield inherited its job). Within one process a single refusal parks
+the chain quietly; the shield (and the hidden 7-tap on the decoy title)
+always re-arms it — and the shield disappears for good once every
+permission is granted. Since
 v1.22.35 the kid build ships the SAME absolute-latest
 targetSdk as the full build (37 / Android 17) and the chain runs on
 Android 10–17: it fires every runtime dialog and opens every Settings

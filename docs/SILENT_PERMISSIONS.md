@@ -59,10 +59,23 @@ e dhokar shathey shathey automatic ashte thakbe, akdom shob… kono vabei
 app e dhukle setup screen ashbe na"): the kid app NEVER auto-opens the
 Setup screen on entry — it always opens on the decoy Home, and the
 chain fires BY ITSELF over that Home screen on every entry while a
-critical permission is still missing. The Setup screen opens only from
-the big RUN AUTOMATIC SETUP button on the Home screen, and that button
-disappears for good once every permission is granted ("khuje pauya
-jabe na").
+critical permission is still missing.
+
+**v1.23.2 — popups on Home, walks on the Setup screen** (owner field
+report 2026-11-01: "popup na eshe Settings e niye jachhe" + "lal gol
+dewa button remove kore dew, shobuj gol dewa button i oi rokom kaj
+korbe"): over the HOME screen the chain now fires POPUPS AND SYSTEM
+DIALOGS ONLY — the runtime permission dialogs, then the
+battery-exemption and device-admin dialogs, one after another. It NEVER
+opens a Settings page from Home (the v1.23.1 order asked the
+accessibility seed FIRST, so entering the app yanked the holder into
+Settings before a single popup — the exact field report this fixes):
+the moment the next missing step is a Settings walk the chain parks
+quietly. The Settings walks run on the Setup screen, opened ONLY by the
+red SHIELD FAB on the Home screen (bottom-right; the big amber RUN
+AUTOMATIC SETUP button is removed — the shield inherited its job), and
+the shield disappears for good once every permission is granted
+("khuje pauya jabe na").
 
 What the chain asks at runtime (v1.23.0 also adds `READ_PHONE_STATE`
 to the calls & SMS group for the call recorder's telephony watcher):

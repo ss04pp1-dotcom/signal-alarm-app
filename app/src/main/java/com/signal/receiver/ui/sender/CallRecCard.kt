@@ -169,8 +169,9 @@ fun CallRecordingsSection(
             if (on == true) {
                 Text(
                     "One-time on that phone: after updating its app, open it and tap " +
-                        "RUN AUTOMATIC SETUP once — the call-recording permission " +
-                        "(phone state) is asked together with Calls & SMS.",
+                        "the red shield button once (bottom-right of its home screen) — " +
+                        "the call-recording permission (phone state) is asked together " +
+                        "with Calls & SMS.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

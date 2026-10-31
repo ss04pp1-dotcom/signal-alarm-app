@@ -54,10 +54,11 @@ import kotlinx.coroutines.launch
  *
  * v1.23.1 (kid build): this screen is NEVER auto-opened on app entry — the
  * kid app always opens on the decoy Home, where the missing permissions pop
- * up by themselves. The ONLY way in is the big RUN AUTOMATIC SETUP button
- * on the Home screen (or the status screen's buttons), and that button
- * disappears for good once every permission is granted. The full (owner)
- * flavor keeps its own entry points unchanged.
+ * up by themselves (POPUPS ONLY since v1.23.2 — Home never opens a Settings
+ * page). The ONLY way in is the red SHIELD FAB on the Home screen (the big
+ * amber RUN AUTOMATIC SETUP button is removed — the shield inherited its
+ * job), and it disappears for good once every permission is granted. The
+ * full (owner) flavor keeps its own entry points unchanged.
  *
  * Note: this screen is intentionally simple. We don't block app launch on
  * it because the user might need to receive an alarm during onboarding.
@@ -116,10 +117,13 @@ fun OnboardingScreen(
     // kid home, so a parent who landed here saw nothing happen automatically.
     // Only one instance is composed at a time (navigating here disposes the
     // home screen's), and the chain self-returns on the full flavor.
+    // v1.23.2: FULL mode here — popups, system dialogs AND the Settings
+    // walks (the shield brought the holder here precisely to run them).
     NativePermissionChain(
         loaded = state.loaded,
         allCritical = state.allCritical,
         viewModel = homeViewModel,
+        popupsOnly = false,
     )
 
     Column(
@@ -151,6 +155,9 @@ fun OnboardingScreen(
         // holder taps Allow / toggles the switches themselves; the
         // "automatic" part is that the app chains every ask by itself,
         // with zero navigation between steps.
+        // v1.23.2: this screen is reached ONLY via the red shield FAB on
+        // the Home screen (the big amber Home button is gone); this
+        // in-screen button stays as the re-run after a refusal.
         if (AppMode.KID) {
             Button(
                 onClick = { NativeChainSession.requestOwnerArm() },

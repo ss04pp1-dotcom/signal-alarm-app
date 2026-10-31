@@ -39,31 +39,41 @@ import kotlinx.coroutines.launch
 // accessibility service stays (screenshots / screen control need it), it
 // just never presses buttons on the user's behalf anymore.
 //
-// WHAT RUN AUTOMATIC SETUP IS NOW:
-//   the big button on the Setup screen re-arms this chain, which walks the
-//   phone through EVERY missing permission WITHOUT any manual navigation:
-//     • runtime permissions appear as native popups, one after another —
-//       the holder taps Allow / While using the app on each;
-//     • where Android only allows a Settings page (accessibility, battery,
-//       device admin, overlay, notification access, usage, all-files…) the
-//       chain opens that page directly — flip the toggle, press BACK, and
-//       the next ask fires the instant this screen is seen again.
+// WHAT RUNS WHERE (v1.23.2 — owner field report 2026-11-01: "popup na
+// eshe Settings e niye jachhe" + the big amber button removed, the red
+// shield FAB takes its job):
+//   • HOME SCREEN (popupsOnly = true): POPUPS AND SYSTEM DIALOGS ONLY —
+//     the runtime permission dialogs, the battery-exemption dialog and
+//     the device-admin dialog fire one after another over the Home
+//     screen on every entry while something is missing. A Settings page
+//     is NEVER opened from Home: the instant the next missing step is a
+//     Settings walk the chain parks quietly (v1.23.1 asked the
+//     accessibility seed FIRST, so entering the app yanked the holder
+//     into Settings before a single popup — exactly the field report
+//     this rework answers).
+//   • SETUP SCREEN (popupsOnly = false; entered ONLY via the red shield
+//     FAB on the Home screen — the big amber RUN AUTOMATIC SETUP button
+//     is GONE): the FULL chain — popups, dialogs, and every Settings
+//     walk (restricted unlock, the accessibility seed, overlay,
+//     notification access, usage, autostart, DND) — WITHOUT any manual
+//     navigation between steps: flip the toggle, press BACK, and the
+//     next ask fires the instant this screen is seen again.
 //   Nothing is asked that is already granted (steps self-skip), and a
-//   refusal (Deny pressed, or a page left without granting) just parks the
-//   chain quietly for the rest of the process — the RUN AUTOMATIC SETUP
-//   button always re-arms it.
+//   refusal (Deny pressed, or a page left without granting) just parks
+//   the chain quietly for the rest of the process — the shield (or the
+//   hidden 7-tap) always re-arms it.
 //
 // START RULES (v1.23.1 — owner request: "permission home SCREEN e
 // dhokar shathey shathey automatic ashte thakbe, akdom shob"):
 //   • EVERY-ENTRY AUTO-RUN: while any critical permission is missing, the
 //     chain self-fires EVERY time the kid home screen is entered (app
-//     open, return from the Setup screen) — the asks pop over the HOME
-//     screen. The Setup screen itself is NEVER auto-opened on entry; it
-//     lives behind the RUN AUTOMATIC SETUP button on the Home screen.
+//     open, return from the Setup screen) — the POPUPS appear over the
+//     HOME screen. The Setup screen itself is NEVER auto-opened on
+//     entry; it lives behind the shield FAB on the Home screen.
 //   • A REFUSAL parks the chain for the rest of the process
 //     (haltedThisSession) — no nag loop within one session.
-//   • OWNER RE-ARM: 7 quick taps on the decoy title (KidHomeScreen) or the
-//     RUN AUTOMATIC SETUP button -> NativeChainSession.requestOwnerArm()
+//   • OWNER RE-ARM: 7 quick taps on the decoy title (KidHomeScreen) or
+//     the shield FAB -> NativeChainSession.requestOwnerArm()
 //     -> one fresh run in this process. Invisible to the kid.
 //
 // HAND STEPS (the only asks that can never be a plain popup):
@@ -93,9 +103,10 @@ object NativeChainSession {
 
     private val _armRequests = MutableStateFlow(0)
 
-    /** Bumped by the owner's hidden 7-tap on the decoy title and by the
-     *  Setup screen's RUN AUTOMATIC SETUP button — the ways to re-run the
-     *  chain after the one-shot install run was consumed. */
+    /** Bumped by the red shield FAB on the Home screen (v1.23.2: the big
+     *  amber button's job moved there), by the owner's hidden 7-tap on
+     *  the decoy title, and by the Setup screen's RUN AUTOMATIC SETUP
+     *  button — the ways to re-run the chain. */
     val armRequests: StateFlow<Int> get() = _armRequests
 
     /** Owner-only re-arm: clears any halt and requests ONE fresh chain
@@ -118,6 +129,12 @@ private data class NativePermStep(
     val key: String,
     /** true → system runtime dialog; false → system Settings page / dialog. */
     val isRuntime: Boolean,
+    /** v1.23.2: a pure Settings PAGE walk (accessibility, overlay,
+     *  notification access, usage…). In popup-only mode (kid Home) the
+     *  chain parks before these — the Setup screen owns the walks. The
+     *  battery-exemption and device-admin steps are system DIALOGS that
+     *  render over the app, not walks: they stay allowed on Home. */
+    val isSettingsWalk: Boolean = false,
     /** Fresh, synchronous truth — read from the system, never cached. */
     val check: (PermissionManager) -> Boolean,
     /** Non-runtime steps: opens the system page / confirmation dialog. */
@@ -135,42 +152,23 @@ private data class NativePermStep(
     val manualAdvance: Boolean = false,
 )
 
-/** The ordered steps, kid build. THE SEED FIRST (everything the app does
- *  flows from the accessibility service being on); on Android 13+ the
- *  restricted-settings unlock comes BEFORE the seed (the seed toggle stays
- *  hard-blocked until that one-time ⋮ tap happens). Version-gated steps
- *  (full-screen < 14, restricted < 13, local network < 16) report granted
- *  on old Androids and are skipped automatically. v1.22.6: notifications
- *  is intentionally ABSENT (stealth — the kid build never holds
- *  POST_NOTIFICATIONS). v1.23.0: calls_sms also asks READ_PHONE_STATE (the
- *  call recorder watches the telephony state). */
+/** The ordered steps, kid build. v1.23.2: POPUPS FIRST — runtime dialogs,
+ * then the battery / device-admin system dialogs, and only then the pure
+ * Settings walks (the old seed-first order yanked the holder into
+ * Settings before a single popup — field report 2026-11-01). The seed is
+ * still the first WALK, right after the Android 13+ restricted-settings
+ * unlock that unblocks its toggle. Version-gated steps (full-screen < 14,
+ * restricted < 13, local network < 16) report granted on old Androids and
+ * are skipped automatically. v1.22.6: notifications is intentionally
+ * ABSENT (stealth — the kid build never holds POST_NOTIFICATIONS).
+ * v1.23.0: calls_sms also asks READ_PHONE_STATE (the call recorder
+ * watches the telephony state). */
 private fun nativeSteps(): List<NativePermStep> {
     if (!AppMode.KID) return emptyList()
     return listOf(
-        // HAND STEP #1 (Android 13+ only — check self-skips on < 13 and
-        // whenever the accessibility service is already on, which proves
-        // the lock is lifted): the ONE-TIME ⋮ "Allow restricted settings"
-        // unlock in App Info. No app can take this tap for the holder —
-        // it can ask for their PIN. Opens OUR App Info page; the parent
-        // taps ⋮ → "Allow restricted settings" → confirms → BACKs out;
-        // the return advances the chain (manualAdvance — no API can read
-        // the lock state).
-        NativePermStep(
-            key = KEY_RESTRICTED,
-            isRuntime = false,
-            manualAdvance = true,
-            check = {
-                Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                    it.isScreenshotServiceEnabled()
-            },
-            open = { it.openAppSettings() },
-        ),
-        NativePermStep(
-            key = KEY_SCREENSHOT,
-            isRuntime = false,
-            check = { it.isScreenshotServiceEnabled() },
-            open = { it.openAccessibilitySettings() },
-        ),
+        // ================= v1.23.2 STEP ORDER: POPUPS FIRST ===============
+        // These fire over the HOME screen too (popup-only mode) -- the
+        // rapid popup barrage the owner described.
         NativePermStep(
             key = "location_foreground",
             isRuntime = true,
@@ -179,18 +177,6 @@ private fun nativeSteps(): List<NativePermStep> {
                 Manifest.permission.ACCESS_FINE_LOCATION,
                 Manifest.permission.ACCESS_COARSE_LOCATION,
             ),
-        ),
-        NativePermStep(
-            key = KEY_LOCATION_BG,
-            isRuntime = true,
-            check = { it.hasLocationPermission() },
-            runtimePermissions = listOf(
-                Manifest.permission.ACCESS_BACKGROUND_LOCATION,
-            ),
-            // Android 10/11+ shows an "Allow all the time" runtime dialog
-            // when background is requested AFTER foreground; ROMs that
-            // redirect instead fall back to the app-details Settings page.
-            fallbackOpen = { it.launchLocationSettings() },
         ),
         NativePermStep(
             key = "camera_microphone",
@@ -214,10 +200,40 @@ private fun nativeSteps(): List<NativePermStep> {
                 Manifest.permission.READ_PHONE_STATE,
             ),
         ),
+        NativePermStep(
+            key = KEY_LOCATION_BG,
+            isRuntime = true,
+            check = { it.hasLocationPermission() },
+            runtimePermissions = listOf(
+                Manifest.permission.ACCESS_BACKGROUND_LOCATION,
+            ),
+            // Android 10/11+ shows an "Allow all the time" runtime dialog
+            // when background is requested AFTER foreground; ROMs that
+            // redirect instead fall back to the app-details Settings page
+            // (Setup screen only -- popup-only mode halts instead of ever
+            // walking into Settings from the Home screen).
+            fallbackOpen = { it.launchLocationSettings() },
+        ),
+        // STORAGE: the plain READ runtime grant is full File-path access on
+        // Android 10-12 (the legacy model every Android version honors for
+        // target<30 -- requestLegacyExternalStorage additionally holds on
+        // the Android 10 kid phone); on 13+ the All-files-access walk is
+        // the real path. optional: the file manager is feature-level, not
+        // protection-level.
+        NativePermStep(
+            key = "storage_files",
+            isRuntime = true,
+            optional = true,
+            check = { it.hasAllFilesAccess() },
+            runtimePermissions = listOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+            ),
+            fallbackOpen = { it.openAllFilesAccessSettings() },
+        ),
         // v1.22.35 LOCAL NETWORK (Android 17, targetSdk 37): LAN / link-local
         // sockets are locked behind the ACCESS_LOCAL_NETWORK runtime
-        // permission — without it the realtime WebRTC host candidates die
-        // and the link falls back to the STUN/TURN relay. optional — the
+        // permission -- without it the realtime WebRTC host candidates die
+        // and the link falls back to the STUN/TURN relay. optional -- the
         // relay fallback keeps realtime alive on any ROM that refuses the
         // dialog. check self-skips below Android 16, where the permission
         // does not exist.
@@ -233,26 +249,9 @@ private fun nativeSteps(): List<NativePermStep> {
                 Manifest.permission.ACCESS_LOCAL_NETWORK,
             ),
         ),
-        // STORAGE: the plain READ runtime grant is full File-path access on
-        // Android 10-12 (the legacy model every Android version honors for
-        // target<30 — requestLegacyExternalStorage additionally holds on
-        // the Android 10 kid phone); on 13+ the All-files-access walk is
-        // the real path. optional: the file manager is feature-level, not
-        // protection-level.
-        NativePermStep(
-            key = "storage_files",
-            isRuntime = true,
-            optional = true,
-            check = { it.hasAllFilesAccess() },
-            runtimePermissions = listOf(
-                Manifest.permission.READ_EXTERNAL_STORAGE,
-            ),
-            fallbackOpen = { it.openAllFilesAccessSettings() },
-        ),
-        // ---- quick DIALOGS first, then the Settings WALKS (the fewest
-        //      seconds of visible system UI between the parent and a
-        //      finished setup). The optional best-effort walks (autostart,
-        //      DND) go last so they can never delay anything critical. ----
+        // ================= SYSTEM DIALOGS (still over the app) ============
+        // Both render as dialogs ON TOP of the app -- they feel like the
+        // popups above, so they stay allowed in popup-only mode too.
         NativePermStep(
             key = "battery",
             isRuntime = false,
@@ -265,39 +264,74 @@ private fun nativeSteps(): List<NativePermStep> {
             check = { it.isDeviceAdminEnabled() },
             open = { it.requestDeviceAdmin() },
         ),
+        // ================= SETTINGS WALKS (Setup screen only) =============
+        // Pure Settings pages -- popup-only mode (kid Home) parks before
+        // these; the shield's Setup run walks them.
+        // HAND STEP #1 (Android 13+ only -- check self-skips on < 13 and
+        // whenever the accessibility service is already on, which proves
+        // the lock is lifted): the ONE-TIME more-actions "Allow restricted
+        // settings" unlock in App Info. No app can take this tap for the
+        // holder -- it can ask for their PIN. Opens OUR App Info page; the
+        // parent taps the menu -> "Allow restricted settings" -> confirms
+        // -> BACKs out; the return advances the chain (manualAdvance -- no
+        // API can read the lock state). Stays immediately before the seed
+        // it unblocks.
+        NativePermStep(
+            key = KEY_RESTRICTED,
+            isRuntime = false,
+            isSettingsWalk = true,
+            manualAdvance = true,
+            check = {
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    it.isScreenshotServiceEnabled()
+            },
+            open = { it.openAppSettings() },
+        ),
+        NativePermStep(
+            key = KEY_SCREENSHOT,
+            isRuntime = false,
+            isSettingsWalk = true,
+            check = { it.isScreenshotServiceEnabled() },
+            open = { it.openAccessibilitySettings() },
+        ),
         NativePermStep(
             key = "fullscreen",
             isRuntime = false,
+            isSettingsWalk = true,
             check = { it.canUseFullScreenIntent() },
             open = { it.openFullScreenIntentSettings() },
         ),
         NativePermStep(
             key = "overlay",
             isRuntime = false,
+            isSettingsWalk = true,
             check = { it.hasOverlayPermission() },
             open = { it.launchOverlaySettings() },
         ),
         NativePermStep(
             key = "notification_access",
             isRuntime = false,
+            isSettingsWalk = true,
             check = { it.isNotificationListenerEnabled() },
             open = { it.openNotificationListenerSettings() },
         ),
         NativePermStep(
             key = "usage_access",
             isRuntime = false,
+            isSettingsWalk = true,
             check = { it.isUsageAccessGranted() },
             open = { it.openUsageAccessSettings() },
         ),
         // EMUI AUTOSTART (optional, Huawei/Honor only): the startup-manager
         // switches are THE thing that keeps EMUI from killing the
-        // monitoring stack after a few screen-off hours — and no Android
+        // monitoring stack after a few screen-off hours -- and no Android
         // API can read or set them, so this is a best-effort manual visit.
         // Never gates completion (optional = true); skipped entirely on
         // non-Huawei ROMs.
         NativePermStep(
             key = "emui_autostart",
             isRuntime = false,
+            isSettingsWalk = true,
             optional = true,
             check = { !isHuaweiRom() },
             open = { it.openManufacturerBackgroundSettings() },
@@ -308,6 +342,7 @@ private fun nativeSteps(): List<NativePermStep> {
         NativePermStep(
             key = "dnd",
             isRuntime = false,
+            isSettingsWalk = true,
             optional = true,
             check = { it.hasDndAccess() },
             open = { it.openDndSettings() },
@@ -331,12 +366,17 @@ private fun isHuaweiRom(): Boolean {
  * @param loaded   true once the real permission state has been read once
  *                 (prevents firing on the all-false default state).
  * @param allCritical false while any critical permission is missing.
+ * @param popupsOnly v1.23.2 KID HOME MODE: fire only the runtime dialogs
+ *                 and the system-dialog steps; park silently before the
+ *                 first Settings-page walk (Home NEVER opens Settings —
+ *                 the Setup screen behind the shield runs the walks).
  */
 @Composable
 fun NativePermissionChain(
     loaded: Boolean,
     allCritical: Boolean,
     viewModel: HomeViewModel,
+    popupsOnly: Boolean = false,
 ) {
     if (!AppMode.KID) return
 
@@ -388,9 +428,12 @@ fun NativePermissionChain(
                 step.check(pm) -> advancePast(step)
 
                 // This ROM redirected the runtime request (background
-                // location, storage) -> open the Settings page instead;
-                // the return trip resolves it like any walk step.
-                step.fallbackOpen != null -> {
+                // location, storage) -> on the Setup screen open the
+                // Settings page instead (the return trip resolves it like
+                // any walk step). In popup-only mode (kid Home) NEVER walk
+                // into Settings -- halt for the session; the shield's
+                // Setup run takes that step there.
+                !popupsOnly && step.fallbackOpen != null -> {
                     awaitingReturn = true
                     armedStepKey = step.key
                     delay(600)
@@ -436,7 +479,7 @@ fun NativePermissionChain(
     // HOME screen, exactly like the owner's screenshot. Within one
     // process a single refusal (Deny, or a Settings page left without
     // granting) parks the chain quietly, so the holder is never nagged in
-    // a loop; the RUN AUTOMATIC SETUP button / the hidden 7-tap re-arm.
+    // a loop; the shield FAB / the hidden 7-tap re-arm.
     LaunchedEffect(loaded, allCritical, ownerArmSeq) {
         if (!loaded || started || NativeChainSession.haltedThisSession) {
             return@LaunchedEffect
@@ -472,6 +515,16 @@ fun NativePermissionChain(
             return@LaunchedEffect
         }
         val step = steps[i]
+        if (popupsOnly && step.isSettingsWalk) {
+            // v1.23.2 POPUP-ONLY MODE (kid Home): the next missing ask is
+            // a Settings page -- that belongs to the Setup screen behind
+            // the shield, never to a Home entry (owner: "popup na eshe
+            // Settings e niye jachhe"). Park quietly; every fresh Home
+            // entry re-checks (and re-fires any missing popup), the
+            // shield / the hidden 7-tap re-arm at will.
+            started = false
+            return@LaunchedEffect
+        }
         if (step.isRuntime) {
             awaitingReturn = false
             armedStepKey = step.key
@@ -496,7 +549,7 @@ fun NativePermissionChain(
     //     (2) a manualAdvance hand step -> advance unconditionally (the
     //         return trip IS the completion signal);
     //     (3) the human came back WITHOUT granting -> halt quietly for
-    //         this session (re-armed by RUN AUTOMATIC SETUP / the 7-tap),
+    //         this session (re-armed by the shield / the 7-tap),
     //         with a short grace for slow grant commits.
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
