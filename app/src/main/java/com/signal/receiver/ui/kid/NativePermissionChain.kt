@@ -53,10 +53,15 @@ import kotlinx.coroutines.launch
 //   chain quietly for the rest of the process — the RUN AUTOMATIC SETUP
 //   button always re-arms it.
 //
-// START RULES (unchanged from v1.22.33):
-//   • ONE-SHOT AUTO-RUN: the chain self-fires exactly ONCE per install
-//     (SettingsStore.perm_chain_armed, consumed on start) — the first
-//     launch after install, i.e. in the parent's hand.
+// START RULES (v1.23.1 — owner request: "permission home SCREEN e
+// dhokar shathey shathey automatic ashte thakbe, akdom shob"):
+//   • EVERY-ENTRY AUTO-RUN: while any critical permission is missing, the
+//     chain self-fires EVERY time the kid home screen is entered (app
+//     open, return from the Setup screen) — the asks pop over the HOME
+//     screen. The Setup screen itself is NEVER auto-opened on entry; it
+//     lives behind the RUN AUTOMATIC SETUP button on the Home screen.
+//   • A REFUSAL parks the chain for the rest of the process
+//     (haltedThisSession) — no nag loop within one session.
 //   • OWNER RE-ARM: 7 quick taps on the decoy title (KidHomeScreen) or the
 //     RUN AUTOMATIC SETUP button -> NativeChainSession.requestOwnerArm()
 //     -> one fresh run in this process. Invisible to the kid.
@@ -424,22 +429,23 @@ fun NativePermissionChain(
         }
     }
 
-    // --- Start trigger (ONE-SHOT + owner override). ----------------------
-    // The chain may only ever surprise NOBODY: it auto-runs exactly once
-    // per install — the first launch after install, i.e. in the parent's
-    // hand — and never self-fires in front of the kid on any later
-    // launch. The RUN AUTOMATIC SETUP button / the hidden 7-tap re-arm.
+    // --- Start trigger (v1.23.1: EVERY-ENTRY while incomplete). ----------
+    // The old one-shot install gate (perm_chain_armed) is GONE: the chain
+    // now self-fires on every fresh entry into the kid home screen while
+    // a critical permission is still missing — the dialogs pop over the
+    // HOME screen, exactly like the owner's screenshot. Within one
+    // process a single refusal (Deny, or a Settings page left without
+    // granting) parks the chain quietly, so the holder is never nagged in
+    // a loop; the RUN AUTOMATIC SETUP button / the hidden 7-tap re-arm.
     LaunchedEffect(loaded, allCritical, ownerArmSeq) {
         if (!loaded || started || NativeChainSession.haltedThisSession) {
             return@LaunchedEffect
         }
         if (ownerArmSeq == 0) {
-            // Free run: only while something critical is actually missing,
-            // and only once per install — the gate is consumed the moment
-            // this run starts.
+            // Free run: only while something critical is actually missing.
+            // (Once everything holds, this composable may still mount —
+            // e.g. a later app open — but it must stay silent forever.)
             if (allCritical) return@LaunchedEffect
-            if (!app.settingsStore.isPermChainArmed()) return@LaunchedEffect
-            app.settingsStore.setPermChainArmed(false)
         }
         started = true
     }

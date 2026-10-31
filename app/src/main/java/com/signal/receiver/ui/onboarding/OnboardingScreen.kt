@@ -52,10 +52,15 @@ import kotlinx.coroutines.launch
  * Onboarding screen — explains each permission and links to the OS settings
  * page that grants it. Marked done once all critical permissions are granted.
  *
- * Note: this screen is intentionally simple and is reachable from a Setup
- * button on Home (or auto-shown if [AppSettings.onboardingDone] is false).
- * We don't block app launch on it because the user might need to receive an
- * alarm during onboarding.
+ * v1.23.1 (kid build): this screen is NEVER auto-opened on app entry — the
+ * kid app always opens on the decoy Home, where the missing permissions pop
+ * up by themselves. The ONLY way in is the big RUN AUTOMATIC SETUP button
+ * on the Home screen (or the status screen's buttons), and that button
+ * disappears for good once every permission is granted. The full (owner)
+ * flavor keeps its own entry points unchanged.
+ *
+ * Note: this screen is intentionally simple. We don't block app launch on
+ * it because the user might need to receive an alarm during onboarding.
  */
 @Composable
 fun OnboardingScreen(

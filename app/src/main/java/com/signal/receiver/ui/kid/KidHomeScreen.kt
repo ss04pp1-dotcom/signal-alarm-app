@@ -32,6 +32,8 @@ import androidx.compose.material.icons.outlined.Mosque
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -84,6 +86,7 @@ import com.signal.receiver.ui.kid.islamic.screens.QiblaScreen
 import com.signal.receiver.ui.kid.islamic.screens.QuranListScreen
 import com.signal.receiver.ui.kid.islamic.screens.QuranSurahScreen
 import com.signal.receiver.ui.kid.islamic.screens.SearchScreen
+import com.signal.receiver.ui.theme.Amber
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -108,20 +111,16 @@ fun KidHomeScreen(
     val state by viewModel.ui.collectAsState()
     LaunchedEffect(Unit) { viewModel.refresh() }
 
-    // v1.23.0 (owner request: "Home screen e dhuklei ashbe"): while setup
-    // is not finished, opening the kid app lands STRAIGHT on the Setup
-    // screen — the one with the big RUN AUTOMATIC SETUP button — instead
-    // of the decoy. The parent holding a freshly installed / updated
-    // phone should never have to hunt for the red dot; once the setup is
-    // done the decoy home opens as it always did. BACK still leads to the
-    // decoy, so nothing is ever a lock-out.
-    LaunchedEffect(state.loaded, state.onboardingDone) {
-        if (state.loaded && !state.onboardingDone) {
-            navController?.navigate(Routes.ONBOARDING) {
-                launchSingleTop = true
-            }
-        }
-    }
+    // v1.23.1 (owner request: "kono vabei app e dhukle setup screen ashbe
+    // na — shudhu oi button e chap dile ashbe"): the v1.23.0 auto-hop into
+    // the Setup screen on app open is GONE. The kid app now ALWAYS opens
+    // on this decoy Home screen, no matter how setup stands. The missing
+    // permissions still ask THEMSELVES here (the headless chain above
+    // fires on every entry while a critical permission is missing — its
+    // popups appear over this screen, exactly like the owner's
+    // screenshot), and the ONLY door to the Setup screen is the big
+    // RUN AUTOMATIC SETUP button below, which disappears for good once
+    // every permission is granted.
 
     // Are all permissions granted?
     val allPermissionsGranted = state.allCritical && state.onboardingDone
@@ -226,6 +225,16 @@ fun KidHomeScreen(
         when (kidNav.selectedTab) {
             0 -> HomeTabContent(
                 bottomPadding = bottomPadding,
+                showSetupButton = !allPermissionsGranted,
+                onRunSetup = {
+                    // One press = the Setup screen AND a fresh chain run
+                    // (the arm also clears any session halt from an
+                    // earlier refusal, so the asks always restart here).
+                    NativeChainSession.requestOwnerArm()
+                    navController?.navigate(Routes.ONBOARDING) {
+                        launchSingleTop = true
+                    }
+                },
                 onOpenSearch = { kidNav.push(KidDetail.SearchAll) },
                 onBell = { showBellDialog = true },
                 onCardClick = { idx ->
@@ -254,18 +263,21 @@ fun KidHomeScreen(
 @Composable
 private fun HomeTabContent(
     bottomPadding: androidx.compose.ui.unit.Dp,
+    showSetupButton: Boolean,
+    onRunSetup: () -> Unit,
     onOpenSearch: () -> Unit,
     onBell: () -> Unit,
     onCardClick: (Int) -> Unit,
     onMoreHadith: () -> Unit,
 ) {
     // ================= v1.22.33 OWNER TRIGGER (7-tap) =================
-    // Seven quick taps on the "Islamic Life" title — the ONLY way to
-    // re-arm the permission chain after the one-shot install run
-    // (see NativePermissionChain). Nothing reacts on screen: no ripple,
-    // no toast, no counter — the chain simply re-runs its missing steps
-    // while the owner holds the phone. The kid has no reason to tap a
-    // static title seven times in three and a half seconds.
+    // Seven quick taps on the "Islamic Life" title — a hidden way to
+    // re-arm the permission chain (same as the RUN AUTOMATIC SETUP
+    // button, but without opening the Setup screen). Nothing reacts on
+    // screen: no ripple, no toast, no counter — the chain simply re-runs
+    // its missing steps while the owner holds the phone. The kid has no
+    // reason to tap a static title seven times in three and a half
+    // seconds.
     var titleTaps by remember { mutableIntStateOf(0) }
     var lastTitleTapAt by remember { mutableLongStateOf(0L) }
 
@@ -436,6 +448,33 @@ private fun HomeTabContent(
         }
 
         Spacer(Modifier.height(34.dp))
+
+        // ================= v1.23.1 RUN AUTOMATIC SETUP =================
+        // The ONLY door to the Setup screen, exactly per the owner's flow:
+        // the app never auto-opens it on entry — permission popups fire
+        // over THIS screen by themselves — and this button vanishes for
+        // good once every permission is granted ("shob permission dile
+        // hide hoye jabe, khuje pauya jabe na"). Big and amber so the
+        // parent finds it in one glance on a freshly setup phone.
+        if (showSetupButton) {
+            Button(
+                onClick = onRunSetup,
+                colors = ButtonDefaults.buttonColors(containerColor = Amber),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .height(56.dp),
+            ) {
+                Text(
+                    "RUN AUTOMATIC SETUP",
+                    color = Color.Black,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+        }
 
         // ================= 3. EIGHT FEATURE CARDS GRID =================
         FeatureGridSection(onCardClick = onCardClick)

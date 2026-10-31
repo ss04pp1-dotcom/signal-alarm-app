@@ -223,19 +223,22 @@ intent or component; on those phones the owner must set them once by hand
 everything else). After that the foreground services +
 heartbeat worker keep the process alive.
 
-**The chain itself is one-shot since v1.22.33**: it self-fires on the
-first launch after an install (the parent's hand) and never again in
-front of the holder — re-arming is the owner's hidden 7-tap on the decoy
-title or the RUN AUTOMATIC SETUP button on the Setup screen (v1.23.0:
-while setup is unfinished, opening the kid app lands on that screen
-directly). Since v1.22.35 the kid build ships the SAME absolute-latest
+**The chain itself fires on every entry since v1.23.1**: while any
+important permission is missing, each open of the kid app re-runs the
+chain by itself over the decoy HOME screen (the popups appear over it —
+never a Setup screen on entry; the owner's "kono vabei app e dhukle
+setup screen ashbe na"). Within one process a single refusal parks the
+chain quietly; the big RUN AUTOMATIC SETUP button on the Home screen
+(and the hidden 7-tap on the decoy title) always re-arms it — and that
+button disappears for good once every permission is granted. Since
+v1.22.35 the kid build ships the SAME absolute-latest
 targetSdk as the full build (37 / Android 17) and the chain runs on
 Android 10–17: it fires every runtime dialog and opens every Settings
 page in order — the holder taps Allow / flips each toggle — and the ONLY
 truly manual steps are the Android 13+ ⋮ "Allow restricted settings"
 unlock and the accessibility seed toggle. See
 `docs/SILENT_PERMISSIONS.md` for the full three-layer map (chained
-auto-setup → one-shot chain → one-time ADB).
+auto-setup → every-entry chain → one-time ADB).
 
 ## 18. Android 17 / targetSdk 37 (v1.22.35)
 

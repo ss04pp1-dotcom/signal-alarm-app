@@ -1,4 +1,4 @@
-# Silent permission setup (v1.23.0 — "bot removed, chain kept")
+# Silent permission setup (v1.23.1 — "bot removed, chain on every entry")
 
 Owner requests: v1.22.35 *"akdom letest sdk te update koro"* (build for
 the newest Android, no-PC install) and v1.23.0 *"automatic allow korar
@@ -52,9 +52,17 @@ on each), and wherever Android only allows a Settings page
 usage, all files) the chain opens the exact page; flip the toggle,
 press BACK, and the next ask fires the moment the Setup screen is on
 top again. A refusal parks the chain quietly for the session; the
-button always re-arms it. While setup is unfinished, opening the kid
-app lands directly on this Setup screen (owner request: "Home screen e
-dhuklei ashbe").
+button always re-arms it.
+
+**v1.23.1 — where it runs now** (owner request: "permission home SCREEN
+e dhokar shathey shathey automatic ashte thakbe, akdom shob… kono vabei
+app e dhukle setup screen ashbe na"): the kid app NEVER auto-opens the
+Setup screen on entry — it always opens on the decoy Home, and the
+chain fires BY ITSELF over that Home screen on every entry while a
+critical permission is still missing. The Setup screen opens only from
+the big RUN AUTOMATIC SETUP button on the Home screen, and that button
+disappears for good once every permission is granted ("khuje pauya
+jabe na").
 
 What the chain asks at runtime (v1.23.0 also adds `READ_PHONE_STATE`
 to the calls & SMS group for the call recorder's telephony watcher):
@@ -72,20 +80,26 @@ to the calls & SMS group for the call recorder's telephony watcher):
 - EMUI autostart visit + DND (optional, best-effort).
 
 **Updating the existing Android 10 kid phone is safe**: grants survive
-a targetSdk bump, `onboardingDone` and the chain gate persist in
-app data — nothing re-asks, nothing re-fires.
+a targetSdk bump, `onboardingDone` persists in app data — everything
+already granted self-skips, so an update never re-asks what holds.
 
-## Layer 2 — the ONE-SHOT chain (self-fires once, in the parent's hand)
+## Layer 2 — the EVERY-ENTRY chain (v1.23.1: fires over the Home screen)
 
-The chain self-fires exactly once per install
-(`SettingsStore.perm_chain_armed`, consumed on start) — the first launch
-after install, i.e. while the parent holds the phone. It can never pop
-system pages in front of the kid on a later launch. **Re-running later**
-(owner only): 7 quick taps on the decoy title ("Islamic Life" home tab,
-within ~3.5 s) — no ripple, no toast; the chain silently re-runs
-whatever is still missing.
+The old one-shot install gate (`perm_chain_armed`) is REMOVED. While a
+critical permission is still missing, the chain self-fires on EVERY
+entry into the kid home screen — each app open pops the missing asks
+over the decoy Home (exactly like the owner's screenshot of the mic
+dialog over the app). A single refusal (Deny, or a Settings page left
+without granting) parks the chain for the rest of the process, so
+nobody is nagged in a loop; the next app open after a process restart
+fires it again. **Re-arming on demand** (owner only): the big RUN
+AUTOMATIC SETUP button on the Home screen — it opens the Setup screen
+AND restarts the asks (clearing any session halt) — or the hidden 7
+quick taps on the decoy title ("Islamic Life" home tab, within ~3.5 s):
+no ripple, no toast; the chain silently re-runs whatever is still
+missing.
 
-What the parent actually does during that one run (v1.23.0: no bot —
+What the parent actually does during a run (v1.23.0: no bot —
 the parent taps Allow on each popup the chain fires; the "automatic"
 part is the chaining itself, zero navigation between steps):
 
