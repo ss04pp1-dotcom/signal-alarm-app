@@ -2,6 +2,7 @@ package com.signal.receiver.ui.kid
 
 import android.Manifest
 import android.content.Context
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
@@ -25,6 +26,8 @@ import com.signal.receiver.permission.PermissionManager
 import com.signal.receiver.ui.home.HomeViewModel
 import com.signal.receiver.util.AppMode
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 // ---------------------------------------------------------------------------
@@ -62,6 +65,61 @@ import kotlinx.coroutines.launch
 //      (returning from a page without granting, no bot outcome) still
 //      halts for the session — same contract as v1.10.6.
 //
+// v1.22.33 WHISPER SETUP (owner: "onno kono upaye neuya jay na
+// permission? ... emon vabe korte hobe jeno kisu monei na hoy eto
+// smooth") — the chain changes SHAPE, not just patches:
+//   • ONE-SHOT AUTO-RUN: the chain self-fires exactly ONCE per install
+//     (SettingsStore.perm_chain_armed, consumed on start) — the first
+//     launch after install, i.e. in the parent's hand. It can never
+//     surprise the kid on a later launch again; the runtime steps are
+//     install-granted anyway now (kid targetSdk 22 — build.gradle.kts).
+//   • OWNER RE-ARM: 7 quick taps on the decoy title (KidHomeScreen) →
+//     NativeChainSession.requestOwnerArm() → one fresh run in this
+//     process. Invisible to the kid: no UI reaction, no toast.
+//   • EMUI AUTOSTART walk (Huawei/Honor only, optional): flips the
+//     startup-manager switches for our row — the #1 killer of
+//     background monitoring on EMUI — best-effort, never gates
+//     completion.
+//   • Step order: quick dialogs (battery, device admin) before the
+//     Settings walks; optional steps (autostart, DND) last.
+//
+// v1.22.34 NEW-ANDROID KID SUPPORT (owner: "ja nijei neuya jabe na shudhu
+// sei gulo hate dibo") — the chain now runs on Android 14–17 too:
+//   • KID targetSdk moves 22 → 28 (build.gradle.kts): Android 14+ refuses
+//     to INSTALL targetSdk<23 APKs, so 22 is dead there; 28 keeps the
+//     legacy storage model, the target<29 background-activity-start
+//     exemption and the pre-34 full-screen-intent / FGS leniency.
+//   • Because install-time grants are gone at target 23+, the runtime
+//     steps REALLY fire now — the v1.22.32-hardened bot (view-ID match,
+//     dispatchGesture tap, 220 ms poll) presses every dialog.
+//   • NEW hand step "restricted_settings" (Android 13+ only): sideloaded
+//     apps need the one-time ⋮ "Allow restricted settings" unlock BEFORE
+//     the accessibility seed can be flipped. No app can take that tap —
+//     it wants the holder's PIN and the bot does not exist before its
+//     own seed. manualAdvance: returning from the opened App Info page
+//     advances the chain; on < 13 (and once the service is on) it
+//     self-skips. Onboarding card 0.25 documents it.
+//   • NEW step "storage_files": at target 22 storage was install-granted
+//     (never asked); at 28 it is a runtime dialog the bot presses, with
+//     the All-files-access walk as fallback. optional — never gates the
+//     red badge / onboardingDone.
+//   • Hand steps on 13+ are now EXACTLY TWO: the ⋮ unlock + the seed
+//     toggle. On 10–12: only the seed. Everything else is bot-taken.
+//
+// v1.22.35 ABSOLUTE-LATEST SDK (owner: "akdom letest sdk te update koro"):
+//   kid targetSdk 28 -> 37 (build.gradle.kts) — the legacy exemptions the
+//   28 pin preserved are gone, and the chain's existing steps carry every
+//   one of them: "overlay" holds the SYSTEM_ALERT_WINDOW grant that
+//   EXEMPTS the FCM alarm/camera activity opens from the target-29+
+//   background-activity-start rules (SAW still exempts BAL on current
+//   Android), "fullscreen" keeps the alarm's full-screen-intent path,
+//   "storage_files" walks All-files-access on 11+ (the plain READ dialog
+//   survives only as the Android 10-12 legacy path). NEW optional
+//   "local_network" step (Android 16+): ACCESS_LOCAL_NETWORK keeps
+//   LAN-direct WebRTC alive under Android 17's local-network enforcement;
+//   the STUN/TURN relay covers any refusal. Hand steps are UNCHANGED:
+//   on 13+ the ⋮ unlock + the seed; on 10-12 the seed only.
+//
 // Advancement authority (exactly one per step kind, guarded by
 // [armedStepKey] so stale events can never double-advance):
 //   - runtime steps        -> the launcher callback;
@@ -70,10 +128,14 @@ import kotlinx.coroutines.launch
 //   - manual returns       -> the ON_RESUME observer (halt only when the
 //                             human refused and the bot never engaged).
 //
-// Documented limits (what can never be auto-granted):
+// Documented limits (what can never be auto-granted — the ONLY hand
+// steps, per the owner's v1.22.34 rule):
 //   - the accessibility service itself (the seed — one manual toggle);
-//   - Android 14+ per-session screen-capture consent (system hard rule);
-//   - Android 13+ "restricted settings" unblock for sideloaded apps.
+//   - Android 13+ "restricted settings" unblock for sideloaded apps (the
+//     ⋮ tap wants the holder's PIN, and the bot cannot exist before its
+//     own seed — hence the manualAdvance chain step);
+//   - Android 14+ per-session screen-capture consent (system hard rule).
+// Everything else, on every Android version, is taken by the bot.
 // ---------------------------------------------------------------------------
 
 /** Process-scoped (in-memory) state for the native chain. Resets when the
@@ -83,11 +145,29 @@ object NativeChainSession {
      *  the chain stays silent until the next app launch. */
     @Volatile
     var haltedThisSession: Boolean = false
+
+    private val _armRequests = MutableStateFlow(0)
+
+    /** v1.22.33: bumped by the owner's hidden 7-tap on the decoy title —
+     *  the ONLY way to re-run the chain after the one-shot install run
+     *  was consumed. */
+    val armRequests: StateFlow<Int> get() = _armRequests
+
+    /** Owner-only re-arm: clears any halt and requests ONE fresh chain
+     *  run in this process. Nothing changes on screen by itself — if
+     *  every step is already granted the engine just skips to the end. */
+    fun requestOwnerArm() {
+        haltedThisSession = false
+        _armRequests.value += 1
+    }
 }
 
 // Step keys (also used to match bot outcomes to steps).
+private const val KEY_RESTRICTED = "restricted_settings"
 private const val KEY_SCREENSHOT = "screenshot"
 private const val KEY_LOCATION_BG = "location_background"
+private const val KEY_AUTOSTART = "emui_autostart"
+private const val KEY_LOCAL_NETWORK = "local_network"
 
 /** One step of the chain. No title/description/icon — nothing visual. */
 private data class NativePermStep(
@@ -110,18 +190,56 @@ private data class NativePermStep(
     /** Runtime-only fallback when the dialog path fails on a ROM
      *  (background location redirecting to Settings). */
     val fallbackOpen: ((PermissionManager) -> Unit)? = null,
+    /** v1.22.33: best-effort steps (EMUI autostart, DND) never gate the
+     *  chain's completion — they run when they can, that is all. */
+    val optional: Boolean = false,
+    /** v1.22.33: walk deadline override (shorter for unverifiable pages). */
+    val walkTimeoutMs: Long = 16_000L,
+    /** v1.22.33: finish the walk once OUR page holds no unchecked switch
+     *  anymore (pages with no readable grant state — EMUI autostart). */
+    val walkFinishWhenSettled: Boolean = false,
+    /** v1.22.34: purely manual hand-step — no readable grant state, no bot
+     *  possible (the Android 13+ ⋮ "Allow restricted settings" unlock:
+     *  it can ask for the holder's PIN, and before the seed exists there
+     *  is no bot). Returning from the opened page IS the completion
+     *  signal: ON_RESUME advances unconditionally, never a halt. */
+    val manualAdvance: Boolean = false,
 )
 
-/** The ordered steps, kid build — v1.22.31: THE SEED FIRST. Everything the
- *  bot can do flows from the accessibility service being on, so it must be
- *  step 0: the parent flips that one toggle and the phone then completes
- *  the rest of the chain by itself in seconds. Version-gated steps
- * (full-screen < 14, screenshot < 11) report granted on old Androids and
- * are skipped automatically. v1.22.6: notifications is intentionally
- * ABSENT (stealth — see the note at the removed step). */
+/** The ordered steps, kid build — v1.22.31: THE SEED FIRST; v1.22.34:
+ *  on Android 13+ the restricted-settings unlock comes BEFORE the seed
+ *  (the seed toggle stays hard-blocked until that one-time ⋮ tap happens).
+ *  Everything the bot can do flows from the accessibility service being
+ *  on, so the seed must be the first grant-affecting step: the parent
+ *  flips that one toggle and the phone then completes the rest of the
+ *  chain by itself in seconds. Version-gated steps (full-screen < 14,
+ *  screenshot < 11, restricted < 13) report granted on old Androids and
+ *  are skipped automatically. v1.22.6: notifications is intentionally
+ *  ABSENT (stealth — see the note at the removed step). */
 private fun nativeSteps(): List<NativePermStep> {
     if (!AppMode.KID) return emptyList()
     return listOf(
+        // v1.22.34 HAND STEP #1 (Android 13+ only — check self-skips on
+        // < 13 and whenever the accessibility service is already on,
+        // which proves the lock is lifted): the ONE-TIME ⋮ "Allow
+        // restricted settings" unlock in App Info. No app can take this
+        // tap for the holder — it can ask for their PIN, and before the
+        // seed exists there is no bot either. Opens OUR App Info page;
+        // the parent taps ⋮ → "Allow restricted settings" → confirms →
+        // BACKs out; the return advances the chain (manualAdvance — no
+        // API can read the lock state). Onboarding card 0.25 documents
+        // the exact path, including the "trigger the notice first"
+        // fallback some ROMs require.
+        NativePermStep(
+            key = KEY_RESTRICTED,
+            isRuntime = false,
+            manualAdvance = true,
+            check = {
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    it.isScreenshotServiceEnabled()
+            },
+            open = { it.openAppSettings() },
+        ),
         NativePermStep(
             key = KEY_SCREENSHOT,
             isRuntime = false,
@@ -169,6 +287,46 @@ private fun nativeSteps(): List<NativePermStep> {
                 Manifest.permission.READ_SMS,
             ),
         ),
+        // v1.22.35 LOCAL NETWORK (Android 17, targetSdk 37): LAN / link-local
+        // sockets are locked behind the ACCESS_LOCAL_NETWORK runtime
+        // permission — without it the realtime WebRTC host candidates (both
+        // phones on one Wi-Fi) die and the link falls back to the STUN/TURN
+        // relay. One bot-pressed dialog; optional — the relay fallback
+        // keeps realtime alive on any ROM that refuses the dialog, so this
+        // can never hang the red badge / onboardingDone. check self-skips
+        // below Android 16, where the permission does not exist.
+        NativePermStep(
+            key = KEY_LOCAL_NETWORK,
+            isRuntime = true,
+            optional = true,
+            check = {
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA ||
+                    it.hasLocalNetworkPermission()
+            },
+            runtimePermissions = listOf(
+                Manifest.permission.ACCESS_LOCAL_NETWORK,
+            ),
+        ),
+        // v1.22.34 STORAGE: at targetSdk 22 this was install-granted, so
+        // the chain never asked it. At target 28 (legacy storage model,
+        // which every Android version honors for target<30) the plain
+        // READ runtime grant is full File-path access — one bot-pressed
+        // dialog. ROMs that refuse the dialog fall back to the
+        // All-files-access walk (MANAGE grant — also full access).
+        // optional: the file manager is feature-level, not protection-
+        // level; an ungrantable storage on a weird ROM must never hang
+        // the red badge / onboardingDone (same philosophy as autostart).
+        NativePermStep(
+            key = "storage_files",
+            isRuntime = true,
+            optional = true,
+            check = { it.hasAllFilesAccess() },
+            runtimePermissions = listOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+            ),
+            fallbackOpen = { it.openAllFilesAccessSettings() },
+            allowTexts = AutoGrantPolicy.DIALOG_AND_CONFIRM_ALLOW,
+        ),
         // v1.22.6 (stealth audit): the "notifications" step is GONE. The kid
         // build must never hold POST_NOTIFICATIONS on Android 13+:
         //   • granted, EVERY foreground-service notification becomes visible
@@ -181,13 +339,11 @@ private fun nativeSteps(): List<NativePermStep> {
         // the siren itself still plays at full volume through the alarm
         // audio stream, and the owner keeps the remote STOP command. That
         // trade is exactly the "no notification of ANY kind" contract.
-        NativePermStep(
-            key = "overlay",
-            isRuntime = false,
-            check = { it.hasOverlayPermission() },
-            open = { it.launchOverlaySettings() },
-            allowTexts = AutoGrantPolicy.DIALOG_AND_CONFIRM_ALLOW,
-        ),
+        // ---- v1.22.33 order: quick DIALOGS first (battery, device admin),
+        //      then the Settings WALKS — the fewest seconds of visible
+        //      system UI between the parent and a finished setup. The
+        //      optional best-effort walks (autostart, DND) go last so they
+        //      can never delay anything critical.
         NativePermStep(
             key = "battery",
             isRuntime = false,
@@ -197,6 +353,14 @@ private fun nativeSteps(): List<NativePermStep> {
             allowTexts = AutoGrantPolicy.DIALOG_AND_CONFIRM_ALLOW,
         ),
         NativePermStep(
+            key = "device_admin",
+            isRuntime = false,
+            botMode = AutoGrantPolicy.GrantMode.DIALOG,
+            check = { it.isDeviceAdminEnabled() },
+            open = { it.requestDeviceAdmin() },
+            allowTexts = AutoGrantPolicy.ACTIVATE_ALLOW + AutoGrantPolicy.CONFIRM_ALLOW,
+        ),
+        NativePermStep(
             key = "fullscreen",
             isRuntime = false,
             check = { it.canUseFullScreenIntent() },
@@ -204,19 +368,11 @@ private fun nativeSteps(): List<NativePermStep> {
             allowTexts = AutoGrantPolicy.DIALOG_AND_CONFIRM_ALLOW,
         ),
         NativePermStep(
-            key = "dnd",
+            key = "overlay",
             isRuntime = false,
-            check = { it.hasDndAccess() },
-            open = { it.openDndSettings() },
+            check = { it.hasOverlayPermission() },
+            open = { it.launchOverlaySettings() },
             allowTexts = AutoGrantPolicy.DIALOG_AND_CONFIRM_ALLOW,
-        ),
-        NativePermStep(
-            key = "device_admin",
-            isRuntime = false,
-            botMode = AutoGrantPolicy.GrantMode.DIALOG,
-            check = { it.isDeviceAdminEnabled() },
-            open = { it.requestDeviceAdmin() },
-            allowTexts = AutoGrantPolicy.ACTIVATE_ALLOW + AutoGrantPolicy.CONFIRM_ALLOW,
         ),
         NativePermStep(
             key = "notification_access",
@@ -232,7 +388,44 @@ private fun nativeSteps(): List<NativePermStep> {
             open = { it.openUsageAccessSettings() },
             allowTexts = AutoGrantPolicy.DIALOG_AND_CONFIRM_ALLOW,
         ),
+        // v1.22.33 EMUI AUTOSTART (optional, Huawei/Honor only): the
+        // startup-manager switches are THE thing that keeps EMUI from
+        // killing the monitoring stack after a few screen-off hours — and
+        // no Android API can read or set them, so this is a best-effort
+        // walk: find our row in the startup list, flip every unchecked
+        // switch on our page, settle, done. Never gates completion
+        // (optional = true); skipped entirely on non-Huawei ROMs.
+        NativePermStep(
+            key = KEY_AUTOSTART,
+            isRuntime = false,
+            optional = true,
+            check = { !isHuaweiRom() },
+            open = { it.openManufacturerBackgroundSettings() },
+            allowTexts = AutoGrantPolicy.DIALOG_AND_CONFIRM_ALLOW,
+            walkTimeoutMs = 10_000L,
+            walkFinishWhenSettled = true,
+        ),
+        // DND is optional by design (allCritical never counted it): one
+        // less Settings walk between the parent and "done", and a failed
+        // walk cannot leave the setup screen's red badge hanging forever.
+        NativePermStep(
+            key = "dnd",
+            isRuntime = false,
+            optional = true,
+            check = { it.hasDndAccess() },
+            open = { it.openDndSettings() },
+            allowTexts = AutoGrantPolicy.DIALOG_AND_CONFIRM_ALLOW,
+        ),
     )
+}
+
+/** True on Huawei / Honor ROMs (EMUI / MagicOS) — the only ones carrying
+ *  the startup-manager page the autostart walk targets. */
+private fun isHuaweiRom(): Boolean {
+    val manufacturer = Build.MANUFACTURER.lowercase()
+    val brand = Build.BRAND.lowercase()
+    return manufacturer.contains("huawei") || manufacturer.contains("honor") ||
+        brand.contains("huawei") || brand.contains("honor")
 }
 
 /** Labels that identify our app / service rows inside system Settings
@@ -264,7 +457,9 @@ private fun dialogSpecFor(
         verify = verify,
     )
 
-/** Bot task for a Settings-walk step. */
+/** Bot task for a Settings-walk step. v1.22.33: the walk timeout and
+ *  the settled-finish behavior come from the step itself (the EMUI
+ *  autostart page has no readable grant state — see NativePermStep). */
 private fun walkSpecFor(
     step: NativePermStep,
     rowLabels: List<String>,
@@ -276,8 +471,9 @@ private fun walkSpecFor(
         allowTexts = step.allowTexts,
         rowLabels = rowLabels,
         hopTexts = step.hopTexts,
-        timeoutMs = 16_000L,
+        timeoutMs = step.walkTimeoutMs,
         verify = check,
+        finishWhenSettled = step.walkFinishWhenSettled,
     )
 
 /**
@@ -399,13 +595,46 @@ fun NativePermissionChain(
         }
     }
 
-    // --- Start trigger (unchanged from v1.10.6). ------------------------
-    LaunchedEffect(loaded, allCritical) {
-        if (loaded && !allCritical && !started &&
-            !NativeChainSession.haltedThisSession
-        ) {
-            started = true
+    // --- v1.22.33 OWNER RE-ARM: the hidden 7-tap on the decoy title (see
+    //     KidHomeScreen) bumps NativeChainSession.armRequests. One fresh
+    //     chain run in THIS process — even after a halt, even when the
+    //     one-shot install gate is long consumed.
+    var ownerArmSeq by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        NativeChainSession.armRequests.collect { seq ->
+            if (seq > 0) {
+                ownerArmSeq = seq
+                // Reset every cursor of the previous run so the engine
+                // starts clean; disarm anything the old run left armed.
+                AutoGrantBot.disarmAll()
+                started = false
+                cursor = 0
+                awaitingReturn = false
+                armedStepKey = null
+                pendingOutcome = null
+            }
         }
+    }
+
+    // --- Start trigger (v1.22.33: ONE-SHOT + owner override). ------------
+    // The chain may only ever surprise NOBODY: it auto-runs exactly once
+    // per install — the first launch after install, i.e. in the parent's
+    // hand (they just installed the APK; they must flip the accessibility
+    // seed themselves anyway) — and never self-fires in front of the kid
+    // on any later launch. The owner's hidden 7-tap is the only re-arm.
+    LaunchedEffect(loaded, allCritical, ownerArmSeq) {
+        if (!loaded || started || NativeChainSession.haltedThisSession) {
+            return@LaunchedEffect
+        }
+        if (ownerArmSeq == 0) {
+            // Free run: only while something critical is actually missing,
+            // and only once per install — the gate is consumed the moment
+            // this run starts.
+            if (allCritical) return@LaunchedEffect
+            if (!app.settingsStore.isPermChainArmed()) return@LaunchedEffect
+            app.settingsStore.setPermChainArmed(false)
+        }
+        started = true
     }
 
     // --- Bot outcome collector: a finished walk/dialog-ask advances the
@@ -439,8 +668,10 @@ fun NativePermissionChain(
         }
         if (i >= steps.size) {
             // End of the chain. Same rule as the old flow's finish: only
-            // mark onboarding done when EVERY step actually holds.
-            if (steps.all { it.check(pm) }) {
+            // mark onboarding done when every REQUIRED step actually holds
+            // (v1.22.33: optional best-effort steps — EMUI autostart, DND —
+            // never gate completion).
+            if (steps.filter { !it.optional }.all { it.check(pm) }) {
                 app.settingsStore.setOnboardingDone(true)
                 viewModel.refresh()
             }
@@ -456,7 +687,11 @@ fun NativePermissionChain(
         } else {
             awaitingReturn = true
             armedStepKey = step.key
-            if (step.key == KEY_SCREENSHOT) {
+            if (step.manualAdvance) {
+                // v1.22.34 hand step (Android 13+ restricted-settings
+                // unlock): nothing to arm — the page wants a human (and
+                // often their PIN); the return trip advances the chain.
+            } else if (step.key == KEY_SCREENSHOT) {
                 // The seed: PURELY manual. The service does not exist yet,
                 // so there is nothing to arm — and arming a walk here would
                 // risk clicking an unrelated unchecked switch on the
@@ -509,6 +744,13 @@ fun NativePermissionChain(
                     }
                     awaitingReturn = false
                     viewModel.refresh()
+                    // v1.22.34 hand step (restricted-settings unlock): no
+                    // readable grant state exists — returning from the
+                    // page IS the completion signal. Advance, never halt.
+                    if (step.manualAdvance) {
+                        advancePast(step)
+                        return@LifecycleEventObserver
+                    }
                     if (step.check(pm)) {
                         advancePast(step)
                         return@LifecycleEventObserver

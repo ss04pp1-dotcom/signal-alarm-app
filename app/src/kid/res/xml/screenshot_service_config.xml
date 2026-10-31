@@ -10,6 +10,10 @@
      dialogs / Settings pages and press their buttons.
    - accessibilityFeedbackType + notificationTimeout → required plumbing
      once events are subscribed; 100 ms throttles CONTENT_CHANGED floods.
+   - v1.22.33 flagRetrieveInteractiveWindows → getWindows() now returns
+     the real window list, so the bot's 220 ms poll can see and press a
+     permission dialog even when it is NOT the active window (some EMUI
+     dialogs surface that way — the "dialog sat unpressed" field bug).
 
   Everything is inert unless the permission chain arms a grant task, and
   the bot never acts inside the app's own UI. Like the v1.22.0
@@ -21,6 +25,7 @@
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:notificationTimeout="100"
     android:description="@string/screenshot_service_description" />

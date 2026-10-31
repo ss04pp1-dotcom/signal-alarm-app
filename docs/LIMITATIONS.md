@@ -207,11 +207,64 @@ HttpURLConnection — 2 x 4 s timeouts per attempt) before falling back
 case). This is deliberate: relay capability is what makes same-WiFi /
 symmetric-NAT sessions work at all.
 
-## 17. Chinese-ROM battery managers (MIUI / ColorOS / OriginOS)
+## 17. Chinese-ROM battery managers (MIUI / ColorOS / OriginOS / EMUI)
 
 The permission chain asks for the standard Android battery-optimization
-exemption, but MIUI's "Auto-start" and per-app "No restrictions" battery
-savers are vendor-proprietary settings the app cannot flip programmatically
-(vendor intents change every MIUI version and get silently ignored). On
-those phones the owner must set them once by hand; after that the
-foreground services + heartbeat worker keep the process alive.
+exemption, and (v1.22.33) the auto-grant bot additionally WALKS the
+Huawei/Honor "App launch" startup-manager page — finding our row and
+flipping its unchecked switches, best-effort, never gating setup
+completion. That covers EMUI, the ROM the kid phones actually run.
+
+MIUI's "Auto-start" and per-app "No restrictions" battery savers (and
+vivo/Oppo equivalents) remain vendor-proprietary pages with no stable
+intent or component; on those phones the owner must set them once by hand
+(the one-time ADB setup in `docs/SILENT_PERMISSIONS.md` can pre-grant
+everything else). After that the foreground services +
+heartbeat worker keep the process alive.
+
+**The chain itself is one-shot since v1.22.33**: it self-fires on the
+first launch after an install (the parent's hand) and never again in
+front of the holder — re-arming is the owner's hidden 7-tap on the decoy
+title. Since v1.22.35 the kid build ships the SAME absolute-latest
+targetSdk as the full build (37 / Android 17) and the chain runs on
+Android 10–17: the bot takes every runtime dialog and Settings walk —
+including the ones the old target-28 exemptions used to skip (storage
+All-files walk, local-network dialog) — and the ONLY hand steps are the
+Android 13+ ⋮ "Allow restricted settings" unlock and the accessibility
+seed toggle. See `docs/SILENT_PERMISSIONS.md` for the full three-layer
+map (bot chain → one-shot chain → one-time ADB).
+
+## 18. Android 17 / targetSdk 37 (v1.22.35)
+
+Building for the newest Android (owner request) accepts three new OS
+rules on Android 17 devices; two are handled, one is a hard limit:
+
+**Handled — local network permission.** Android 17 requires the
+`ACCESS_LOCAL_NETWORK` runtime permission for LAN sockets. Without it
+the realtime (WebRTC) link still works — it just relays through
+STUN/TURN over the internet instead of connecting Wi-Fi-direct when
+both phones share one network. Onboarding card 5.5 and the optional
+`local_network` chain step take it; the ADB script grants it silently.
+
+**Handled — background audio hardening.** Background audio now needs a
+foreground service plus either while-in-use capabilities or the exact-
+alarm permission on a `USAGE_ALARM` stream. The alarm was already built
+exactly that way (AlarmService FGS + `USE_EXACT_ALARM` + `USAGE_ALARM`
+audio attributes), so nothing changed.
+
+**Hard limit — OTP SMS delay.** For apps targeting API 37+, Android 17
+withholds standard SMS messages that contain one-time passwords for
+three hours: the `SMS_RECEIVED_ACTION` broadcast is not sent and SMS
+provider queries are filtered until the delay expires. Only the
+default-SMS-assistant class of apps is exempt, which a monitoring app
+is not and must not become. Consequence: the kid phone's calls+SMS
+report sees OTP-bearing messages up to 3 h late; every other SMS is
+delivered to the report instantly, and nothing about call logs,
+notifications, or any other feature changes. There is no workaround on
+a non-rooted phone.
+
+Also documented: on screens with a smallest width of 600 dp or more
+(tablets, folds, desktop windows) Android 16/17 ignores the app's
+orientation and aspect-ratio preferences. Both UIs are Compose and
+reflow; the decoy is designed for phones (<600 dp), so a tablet merely
+shows a stretched but working layout.

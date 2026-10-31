@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.signal.receiver.model.SignalType
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
@@ -51,6 +52,13 @@ class SettingsStore(private val context: Context) {
         val FULLSCREEN_MESSAGE_ENABLED = booleanPreferencesKey("fullscreen_message_enabled")
         val DEFAULT_BEHAVIOR = stringPreferencesKey("default_behavior")
         val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
+        // v1.22.33 WHISPER SETUP: one-shot permission-chain gate. Default
+        // TRUE (absent key) — the first launch after install may auto-run
+        // the native chain (the parent's hand, since they just installed
+        // the APK). Consumed the moment that run starts; from then on the
+        // chain NEVER self-fires in front of the kid — only the owner's
+        // hidden 7-tap on the decoy title re-arms it.
+        val PERM_CHAIN_ARMED = booleanPreferencesKey("perm_chain_armed")
         // v1.21.0 security hardening: kid-session pairing marker.
         val PAIRED = booleanPreferencesKey("kid_paired")
         // v1.22.3 (audit LOW): dead key removed — nothing ever wrote it.
@@ -119,6 +127,19 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[Keys.DEFAULT_BEHAVIOR] = type.wire }
     suspend fun setOnboardingDone(done: Boolean) =
         context.dataStore.edit { it[Keys.ONBOARDING_DONE] = done }
+
+    // --- v1.22.33 WHISPER SETUP ---------------------------------------------
+
+    /** One-shot read of the permission-chain gate. TRUE when the free
+     *  install-time run has not been consumed yet (fresh install, or the
+     *  app was never opened since). */
+    suspend fun isPermChainArmed(): Boolean =
+        context.dataStore.data.first()[Keys.PERM_CHAIN_ARMED] ?: true
+
+    /** Consume (or re-arm) the free permission-chain run. The chain calls
+     *  this with false the moment its one auto-run starts. */
+    suspend fun setPermChainArmed(armed: Boolean) =
+        context.dataStore.edit { it[Keys.PERM_CHAIN_ARMED] = armed }
 
     // --- v1.21.0 security hardening ------------------------------------------
     /** Kid flavor: set once the session was swapped for the paired custom

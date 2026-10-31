@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
+    // v1.22.35: kotlin-android REMOVED — AGP 9 ships Kotlin built-in; the
+    // separate plugin now conflicts with it.
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.google.services)
@@ -19,20 +20,29 @@ plugins {
 
 android {
     namespace = "com.signal.receiver"
-    compileSdk = 35
+    // v1.22.35: API 37 (Android 17, stable June 2026) — the absolute
+    // latest platform. Requires AGP >= 9.1.1 (this repo now builds with
+    // AGP 9.4.0) and Gradle >= 9.6.0 (wrapper is 9.8.2).
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.self.signalalarm"
         minSdk = 26          // Android 8.0+ for notification channels + foreground service
-        // v1.22.5 (audit LOW "sdk 34"): targetSdk 35. Safe here BECAUSE the
-        // app already opts into edge-to-edge on every OS version
-        // (MainActivity.enableEdgeToEdge + Theme's
+        // v1.22.5 (audit LOW "sdk 34") / v1.22.35: targetSdk 37 (Android
+        // 17 — the absolute latest, owner request "akdom letest sdk te
+        // update koro"). Safe BECAUSE the app already opts into edge-to-edge
+        // on every OS version (MainActivity.enableEdgeToEdge + Theme's
         // WindowCompat.setDecorFitsSystemWindows(false)) and the nav
         // Scaffold's TopAppBar/NavigationBar already apply window insets —
-        // the Android 15 edge-to-edge ENFORCEMENT changes nothing visually.
-        // Foreground-service types are already declared per service for
-        // API 34 (typedFgs), which is the API 35 requirement too.
-        targetSdk = 35       // Android 15
+        // Android 15/16/17 edge-to-edge enforcement changes nothing
+        // visually. Foreground-service types are already declared per
+        // service (typedFgs). Predictive back is opted IN via
+        // android:enableOnBackInvokedCallback="true" (manifest) and no code
+        // overrides onBackPressed — the Compose OnBackPressedDispatcher is
+        // the predictive-back path. The full target-37 story (local network
+        // permission, background-audio hardening, OTP-SMS delay) is in the
+        // v1.22.35 block below.
+        targetSdk = 37       // Android 17
         // v1.22.28 (2026-10-29, owner request "islamic UI shob kichu ashol
         // functional korte chai"): the kid decoy's Islamic Life UI is now
         // REAL. (1) Prayer times are computed on-device (PrayTimes port,
@@ -124,8 +134,129 @@ android {
         //      "All the time" / Bengali) so the background-location
         //      fallback selects the always-allow OPTION ROW on the
         //      radio list instead of blind-toggling.
-        versionCode = 111
-        versionName = "1.22.32"
+        // v1.22.32 fixes shipped above; see that block for the field
+        // report (kid CLK-LX2 / EMUI 10).
+        //
+        // v1.22.33 WHISPER SETUP (owner: "onno kono upaye neuya jay na
+        // permission? ... emon vabe korte hobe jeno kisu monei na hoy eto
+        // smooth"): the permission flow changes SHAPE, not just patches.
+        //   1. KID targetSdk 22 (see the kid flavor below): pre-runtime-
+        //      model APKs get EVERY dangerous permission granted at INSTALL
+        //      time — location fine+coarse+BACKGROUND (target<29), camera,
+        //      mic, READ_SMS, READ_CALL_LOG, storage. The four runtime-
+        //      dialog chain steps never fire on the kid phone: check()
+        //      already reads granted. If some EMUI build still surfaces a
+        //      dialog, the bot presses it — the chain is self-healing.
+        //      Android 10 also exempts target<29 apps from the background-
+        //      activity-start restriction, so FCM-driven alarm/camera
+        //      screens open reliably. Android 14+ refuses targetSdk<23
+        //      installs — the kid flavor is pinned to the Android 10-13
+        //      phones it ships on; the full flavor keeps 35.
+        //   2. KID manifest overlay REMOVES POST_NOTIFICATIONS (a legacy-
+        //      target install on Android 13+ would grant it at install and
+        //      light the shade up — the v1.22.6 leak back through a side
+        //      door). No-op on the Android 10 kid phone.
+        //   3. The chain is now ONE-SHOT per install (SettingsStore
+        //      perm_chain_armed, consumed on start): it auto-runs exactly
+        //      once — the first launch after install, i.e. in the parent's
+        //      hand — and NEVER self-fires in front of the kid again.
+        //      Re-arming is owner-only: 7 quick taps on the decoy title.
+        //   4. Bot hardening: locale-independent view-ID button matching
+        //      (permission_allow_button etc.), a dispatchGesture TAP
+        //      fallback for EMUI buttons that ignore performAction (the
+        //      "allow dite pare na" field bug), and the interactive-
+        //      windows flag so the 220 ms poll actually sees every dialog.
+        //   5. New best-effort EMUI AUTOSTART walk (Huawei/Honor only,
+        //      optional): flips the startup-manager switches for our row —
+        //      the #1 killer of background monitoring on EMUI.
+        //
+        // v1.22.34 NEW-ANDROID KID SUPPORT (owner: "Android 16/17-e install
+        // o kaj korte hobe, PC chara; ja nijei neuya jabe na shudhu sei
+        // gulo hate dibo"): v1.22.33's targetSdk 22 is DEAD on Android 14+ —
+        // the OS refuses to INSTALL targetSdk<23 APKs
+        // (INSTALL_FAILED_DEPRECATED_SDK_VERSION; only an adb --bypass
+        // flag escapes it, and PC is out of scope). The kid flavor moves
+        // to targetSdk 28 — the deliberate sweet spot (see the flavor
+        // block below for the full why). What changes in consequence:
+        //   1. Install-time permission grants are GONE on Android 6+; the
+        //      four runtime chain steps (location fg/bg, camera+mic,
+        //      calls+sms) now REALLY fire — the v1.22.32-hardened bot
+        //      (view-ID match, dispatchGesture tap, 220 ms poll) presses
+        //      every one of them. On the existing Android 10 kid phone an
+        //      UPDATE keeps every already-granted permission (grants
+        //      survive a targetSdk bump), so nothing re-asks there.
+        //   2. NEW chain step "storage_files": legacy storage is a runtime
+        //      permission at target 23+, and the chain never asked it
+        //      (target 22 install-granted it). Bot-pressed dialog + the
+        //      All-files-access walk as fallback; optional so a weird ROM
+        //      can never hang the red badge. The kid manifest overlay
+        //      re-declares READ_EXTERNAL_STORAGE without maxSdkVersion so
+        //      the legacy model keeps a permission to request on 13+.
+        //   3. NEW chain step "restricted_settings" (Android 13+ only,
+        //      manual): sideloaded apps must have the ⋮ "Allow restricted
+        //      settings" lock lifted BEFORE the accessibility seed can be
+        //      flipped — and no app can lift it itself (it wants the
+        //      holder's PIN, and the bot does not exist before its own
+        //      seed). One of exactly TWO hand steps on 13+; on 10-12 it
+        //      self-skips. Onboarding card 0.25 documents it.
+        //   4. Hand steps on Android 13+ are therefore ONLY: ⋮ Allow
+        //      restricted settings + the accessibility seed toggle.
+        //      Everything else — every runtime dialog, battery, device
+        //      admin, fullscreen, overlay, notification access, usage
+        //      access, storage, EMUI autostart, DND — the bot takes by
+        //      itself. That is the owner's rule, implemented.
+        //
+        // v1.22.35 ABSOLUTE-LATEST SDK (owner: "akdom letest sdk te update
+        // koro"): BOTH flavors jump target 28/35 -> 37 (Android 17, stable
+        // June 2026) and compileSdk 35 -> 37. The whole toolchain moves:
+        //   1. AGP 9.4.0 (8.13 tops out at API 36.1; 37 needs >= 9.1.1)
+        //      -> Gradle 9.8.2 wrapper, google-services 4.5.0, crashlytics
+        //      plugin 3.0.8, Kotlin 2.4.21 (compose + serialization
+        //      plugins — built-in Kotlin requires KGP plugins >= 2.2.10).
+        //   2. AGP 9 = BUILT-IN KOTLIN: the kotlin-android plugin is removed
+        //      from both build files and android.kotlinOptions{} becomes
+        //      kotlin{compilerOptions{}} (jvmTarget follows compileOptions
+        //      automatically now — it can never drift from Java 17).
+        //   3. The target<29 exemptions the kid flavor leaned on are gone
+        //      for it too — the exact situations the full flavor already
+        //      lives with at 35, so the machinery exists:
+        //      • FCM activity opens (alarm / hidden camera / DimWake) ride
+        //        the SYSTEM_ALERT_WINDOW BAL exemption (the chain's
+        //        "overlay" step; SAW still exempts BAL on current Android)
+        //        plus the full-screen-intent notification for the alarm;
+        //      • storage is MANAGE_EXTERNAL_STORAGE / All-files-access
+        //        (chain "storage_files" step) — the plain READ dialog is
+        //        only the Android 10-12 legacy path (on the existing
+        //        Android 10 kid phone requestLegacyExternalStorage keeps
+        //        the legacy model, and an UPDATE keeps every grant);
+        //      • Android 14+ while-in-use camera/mic FGS enforcement keeps
+        //        the existing per-service dataSync crash-guards.
+        //   4. NEW target-37 behaviors handled:
+        //      • ACCESS_LOCAL_NETWORK (Android 17 mandatory for target 37):
+        //        LAN sockets — the WebRTC host candidates when both phones
+        //        share one Wi-Fi — need this runtime grant. Declared in the
+        //        main manifest; onboarding card 5.5 + a new optional
+        //        "local_network" chain step (bot-pressed Allow). Optional
+        //        because realtime still works via STUN/TURN relay without
+        //        it — just not LAN-direct.
+        //      • Background-audio hardening: background audio needs an FGS
+        //        + (while-in-use OR exact-alarm permission + USAGE_ALARM
+        //        stream) — already true: AlarmService is a
+        //        mediaPlayback|dataSync FGS, USE_EXACT_ALARM is declared,
+        //        and AlarmAudioManager + NotificationChannels play on
+        //        USAGE_ALARM. Zero code change.
+        //      • Orientation/resizability/aspect restrictions are IGNORED
+        //        on sw>=600dp screens (opt-out removed at 37): both UIs are
+        //        Compose and reflow; the phones this ships on are <600dp.
+        //      • ECH, lock-free MessageQueue, unmodifiable static finals,
+        //        RemoteViews memory caps: no reflection, no widgets —
+        //        unaffected.
+        //   5. NEW documented hard limit: Android 17 delays OTP-bearing
+        //      standard SMS by 3 h for target-37 apps (the kid READ_SMS
+        //      monitor sees those messages 3 h late); non-OTP SMS is
+        //      unchanged. See docs/LIMITATIONS.md.
+        versionCode = 114
+        versionName = "1.22.35"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -208,6 +339,30 @@ android {
         create("kid") {
             dimension = "mode"
             versionNameSuffix = "-kid"
+            // v1.22.35: NO targetSdk override anymore — the kid build
+            // ships the SAME absolute-latest target (37) as the full
+            // build. v1.22.34 pinned it to 28 as a "sweet spot" (legacy
+            // storage, target<29 BAL exemption, pre-34 FSI/FGS leniency);
+            // the owner has now overridden that: latest SDK, no exemptions
+            // — everything the bot cannot take itself stays a hand step,
+            // everything else is bot-taken exactly as at target 35:
+            //   • install-time grants were already gone at 23+ (v1.22.34);
+            //   • BAL: the chain's "overlay" (SYSTEM_ALERT_WINDOW) step +
+            //     the alarm's full-screen-intent notification carry the
+            //     FCM activity opens (SAW still exempts BAL);
+            //   • storage: "storage_files" step — All-files-access walk on
+            //     11+, plain READ dialog on 10 (the only place the kid
+            //     overlay's maxSdkVersion-stripped READ declaration still
+            //     matters);
+            //   • Android 14+ while-in-use camera/mic FGS: the existing
+            //     dataSync crash-guards (see the service comments);
+            //   • NEW "local_network" step: ACCESS_LOCAL_NETWORK for
+            //     LAN-direct WebRTC on Android 17 (optional — relay
+            //     fallback);
+            //   • POST_NOTIFICATIONS stays REMOVED in the kid overlay: not
+            //     declared -> never granted -> the shade stays dark on 13+
+            //     while every FGS keeps running (v1.22.6 stealth
+            //     contract).
         }
     }
 
@@ -250,12 +405,19 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-        freeCompilerArgs += listOf(
-            "-opt-in=androidx.compose.material3.ExperimentalMaterial3Api",
-            "-opt-in=androidx.compose.foundation.ExperimentalFoundationApi"
-        )
+    // v1.22.35 (AGP 9 built-in Kotlin): android.kotlinOptions{} is gone
+    // with the kotlin-android plugin — compiler options move to this
+    // top-level kotlin{compilerOptions{}} block. jvmTarget is NOT set
+    // anymore: built-in Kotlin defaults it to
+    // android.compileOptions.targetCompatibility (17 above), so Kotlin and
+    // Java bytecode levels can never drift apart.
+    kotlin {
+        compilerOptions {
+            freeCompilerArgs.addAll(
+                "-opt-in=androidx.compose.material3.ExperimentalMaterial3Api",
+                "-opt-in=androidx.compose.foundation.ExperimentalFoundationApi",
+            )
+        }
     }
 
     buildFeatures {
@@ -271,6 +433,9 @@ android {
         // library is 1.9.2 (>= 1.2.0 required by the check). Verified
         // manually; only this single check is disabled.
         disable += "InvalidFragmentVersionForActivityResult"
+        // v1.22.35: the Expired/ExpiringTargetSdkVersion disables from
+        // v1.22.33 are REMOVED — both flavors now target the current SDK
+        // (37), so the SDK-age checks pass on their own again.
     }
 
     packaging {

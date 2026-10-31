@@ -39,6 +39,11 @@ data class HomeUiState(
     val permCallsSms: Boolean = false,
     /** v1.12.0: All files access granted (file-manager browse + download). */
     val permFiles: Boolean = false,
+    /** v1.22.35: ACCESS_LOCAL_NETWORK granted (Android 16+; Android 17
+     *  enforces it for target-37 apps — LAN-direct WebRTC). Optional,
+     *  never counted in allCritical: the STUN/TURN relay keeps realtime
+     *  alive without it. */
+    val permLocalNetwork: Boolean = false,
     /** v1.10.3: true once the real (DataStore-backed) state has been emitted
      *  at least once — lets the kid home screen wait before auto-triggering
      *  the permission flow, instead of firing on the all-false default. */
@@ -90,6 +95,7 @@ class HomeViewModel(
                     permNotifListener = app.permissionManager.isNotificationListenerEnabled(),
                     permCallsSms = app.permissionManager.hasCallSmsPermissions(),
                     permFiles = app.permissionManager.hasAllFilesAccess(),
+                    permLocalNetwork = app.permissionManager.hasLocalNetworkPermission(),
                     loaded = true,
                     onboardingDone = settings.onboardingDone,
                     lastSignalAt = lastSignal?.receivedAt,
@@ -124,6 +130,7 @@ class HomeViewModel(
                 permNotifListener = app.permissionManager.isNotificationListenerEnabled(),
                 permCallsSms = app.permissionManager.hasCallSmsPermissions(),
                 permFiles = app.permissionManager.hasAllFilesAccess(),
+                permLocalNetwork = app.permissionManager.hasLocalNetworkPermission(),
                 loaded = true,
                 online = Extensions.isOnline(app),
             )

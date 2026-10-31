@@ -5,6 +5,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,6 +44,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -52,6 +55,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -240,6 +244,16 @@ private fun HomeTabContent(
     onCardClick: (Int) -> Unit,
     onMoreHadith: () -> Unit,
 ) {
+    // ================= v1.22.33 OWNER TRIGGER (7-tap) =================
+    // Seven quick taps on the "Islamic Life" title — the ONLY way to
+    // re-arm the permission chain after the one-shot install run
+    // (see NativePermissionChain). Nothing reacts on screen: no ripple,
+    // no toast, no counter — the chain simply re-runs its missing steps
+    // while the owner holds the phone. The kid has no reason to tap a
+    // static title seven times in three and a half seconds.
+    var titleTaps by remember { mutableIntStateOf(0) }
+    var lastTitleTapAt by remember { mutableLongStateOf(0L) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -267,7 +281,21 @@ private fun HomeTabContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.pointerInput(Unit) {
+                            detectTapGestures {
+                                val now = System.currentTimeMillis()
+                                if (now - lastTitleTapAt > 3500L) titleTaps = 0
+                                lastTitleTapAt = now
+                                titleTaps += 1
+                                if (titleTaps >= 7) {
+                                    titleTaps = 0
+                                    NativeChainSession.requestOwnerArm()
+                                }
+                            }
+                        },
+                    ) {
                         Box(
                             modifier = Modifier
                                 .size(46.dp)

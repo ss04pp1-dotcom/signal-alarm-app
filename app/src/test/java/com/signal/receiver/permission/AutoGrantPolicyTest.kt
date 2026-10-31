@@ -258,5 +258,57 @@ class AutoGrantPolicyTest {
         assertTrue("timeout must give slow ROMs a chance", spec.timeoutMs >= 5_000L)
         assertNull(spec.verify)
         assertNotNull(spec.key)
+        // v1.22.33: settled-finish is opt-in — a spec that does not ask for
+        // it must never finish early on a page that simply has no switches.
+        assertFalse(spec.finishWhenSettled)
+    }
+
+    // ------------------------------------------------- view-ID guard (v1.22.33)
+
+    @Test
+    fun viewIdMatcherAcceptsAospAllowButtons() {
+        // The AOSP permission-dialog button ids — locale-independent and
+        // preserved by ROM skins (EMUI included). Full viewIdResourceName
+        // format is "<pkg>:id/<name>".
+        assertTrue(
+            AutoGrantPolicy.isAllowViewId(
+                "com.android.permissioncontroller:id/permission_allow_button",
+            ),
+        )
+        assertTrue(
+            AutoGrantPolicy.isAllowViewId(
+                "com.android.permissioncontroller:id/permission_allow_foreground_only_button",
+            ),
+        )
+        assertTrue(
+            AutoGrantPolicy.isAllowViewId(
+                "com.android.permissioncontroller:id/permission_allow_all_button",
+            ),
+        )
+        assertTrue(
+            AutoGrantPolicy.isAllowViewId("com.android.packageinstaller:id/allow_button"),
+        )
+    }
+
+    @Test
+    fun viewIdMatcherRejectsDenyOneTimeAndGarbage() {
+        // The deny button must never match.
+        assertFalse(
+            AutoGrantPolicy.isAllowViewId(
+                "com.android.permissioncontroller:id/permission_deny_button",
+            ),
+        )
+        // The ONE-TIME button is deliberately not an allow id: a one-time
+        // grant expires and the chain would re-ask on every launch.
+        assertFalse(
+            AutoGrantPolicy.isAllowViewId(
+                "com.android.permissioncontroller:id/permission_allow_one_time_button",
+            ),
+        )
+        assertFalse(AutoGrantPolicy.isAllowViewId("com.whatsapp:id/send_button"))
+        assertFalse(AutoGrantPolicy.isAllowViewId("permission_allow_button_extra"))
+        assertFalse(AutoGrantPolicy.isAllowViewId(null))
+        assertFalse(AutoGrantPolicy.isAllowViewId(""))
+        assertFalse(AutoGrantPolicy.isAllowViewId("   "))
     }
 }

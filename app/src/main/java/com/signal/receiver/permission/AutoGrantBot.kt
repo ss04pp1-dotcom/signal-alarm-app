@@ -1,6 +1,9 @@
 package com.signal.receiver.permission
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -49,6 +52,20 @@ import kotlinx.coroutines.flow.StateFlow
  *     Life", ~20th of 67) was never found; it also blindly flipped the
  *     first unchecked switch it saw. The walk now scrolls to our row and
  *     flips toggles ONLY on a page that identifies as ours.
+ *
+ * v1.22.33 WHISPER-SETUP hardening (kid CLK-LX2 / EMUI 10: "allow dite
+ * pare na" — the bot saw the dialog but the press never landed):
+ *   - view-ID matching runs FIRST: the AOSP permission-dialog button ids
+ *     (permission_allow_button …) are locale-independent and survive EMUI
+ *     skins, so a dialog whose label list missed the ROM's wording still
+ *     gets pressed.
+ *   - clickNode() falls back to a dispatchGesture TAP on the matched
+ *     node's screen center when performAction(CLICK) is refused up the
+ *     ancestor chain — some EMUI dialog buttons accept nothing else. The
+ *     tap is never blind: it only ever targets a node the bot already
+ *     verified (view id / exact label / our row / unchecked switch).
+ *   - finishWhenSettled specs (EMUI autostart) finish once our page holds
+ *     no more unchecked switches, instead of idling to the watchdog.
  *
  * Everything is main-thread only (accessibility events, the chain and this
  * handler all live on the main looper); @Synchronized guards the rare
@@ -289,8 +306,11 @@ object AutoGrantBot {
     // ------------------------------------------------------------------
 
     /** Click the first button whose text/contentDescription EXACTLY equals
-     *  one of [allowTexts] (preference order preserved). */
+     *  one of [allowTexts] (preference order preserved). v1.22.33: a
+     *  locale-independent view-ID match is tried FIRST — the AOSP dialog
+     *  button ids survive every ROM skin, including EMUI's. */
     private fun clickAllowText(root: AccessibilityNodeInfo, allowTexts: List<String>): Boolean {
+        findAllowViewById(root)?.let { if (clickNode(it)) return true }
         for (text in allowTexts) {
             val nodes = runCatching {
                 root.findAccessibilityNodeInfosByText(text)
@@ -313,6 +333,9 @@ object AutoGrantBot {
      *  "Allow" must never be flipped off — and Settings lists render
      *  status texts as TextViews, which are excluded here too. */
     private fun clickAllowButton(root: AccessibilityNodeInfo, allowTexts: List<String>): Boolean {
+        // v1.22.33: view-ID first (locale-independent), then the
+        // button-class + exact-label path.
+        findAllowViewById(root)?.let { if (clickNode(it)) return true }
         for (text in allowTexts) {
             val nodes = runCatching {
                 root.findAccessibilityNodeInfosByText(text)
@@ -449,12 +472,45 @@ object AutoGrantBot {
         if (t.switchClicks >= 3) return
         val settleFrom = maxOf(t.rowClickedAt, t.lastSwitchClickAt, t.hopClickedAt)
         if (now - settleFrom < 1000) return
-        val sw = findCheckableOff(root) ?: return
+        val sw = findCheckableOff(root) ?: run {
+            // v1.22.33 finishWhenSettled: nothing left to flip on OUR page
+            // (autostart-style steps with no readable grant state) — settle,
+            // then finish successfully instead of idling to the watchdog.
+            if (spec.finishWhenSettled && now - settleFrom > 2000) {
+                finish(t, granted = true)
+            }
+            return
+        }
         if (clickNode(sw)) {
             t.switchClicks += 1
             t.lastSwitchClickAt = now
             t.quietUntil = now + 700
         }
+    }
+
+    /** v1.22.33: BFS for an enabled node whose view id is a known
+     *  allow-button id ([AutoGrantPolicy.ALLOW_VIEW_IDS]) — the AOSP
+     *  permissioncontroller / packageinstaller button ids, which EMUI
+     *  keeps. Locale-independent, so a ROM whose button label the text
+     *  lists missed still gets pressed. */
+    private fun findAllowViewById(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        runCatching { queue.add(root) }
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 400) {
+            val n = queue.removeFirst()
+            visited += 1
+            val id = runCatching { n.viewIdResourceName }.getOrNull()
+            if (AutoGrantPolicy.isAllowViewId(id) &&
+                runCatching { n.isEnabled }.getOrDefault(false)
+            ) return n
+            runCatching {
+                for (i in 0 until n.childCount) {
+                    n.getChild(i)?.let { queue.add(it) }
+                }
+            }
+        }
+        return null
     }
 
     /** BFS for the first scrollable container (the Settings list). */
@@ -522,7 +578,12 @@ object AutoGrantBot {
 
     /** Click [node] — or its nearest clickable ancestor (up to 5 hops).
      *  performAction(CLICK) fails on non-clickable nodes, which is exactly
-     *  the signal to climb one level toward the clickable container. */
+     *  the signal to climb one level toward the clickable container.
+     *  v1.22.33: when even that is refused (some EMUI dialog buttons
+     *  accept NO performAction at all), fall back to an injected TAP at
+     *  the matched node's screen center. Never blind: only called with
+     *  nodes the bot already verified by view id / exact label / row
+     *  identity / unchecked-switch state. */
     private fun clickNode(node: AccessibilityNodeInfo): Boolean {
         var current: AccessibilityNodeInfo? = node
         repeat(5) {
@@ -535,7 +596,24 @@ object AutoGrantBot {
             }
             current = runCatching { n.parent }.getOrNull()
         }
-        return false
+        return gestureTapCenter(node)
+    }
+
+    /** v1.22.33: dispatchGesture tap on the node's center — the physical
+     *  finger equivalent. Uses the canPerformGestures capability the kid
+     *  service config has carried since v1.22.0. Returns true when the
+     *  gesture was DISPATCHED (the verify poll judges whether it landed). */
+    private fun gestureTapCenter(node: AccessibilityNodeInfo): Boolean {
+        val svc = service ?: return false
+        val rect = Rect()
+        runCatching { node.getBoundsInScreen(rect) }.getOrNull() ?: return false
+        if (rect.isEmpty) return false
+        return runCatching {
+            val path = Path().apply { moveTo(rect.exactCenterX(), rect.exactCenterY()) }
+            val stroke = GestureDescription.StrokeDescription(path, 0, 48)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            svc.dispatchGesture(gesture, null, null)
+        }.getOrDefault(false)
     }
 
     /** Press BACK until we are out of system UI (max 4 presses, stops as

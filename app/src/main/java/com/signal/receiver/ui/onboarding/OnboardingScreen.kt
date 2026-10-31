@@ -94,6 +94,15 @@ fun OnboardingScreen(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { homeViewModel.refresh() }
 
+    // v1.22.35 (targetSdk 37) LOCAL NETWORK: Android 17 locks LAN sockets
+    // behind ACCESS_LOCAL_NETWORK for apps targeting API 37+. Both phones
+    // in a realtime session need it when they share one Wi-Fi. The card
+    // self-hides below Android 17 (the permission exists from 16 but is
+    // only enforced at 17).
+    val localNetworkPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { homeViewModel.refresh() }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -152,6 +161,34 @@ fun OnboardingScreen(
             permissionManager.launchOverlaySettings()
         }
 
+        // v1.22.34 HAND STEP #1 for Android 13+ sideloaded installs: the
+        // ⋮ "Allow restricted settings" unlock. Without it the NEXT card's
+        // accessibility toggle stays hard-blocked by the OS ("Restricted
+        // setting" notice) — and no app can take this tap for the holder:
+        // it can ask for their PIN, and the auto-grant bot does not exist
+        // before its own accessibility seed. Shown ONLY while the
+        // accessibility service is still off (once it is on, the lock is
+        // provably lifted — that is the status proxy; there is no API to
+        // read the lock state directly).
+        if (com.signal.receiver.util.AppMode.KID &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !state.permScreenshot
+        ) {
+            OnboardingCard(
+                title = "0.25 Allow Restricted Settings (Android 13+)",
+                description = "Android blocks sensitive permissions (Accessibility, Notification access, " +
+                    "Device admin) for apps installed outside the Play Store. ONE time only: " +
+                    "open App Info (button below), tap the ⋮ menu (top-right) → \"Allow restricted settings\" " +
+                    "→ confirm with your PIN/pattern, then come back. " +
+                    "If the ⋮ item is missing, first tap our accessibility toggle in the next card once " +
+                    "(a \"Restricted setting\" notice appears — that makes the ⋮ item show up), then do this step.",
+                status = state.permScreenshot,
+                buttonLabel = "Open App Info",
+            ) {
+                permissionManager.openAppSettings()
+            }
+        }
+
         OnboardingCard(
             title = "0.3 Screenshot Capture (Accessibility)",
             description = "Required for remote SCREENSHOT capture (Android 11+). Open Accessibility settings, find \"${stringResource(R.string.screenshot_service_label)}\" and turn it ON. ONE time only — it stays on forever, even after reboot, and never asks again.",
@@ -208,6 +245,26 @@ fun OnboardingScreen(
             buttonLabel = "Open ROM Settings",
         ) {
             permissionManager.openManufacturerBackgroundSettings()
+        }
+
+        // v1.22.35 (targetSdk 37) LOCAL NETWORK — shared card (parent phone
+        // AND kid phone: a realtime session needs BOTH peers to hold the
+        // permission for LAN-direct media). Android 17 enforces it for
+        // target-37 apps; without the grant the link still works through
+        // the STUN/TURN relay (needs internet, a bit slower) — hence
+        // optional, never counted in allCritical. Shown only on Android
+        // 17+, where the permission is both requestable and enforced.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
+            OnboardingCard(
+                title = "5.5 Local Network (Android 17+)",
+                description = "Needed for direct phone-to-phone live streaming when both phones are on the same Wi-Fi (Android 17 security rule for apps built for the newest Android). Tap Grant and Allow. Optional — without it live streaming still works over the internet relay.",
+                status = state.permLocalNetwork,
+                buttonLabel = "Grant",
+            ) {
+                localNetworkPermission.launch(
+                    arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                )
+            }
         }
 
         // Uninstall protection (protected/kid build only). While this is

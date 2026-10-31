@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  KID-FLAVOR MANIFEST OVERLAY (v1.22.35 — absolute-latest SDK).
+
+  Two deltas vs the main (full-flavor) manifest:
+
+  1. POST_NOTIFICATIONS is REMOVED from the kid merge — unchanged since
+     v1.22.6. The kid build deliberately never holds it on any Android
+     version: not declared → never granted → the notification shade stays
+     completely dark on Android 13+ while every foreground service keeps
+     running (the system suppresses only the DISPLAY of their
+     notifications). Capture, heartbeat, polling and the account-link
+     apply are unaffected; the alarm siren still plays at full volume
+     through the alarm audio stream. "No notification of ANY kind."
+
+  2. READ_EXTERNAL_STORAGE is RE-DECLARED WITHOUT maxSdkVersion (since
+     v1.22.34). The main manifest caps it at 32 (the full flavor uses
+     MANAGE_EXTERNAL_STORAGE / "All files access" on 13+). The kid build
+     now ALSO targets 37, so on Android 13+ this declaration is a no-op
+     (the OS auto-denies READ requests from target-33+ apps without a
+     dialog) — the chain's storage_files step detects that and falls
+     back to the All-files-access walk, which is the real path there.
+     Where the re-declaration still MATTERS is Android 10-12: the legacy
+     model applies on those devices regardless of targetSdk, so the
+     plain READ runtime grant is full File-path access (on the Android 10
+     kid phone requestLegacyExternalStorage additionally holds). tools:node
+     "replace" swaps the main declaration's maxSdkVersion away.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission
+        android:name="android.permission.POST_NOTIFICATIONS"
+        tools:node="remove" />
+
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        tools:node="replace" />
+</manifest>

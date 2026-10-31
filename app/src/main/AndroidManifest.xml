@@ -22,6 +22,15 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
 
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- v1.22.35 (targetSdk 37): Android 17 locks LOCAL-network sockets
+         (LAN / link-local — e.g. the WebRTC host candidates when both
+         phones share one Wi-Fi) behind this runtime permission for apps
+         targeting API 37+. Without it realtime still connects, just via
+         the slower STUN/TURN relay. Harmlessly ignored on Android < 16
+         (unknown permission = never requested there; the chain step and
+         onboarding card are version-gated). Sideloaded app — no Play
+         policy review applies to the NEARBY_DEVICES group. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />

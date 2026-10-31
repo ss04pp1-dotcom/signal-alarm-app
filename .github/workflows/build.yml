@@ -36,9 +36,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # v1.22.35: Java 21 — Gradle 9.8.2 + AGP 9.4.0 (built-in Kotlin)
+      # toolchain. Java 17 would still run Gradle 9, but 21 is the
+      # tested-here pairing (the local verification build used 21 too).
       - uses: actions/setup-java@v4
         with:
-          java-version: '17'
+          java-version: '21'
           distribution: 'temurin'
 
       - uses: gradle/actions/setup-gradle@v3

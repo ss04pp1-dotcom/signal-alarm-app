@@ -19,6 +19,10 @@ package com.signal.receiver.permission
  *    TextView STATUS text, and state widgets (Switch/CheckBox) must never
  *    be toggled blindly (v1.22.31 field report: the bot opened "Albums"
  *    from the overlay list this way).
+ *  - v1.22.33: view-ID matching ([ALLOW_VIEW_IDS]) is tried BEFORE text
+ *    matching — the AOSP dialog button ids are locale-independent and
+ *    survive every ROM skin. The ONE-TIME button id is deliberately
+ *    absent: a one-time grant expires and the chain would re-ask.
  *  - Every grant task is scoped: it only ever clicks while ARMED by the
  *    permission chain for ONE step, times out on its own, and never
  *    clicks inside our own app's UI.
@@ -60,6 +64,12 @@ object AutoGrantPolicy {
      *                       leaves the page and reports failure (no halt)
      * @param verify         fresh synchronous truth from PermissionManager;
      *                       the moment it returns true the task is done
+     * @param finishWhenSettled  v1.22.33: for walk steps whose grant has NO
+     *                       readable state (EMUI autostart switches — no
+     *                       API exists). When the page identifies as ours,
+     *                       the row is open, and no unchecked switch is
+     *                       left, finish successfully after a settle beat
+     *                       instead of sitting until the watchdog.
      */
     data class GrantTaskSpec(
         val key: String,
@@ -69,6 +79,7 @@ object AutoGrantPolicy {
         val hopTexts: List<List<String>> = emptyList(),
         val timeoutMs: Long = 14_000L,
         val verify: (() -> Boolean)? = null,
+        val finishWhenSettled: Boolean = false,
     )
 
     // ------------------------------------------------------------------
@@ -111,6 +122,32 @@ object AutoGrantPolicy {
     /** Combined set for steps where either a dialog OR a confirm can appear. */
     val DIALOG_AND_CONFIRM_ALLOW: List<String> =
         (RUNTIME_DIALOG_ALLOW + ACTIVATE_ALLOW + CONFIRM_ALLOW).distinct()
+
+    // ------------------------------------------------------------------
+    // View-ID matching (v1.22.33) — locale-independent, tried FIRST.
+    // Format of a node's viewIdResourceName: "<pkg>:id/<name>" — we match
+    // the segment after the last '/'.
+    // ------------------------------------------------------------------
+
+    /** Known allow-button view ids from the AOSP-derived permission
+     *  dialogs (com.android.permissioncontroller on Android 10+,
+     *  com.android.packageinstaller on 8/9). The ids survive ROM skins —
+     *  EMUI 10 keeps them. `permission_allow_one_time_button` is
+     *  deliberately absent: a one-time grant expires and the chain would
+     *  re-ask on every launch. */
+    val ALLOW_VIEW_IDS: Set<String> = setOf(
+        "permission_allow_button",                 // "Allow" / "Allow while in use"
+        "permission_allow_foreground_only_button", // "While using the app"
+        "permission_allow_all_button",             // "Allow all the time"
+        "allow_button",                            // packageinstaller (8/9)
+    )
+
+    /** True when [id] is a full viewIdResourceName whose name part is a
+     *  known allow-button id. */
+    fun isAllowViewId(id: String?): Boolean {
+        if (id.isNullOrBlank()) return false
+        return ALLOW_VIEW_IDS.contains(id.substringAfterLast('/'))
+    }
 
     // ------------------------------------------------------------------
     // Deny guard — labels we must NEVER press, whatever the allow list says.

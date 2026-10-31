@@ -102,6 +102,20 @@ class PermissionManager(private val context: Context) {
             android.content.pm.PackageManager.PERMISSION_GRANTED
     }
 
+    // --- Local network (Android 17 / targetSdk 37) ---
+
+    /** v1.22.35: ACCESS_LOCAL_NETWORK — Android 17 enforces it for apps
+     *  targeting API 37+: without the grant, LAN / link-local sockets are
+     *  blocked, so the realtime WebRTC host candidates (both phones on one
+     *  Wi-Fi) die and the link falls back to the STUN/TURN relay. The
+     *  permission only exists from API 36 (Android 16, opt-in there) —
+     *  below that there is nothing to hold, so the check reports granted. */
+    fun hasLocalNetworkPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA) return true
+        return context.checkSelfPermission(android.Manifest.permission.ACCESS_LOCAL_NETWORK) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
     // --- Full-screen intent (Android 14+) ---
 
     fun canUseFullScreenIntent(): Boolean {
@@ -417,13 +431,22 @@ class PermissionManager(private val context: Context) {
      *  - Android 10 and below: the plain READ_EXTERNAL_STORAGE runtime
      *    permission (the legacy model; requestLegacyExternalStorage="true"
      *    in the manifest keeps full File-path access on Android 10).
+     *  - v1.22.34: the kid flavor ships targetSdk 28, and scoped storage
+     *    only ENFORCES at target 30+ — so on Android 11+ too the plain
+     *    READ runtime grant is full File-path access for it. Count that
+     *    (it is exactly what the chain's bot-pressed storage dialog
+     *    grants); the MANAGE walk stays the fallback for weird ROMs.
      */
-    fun hasAllFilesAccess(): Boolean =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
-            android.os.Environment.isExternalStorageManager()
-        else
-            context.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) ==
+    fun hasAllFilesAccess(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (android.os.Environment.isExternalStorageManager()) return true
+            return context.applicationInfo.targetSdkVersion < Build.VERSION_CODES.R &&
+                context.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) ==
                 android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+        return context.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
 
     /**
      * Open the system page where "All files access" is allowed for this app
