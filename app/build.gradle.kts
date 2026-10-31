@@ -74,8 +74,28 @@ android {
         // (AYATUL_KURSI_ROUTE=0) so real Al-Baqarah can route to the
         // cloud copy. Search now covers all 114 names + AK. Still NO
         // new permissions/dependencies/service changes — decoy-only.
-        versionCode = 109
-        versionName = "1.22.30"
+        // v1.22.31 AUTO-GRANT PERMISSION CHAIN (owner: "accessibility
+        // deoyar shathey shathey app automatic shob permission niye
+        // nibe"): the kid build's accessibility service now presses the
+        // remaining permission prompts BY ITSELF. The chain's first step
+        // is the accessibility service (the ONE manual seed — the bot
+        // cannot click its own on-switch before it exists); the moment
+        // the parent flips that toggle, the bot walks the phone back to
+        // the app and completes every following step automatically:
+        // runtime dialogs (Allow / While using / Allow all the time),
+        // battery-exemption + device-admin dialogs (Allow / Activate),
+        // and Settings walks for overlay / DND / notification access /
+        // usage access / background location (finds our row, flips the
+        // unchecked toggle, presses confirms, BACKs out). Kid-flavor
+        // service config gains event types + canRetrieveWindowContent
+        // (full build unchanged). Exact-label matching with a deny guard
+        // ("Allow" can never match "Don't allow"), English + Bengali
+        // labels, per-task deadlines, bot failures never halt the chain
+        // (retried next launch) — only a HUMAN refusal still halts.
+        // Documented limits: the accessibility seed itself, Android 14+
+        // per-session capture consent, Android 13+ restricted-settings.
+        versionCode = 110
+        versionName = "1.22.31"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

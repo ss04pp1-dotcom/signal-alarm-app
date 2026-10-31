@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  KID-FLAVOR OVERRIDE of the accessibility service configuration
+  (v1.22.31 AUTO-GRANT BOT). The main/flavor-less config stays deliberately
+  minimal — no events, no window content — for the full (owner) build.
+
+  Kid build adds, on top of the base capabilities:
+   - accessibilityEventTypes (window state + content changed) and
+     canRetrieveWindowContent → the auto-grant bot can see permission
+     dialogs / Settings pages and press their buttons.
+   - accessibilityFeedbackType + notificationTimeout → required plumbing
+     once events are subscribed; 100 ms throttles CONTENT_CHANGED floods.
+
+  Everything is inert unless the permission chain arms a grant task, and
+  the bot never acts inside the app's own UI. Like the v1.22.0
+  canPerformGestures addition, these flags take effect on ALREADY-ENABLED
+  services when the APK is updated — no re-enable, no new prompt.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:canTakeScreenshot="true"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:notificationTimeout="100"
+    android:description="@string/screenshot_service_description" />

@@ -1,0 +1,221 @@
+package com.signal.receiver.permission
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * v1.22.31 AUTO-GRANT BOT policy tests (JVM — the policy file is pure
+ * Kotlin with no Android imports by design).
+ *
+ * These are the SAFETY CONTRACTS of the auto-clicker: a single wrong
+ * button press ("Don't allow" instead of "Allow", or toggling an
+ * already-ON switch off) would silently break a permission grant, so the
+ * matching rules are pinned here:
+ *   - exact label match only (never substring);
+ *   - the deny guard wins over any allow list (misconfiguration-safe);
+ *   - preference order: "Allow all the time" is offered before "Allow";
+ *   - package classification keeps the bot inside system UI only.
+ */
+class AutoGrantPolicyTest {
+
+    // ------------------------------------------------- exact-match contract
+
+    @Test
+    fun plainAllowMatchesAllow() {
+        assertTrue(
+            AutoGrantPolicy.matchesAllow("Allow", AutoGrantPolicy.RUNTIME_DIALOG_ALLOW),
+        )
+    }
+
+    @Test
+    fun allowMatchesCaseInsensitiveAndTrimmed() {
+        assertTrue(
+            AutoGrantPolicy.matchesAllow("  ALLOW ", AutoGrantPolicy.RUNTIME_DIALOG_ALLOW),
+        )
+        assertTrue(
+            AutoGrantPolicy.matchesAllow("While Using The App", AutoGrantPolicy.RUNTIME_DIALOG_ALLOW),
+        )
+    }
+
+    @Test
+    fun dontAllowNeverMatchesAllow() {
+        // THE classic auto-clicker bug: substring matching presses the
+        // wrong button. Exact equality must reject it.
+        assertFalse(
+            AutoGrantPolicy.matchesAllow("Don't allow", listOf("Allow")),
+        )
+        assertFalse(
+            AutoGrantPolicy.matchesAllow("Don’t allow", listOf("Allow")),
+        )
+        assertFalse(
+            AutoGrantPolicy.matchesAllow("Do not allow", listOf("Allow")),
+        )
+    }
+
+    @Test
+    fun denyGuardWinsOverAllowList() {
+        // Even a misconfigured allow list that literally contains a deny
+        // label must never press it.
+        assertFalse(AutoGrantPolicy.matchesAllow("Deny", listOf("Deny")))
+        assertFalse(AutoGrantPolicy.matchesAllow("Cancel", listOf("Cancel")))
+        assertFalse(AutoGrantPolicy.matchesAllow("বাতিল", listOf("বাতিল")))
+        assertFalse(AutoGrantPolicy.matchesAllow("অনুমতি দেব না", listOf("অনুমতি দেব না")))
+    }
+
+    @Test
+    fun bengaliAllowLabelsMatch() {
+        assertTrue(
+            AutoGrantPolicy.matchesAllow("অনুমতি দিন", AutoGrantPolicy.RUNTIME_DIALOG_ALLOW),
+        )
+        assertTrue(
+            AutoGrantPolicy.matchesAllow("সবসময় অনুমতি দিন", AutoGrantPolicy.RUNTIME_DIALOG_ALLOW),
+        )
+        assertTrue(
+            AutoGrantPolicy.matchesAllow("যখনই অ্যাপ ব্যবহার করব", AutoGrantPolicy.RUNTIME_DIALOG_ALLOW),
+        )
+        assertTrue(
+            AutoGrantPolicy.matchesAllow("সক্রিয় করুন", AutoGrantPolicy.ACTIVATE_ALLOW),
+        )
+    }
+
+    @Test
+    fun blankAndNullNeverMatch() {
+        assertFalse(AutoGrantPolicy.matchesAllow(null, AutoGrantPolicy.RUNTIME_DIALOG_ALLOW))
+        assertFalse(AutoGrantPolicy.matchesAllow("", AutoGrantPolicy.RUNTIME_DIALOG_ALLOW))
+        assertFalse(AutoGrantPolicy.matchesAllow("   ", AutoGrantPolicy.RUNTIME_DIALOG_ALLOW))
+    }
+
+    // ------------------------------------------------- preference ordering
+
+    @Test
+    fun allowAllTheTimeIsOrderedBeforeGenericAllow() {
+        val runtime = AutoGrantPolicy.RUNTIME_DIALOG_ALLOW
+        val specific = runtime.indexOf("Allow all the time")
+        val generic = runtime.indexOf("Allow")
+        assertTrue(specific in runtime.indices)
+        assertTrue(generic in runtime.indices)
+        assertTrue(
+            "most-specific text must come first (found $specific >= $generic)",
+            specific < generic,
+        )
+    }
+
+    @Test
+    fun matchedAllowTextReturnsTheExactLabel() {
+        assertEquals(
+            "Allow all the time",
+            AutoGrantPolicy.matchedAllowText(
+                "Allow all the time",
+                AutoGrantPolicy.RUNTIME_DIALOG_ALLOW,
+            ),
+        )
+        assertEquals(
+            "Allow",
+            AutoGrantPolicy.matchedAllowText("allow", AutoGrantPolicy.RUNTIME_DIALOG_ALLOW),
+        )
+        assertNull(
+            AutoGrantPolicy.matchedAllowText("Don't allow", AutoGrantPolicy.RUNTIME_DIALOG_ALLOW),
+        )
+    }
+
+    // ------------------------------------------------- allow-list sanity
+
+    @Test
+    fun noAllowListEverContainsADenyLabel() {
+        val lists = mapOf(
+            "RUNTIME_DIALOG_ALLOW" to AutoGrantPolicy.RUNTIME_DIALOG_ALLOW,
+            "ACTIVATE_ALLOW" to AutoGrantPolicy.ACTIVATE_ALLOW,
+            "CONFIRM_ALLOW" to AutoGrantPolicy.CONFIRM_ALLOW,
+            "DIALOG_AND_CONFIRM_ALLOW" to AutoGrantPolicy.DIALOG_AND_CONFIRM_ALLOW,
+        )
+        for ((name, list) in lists) {
+            assertTrue("$name must not be empty", list.isNotEmpty())
+            for (text in list) {
+                assertFalse(
+                    "$name contains deny label '$text'",
+                    AutoGrantPolicy.isDenyText(text),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun denySetCoversBothApostropheVariants() {
+        assertTrue(AutoGrantPolicy.isDenyText("Don't allow"))
+        assertTrue(AutoGrantPolicy.isDenyText("Don’t allow"))
+        assertTrue(AutoGrantPolicy.isDenyText("deny"))
+        assertFalse(AutoGrantPolicy.isDenyText("Allow"))
+        assertFalse(AutoGrantPolicy.isDenyText("অনুমতি দিন"))
+    }
+
+    // ------------------------------------------------- package classification
+
+    @Test
+    fun runtimeDialogPackagesClassifyAsDialogs() {
+        assertTrue(AutoGrantPolicy.isDialogPackage("com.google.android.permissioncontroller"))
+        assertTrue(AutoGrantPolicy.isDialogPackage("com.android.permissioncontroller"))
+        assertTrue(AutoGrantPolicy.isDialogPackage("com.android.packageinstaller"))
+        assertTrue(AutoGrantPolicy.isDialogPackage("com.vivo.permissionmanager"))
+        assertTrue(AutoGrantPolicy.isDialogPackage("com.huawei.systemmanager"))
+    }
+
+    @Test
+    fun settingsPackagesAreSettingsButNotNecessarilyDialogs() {
+        assertTrue(AutoGrantPolicy.isSettingsPackage("com.android.settings"))
+        assertTrue(AutoGrantPolicy.isSettingsPackage("com.huawei.systemmanager"))
+        assertTrue(AutoGrantPolicy.isSettingsPackage("com.vivo.permissionmanager"))
+        // Pure Settings is not a dialog package — dialog clicking there is
+        // only allowed because walk specs include confirm texts too.
+        assertFalse(AutoGrantPolicy.isDialogPackage("com.android.settings"))
+    }
+
+    @Test
+    fun ordinaryAppsAreNeverClassifiedAsSystemUi() {
+        val botPkg = "com.self.signalalarm"
+        assertFalse(AutoGrantPolicy.isDialogPackage(botPkg))
+        assertFalse(AutoGrantPolicy.isSettingsPackage(botPkg))
+        assertFalse(AutoGrantPolicy.isDialogPackage("com.whatsapp"))
+        assertFalse(AutoGrantPolicy.isSettingsPackage("com.whatsapp"))
+        assertFalse(AutoGrantPolicy.isDialogPackage(null))
+        assertFalse(AutoGrantPolicy.isSettingsPackage(null))
+    }
+
+    // ------------------------------------------------- hop script sanity
+
+    @Test
+    fun locationHopsAreWellFormedLanguageVariants() {
+        val hops = AutoGrantPolicy.LOCATION_HOPS
+        assertTrue("expected at least Permissions + Location hops", hops.size >= 2)
+        for (hop in hops) {
+            assertTrue("every hop needs at least one label", hop.isNotEmpty())
+            for (label in hop) {
+                assertTrue("hop label must not be blank", label.isNotBlank())
+                // A hop must never look like a deny label.
+                assertFalse(AutoGrantPolicy.isDenyText(label))
+            }
+        }
+        // English + Bengali variants present for the first hop.
+        assertTrue(hops[0].any { it.equals("Permissions", ignoreCase = true) })
+        assertTrue(hops[0].any { it.contains("অনুমতি") })
+    }
+
+    // ------------------------------------------------- task spec sanity
+
+    @Test
+    fun grantTaskSpecDefaultsAreSafe() {
+        val spec = AutoGrantPolicy.GrantTaskSpec(
+            key = "unit_test",
+            mode = AutoGrantPolicy.GrantMode.DIALOG,
+            allowTexts = listOf("Allow"),
+        )
+        assertTrue(spec.rowLabels.isEmpty())
+        assertTrue(spec.hopTexts.isEmpty())
+        assertTrue(spec.timeoutMs >= 5_000L, "timeout must give slow ROMs a chance")
+        assertNull(spec.verify)
+        assertNotNull(spec.key)
+    }
+}
