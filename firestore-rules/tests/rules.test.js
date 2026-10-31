@@ -879,9 +879,15 @@ describe('call_recordings collection', () => {
     const db = kidDb('dev_kid1');
     await assertFails(db.collection('call_recordings').doc('rec_abc123').get());
     await assertFails(db.collection('call_recordings').get());
+    // A merge-set on a NON-existent doc is a CREATE (which a kid with a
+    // valid shape may do) — create the doc first, THEN the update must
+    // be denied (update/delete are owner-only).
+    await assertSucceeds(
+      db.collection('call_recordings').doc('rec_abc123').set(validRecMeta)
+    );
     await assertFails(
       db.collection('call_recordings').doc('rec_abc123')
-        .set({ ...validRecMeta, silent: true }, { merge: true })
+        .set({ silent: true }, { merge: true })
     );
     await assertFails(db.collection('call_recordings').doc('rec_abc123').delete());
     await assertFails(db.collection('call_recordings').doc('rec_abc123__c0').delete());
