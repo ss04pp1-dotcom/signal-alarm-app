@@ -183,14 +183,18 @@ object AutoGrantPolicy {
             SETTINGS_PACKAGES.any { pkg.contains(it, ignoreCase = true) })
 
     /** True for click-style widget class names — anything with "Button"
-     *  in it (Button, ImageButton, RadioButton…). Deliberately FALSE for
-     *  Switch / CheckBox / ToggleButton (clicking a state widget TOGGLES
-     *  it — a foreign already-ON switch labeled "Allow" must never be
-     *  flipped off) and for the TextView status texts Settings lists show
-     *  next to app names ("Albums — Allow", the v1.22.31 field bug). */
+     *  in it (Button, ImageButton, RadioButton…) EXCEPT the state widgets
+     *  that merely carry "Button" in their class name (ToggleButton,
+     *  CompoundButton): clicking those TOGGLES them, and a foreign
+     *  already-ON switch labeled "Allow" must never be flipped off. Also
+     *  false for Switch / CheckBox (no "Button" substring) and for the
+     *  TextView status texts Settings lists show next to app names
+     *  ("Albums — Allow", the v1.22.31 field bug). */
     fun isButtonClassName(cls: String?): Boolean {
         if (cls.isNullOrBlank()) return false
-        return cls.contains("Button")
+        if (!cls.contains("Button")) return false
+        if (cls.contains("ToggleButton") || cls.contains("CompoundButton")) return false
+        return true
     }
 
     // ------------------------------------------------------------------

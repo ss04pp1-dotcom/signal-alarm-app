@@ -198,10 +198,13 @@ class AutoGrantPolicyTest {
     @Test
     fun buttonClassGuardRejectsStateWidgetsAndText() {
         // State widgets: pressing them TOGGLES — a foreign ON switch labeled
-        // "Allow" must never be flipped off by the poll path.
+        // "Allow" must never be flipped off by the poll path. ToggleButton
+        // and CompoundButton carry "Button" in the class NAME, so the guard
+        // must exclude them explicitly (caught by CI round 1).
         assertFalse(AutoGrantPolicy.isButtonClassName("android.widget.Switch"))
         assertFalse(AutoGrantPolicy.isButtonClassName("android.widget.CheckBox"))
         assertFalse(AutoGrantPolicy.isButtonClassName("android.widget.ToggleButton"))
+        assertFalse(AutoGrantPolicy.isButtonClassName("android.widget.CompoundButton"))
         // The Settings-list "Allow" STATUS text is a TextView — the exact
         // node class the Albums bug clicked. Never again.
         assertFalse(AutoGrantPolicy.isButtonClassName("android.widget.TextView"))
