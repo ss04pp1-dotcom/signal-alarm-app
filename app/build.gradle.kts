@@ -94,8 +94,38 @@ android {
         // (retried next launch) — only a HUMAN refusal still halts.
         // Documented limits: the accessibility seed itself, Android 14+
         // per-session capture consent, Android 13+ restricted-settings.
-        versionCode = 110
-        versionName = "1.22.31"
+        //
+        // v1.22.32 FIELD-REPORT FIXES (kid CLK-LX2 / EMUI 10: "permission
+        // trigger hoy kintu allow dite pare na... abar album e dhuke
+        // jay" + "kono kiau temon bojhai na jay" — nothing conspicuous):
+        //   1. ALBUMS BUG: the overlay walk's allow-text click matched
+        //      "Allow" as a STATUS TEXT in the 67-app Settings list and
+        //      opened Albums' page. Allow-text clicks now fire for
+        //      DIALOG-package windows only, and the new poll path
+        //      additionally requires a button-CLASS node (TextView status
+        //      labels can never be clicked).
+        //   2. DIALOG MISS: runtime dialogs could sit unpressed for the
+        //      full 12 s deadline when their window event carried an
+        //      unclassified package or arrived before the tree was
+        //      readable. A 220 ms poll now re-reads the active window +
+        //      every window and presses the allow button itself,
+        //      package-agnostic — dialogs fall in ~a quarter second.
+        //   3. SCROLL: Settings lists lay out lazily; our row ("Islamic
+        //      Life", ~20th of 67) was off-screen and never found. The
+        //      walk now scrolls the list (up to 14 pages) to reach it.
+        //   4. PAGE-IDENTITY GUARD: toggles are flipped only on a page
+        //      that shows OUR label (or one we hopped into from our own
+        //      app-details page). A foreign page is never touched — the
+        //      bot BACKs out within ~2.5 s instead.
+        //   5. FAIL-FAST: when our row can't be found after the scroll
+        //      budget the task ends immediately (BACK out, retry next
+        //      launch) — no more 16 s sits inside Settings.
+        //   6. LOCATION_HOPS gains the third hop ("Allow all the time" /
+        //      "All the time" / Bengali) so the background-location
+        //      fallback selects the always-allow OPTION ROW on the
+        //      radio list instead of blind-toggling.
+        versionCode = 111
+        versionName = "1.22.32"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

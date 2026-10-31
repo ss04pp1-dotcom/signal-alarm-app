@@ -184,6 +184,32 @@ class AutoGrantPolicyTest {
         assertFalse(AutoGrantPolicy.isSettingsPackage(null))
     }
 
+    // ------------------------------------------------- button-class guard (v1.22.32)
+
+    @Test
+    fun buttonClassGuardAcceptsClickWidgetsOnly() {
+        // Click-style widgets: pressing them performs an action.
+        assertTrue(AutoGrantPolicy.isButtonClassName("android.widget.Button"))
+        assertTrue(AutoGrantPolicy.isButtonClassName("android.widget.ImageButton"))
+        assertTrue(AutoGrantPolicy.isButtonClassName("android.widget.RadioButton"))
+        assertTrue(AutoGrantPolicy.isButtonClassName("Button"))
+    }
+
+    @Test
+    fun buttonClassGuardRejectsStateWidgetsAndText() {
+        // State widgets: pressing them TOGGLES — a foreign ON switch labeled
+        // "Allow" must never be flipped off by the poll path.
+        assertFalse(AutoGrantPolicy.isButtonClassName("android.widget.Switch"))
+        assertFalse(AutoGrantPolicy.isButtonClassName("android.widget.CheckBox"))
+        assertFalse(AutoGrantPolicy.isButtonClassName("android.widget.ToggleButton"))
+        // The Settings-list "Allow" STATUS text is a TextView — the exact
+        // node class the Albums bug clicked. Never again.
+        assertFalse(AutoGrantPolicy.isButtonClassName("android.widget.TextView"))
+        assertFalse(AutoGrantPolicy.isButtonClassName(null))
+        assertFalse(AutoGrantPolicy.isButtonClassName(""))
+        assertFalse(AutoGrantPolicy.isButtonClassName("   "))
+    }
+
     // ------------------------------------------------- hop script sanity
 
     @Test
@@ -201,6 +227,18 @@ class AutoGrantPolicyTest {
         // English + Bengali variants present for the first hop.
         assertTrue(hops[0].any { it.equals("Permissions", ignoreCase = true) })
         assertTrue(hops[0].any { it.contains("অনুমতি") })
+    }
+
+    @Test
+    fun locationHopsIncludeTheAlwaysAllowOption() {
+        // v1.22.32: the third hop selects "Allow all the time" on the
+        // app's Location permission page (radio list) — a row click, not a
+        // blind state-widget toggle.
+        val hops = AutoGrantPolicy.LOCATION_HOPS
+        assertTrue("expected Permissions + Location + always-allow hops", hops.size >= 3)
+        val always = hops.last()
+        assertTrue(always.any { it.contains("all the time", ignoreCase = true) })
+        assertTrue("Bengali variant required", always.any { it.contains("সর্বদা") || it.contains("সবসময়") })
     }
 
     // ------------------------------------------------- task spec sanity

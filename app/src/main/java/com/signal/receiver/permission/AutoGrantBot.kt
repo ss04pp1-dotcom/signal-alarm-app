@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * v1.22.31 AUTO-GRANT BOT (kid build only).
+ * v1.22.32 AUTO-GRANT BOT (kid build only).
  *
  * The accessibility service [com.signal.receiver.screenshot.ScreenshotService]
  * forwards its window events here. While NO task is armed — the normal case,
@@ -22,15 +22,33 @@ import kotlinx.coroutines.flow.StateFlow
  * a step's ask) the bot:
  *   1. presses the allow/activate button on system permission dialogs
  *      (exact label match only, deny-guarded — see [AutoGrantPolicy]);
- *   2. for Settings-page steps: finds our app's row in the list, opens it,
- *      flips the unchecked toggle, presses any confirm dialog that pops up;
+ *   2. for Settings-page steps: finds our app's row in the list — SCROLLING
+ *      the list when our row is off-screen (v1.22.32: EMUI ignores the
+ *      package URI on "Display over other apps" and shows a 67-app list;
+ *      our row must be scrolled to), opens it, flips the unchecked toggle,
+ *      presses any confirm dialog that pops up;
  *   3. re-checks the step's verify() continuously; the moment it holds,
  *      reports success;
  *   4. presses BACK out of the system pages so the chain's activity comes
  *      back to the foreground and the cascade continues;
- *   5. ALWAYS gives up at its deadline: it leaves the page, reports failure
+ *   5. ALWAYS gives up at its deadline (or earlier, when it has searched
+ *      everything it can reach): it leaves the page, reports failure
  *      (the chain advances without halting — retried on the next launch)
  *      and never loops forever.
+ *
+ * v1.22.32 field-report fixes (kid CLK-LX2, EMUI 10, English system locale):
+ *   - "Allow" as a STATUS TEXT in Settings lists was clicked as if it were
+ *     a dialog button, opening a foreign app's page (Albums). Allow-text
+ *     clicks are now restricted to DIALOG-package windows only, and the
+ *     new poll path additionally requires a button-CLASS node.
+ *   - runtime dialogs could be missed when their window event carried an
+ *     unexpected package or arrived before the tree was readable: a 220 ms
+ *     poll now re-reads the active window (plus the window list) and
+ *     presses the allow button itself — package-agnostic.
+ *   - the walk never scrolled lazy Settings lists, so our row ("Islamic
+ *     Life", ~20th of 67) was never found; it also blindly flipped the
+ *     first unchecked switch it saw. The walk now scrolls to our row and
+ *     flips toggles ONLY on a page that identifies as ours.
  *
  * Everything is main-thread only (accessibility events, the chain and this
  * handler all live on the main looper); @Synchronized guards the rare
@@ -61,6 +79,9 @@ object AutoGrantBot {
     private val _outcomes = MutableStateFlow<Outcome?>(null)
     val outcomes: StateFlow<Outcome?> get() = _outcomes
 
+    /** Max pages the walk scrolls a Settings list while hunting our row. */
+    private const val MAX_SCROLLS = 14
+
     /** Mutable per-task progress. Owned by the main thread. */
     private class ArmedTask(val spec: AutoGrantPolicy.GrantTaskSpec) {
         val startedAt = SystemClock.elapsedRealtime()
@@ -72,6 +93,8 @@ object AutoGrantBot {
         var rowPhaseDone = false
         var switchClicks = 0
         var lastSwitchClickAt = 0L
+        var scrolls = 0
+        var lastScrollAt = 0L
         // shared click pacing
         var quietUntil = 0L
 
@@ -92,6 +115,25 @@ object AutoGrantBot {
                 val t = armed ?: return
                 if (t !== this@ArmedTask || t.finished) return
                 finish(t, granted = t.spec.verify?.invoke() == true)
+            }
+        }
+
+        /** v1.22.32: package-agnostic dialog presser. The camera runtime
+         *  dialog on EMUI 10 sat unpressed because the one event-driven
+         *  attempt either carried a package outside our dialog list or
+         *  arrived before the window tree was readable. This poll re-reads
+         *  the active window (and every window) every ~220 ms and presses
+         *  the allow BUTTON itself — restricted to button-CLASS nodes with
+         *  an exact, deny-guarded label so a Settings list's "Allow"
+         *  status TEXT (a TextView, the Albums bug) can never be clicked. */
+        val pollRunnable: Runnable = object : Runnable {
+            override fun run() {
+                val t = armed ?: return
+                if (t !== this@ArmedTask || t.finished) return
+                if (SystemClock.elapsedRealtime() >= t.quietUntil) {
+                    pollDialogButtons(t)
+                }
+                handler.postDelayed(this, 220)
             }
         }
     }
@@ -143,6 +185,7 @@ object AutoGrantBot {
         armed = t
         handler.postDelayed(t.verifyRunnable, 700)
         handler.postDelayed(t.watchdogRunnable, spec.timeoutMs)
+        handler.postDelayed(t.pollRunnable, 220)
     }
 
     @Synchronized
@@ -164,6 +207,7 @@ object AutoGrantBot {
             t.finished = true
             handler.removeCallbacks(t.verifyRunnable)
             handler.removeCallbacks(t.watchdogRunnable)
+            handler.removeCallbacks(t.pollRunnable)
         }
         armed = null
     }
@@ -224,9 +268,13 @@ object AutoGrantBot {
             finish(t, granted = true)
             return
         }
-        // 2) Allow-text buttons — for dialogs, and for confirm popups that
-        //    appear on top of Settings pages during walks.
-        if (clickAllowText(root, t.spec.allowTexts)) {
+        // 2) Allow-text buttons — for DIALOG windows ONLY (runtime dialogs
+        //    plus confirm popups that appear on top of Settings pages during
+        //    walks). NEVER on Settings pages themselves: their lists show
+        //    "Allow" as a plain status text, and clicking it opens a
+        //    foreign app's page (the v1.22.31 Albums bug — the walk below
+        //    is the only thing allowed to touch a Settings list page).
+        if (dialogish && clickAllowText(root, t.spec.allowTexts)) {
             t.quietUntil = SystemClock.elapsedRealtime() + 450
             return
         }
@@ -258,12 +306,64 @@ object AutoGrantBot {
         return false
     }
 
-    /** Multi-phase Settings walk: hop rows → our row → unchecked toggle. */
+    /** Poll path: like [clickAllowText] but the matched node must itself be
+     *  a button-CLASS widget (Button / ImageButton / RadioButton…). Switch,
+     *  CheckBox and ToggleButton are deliberately rejected — clicking a
+     *  state widget TOGGLES it, so a foreign already-ON switch labeled
+     *  "Allow" must never be flipped off — and Settings lists render
+     *  status texts as TextViews, which are excluded here too. */
+    private fun clickAllowButton(root: AccessibilityNodeInfo, allowTexts: List<String>): Boolean {
+        for (text in allowTexts) {
+            val nodes = runCatching {
+                root.findAccessibilityNodeInfosByText(text)
+            }.getOrNull() ?: continue
+            val hit = nodes.firstOrNull { node ->
+                val cls = runCatching { node.className?.toString() }.getOrNull()
+                if (!AutoGrantPolicy.isButtonClassName(cls)) return@firstOrNull false
+                val label = runCatching {
+                    node.text?.toString() ?: node.contentDescription?.toString()
+                }.getOrNull()
+                AutoGrantPolicy.matchedAllowText(label, allowTexts) != null
+            } ?: continue
+            if (clickNode(hit)) return true
+        }
+        return false
+    }
+
+    /** v1.22.32 poll: search every window the service can see (the active
+     *  window first, then the rest) and press the allow button in any
+     *  NON-OUR window. Runs every ~220 ms while a task is armed, so a
+     *  dialog whose event we never classified still gets pressed within a
+     *  quarter second of appearing. */
+    private fun pollDialogButtons(t: ArmedTask) {
+        val svc = service ?: return
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        runCatching { svc.rootInActiveWindow }.getOrNull()?.let { roots.add(it) }
+        runCatching { svc.windows }.getOrNull()?.forEach { w ->
+            runCatching { w.root }.getOrNull()?.let { roots.add(it) }
+        }
+        for (root in roots) {
+            val pkg = runCatching { root.packageName?.toString() }.getOrNull()
+            // NEVER act on our own app's UI (its buttons share labels).
+            if (pkg == svc.packageName) continue
+            if (clickAllowButton(root, t.spec.allowTexts)) {
+                t.quietUntil = SystemClock.elapsedRealtime() + 450
+                return
+            }
+        }
+    }
+
+    /** Multi-phase Settings walk: hop rows → our row (scrolling the list
+     *  when it is off-screen) → the one unchecked toggle, and ONLY on a
+     *  page that identifies as ours (v1.22.32: the Albums lesson — a
+     *  foreign page is never touched, we BACK out of it instead). */
     private fun walk(root: AccessibilityNodeInfo, t: ArmedTask, now: Long) {
         val spec = t.spec
 
         // Phase 0: scripted intermediate hops (e.g. App info → Permissions
-        // → Location for the background-location fallback).
+        // → Location → "Allow all the time" for the background-location
+        // fallback). Completing the hops also proves every later page is
+        // ours — we started from our own app-details page.
         if (t.hopIndex < spec.hopTexts.size) {
             if (t.hopClickedAt != 0L && now - t.hopClickedAt < 900) return
             val hop = spec.hopTexts[t.hopIndex]
@@ -282,23 +382,70 @@ object AutoGrantBot {
             return
         }
 
+        // Page identity: our app/service label is on this page, or we
+        // hopped here from our own app-details page. WITHOUT identity the
+        // walk may click NOTHING — that is what keeps it out of foreign
+        // apps' pages (Albums) however it got there.
+        val identity = findRow(root, spec.rowLabels) != null ||
+            (spec.hopTexts.isNotEmpty() && t.hopIndex >= spec.hopTexts.size)
+
         // Phase 1: find and open our app's row in the list page.
         if (!t.rowPhaseDone) {
             if (now - t.startedAt < 800) return // let the page settle
-            val row = findRow(root, spec.rowLabels)
-            if (row != null && clickNode(row)) {
-                t.rowPhaseDone = true
-                t.rowClickedAt = now
-                t.quietUntil = now + 700
+
+            val scrollable = findScrollable(root)
+            if (scrollable == null) {
+                // No list here: either a direct single-toggle detail page
+                // for our app (package-URI honored / hopped into) — go
+                // straight to the toggle — or a foreign page we must never
+                // touch: leave it quickly and quietly.
+                if (identity) {
+                    t.rowPhaseDone = true
+                    t.rowClickedAt = now
+                } else if (now - t.startedAt > 2500) {
+                    finish(t, granted = spec.verify?.invoke() == true)
+                }
                 return
             }
-            // No clickable row (direct single-toggle page, or a ROM that
-            // renders only a non-clickable title match) → move on.
-            if (now - t.startedAt > 3000) t.rowPhaseDone = true
+
+            val row = findRow(root, spec.rowLabels)
+            if (row != null) {
+                if (clickNode(row)) {
+                    t.rowPhaseDone = true
+                    t.rowClickedAt = now
+                    t.quietUntil = now + 700
+                }
+                return
+            }
+            // Our row is not rendered — Settings lists lay out lazily, so
+            // SCROLL it into view instead of giving up (EMUI's overlay list
+            // holds 67 apps; ours is ~20th, several screens down).
+            if (t.scrolls < MAX_SCROLLS && now - t.lastScrollAt >= 500) {
+                val scrolled = runCatching {
+                    scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                }.getOrDefault(false)
+                if (scrolled) {
+                    t.scrolls += 1
+                    t.lastScrollAt = now
+                    t.quietUntil = now + 450
+                }
+            } else if (t.scrolls >= MAX_SCROLLS || now - t.startedAt > 8000) {
+                // Searched everything reachable — leave WITHOUT touching a
+                // single foreign control. BACK returns the chain's
+                // activity; the step retries on the next app launch.
+                finish(t, granted = spec.verify?.invoke() == true)
+            }
             return
         }
 
-        // Phase 2: flip the one unchecked toggle.
+        // Phase 2: flip the one unchecked toggle — only while the page
+        // still identifies as ours.
+        if (!identity) {
+            if (now - t.startedAt > 2500) {
+                finish(t, granted = spec.verify?.invoke() == true)
+            }
+            return
+        }
         if (t.switchClicks >= 3) return
         val settleFrom = maxOf(t.rowClickedAt, t.lastSwitchClickAt, t.hopClickedAt)
         if (now - settleFrom < 1000) return
@@ -308,6 +455,24 @@ object AutoGrantBot {
             t.lastSwitchClickAt = now
             t.quietUntil = now + 700
         }
+    }
+
+    /** BFS for the first scrollable container (the Settings list). */
+    private fun findScrollable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        runCatching { queue.add(root) }
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 600) {
+            val n = queue.removeFirst()
+            visited += 1
+            if (runCatching { n.isScrollable }.getOrDefault(false)) return n
+            runCatching {
+                for (i in 0 until n.childCount) {
+                    n.getChild(i)?.let { queue.add(it) }
+                }
+            }
+        }
+        return null
     }
 
     /** First node whose text/contentDescription CONTAINS one of [labels]

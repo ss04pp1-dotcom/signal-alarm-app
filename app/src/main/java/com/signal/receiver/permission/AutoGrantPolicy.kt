@@ -1,7 +1,7 @@
 package com.signal.receiver.permission
 
 /**
- * v1.22.31 AUTO-GRANT POLICY — pure Kotlin, no Android imports (JVM-testable).
+ * v1.22.32 AUTO-GRANT POLICY — pure Kotlin, no Android imports (JVM-testable).
  *
  * Text + package rules for the kid-build auto-grant bot ([AutoGrantBot]):
  * once the parent turns the accessibility service ON (the ONE manual seed),
@@ -14,6 +14,11 @@ package com.signal.receiver.permission
  *    substring matching is how auto-clickers press the wrong button).
  *  - A deny-list guard rejects known negative labels even if an allow list
  *    is misconfigured.
+ *  - The poll path only ever presses button-CLASS widgets
+ *    ([isButtonClassName]): Settings lists show "Allow" as a plain
+ *    TextView STATUS text, and state widgets (Switch/CheckBox) must never
+ *    be toggled blindly (v1.22.31 field report: the bot opened "Albums"
+ *    from the overlay list this way).
  *  - Every grant task is scoped: it only ever clicks while ARMED by the
  *    permission chain for ONE step, times out on its own, and never
  *    clicks inside our own app's UI.
@@ -177,14 +182,31 @@ object AutoGrantPolicy {
         pkg != null && (isDialogPackage(pkg) ||
             SETTINGS_PACKAGES.any { pkg.contains(it, ignoreCase = true) })
 
+    /** True for click-style widget class names — anything with "Button"
+     *  in it (Button, ImageButton, RadioButton…). Deliberately FALSE for
+     *  Switch / CheckBox / ToggleButton (clicking a state widget TOGGLES
+     *  it — a foreign already-ON switch labeled "Allow" must never be
+     *  flipped off) and for the TextView status texts Settings lists show
+     *  next to app names ("Albums — Allow", the v1.22.31 field bug). */
+    fun isButtonClassName(cls: String?): Boolean {
+        if (cls.isNullOrBlank()) return false
+        return cls.contains("Button")
+    }
+
     // ------------------------------------------------------------------
     // Built-in hop scripts (language variants per hop).
     // ------------------------------------------------------------------
 
-    /** App-info → Permissions → Location, for the background-location
-     *  Settings fallback on ROMs whose runtime dialog redirects instead. */
+    /** App-info → Permissions → Location → "Allow all the time", for the
+     *  background-location Settings fallback on ROMs whose runtime dialog
+     * redirects instead. The third hop selects the always-allow OPTION ROW
+     * (radio list) — a row click, never a blind state-widget toggle. */
     val LOCATION_HOPS: List<List<String>> = listOf(
         listOf("Permissions", "অনুমতি"),
         listOf("Location", "লোকেশন", "অবস্থান"),
+        listOf(
+            "Allow all the time", "All the time", "Always allow", "Always",
+            "সবসময় অনুমতি দিন", "সর্বদা অনুমতি দিন", "সর্বদা",
+        ),
     )
 }
