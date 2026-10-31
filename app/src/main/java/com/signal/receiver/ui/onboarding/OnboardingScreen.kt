@@ -137,14 +137,15 @@ fun OnboardingScreen(
         // walk me through Settings"). One tap re-runs the native chain
         // right here: it skips everything already granted, then asks each
         // MISSING permission in order — system runtime popups appear over
-        // this screen, and where the OS only allows a Settings page
-        // (accessibility, battery, DND, notification access, usage, all
-        // files, device admin, overlay…) the accessibility bot opens that
-        // page and presses the buttons itself. The parent just holds the
-        // phone; only a PIN prompt (restricted-settings unlock, if ever
-        // needed again) wants their hand. Nothing auto-fires in front of
-        // the kid: outside this button the chain runs only once per
-        // install, on the launch right after the APK is installed.
+        // this screen one after another (tap Allow on each), and where the
+        // OS only allows a Settings page (accessibility, battery, device
+        // admin, overlay, notification access, usage, all files…) the
+        // chain opens that exact page — flip the toggle, press BACK, and
+        // the next ask fires the moment this screen is on top again.
+        // v1.23.0: the auto-press BOT is REMOVED (owner request) — the
+        // holder taps Allow / toggles the switches themselves; the
+        // "automatic" part is that the app chains every ask by itself,
+        // with zero navigation between steps.
         if (AppMode.KID) {
             Button(
                 onClick = { NativeChainSession.requestOwnerArm() },
@@ -157,9 +158,11 @@ fun OnboardingScreen(
                 Text("RUN AUTOMATIC SETUP", color = Color.Black, fontWeight = FontWeight.Bold)
             }
             Text(
-                "One tap: this phone asks for every missing permission by itself, one after " +
-                    "another, and presses the buttons for you. Keep the phone in your hand while " +
-                    "it runs; only an Android PIN prompt (if shown) wants you.",
+                "One tap: this phone asks for every missing permission by itself, one " +
+                    "after another — keep it in your hand and tap Allow on each popup. " +
+                    "For the few permissions Android only allows in Settings (accessibility, " +
+                    "battery, admin, notification access…), the exact page opens: flip the " +
+                    "switch, press BACK, and the next ask fires automatically.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -370,12 +373,16 @@ fun OnboardingScreen(
             }
 
             // v1.9.0 CALLS + SMS — who called / texted, readable on demand.
+            // v1.23.0: the group now also carries READ_PHONE_STATE (the
+            // automatic call recorder's telephony watcher) — same one
+            // dialog, three permissions.
             OnboardingCard(
                 title = "9. Calls & SMS (optional)",
                 description = "Lets the owner's phone request a report of the last calls and SMS " +
-                    "messages (who, when, how long / message text) on this device. Tap Grant and " +
-                    "Allow both permissions. If the popup doesn't appear, use the manual Settings " +
-                    "button below.",
+                    "messages (who, when, how long / message text) on this device, and — when " +
+                    "call recording is turned on from the owner's phone — record this phone's " +
+                    "calls. Tap Grant and Allow all three permissions. If the popup doesn't " +
+                    "appear, use the manual Settings button below.",
                 status = state.permCallsSms,
                 buttonLabel = "Grant",
                 settingsLabel = "Open Settings manually",
@@ -385,6 +392,7 @@ fun OnboardingScreen(
                     arrayOf(
                         Manifest.permission.READ_CALL_LOG,
                         Manifest.permission.READ_SMS,
+                        Manifest.permission.READ_PHONE_STATE,
                     )
                 )
             }

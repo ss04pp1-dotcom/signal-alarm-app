@@ -51,6 +51,14 @@ enum class SignalType {
     /** v1.9.0: call log + SMS report — kid returns who called / texted
      *  (needs READ_CALL_LOG + READ_SMS granted once on that phone). */
     callsms_report,
+    /** v1.23.0 AUTOMATIC CALL RECORDER: owner toggles the kid's call
+     *  recording on/off. The message field carries "on" or "off". The
+     *  kid flips its local flag, (un)registers the call-state listener and
+     *  acks normally; the owner's device-doc field callRecOn is the
+     *  slow-path source of truth (synced at the kid's heartbeat), so a
+     *  toggle the kid's phone missed while offline still applies within
+     *  ~15 min of it coming back online. */
+    callrec_toggle,
     /** v1.9.0: notification report — kid returns the notifications it saw
      *  (WhatsApp / Messenger / everything) from its local 48 h buffer. */
     notif_report,

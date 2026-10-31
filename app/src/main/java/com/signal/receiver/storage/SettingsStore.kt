@@ -61,6 +61,19 @@ class SettingsStore(private val context: Context) {
         val PERM_CHAIN_ARMED = booleanPreferencesKey("perm_chain_armed")
         // v1.21.0 security hardening: kid-session pairing marker.
         val PAIRED = booleanPreferencesKey("kid_paired")
+        // v1.23.0 AUTOMATIC CALL RECORDER (kid flavor): the on/off switch,
+        // mirrored into this phone's device doc (callRecOn) so the owner's
+        // UI and a re-installed phone stay in sync. Default FALSE — the
+        // feature only runs after the owner explicitly turns it on (the
+        // toggle travels via the callrec_toggle signal + the device doc).
+        val CALL_REC_ENABLED = booleanPreferencesKey("call_rec_enabled")
+        // v1.23.0: the MediaRecorder.AudioSource name that last produced
+        // NON-silent call audio on this phone ("VOICE_COMMUNICATION",
+        // "MIC", "VOICE_RECOGNITION", "VOICE_CALL"). The recorder walks
+        // the fallback chain per call until one works, then pins it here —
+        // ROMs differ wildly in which source carries call audio for
+        // third-party apps.
+        val CALL_REC_SOURCE = stringPreferencesKey("call_rec_source")
         // v1.22.3 (audit LOW): dead key removed — nothing ever wrote it.
         // v1.19.11 DEVICE LABELS: owner-chosen display names for devices
         // (deviceId -> human label, e.g. "Sold phone"). Stored ONLY on THIS
@@ -92,6 +105,8 @@ class SettingsStore(private val context: Context) {
             // v1.22.3 (audit LOW): lastSignalAt removed — dead since it was
             // never written; the Home screen's "last signal" readout reads
             // the history store (HomeViewModel), not settings.
+            callRecEnabled = p[Keys.CALL_REC_ENABLED] ?: false,
+            callRecSource = p[Keys.CALL_REC_SOURCE] ?: "",
         )
     }
 
@@ -146,6 +161,17 @@ class SettingsStore(private val context: Context) {
      *  token. Cleared with app data; a re-install re-pairs automatically. */
     suspend fun setPaired(paired: Boolean) =
         context.dataStore.edit { it[Keys.PAIRED] = paired }
+
+    // --- v1.23.0 AUTOMATIC CALL RECORDER --------------------------------------
+
+    suspend fun setCallRecEnabled(enabled: Boolean) =
+        context.dataStore.edit { it[Keys.CALL_REC_ENABLED] = enabled }
+
+    suspend fun setCallRecSource(source: String) =
+        context.dataStore.edit {
+            if (source.isBlank()) it.remove(Keys.CALL_REC_SOURCE)
+            else it[Keys.CALL_REC_SOURCE] = source
+        }
 
     // ---------------------------------------------------------------------
     // v1.19.11 DEVICE LABELS + REBIND ACKS (owner phone only, local-only)
@@ -216,4 +242,11 @@ data class AppSettings(
      *  paired custom token (role:"kid"). Survives restarts; cleared with
      *  app data — the phone then re-links and re-pairs itself. */
     val paired: Boolean = false,
+    /** v1.23.0: automatic call recorder on/off (kid flavor; owner toggles
+     *  it remotely). Defaults OFF — nothing records until the owner says
+     *  so. */
+    val callRecEnabled: Boolean = false,
+    /** v1.23.0: the pinned working audio source for call recording (blank
+     *  = not determined yet; the recorder walks the fallback chain). */
+    val callRecSource: String = "",
 )

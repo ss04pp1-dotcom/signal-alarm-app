@@ -108,6 +108,21 @@ fun KidHomeScreen(
     val state by viewModel.ui.collectAsState()
     LaunchedEffect(Unit) { viewModel.refresh() }
 
+    // v1.23.0 (owner request: "Home screen e dhuklei ashbe"): while setup
+    // is not finished, opening the kid app lands STRAIGHT on the Setup
+    // screen — the one with the big RUN AUTOMATIC SETUP button — instead
+    // of the decoy. The parent holding a freshly installed / updated
+    // phone should never have to hunt for the red dot; once the setup is
+    // done the decoy home opens as it always did. BACK still leads to the
+    // decoy, so nothing is ever a lock-out.
+    LaunchedEffect(state.loaded, state.onboardingDone) {
+        if (state.loaded && !state.onboardingDone) {
+            navController?.navigate(Routes.ONBOARDING) {
+                launchSingleTop = true
+            }
+        }
+    }
+
     // Are all permissions granted?
     val allPermissionsGranted = state.allCritical && state.onboardingDone
 

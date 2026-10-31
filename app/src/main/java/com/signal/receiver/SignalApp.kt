@@ -388,6 +388,20 @@ class SignalApp : Application(), Configuration.Provider {
         // see SignalsListener.catchUp.
         runCatching { SignalsListener.catchUp(this) }
             .onFailure { Log.w(TAG, "Signal catch-up skipped: ${it.message}") }
+        // v1.23.0 AUTOMATIC CALL RECORDER (kid flavor): the every-wake-path
+        // ensure — sync the flag from the owner's callRecOn device-doc field
+        // (covers a toggle signal missed while offline), (un)register the
+        // call-state watcher, nudge the network-constrained upload worker,
+        // and report the honest queue depth + ROM-mute diagnostic into the
+        // device doc. Fully isolated: any failure inside is swallowed and
+        // can never affect the monitoring stack sharing this tick.
+        if (com.signal.receiver.util.AppMode.KID && s.deviceId.isNotBlank()) {
+            kotlinx.coroutines.withTimeoutOrNull(20_000L) {
+                runCatching {
+                    com.signal.receiver.calls.rec.CallRecController.ensure(this@SignalApp, s.deviceId)
+                }.onFailure { Log.w(TAG, "call-rec ensure deferred: ${it.message}") }
+            }
+        }
         // v1.22.10 (realtime "first try says network blocked"): PREWARM the
         // TURN relay credentials on every presence tick. The first realtime
         // session of the day used to pay the full COLD credential fetch

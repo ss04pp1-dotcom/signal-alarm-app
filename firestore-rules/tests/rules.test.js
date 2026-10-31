@@ -807,3 +807,133 @@ describe('v1.21.4 (audit F2) — kid token that ALSO carries the owner email cla
     await assertFails(db.collection('devices').doc('dev_other').get());
   });
 });
+
+// =============================================================================
+// v1.23.0 /call_recordings — the automatic call recorder's store-and-forward
+// cloud (kid-aware-7). Identity matrix for the new collection:
+//   • owner: full read/list/create/delete (the ONLY party that consumes and
+//     removes a stored recording);
+//   • paired kid: CREATE-only, bounded to its own did, ids pinned to the
+//     recording ({recId} meta + {recId}__c{seq} chunks), payload-bounded;
+//   • everyone else: denied everything.
+// =============================================================================
+
+const validRecMeta = {
+  did: 'dev_kid1',
+  recId: 'rec_abc123',
+  status: 'ready',
+  createdAt: new Date(),
+  callAt: new Date().getTime(),
+  number: '+8801234567890',
+  name: 'Mom',
+  dir: 'in',
+  durSec: 120,
+  bytes: 900000,
+  chunkCount: 2,
+  format: 'amr',
+  silent: false,
+  src: 'VOICE_COMMUNICATION',
+  appVersion: '1.23.0',
+};
+
+const validRecChunk = (seq) => ({
+  did: 'dev_kid1',
+  recId: 'rec_abc123',
+  seq: seq,
+  data: 'enc3:dev_kid1%2312345678:' + 'A'.repeat(1024),
+  createdAt: new Date(),
+});
+
+describe('call_recordings collection', () => {
+  it('owner can create, read, list and delete recordings', async () => {
+    const db = ownerDb();
+    await assertSucceeds(
+      db.collection('call_recordings').doc('rec_abc123').set(validRecMeta)
+    );
+    await assertSucceeds(
+      db.collection('call_recordings').doc('rec_abc123__c0').set(validRecChunk(0))
+    );
+    await assertSucceeds(db.collection('call_recordings').doc('rec_abc123').get());
+    await assertSucceeds(db.collection('call_recordings').get());
+    await assertSucceeds(db.collection('call_recordings').doc('rec_abc123__c0').delete());
+    await assertSucceeds(db.collection('call_recordings').doc('rec_abc123').delete());
+  });
+
+  it('kid can CREATE its own meta doc', async () => {
+    await assertSucceeds(
+      kidDb('dev_kid1').collection('call_recordings').doc('rec_abc123').set(validRecMeta)
+    );
+  });
+
+  it('kid can CREATE its own chunk docs (id pinned to the recording)', async () => {
+    const db = kidDb('dev_kid1');
+    await assertSucceeds(
+      db.collection('call_recordings').doc('rec_abc123__c0').set(validRecChunk(0))
+    );
+    await assertSucceeds(
+      db.collection('call_recordings').doc('rec_abc123__c1').set(validRecChunk(1))
+    );
+  });
+
+  it('kid CANNOT read, list, update or delete recordings', async () => {
+    const db = kidDb('dev_kid1');
+    await assertFails(db.collection('call_recordings').doc('rec_abc123').get());
+    await assertFails(db.collection('call_recordings').get());
+    await assertFails(
+      db.collection('call_recordings').doc('rec_abc123')
+        .set({ ...validRecMeta, silent: true }, { merge: true })
+    );
+    await assertFails(db.collection('call_recordings').doc('rec_abc123').delete());
+    await assertFails(db.collection('call_recordings').doc('rec_abc123__c0').delete());
+  });
+
+  it('kid CANNOT create a meta doc for ANOTHER device', async () => {
+    await assertFails(
+      kidDb('dev_kid1').collection('call_recordings').doc('rec_evil')
+        .set({ ...validRecMeta, recId: 'rec_evil', did: 'dev_kid2' })
+    );
+  });
+
+  it('kid CANNOT create a meta doc whose id does not match its recId', async () => {
+    await assertFails(
+      kidDb('dev_kid1').collection('call_recordings').doc('rec_other')
+        .set(validRecMeta)
+    );
+  });
+
+  it('kid CANNOT create a chunk doc with an arbitrary (non-pinned) id', async () => {
+    await assertFails(
+      kidDb('dev_kid1').collection('call_recordings').doc('rec_evil__c0')
+        .set(validRecChunk(0))
+    );
+  });
+
+  it('kid CANNOT create an oversized chunk payload (>= 900 KB)', async () => {
+    const fat = { ...validRecChunk(0), data: 'A'.repeat(900000) };
+    await assertFails(
+      kidDb('dev_kid1').collection('call_recordings').doc('rec_abc123__c0').set(fat)
+    );
+  });
+
+  it('kid CANNOT spoof the dir field with an arbitrary string', async () => {
+    const bad = { ...validRecMeta, dir: 'sideways' };
+    await assertFails(
+      kidDb('dev_kid1').collection('call_recordings').doc('rec_abc123').set(bad)
+    );
+  });
+
+  it('attacker / no-email / unauthenticated are denied everything', async () => {
+    const meta = { ...validRecMeta };
+    await assertFails(attackerDb().collection('call_recordings').get());
+    await assertFails(
+      attackerDb().collection('call_recordings').doc('rec_abc123').set(meta)
+    );
+    await assertFails(noEmailDb().collection('call_recordings').get());
+    await assertFails(
+      noEmailDb().collection('call_recordings').doc('rec_abc123__c0')
+        .set(validRecChunk(0))
+    );
+    await assertFails(unauthDb().collection('call_recordings').get());
+    await assertFails(unauthDb().collection('call_recordings').doc('rec_abc123').delete());
+  });
+});

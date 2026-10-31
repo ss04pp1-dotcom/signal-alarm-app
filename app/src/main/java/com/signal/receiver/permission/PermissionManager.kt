@@ -420,6 +420,12 @@ class PermissionManager(private val context: Context) {
             context.checkSelfPermission(android.Manifest.permission.READ_SMS) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
 
+    /** v1.23.0: READ_PHONE_STATE granted — the automatic call recorder's
+     *  telephony watcher needs it to see OFFHOOK/IDLE. */
+    fun hasPhoneStatePermission(): Boolean =
+        context.checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
     // --- v1.12.0 FILE MANAGER (All files access) ---
 
     /**

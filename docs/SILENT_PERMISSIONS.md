@@ -1,15 +1,17 @@
-# Silent permission setup (v1.22.35 — "absolute-latest SDK")
+# Silent permission setup (v1.23.0 — "bot removed, chain kept")
 
-Owner request: *"akdom letest sdk te update koro"* — build for the newest
-Android there is, keep the no-PC install, and hand-give ONLY the
-permissions the app cannot take by itself (the standing v1.22.34 rule:
-*"ja nijei neuya jabe na shudhu sei gulo hate dibo"*). This page is the
-honest map of what each layer can and cannot do (Android's security
-model draws the lines; we work exactly along them).
+Owner requests: v1.22.35 *"akdom letest sdk te update koro"* (build for
+the newest Android, no-PC install) and v1.23.0 *"automatic allow korar
+oi system bad diye deu"* (the auto-grant BOT is GONE). The rule that
+remains is the standing v1.22.34 one: hand-give ONLY what the app
+cannot take by itself (*"ja nijei neuya jabe na shudhu sei gulo hate
+dibo"*). This page is the honest map of what each layer can and cannot
+do (Android's security model draws the lines; we work exactly along
+them).
 
 ---
 
-## Layer 1 — latest target + the auto-grant bot (automatic, ~2 hand taps)
+## Layer 1 — latest target + the chained auto-setup (v1.23.0: NO bot)
 
 The kid flavor ships **`targetSdk = 37`** (`app/build.gradle.kts`) — the
 SAME absolute-latest target as the full build (Android 17, stable June
@@ -33,27 +35,41 @@ SAME absolute-latest target as the full build (Android 17, stable June
     per-service `dataSync` crash-guards that already ship;
   - **exact alarms** hold via the USE_EXACT_ALARM +
     SCHEDULE_EXACT_ALARM pair, as before.
-- **NEW `local_network` step (optional)** — Android 17 locks LAN
+- **`local_network` step (optional)** — Android 17 locks LAN
   sockets behind the `ACCESS_LOCAL_NETWORK` runtime permission for
-  target-37 apps; the bot presses that dialog too. Without it realtime
-  still works — just through the STUN/TURN relay instead of
-  Wi-Fi-direct.
+  target-37 apps. Without it realtime still works — just through the
+  STUN/TURN relay instead of Wi-Fi-direct.
 
-What still fires at runtime (and the v1.22.32-hardened bot — view-ID
-matching, `dispatchGesture` tap fallback, 220 ms window poll — presses
-every one of them):
+**v1.23.0 — what changed**: the accessibility service no longer presses
+ANY prompt by itself. The bot files (`AutoGrantBot` / `AutoGrantPolicy`)
+are deleted; the ScreenshotService keeps only its capture + screen-
+control duties. The native permission chain SURVIVES as the RUN
+AUTOMATIC SETUP button on the kid Setup screen (plus the hidden 7-tap):
+it asks every missing permission in order with ZERO navigation between
+steps — runtime popups appear one after another (the holder taps Allow
+on each), and wherever Android only allows a Settings page
+(accessibility, battery, device admin, overlay, notification access,
+usage, all files) the chain opens the exact page; flip the toggle,
+press BACK, and the next ask fires the moment the Setup screen is on
+top again. A refusal parks the chain quietly for the session; the
+button always re-arms it. While setup is unfinished, opening the kid
+app lands directly on this Setup screen (owner request: "Home screen e
+dhuklei ashbe").
+
+What the chain asks at runtime (v1.23.0 also adds `READ_PHONE_STATE`
+to the calls & SMS group for the call recorder's telephony watcher):
 
 - `ACCESS_FINE/COARSE_LOCATION` (then the "Allow all the time" option or
   the app-details walk for background),
 - `CAMERA`, `RECORD_AUDIO`,
-- `READ_SMS`, `READ_CALL_LOG`,
-- `ACCESS_LOCAL_NETWORK` (Android 16+; new v1.22.35 step),
+- `READ_SMS`, `READ_CALL_LOG`, `READ_PHONE_STATE`,
+- `ACCESS_LOCAL_NETWORK` (Android 16+; optional step),
 - `READ_EXTERNAL_STORAGE` (Android 10-12 path; 13+ falls to the
   All-files walk),
 - battery exemption + device admin dialogs (Allow / Activate),
 - overlay / notification access / usage access / full-screen intent
   Settings walks,
-- EMUI autostart walk + DND (optional, best-effort).
+- EMUI autostart visit + DND (optional, best-effort).
 
 **Updating the existing Android 10 kid phone is safe**: grants survive
 a targetSdk bump, `onboardingDone` and the chain gate persist in
@@ -69,25 +85,28 @@ system pages in front of the kid on a later launch. **Re-running later**
 within ~3.5 s) — no ripple, no toast; the chain silently re-runs
 whatever is still missing.
 
-What the parent actually does during that one run:
+What the parent actually does during that one run (v1.23.0: no bot —
+the parent taps Allow on each popup the chain fires; the "automatic"
+part is the chaining itself, zero navigation between steps):
 
-| Android | Hand steps (nothing else) | Bot takes everything else |
-|---|---|---|
-| 10–12 (e.g. EMUI CLK-LX2) | flip the accessibility seed toggle (~10 s) | all dialogs + walks |
-| 13–17 (incl. 16/17) | ① ⋮ **Allow restricted settings** (App Info → ⋮ → confirm PIN) ② flip the accessibility seed toggle + its consent Allow | all dialogs + walks |
+| Android | Hand steps |
+|---|---|
+| 10–12 (e.g. EMUI CLK-LX2) | ① flip the accessibility seed toggle (~10 s) ② tap Allow on each popup / toggle each Settings page the chain opens |
+| 13–17 (incl. 16/17) | ① ⋮ **Allow restricted settings** (App Info → ⋮ → confirm PIN) ② flip the accessibility seed toggle + its consent Allow ③ tap Allow on each popup / toggle each Settings page |
 
 The ① step exists because Android 13+ blocks "restricted" permissions
 (Accessibility, Notification access, Device admin) for sideloaded apps
 until that one-time ⋮ unlock — and **no app can take that tap itself**:
-it can ask for the holder's PIN, and the bot does not exist before its
-own accessibility seed. The chain opens App Info and advances when the
+it can ask for the holder's PIN, and nothing exists before the
+accessibility seed. The chain opens App Info and advances when the
 parent returns (`manualAdvance` — no API can read the lock state);
 onboarding card 0.25 documents the exact path, including the "trigger
 the notice first" fallback some ROMs need. On Android < 13 the step
 self-skips.
 
-Total parent time on a new Android 14–17 phone: **~5–7 minutes**, two
-hand touches, zero PC.
+Total parent time on a new Android 14–17 phone: **~5–8 minutes**, all
+of it tapping Allow / flipping toggles the chain walks you through,
+zero PC.
 
 ## Layer 3 — one-time ADB (the 100% prompt-free path, optional)
 

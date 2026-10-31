@@ -20,9 +20,7 @@ import android.view.accessibility.AccessibilityEvent
 import androidx.core.content.ContextCompat
 import com.signal.receiver.SignalApp
 import com.signal.receiver.camera.DimWakeActivity
-import com.signal.receiver.permission.AutoGrantBot
 import com.signal.receiver.realtime.ControlProtocol
-import com.signal.receiver.util.AppMode
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -55,12 +53,12 @@ import java.io.ByteArrayOutputStream
  *    ("screenshot_requires_android_11") instead of a silent no-op.
  *  - FULL build: requests NO accessibility events, reads no window content,
  *    and only responds to the explicit screenshot command (config XML).
- *  - KID build (v1.22.31): the flavor's config XML additionally subscribes
- *    to window events + window content for the AUTO-GRANT BOT — once the
- *    holder enables this service (the one manual seed), the bot presses
- *    Allow/Activate on the remaining system permission prompts by itself.
- *    When no grant task is armed the event forward is a no-op, so capture
- *    and screen-control duties are byte-identical.
+ *  - v1.23.0: the AUTO-GRANT BOT is REMOVED (owner request — the service
+ *    never presses prompts on the user's behalf anymore), so the kid
+ *    flavor's extra window subscriptions are pure legacy; the service
+ *    only performs its capture + screen-control duties. The kid config
+ *    keeps its flags for one release so no config-shaped surprise rides
+ *    the update (flags alone read nothing).
  */
 class ScreenshotService : AccessibilityService() {
 
@@ -68,31 +66,21 @@ class ScreenshotService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         Log.i(TAG, "Screenshot accessibility service connected")
-        // v1.22.31: kid build — hand the bot the service reference so it can
-        // read windows and click while a grant task is armed. No-op (and
-        // compile-time eliminated in the full build) otherwise.
-        if (AppMode.KID) AutoGrantBot.attach(this)
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        if (AppMode.KID) AutoGrantBot.detach()
         instance = null
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        if (AppMode.KID) AutoGrantBot.detach()
         instance = null
         super.onDestroy()
     }
 
-    // v1.22.31: the KID flavor's service config now subscribes to window
-    // events + canRetrieveWindowContent (the full build's config stays
-    // minimal — no events, no content reads). Forward everything to the
-    // auto-grant bot; it returns on its first line whenever no grant task
-    // is armed, so the capture/control duties below are unaffected.
+    // v1.23.0: the auto-grant bot is gone; events are not consumed.
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (AppMode.KID) AutoGrantBot.onEvent(event)
+        // no-op (the service exists for capture + screen control)
     }
     override fun onInterrupt() { /* no-op */ }
 

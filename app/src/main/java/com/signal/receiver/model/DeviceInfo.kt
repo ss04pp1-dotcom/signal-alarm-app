@@ -108,6 +108,30 @@ data class DeviceInfo(
      * so a tampered cloud field cannot change what the owner sees.
      */
     val ownerLabel: String? = null,
+    /**
+     * v1.23.0 AUTOMATIC CALL RECORDER: the OWNER-written desired state for
+     * this kid phone ("callRecOn" in the device doc). The kid syncs its
+     * local flag from this at every heartbeat, so a toggle its phone
+     * missed while offline still applies the moment it returns. Null = the
+     * owner never toggled it (or that phone runs an older app).
+     */
+    val callRecOn: Boolean? = null,
+    /**
+     * v1.23.0: KID-reported count of finished recordings still waiting in
+     * this phone's local queue (not yet uploaded — no internet since the
+     * call ended). Written into the device doc by the kid's heartbeat;
+     * read by the owner's Call Recordings card as "X waiting on phone".
+     * Null = older app / feature never enabled.
+     */
+    val callRecPending: Int? = null,
+    /**
+     * v1.23.0: KID-reported diagnostic — true when the phone's ROM mutes
+     * the microphone during calls for third-party apps (every audio source
+     * in the fallback chain produced digital silence). Honest flag so the
+     * owner sees "this phone's system blocks call audio" instead of
+     * wondering why the files are empty. Null = not (yet) observed.
+     */
+    val callRecMuted: Boolean? = null,
 ) {
     /**
      * One periodic location history point. Kept as a nested type so the

@@ -181,6 +181,13 @@ class FirestoreRepository(
                 // cannot flood the UI. Null/blank = no name set.
                 ownerLabel = doc.getString("ownerLabel")
                     ?.takeIf { it.isNotBlank() }?.take(40),
+                // v1.23.0 AUTOMATIC CALL RECORDER (absent on old versions):
+                // owner-written desired state + kid-reported queue depth and
+                // ROM-mute diagnostic.
+                callRecOn = doc.getBoolean("callRecOn"),
+                callRecPending = (doc.get("callRecPending") as? Long)?.toInt()
+                    ?: (doc.get("callRecPending") as? Int),
+                callRecMuted = doc.getBoolean("callRecMuted"),
             )
         }
     }
@@ -1358,6 +1365,190 @@ class FirestoreRepository(
                 null
             }
         }
+    }
+
+    // =========================================================================
+    // v1.23.0 AUTOMATIC CALL RECORDER — /call_recordings store-and-forward.
+    //
+    // Doc layout (rules: kid-aware-7):
+    //   meta  /call_recordings/{recId}      — kid-written once per recording;
+    //   chunk /call_recordings/{recId}__c{seq} — kid-written, encrypted
+    //     (enc3 per-device key, same envelope as every other media payload).
+    //
+    // Lifecycle: kid uploads when online, deletes its LOCAL copy after every
+    // chunk write is acked; the cloud docs live until the OWNER's app has
+    // reassembled + saved the audio locally, at which point the owner deletes
+    // the meta + all chunk docs. The Worker's TTL cron does NOT sweep this
+    // collection (signals + rt_sessions only) — by design.
+    // =========================================================================
+
+    /** One call-recording meta row (as stored / parsed from Firestore). */
+    data class CallRecMeta(
+        val recId: String,
+        val did: String,
+        val callAt: Long,
+        val number: String,
+        val name: String,
+        val dir: String,          // "in" | "out" | "unknown"
+        val durSec: Long,
+        val bytes: Long,
+        val chunkCount: Int,
+        val format: String,       // "amr"
+        val silent: Boolean,
+        val src: String,          // the MediaRecorder.AudioSource that produced it
+        val createdAt: Long,
+    )
+
+    private fun callRecDocRef(recId: String): com.google.firebase.firestore.DocumentReference =
+        fs.collection(Constants.FS_COLLECTION_CALL_RECS).document(recId)
+
+    /**
+     * Kid side: create (or idempotently overwrite) one recording's META doc.
+     * Field shapes must satisfy the kid-aware-7 rules exactly — did is the
+     * WRITER's deviceId stamp, docId == recId, dir is one of the three
+     * allowed literals, numbers are bounded.
+     */
+    suspend fun createCallRecMeta(meta: CallRecMeta): Result<Unit> = runCatching {
+        val myDid = settingsStore.data.first().deviceId
+        fs.collection(Constants.FS_COLLECTION_CALL_RECS)
+            .document(meta.recId)
+            .set(
+                mapOf(
+                    "did" to myDid,
+                    "recId" to meta.recId,
+                    "status" to "ready",
+                    "createdAt" to Timestamp.now(),
+                    "callAt" to meta.callAt,
+                    "number" to meta.number.take(63),
+                    "name" to meta.name.take(119),
+                    "dir" to if (meta.dir in listOf("in", "out", "unknown")) meta.dir else "unknown",
+                    "durSec" to meta.durSec.coerceIn(0L, 14400L),
+                    "bytes" to meta.bytes.coerceIn(0L, 67_108_864L),
+                    "chunkCount" to meta.chunkCount.coerceIn(0, Constants.CALLREC_MAX_CHUNKS),
+                    "format" to meta.format.take(7),
+                    "silent" to meta.silent,
+                    "src" to meta.src.take(31),
+                    "appVersion" to Constants.APP_VERSION.take(31),
+                )
+            )
+            .await()
+    }
+
+    /**
+     * Kid side: write ONE encrypted chunk doc ({recId}__c{seq}). dataPayload
+     * is already the enc3 envelope string (PayloadCrypto.encryptToPayload of
+     * the raw chunk bytes); the rules bound it to < 900 KB.
+     */
+    suspend fun writeCallRecChunk(recId: String, seq: Int, dataPayload: String): Result<Unit> = runCatching {
+        val myDid = settingsStore.data.first().deviceId
+        fs.collection(Constants.FS_COLLECTION_CALL_RECS)
+            .document("${recId}__c$seq")
+            .set(
+                mapOf(
+                    "did" to myDid,
+                    "recId" to recId,
+                    "seq" to seq,
+                    "data" to dataPayload,
+                    "createdAt" to Timestamp.now(),
+                )
+            )
+            .await()
+    }
+
+    /**
+     * Owner side: every stored recording meta (optionally only one device's).
+     * Grouped/sorted by the caller; per-device separation happens in the UI
+     * by the did each meta carries.
+     */
+    suspend fun listCallRecMetas(did: String? = null): Result<List<CallRecMeta>> = runCatching {
+        val q = if (did.isNullOrBlank()) {
+            fs.collection(Constants.FS_COLLECTION_CALL_RECS)
+        } else {
+            fs.collection(Constants.FS_COLLECTION_CALL_RECS).whereEqualTo("did", did)
+        }
+        q.get().await().documents.mapNotNull { doc ->
+            val recId = doc.getString("recId") ?: doc.id
+            // Chunk docs also live in this collection — skip them (no callAt).
+            if (doc.getString("status") == null && doc.get("callAt") == null) return@mapNotNull null
+            CallRecMeta(
+                recId = recId,
+                did = doc.getString("did") ?: "",
+                callAt = (doc.get("callAt") as? Long) ?: 0L,
+                number = doc.getString("number") ?: "",
+                name = doc.getString("name") ?: "",
+                dir = doc.getString("dir") ?: "unknown",
+                durSec = (doc.get("durSec") as? Long) ?: 0L,
+                bytes = (doc.get("bytes") as? Long) ?: 0L,
+                chunkCount = (doc.get("chunkCount") as? Long)?.toInt() ?: 0,
+                format = doc.getString("format") ?: "amr",
+                silent = doc.getBoolean("silent") ?: false,
+                src = doc.getString("src") ?: "",
+                createdAt = (doc.get("createdAt") as? Timestamp)?.toDate()?.time ?: 0L,
+            )
+        }
+    }
+
+    /**
+     * Owner side: read ONE chunk's encrypted payload back. Null when the doc
+     * is missing (a partial upload interrupted mid-way — the kid's worker
+     * will have rewritten it by its next run) or unreadable.
+     */
+    suspend fun readCallRecChunk(recId: String, seq: Int): String? = runCatching {
+        callRecDocRef("${recId}__c$seq").get().await().getString("data")
+    }.getOrNull()
+
+    /**
+     * Owner side: wipe one recording's cloud copy (meta + every chunk doc)
+     * after the audio has been received and saved locally. Best-effort per
+     * doc — a failed single delete is retried on the next sync pass because
+     * the meta doc (which the sync lists) is only removed when it deletes.
+     */
+    suspend fun deleteCallRecDocs(recId: String, chunkCount: Int): Result<Unit> = runCatching {
+        for (seq in 0 until chunkCount.coerceIn(0, Constants.CALLREC_MAX_CHUNKS)) {
+            runCatching { callRecDocRef("${recId}__c$seq").delete().await() }
+        }
+        callRecDocRef(recId).delete().await()
+    }
+
+    /**
+     * Owner side: flip the call-recording desired state for ONE kid phone
+     * (field "callRecOn" on its device doc). Merge-write, so nothing else in
+     * the doc moves. The kid applies it at its next heartbeat even when it
+     * never saw the callrec_toggle signal (offline >24 h, TTL-swept doc).
+     */
+    suspend fun setDeviceCallRecOn(deviceId: String, on: Boolean): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .set(mapOf("callRecOn" to on), com.google.firebase.firestore.SetOptions.merge())
+            .await()
+    }
+
+    /**
+     * Kid side: read the owner's desired state from THIS phone's device doc
+     * (callRecOn). Null when the owner never toggled it / the doc is
+     * unreadable — the caller then keeps its local flag.
+     */
+    suspend fun readDeviceCallRecOn(deviceId: String): Boolean? = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .get().await().getBoolean("callRecOn")
+    }.getOrNull()
+
+    /**
+     * Kid side: report the recorder's live state into THIS phone's device
+     * doc (merge): queue depth + ROM-mute diagnostic, so the owner's Call
+     * Recordings card can show "3 waiting on phone" honestly. Never throws.
+     */
+    suspend fun mergeCallRecState(deviceId: String, pending: Int, muted: Boolean) {
+        runCatching {
+            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                .set(
+                    mapOf(
+                        "callRecPending" to pending.coerceIn(0, 999),
+                        "callRecMuted" to muted,
+                    ),
+                    com.google.firebase.firestore.SetOptions.merge(),
+                )
+                .await()
+        }.onFailure { Log.w(TAG, "callRec state merge failed: ${it.message}") }
     }
 
     companion object { private const val TAG = "FirestoreRepository" }

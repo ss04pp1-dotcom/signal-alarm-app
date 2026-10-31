@@ -41,7 +41,7 @@ rules_version = '2';
 //     targetDid with the owner-owned fields frozen — the pre-H1 shared-
 //     writable residual is CLOSED in this file.
 //
-// RULES_VERSION: kid-aware-6
+// RULES_VERSION: kid-aware-7
 // v1.22.5 (audit R4): the version line above is machine-checked by
 // firestore-rules/check_rules_version.mjs on every rules change and
 // stamped into every deployment (see the "Deploy Backends" workflow),
@@ -62,7 +62,15 @@ rules_version = '2';
 // targetDeviceId/did — the "any kid can list every device's command
 // metadata" residual is closed; chunkForKid() additionally pins the doc
 // id to "{liveStreamId}__c{seq}" so a compromised kid can no longer
-// create arbitrary-id docs in /signals).
+// create arbitrary-id docs in /signals), kid-aware-7 = v1.23.0 (NEW
+// /call_recordings collection — the automatic call recorder's store-and-
+// forward cloud. Kid sessions may only CREATE their OWN meta + chunk
+// docs (did-bounded, id-pinned to the recording, payload-size-bounded);
+// read/update/delete stay owner-only — the OWNER's app is the only party
+// that ever consumes or removes a stored recording, which is exactly the
+// "kid uploads when online, owner receives, then the cloud copy is
+// deleted" contract. A kid can never read another device's recordings,
+// never delete its own evidence, never widen a doc id.)
 //
 // DEPLOYMENT GAP — CLOSED 2026-10-24 (see docs/SECURITY.md "Deployed rules
 // state"): the owner granted roles/firebaserules.admin to the CI service
@@ -334,6 +342,100 @@ service cloud.firestore {
         || (isKid()
           && resource.data.targetDid is string
           && resource.data.targetDid == myDid());
+    }
+
+    // v1.23.0 AUTOMATIC CALL RECORDER — store-and-forward cloud.
+    //
+    // THE FLOW these rules serve (owner's spec):
+    //   1. the kid phone records every call, keeps the file ONLY until the
+    //      next internet window, then uploads it here in <=512 KB chunks
+    //      (per-chunk AES-GCM under the device's enc3 media key — same
+    //      envelope every other media payload uses) and deletes its local
+    //      copy the moment every chunk write is acked;
+    //   2. the docs LIVE HERE (no TTL cron touches this collection — the
+    //      Worker's sweep only covers /signals and /rt_sessions) until the
+    //      OWNER's phone receives them;
+    //   3. the owner's app downloads a recording's chunks, reassembles +
+    //      saves it locally, then DELETES the meta + every chunk doc here;
+    //   4. the owner can then keep, export ("save to phone") or delete the
+    //      local copy freely.
+    //
+    // Doc shapes:
+    //   meta  /call_recordings/{recId}      {did, recId==docId, status,
+    //        createdAt, callAt, number, name, dir, durSec, bytes,
+    //        chunkCount, format, silent, src, appVersion}
+    //   chunk /call_recordings/{recId}__c{seq} {did, recId, seq, data,
+    //        createdAt} — data = encrypted base64, always < 900 KB so the
+    //        whole doc stays safely under Firestore's 1 MB limit.
+    match /call_recordings/{docId} {
+      // A paired kid may append ONE recording's meta doc. The id is pinned
+      // to the recording (docId == recId), the writer is pinned to its own
+      // did claim, and the fields the owner's UI parses stay type- and
+      // size-bounded. "silent" (the ROM muted the mic during the call) is
+      // an honest bool the kid may set — it can never fabricate audio,
+      // only flag its absence.
+      function recMetaForKid() {
+        return isKid()
+          && request.resource.data.did is string
+          && request.resource.data.did == myDid()
+          && request.resource.data.did.size() < 128
+          && request.resource.data.recId is string
+          && request.resource.data.recId == docId
+          && request.resource.data.recId.size() < 64
+          && request.resource.data.recId.matches('^[A-Za-z0-9_-]{1,64}$')
+          && request.resource.data.status is string
+          && request.resource.data.status == 'ready'
+          && request.resource.data.number is string
+          && request.resource.data.number.size() < 64
+          && request.resource.data.name is string
+          && request.resource.data.name.size() < 120
+          && request.resource.data.dir is string
+          && (request.resource.data.dir == 'in'
+              || request.resource.data.dir == 'out'
+              || request.resource.data.dir == 'unknown')
+          && request.resource.data.durSec is number
+          && request.resource.data.durSec >= 0
+          && request.resource.data.durSec <= 14400
+          && request.resource.data.bytes is number
+          && request.resource.data.bytes >= 0
+          && request.resource.data.bytes <= 67108864
+          && request.resource.data.chunkCount is int
+          && request.resource.data.chunkCount >= 0
+          && request.resource.data.chunkCount <= 4096
+          && request.resource.data.format is string
+          && request.resource.data.format.size() < 8;
+      }
+      // A paired kid may append ONE recording's chunk docs. The doc id is
+      // pinned to "^" + recId + "__c[0-9]+$" (same trick chunkForKid() in
+      // /signals uses — a compromised kid can never create arbitrary-id
+      // docs here), the writer is pinned to its own did, and the encrypted
+      // payload is size-bounded. The recId is constrained to the id-safe
+      // alphabet first so the concatenated matches() pattern can never be
+      // smuggled regex metacharacters.
+      function recChunkForKid() {
+        return isKid()
+          && request.resource.data.did is string
+          && request.resource.data.did == myDid()
+          && request.resource.data.did.size() < 128
+          && request.resource.data.recId is string
+          && request.resource.data.recId.size() > 0
+          && request.resource.data.recId.size() < 64
+          && request.resource.data.recId.matches('^[A-Za-z0-9_-]{1,64}$')
+          && docId.matches('^' + request.resource.data.recId + '__c[0-9]+$')
+          && request.resource.data.seq is int
+          && request.resource.data.seq >= 0
+          && request.resource.data.seq <= 4095
+          && request.resource.data.data is string
+          && request.resource.data.data.size() > 0
+          && request.resource.data.data.size() < 900000;
+      }
+
+      // Only the owner ever reads, updates or removes a stored recording:
+      // the kid has no read-back need (its uploads are create-only writes)
+      // and must never be able to delete its own recordings from the cloud.
+      allow get, list: if isOwner();
+      allow create: if isOwner() || recMetaForKid() || recChunkForKid();
+      allow update, delete: if isOwner();
     }
 
     // v1.21.0: server-only media keys (/api/key). The Worker's service

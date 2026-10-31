@@ -896,6 +896,31 @@ object SignalHandler {
                 }
             }
 
+            // v1.23.0 AUTOMATIC CALL RECORDER — the owner flipped the kid's
+            // call recording on/off. Message carries "on" or "off". The
+            // local flag flips, the call-state watcher (un)registers, and
+            // the normal "delivered" ack flows. The callRecOn device-doc
+            // field is the slow-path source of truth synced at every
+            // heartbeat, so a signal this phone missed while offline still
+            // applies the moment it reconnects.
+            SignalType.callrec_toggle -> {
+                val on = !signal.message.lowercase().contains("off")
+                runCatching {
+                    app.settingsStore.setCallRecEnabled(on)
+                    if (on) {
+                        com.signal.receiver.calls.rec.CallRecController.start(context)
+                    } else {
+                        com.signal.receiver.calls.rec.CallRecController.stop()
+                    }
+                }.onFailure {
+                    Log.e(TAG, "callrec_toggle handler failed: ${it.message}")
+                    failed = true
+                    app.firestoreRepository.markSignalFailed(
+                        signal.signalId, "callrec_toggle_failed"
+                    )
+                }
+            }
+
             // v1.9.0 NOTIFICATIONS — kid returns the notifications it captured
             // (WhatsApp / Messenger / everything, local 48 h buffer, encrypted
             // into this signal doc; the owner's app displays it and wipes the

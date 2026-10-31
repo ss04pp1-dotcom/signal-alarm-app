@@ -1,0 +1,132 @@
+package com.signal.receiver.calls.rec
+
+import android.content.Context
+import android.util.Base64
+import android.util.Log
+import com.signal.receiver.SignalApp
+import com.signal.receiver.util.PayloadCrypto
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+
+/**
+ * v1.23.0 OWNER SIDE — the receive-and-clean engine.
+ *
+ * "owner er phone shob receive korle cloud theke delete hoye jabe":
+ * for every meta doc in /call_recordings this phone does not hold yet:
+ *   1. fetch + decrypt every chunk ({recId}__c{seq}) — the enc3 per-device
+ *      media keys are already loaded on the owner phone (ensureAllKeys);
+ *   2. reassemble + verify the byte count against the meta;
+ *   3. save it into the local vault (OwnerCallRecStore);
+ *   4. ONLY THEN delete the cloud meta + chunk docs;
+ *   5. a single missing chunk skips the whole recording for THIS pass —
+ *      the kid's worker re-pushes idempotently, the next pass picks it up.
+ *
+ * A pass also sweeps cloud leftovers for recordings whose local file the
+ * owner already holds (a previous delete-cloud step that died midway):
+ * those docs go without re-downloading.
+ *
+ * ISOLATION: every recording is processed inside its own runCatching — one
+ * bad doc can never block the rest or crash the caller.
+ */
+object CallRecSync {
+
+    private const val TAG = "CallRecSync"
+    /** Per-chunk fetch ceiling — mirrors the kid-side upload ceiling. */
+    private const val CHUNK_TIMEOUT_MS = 60_000L
+    /** One pass keeps the work bounded; the next pass continues. */
+    private const val MAX_PER_PASS = 12
+
+    data class Result(
+        val received: Int,
+        val cleanedOnly: Int,
+        val waiting: Int,
+        val decodeFailures: Int,
+    )
+
+    /** Run one full pass (list everything, receive what is missing). Call
+     *  from the owner's app scope / ViewModel; runs on IO. */
+    suspend fun syncOnce(app: SignalApp): Result = withContext(Dispatchers.IO) {
+        val metas = app.firestoreRepository.listCallRecMetas()
+            .getOrNull()
+            ?.sortedBy { it.createdAt }
+            ?: run {
+                Log.w(TAG, "list failed — nothing to do this pass")
+                return@withContext Result(0, 0, 0, 0)
+            }
+
+        var received = 0
+        var cleanedOnly = 0
+        var waiting = 0
+        var decodeFailures = 0
+
+        for (meta in metas) {
+            if (received + cleanedOnly >= MAX_PER_PASS) {
+                waiting++
+                continue
+            }
+            runCatching {
+                val alreadyOwned = OwnerCallRecStore.audioFile(app, meta.recId) != null
+                if (alreadyOwned) {
+                    // Held locally; finish the interrupted cloud wipe.
+                    app.firestoreRepository.deleteCallRecDocs(meta.recId, meta.chunkCount)
+                    cleanedOnly++
+                    Log.i(TAG, "cleaned leftover cloud docs for ${meta.recId}")
+                    return@runCatching
+                }
+
+                // Fetch + decrypt every chunk. Any miss = not ready yet.
+                val buffer = ByteArrayOutputStream(meta.bytes.toInt().coerceAtLeast(1024))
+                var ok = true
+                for (seq in 0 until meta.chunkCount.coerceIn(0, com.signal.receiver.util.Constants.CALLREC_MAX_CHUNKS)) {
+                    val payload = withTimeoutOrNull(CHUNK_TIMEOUT_MS) {
+                        app.firestoreRepository.readCallRecChunk(meta.recId, seq)
+                    }
+                    if (payload == null) {
+                        ok = false
+                        break
+                    }
+                    val plain = PayloadCrypto.decodePayload(payload)
+                    if (plain == null) {
+                        ok = false
+                        decodeFailures++
+                        Log.w(TAG, "chunk $seq of ${meta.recId} did not decode (media key?) — skipped")
+                        break
+                    }
+                    buffer.write(plain)
+                }
+                if (!ok) {
+                    waiting++
+                    return@runCatching
+                }
+
+                val audio = buffer.toByteArray()
+                val saved = audio.isNotEmpty() && OwnerCallRecStore.save(app, meta, audio)
+                if (saved) {
+                    // RECEIVED — the cloud copy goes, exactly per the spec.
+                    app.firestoreRepository.deleteCallRecDocs(meta.recId, meta.chunkCount)
+                    received++
+                    Log.i(
+                        TAG,
+                        "received ${meta.recId}: ${audio.size} B, ${meta.chunkCount} chunk(s) — cloud wiped"
+                    )
+                } else {
+                    waiting++
+                    Log.w(TAG, "local save failed for ${meta.recId} — cloud copy KEPT")
+                }
+            }.onFailure {
+                Log.e(TAG, "recording ${meta.recId} failed this pass: ${it.message}")
+                waiting++
+            }
+        }
+        return@withContext Result(received, cleanedOnly, waiting, decodeFailures)
+    }
+
+    /** Convenience for the ViewModel: total cloud docs for ONE device
+     *  (metas only — the listCallRecMetas shape already skips chunks). */
+    suspend fun cloudCountFor(app: SignalApp, did: String): Int =
+        runCatching {
+            app.firestoreRepository.listCallRecMetas(did).getOrDefault(emptyList()).size
+        }.getOrDefault(0)
+}

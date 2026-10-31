@@ -1997,6 +1997,10 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             }
         }
 
+        // --- v1.23.0 AUTOMATIC CALL RECORDER: per-phone recordings vault ---
+        Spacer(modifier = Modifier.height(16.dp))
+        CallRecordingsSection(state = state, viewModel = viewModel)
+
         // --- v1.12.0 FILE MANAGER: browse + download the other phone's files ---
         Spacer(modifier = Modifier.height(16.dp))
         Text("Anti-theft: File Manager", style = MaterialTheme.typography.titleMedium, color = Amber)

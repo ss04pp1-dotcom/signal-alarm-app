@@ -307,6 +307,16 @@ data class SenderUiState(
      *  true = loud main speaker (default — the user's request), false =
      *  earpiece. Toggleable live from both session cards. */
     val speakerOn: Boolean = true,
+    /** v1.23.0 AUTOMATIC CALL RECORDER — received recordings (ALL devices;
+     *  the card filters by the picker's selected phone, which is the
+     *  per-phone separation the owner asked for). */
+    val callRecs: List<com.signal.receiver.calls.rec.OwnerCallRecStore.Owned> = emptyList(),
+    /** A receive/clean pass is running (auto on open, manual via SYNC). */
+    val callRecSyncing: Boolean = false,
+    /** The on/off toggle command for the selected phone is in flight. */
+    val callRecToggling: Boolean = false,
+    /** Cloud recordings still waiting for THIS sync pass / next pass. */
+    val callRecCloudWaiting: Int = 0,
 )
 
 /**

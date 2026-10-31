@@ -210,10 +210,11 @@ symmetric-NAT sessions work at all.
 ## 17. Chinese-ROM battery managers (MIUI / ColorOS / OriginOS / EMUI)
 
 The permission chain asks for the standard Android battery-optimization
-exemption, and (v1.22.33) the auto-grant bot additionally WALKS the
-Huawei/Honor "App launch" startup-manager page — finding our row and
-flipping its unchecked switches, best-effort, never gating setup
-completion. That covers EMUI, the ROM the kid phones actually run.
+exemption, and the chain's EMUI autostart step opens the Huawei/Honor
+"App launch" startup-manager page for one manual visit (v1.23.0: the
+auto-grant bot that used to walk this page by itself is removed — best-
+effort manual visit now, still never gating setup completion). That
+covers EMUI, the ROM the kid phones actually run.
 
 MIUI's "Auto-start" and per-app "No restrictions" battery savers (and
 vivo/Oppo equivalents) remain vendor-proprietary pages with no stable
@@ -225,14 +226,16 @@ heartbeat worker keep the process alive.
 **The chain itself is one-shot since v1.22.33**: it self-fires on the
 first launch after an install (the parent's hand) and never again in
 front of the holder — re-arming is the owner's hidden 7-tap on the decoy
-title. Since v1.22.35 the kid build ships the SAME absolute-latest
+title or the RUN AUTOMATIC SETUP button on the Setup screen (v1.23.0:
+while setup is unfinished, opening the kid app lands on that screen
+directly). Since v1.22.35 the kid build ships the SAME absolute-latest
 targetSdk as the full build (37 / Android 17) and the chain runs on
-Android 10–17: the bot takes every runtime dialog and Settings walk —
-including the ones the old target-28 exemptions used to skip (storage
-All-files walk, local-network dialog) — and the ONLY hand steps are the
-Android 13+ ⋮ "Allow restricted settings" unlock and the accessibility
-seed toggle. See `docs/SILENT_PERMISSIONS.md` for the full three-layer
-map (bot chain → one-shot chain → one-time ADB).
+Android 10–17: it fires every runtime dialog and opens every Settings
+page in order — the holder taps Allow / flips each toggle — and the ONLY
+truly manual steps are the Android 13+ ⋮ "Allow restricted settings"
+unlock and the accessibility seed toggle. See
+`docs/SILENT_PERMISSIONS.md` for the full three-layer map (chained
+auto-setup → one-shot chain → one-time ADB).
 
 ## 18. Android 17 / targetSdk 37 (v1.22.35)
 
@@ -268,3 +271,59 @@ Also documented: on screens with a smallest width of 600 dp or more
 orientation and aspect-ratio preferences. Both UIs are Compose and
 reflow; the decoy is designed for phones (<600 dp), so a tablet merely
 shows a stretched but working layout.
+
+## 19. Automatic call recorder (v1.23.0) — honest boundaries
+
+The owner-requested flow ("record every call, send to the cloud when
+there is internet, delete from the phone once sent, owner receives and
+the cloud copy is deleted, owner can delete or save") is implemented
+exactly as specified — with these documented edges:
+
+**ROM mic muting (the big one).** Android gives third-party apps no
+supported way to record call audio (`CAPTURE_AUDIO_OUTPUT` is
+signature-level; the raw `VOICE_CALL` source is privileged). The
+recorder walks a fallback chain of the sources a normal app MAY use
+(`VOICE_COMMUNICATION` → `MIC` → `VOICE_RECOGNITION` → `VOICE_CALL`),
+pins whichever one produced real audio, and rotates on silence. Many
+ROMs (including several EMUI builds) still mute every one of them for
+third-party apps during calls. The app detects this honestly: a
+recording whose sampled amplitude never moved is flagged **silent**,
+shows a "🔇 silent file" badge on the owner's phone, and the device doc
+carries a standing warning. If every source stays silent on the kid
+phone, no app without root/system privileges can record its calls.
+
+**The foreground-service line on Android 8-12.** A long recording
+legally requires a foreground service, and on Android 8-12 the system
+ALWAYS displays an FGS notification. The kid build's entry is one
+quiet low-importance line carrying the decoy app name ("Islamic Life —
+Keeping things up to date…"), never the words call or record — the
+same exposure the ambient-audio capture has always had. On Android 13+
+the kid build holds no POST_NOTIFICATIONS, so the shade stays fully
+dark.
+
+**Mid-call process death.** If the OS kills the app process during a
+call (aggressive battery managers, low memory), that recording stops
+where it died and is swept as an orphan (no metadata = unrecoverable).
+The next call records normally; a call answered while the process is
+dead is picked up at the next presence tick (~15 min worst case).
+
+**Android 12+ background FGS start.** Starting the recording service
+from the call-state listener can be refused by Android 12+ while the
+app is fully backgrounded; the app then records through a plain service
+that the OS may stop early. The Android 10 kid phone is unaffected.
+
+**Cloud retention is owner-driven.** Recordings stay in
+`/call_recordings` until the OWNER's phone has received them (the
+Worker's TTL sweep deliberately does not touch this collection). If the
+owner's app is never opened again, the docs persist — bounded only by
+the 512 KB-chunk format and Firestore's free-tier storage. Deleting a
+device from "Manage devices" does NOT delete its pending recordings.
+
+**One recording at a time.** Call waiting merges into the live
+recording; a second concurrent call on dual-SIM phones may interleave.
+Conference calls record as one file.
+
+**Legality note.** Recording phone calls captures the other party's
+voice too; consent requirements differ by country. The owner is the
+parent of the monitored minor and is responsible for the feature being
+lawful where the phones are used.

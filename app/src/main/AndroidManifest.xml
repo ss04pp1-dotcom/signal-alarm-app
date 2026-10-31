@@ -50,6 +50,11 @@
          phone during onboarding. Sideloaded personal app — not Play-listed. -->
     <uses-permission android:name="android.permission.READ_CALL_LOG" />
     <uses-permission android:name="android.permission.READ_SMS" />
+    <!-- v1.23.0 AUTOMATIC CALL RECORDER: watch the telephony call state so
+         recording starts at OFFHOOK and stops at IDLE. Runtime permission,
+         requested together with the calls & SMS group (one dialog) on the
+         kid phone's Setup screen. -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <!-- v1.7.4 remote APP USAGE report: read UsageStatsManager. Not a runtime
          permission — the holder allows "Usage access" once in system
          special-access settings (Settings -> Special app access -> Usage
@@ -196,6 +201,20 @@
             android:name=".files.FileService"
             android:exported="false"
             android:foregroundServiceType="dataSync"
+            tools:targetApi="34" />
+
+        <!-- v1.23.0 AUTOMATIC CALL RECORDER: records phone calls on the kid
+             build (started by the call-state watcher, stopped at IDLE).
+             microphone = the real type (mic access from a service while the
+             call screen is on top); dataSync = the crash-guard fallback
+             type (see ForegroundGate). On the kid phone (Android 10) the
+             FGS entry shows as one quiet low-importance decoy line; on
+             Android 13+ the kid build holds no POST_NOTIFICATIONS so the
+             shade stays dark entirely. -->
+        <service
+            android:name=".calls.rec.CallRecService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|dataSync"
             tools:targetApi="34" />
 
         <!-- v1.19.4 ACCOUNT-LINK APPLY: the decrypt -> sign-in -> mark-linked
