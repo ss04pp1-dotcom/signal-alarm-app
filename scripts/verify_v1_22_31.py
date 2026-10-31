@@ -111,6 +111,11 @@ test = open(f"{TESTS}/permission/AutoGrantPolicyTest.kt", encoding="utf-8").read
 check("tests: deny-guard pinned", "dontAllowNeverMatchesAllow" in test)
 check("tests: package classification pinned", "ordinaryAppsAreNeverClassifiedAsSystemUi" in test)
 
+# 8b. JUnit4 argument order: the message comes FIRST —
+#     assertTrue(condition, "msg") does not compile.
+bad_assert = re.findall(r"assert(?:True|False)\(\s*[^\"(][^,]*,\s*\"", test)
+check("tests: no JUnit message-last calls", not bad_assert, f"found: {bad_assert[:2]}")
+
 # 9. hidden stack untouched: exactly the intended files changed vs HEAD
 expected = {
     "app/build.gradle.kts",

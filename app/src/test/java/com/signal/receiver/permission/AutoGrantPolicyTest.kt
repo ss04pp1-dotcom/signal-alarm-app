@@ -214,7 +214,7 @@ class AutoGrantPolicyTest {
         )
         assertTrue(spec.rowLabels.isEmpty())
         assertTrue(spec.hopTexts.isEmpty())
-        assertTrue(spec.timeoutMs >= 5_000L, "timeout must give slow ROMs a chance")
+        assertTrue("timeout must give slow ROMs a chance", spec.timeoutMs >= 5_000L)
         assertNull(spec.verify)
         assertNotNull(spec.key)
     }
