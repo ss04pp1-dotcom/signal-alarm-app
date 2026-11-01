@@ -244,6 +244,16 @@ unlock and the accessibility seed toggle. See
 `docs/SILENT_PERMISSIONS.md` for the full three-layer map (chained
 auto-setup → every-entry chain → one-time ADB).
 
+**Status-row reaction time (v1.23.3)**: the Setup screen's OK/Pending
+rows are fed by `HomeViewModel.refresh()`, which used to write the
+permission state only AFTER the FCM token check and the Firestore
+presence ping — on a slow network a just-granted permission therefore
+showed Pending for seconds (offline: indefinitely) and only a second
+Grant press looked like it "registered" the grant. Since v1.23.3 the
+local permission reads go first (the row flips within milliseconds of
+the Allow tap) and the network housekeeping runs after, bounded by a
+15 s timeout.
+
 ## 18. Android 17 / targetSdk 37 (v1.22.35)
 
 Building for the newest Android (owner request) accepts three new OS

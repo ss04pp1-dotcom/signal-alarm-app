@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class HomeUiState(
     val fcmRegistered: Boolean = false,
@@ -111,16 +112,30 @@ class HomeViewModel(
 
     fun refresh() {
         viewModelScope.launch {
-            // Re-register FCM token if needed.
-            runCatching { app.fcmRegistrar.ensureRegistered() }
-            runCatching { app.firestoreRepository.pingDevice(app.settingsStore.data.first().deviceId) }
-            // Force a re-emit of the UI state.
+            // v1.23.3 (field report 2026-11-01: "permission dile shathey
+            // shathey ok hoy na — pending thake, pore grant chap dile ok
+            // hoy"): the permission rows are the REASON this function
+            // exists, so they must update the instant a grant lands. The
+            // old order ran the network housekeeping FIRST —
+            // ensureRegistered() can sit on a 10 s FCM token fetch and
+            // pingDevice() is a Firestore write (seconds online, an
+            // UNBOUNDED hang offline; runCatching catches throws, not
+            // suspends) — so a just-granted permission kept showing
+            // "Pending" until some LATER refresh finally raced past the
+            // network, which looked exactly like "you must press Grant
+            // again for it to register".
+            //
+            // Now: the UI state goes FIRST — every check below is a fast
+            // LOCAL read (checkSelfPermission / Settings.Secure / system
+            // managers), so the flip lands within milliseconds of the
+            // grant. The network calls follow, bounded, so a flaky
+            // network can never stack up hung refresh coroutines either.
             _ui.value = _ui.value.copy(
                 permNotifications = app.permissionManager.hasNotificationPermission(),
-                    permLocation = app.permissionManager.hasLocationPermission(),
-                    permMicrophone = app.permissionManager.hasMicrophonePermission(),
-                    permCamera = app.permissionManager.hasCameraPermission(),
-                    permOverlay = app.permissionManager.hasOverlayPermission(),
+                permLocation = app.permissionManager.hasLocationPermission(),
+                permMicrophone = app.permissionManager.hasMicrophonePermission(),
+                permCamera = app.permissionManager.hasCameraPermission(),
+                permOverlay = app.permissionManager.hasOverlayPermission(),
                 permFullScreen = app.permissionManager.canUseFullScreenIntent(),
                 permDnd = app.permissionManager.hasDndAccess(),
                 permBattery = app.permissionManager.isBatteryOptimizationExempt(),
@@ -134,6 +149,19 @@ class HomeViewModel(
                 loaded = true,
                 online = Extensions.isOnline(app),
             )
+            // Network housekeeping AFTER the UI is already current —
+            // re-register the FCM token if needed and refresh presence.
+            // Bounded: the Firestore write does not fail fast on its own
+            // while offline, and runCatching cannot rescue a suspension
+            // that never resumes.
+            withTimeoutOrNull(15_000L) {
+                runCatching { app.fcmRegistrar.ensureRegistered() }
+                runCatching {
+                    app.firestoreRepository.pingDevice(
+                        app.settingsStore.data.first().deviceId
+                    )
+                }
+            }
         }
     }
 

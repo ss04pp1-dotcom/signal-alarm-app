@@ -77,6 +77,23 @@ AUTOMATIC SETUP button is removed — the shield inherited its job), and
 the shield disappears for good once every permission is granted
 ("khuje pauya jabe na").
 
+**v1.23.3 — the OK/Pending rows flip the instant a grant lands** (owner
+field report 2026-11-01: "permission dile shathey shathey ok hoy na,
+pending thake — pore grant chap dile ok hoy"): the Setup screen's
+status rows are fed by `HomeViewModel.refresh()`, which used to run its
+network housekeeping BEFORE writing the permission state — the FCM
+token check can sit on a 10 s fetch and the Firestore presence ping is
+a network write (seconds online, an unbounded hang offline), so a
+just-granted permission kept showing **Pending** until some later
+refresh happened to complete after the network, which looked exactly
+like "press Grant again or it doesn't register". The state write now
+comes FIRST — every permission check it reads is a fast local call
+(`checkSelfPermission` / `Settings.Secure` / system managers), so the
+row flips within milliseconds of the Allow tap — and the network calls
+follow after, bounded by a 15 s timeout so a flaky network can never
+stack up hung refresh coroutines. No ask order, chain step, dialog or
+walk changed — this is purely the UI's reaction time.
+
 What the chain asks at runtime (v1.23.0 also adds `READ_PHONE_STATE`
 to the calls & SMS group for the call recorder's telephony watcher):
 

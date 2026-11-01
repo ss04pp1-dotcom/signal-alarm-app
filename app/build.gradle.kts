@@ -255,8 +255,8 @@ android {
         //      standard SMS by 3 h for target-37 apps (the kid READ_SMS
         //      monitor sees those messages 3 h late); non-OTP SMS is
         //      unchanged. See docs/LIMITATIONS.md.
-        versionCode = 118
-        versionName = "1.23.2"
+        versionCode = 119
+        versionName = "1.23.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
