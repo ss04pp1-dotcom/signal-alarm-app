@@ -414,7 +414,12 @@ class RealtimeService : LifecycleService() {
             .takeIf { it > 0 } ?: sessionStartedAtMs
 
         // One realtime session at a time — a new signal replaces the old one.
-        sessionJob?.cancel()
+        // v1.23.6: the cancel now carries a REASON — the old session's
+        // autopsy write names "replaced by a newer realtime command"
+        // instead of an unexplained "stop" (the owner who double-tapped a
+        // button used to see "The other phone ended the session." for the
+        // FIRST attempt — pure confusion).
+        sessionJob?.cancel("replaced by a newer realtime command")
         // v1.11.0: a pending warm-hold from a PREVIOUS session is replaced by
         // this new session too (its own finally will re-schedule the hold).
         graceJob?.cancel()
@@ -666,6 +671,19 @@ class RealtimeService : LifecycleService() {
          *  must never fire after that (a direct path that needed 14.9 s
          *  is still a working direct path). */
         val everConnected = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /**
+         * v1.23.6 (SESSION AUTOPSY): why THIS session ended — captured from
+         * the CancellationException every scope.cancel(reason) path throws
+         * (10-min cap, owner-closed-pc, camera failure, no-answer watchdog,
+         * control wake, status-observer stop, service destroyed, replaced by
+         * a newer command) BEFORE the finally below turns the reason into the
+         * stopReason field of the terminal write. Until now the reason only
+         * reached logcat ("realtime session ended: <ce.message>") and the
+         * owner's UI said the causeless "The other phone ended the
+         * session." for every one of them.
+         */
+        val endReason = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
         /** v1.17.2: re-resolve the TURN server list right now — the
          *  owner's shared credentials may have landed on the doc AFTER
@@ -1316,6 +1334,16 @@ class RealtimeService : LifecycleService() {
             // suspending loops. awaitCancellation() makes the intent
             // explicit and provable.
             awaitCancellation()
+        } catch (ce: CancellationException) {
+            // v1.23.6 (SESSION AUTOPSY): the cancel REASON rides the
+            // CancellationException — catch it BEFORE the finally so the
+            // terminal write below carries it as stopReason (the old code
+            // only logged it up in onStartCommand's catch, after this
+            // finally had already written a causeless "stop" and deleted
+            // the doc). Rethrow: the caller's catch still logs it and the
+            // sessionJob finally still retires the shared fields.
+            endReason.compareAndSet(null, friendlyEndReason(ce.message))
+            throw ce
         } finally {
             // v1.11.0: stop OUR engine through a live reference — the shared
             // `engine` field may already point to a NEWER session's engine.
@@ -1335,7 +1363,10 @@ class RealtimeService : LifecycleService() {
             // reacts to the FIRST terminal snapshot it sees) and the write
             // failing (doc already gone / offline) is already handled by
             // the delete below's best-effort nature.
-            runCatching { RealtimeSignaling.setStatus(sessionId, "stop") }
+            // v1.23.6: the write now carries the WHY (endReason — captured
+            // by the catch above) so the owner's "The other phone ended the
+            // session." finally names the actual cause instead of a mystery.
+            runCatching { RealtimeSignaling.endSession(sessionId, "stop", endReason.get()) }
             // v1.17.4: the session doc's job is done — delete it instead of
             // leaving SDP + candidate arrays + diag text in /rt_sessions
             // forever (they are dead weight nobody reads again, and they
@@ -1407,6 +1438,40 @@ class RealtimeService : LifecycleService() {
             }
         }
 
+    /**
+     * v1.23.6 (SESSION AUTOPSY): translate a raw scope-cancel reason into
+     * the human sentence written to the session doc's stopReason — the
+     * owner's screen shows it verbatim after "The other phone ended the
+     * session.", so "keno hoylo" is answered in one glance. Unknown reasons
+     * pass through unchanged (still more honest than silence); null stays
+     * null so [RealtimeSignaling.endSession] writes the status only — the
+     * owner-side fallback text then names the "no reason recorded" case
+     * (an OLD kid app that never wrote one).
+     */
+    private fun friendlyEndReason(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        return when {
+            raw == "session cap reached" ->
+                "the 10-minute safety cap ended the session"
+            raw == "owner closed the pc" ->
+                "the owner's side closed the direct link"
+            raw == "session ended by status" ->
+                "the owner's app stopped the session"
+            raw == "no answer from owner (current engine)" ->
+                "the owner's answer never arrived (setup timed out)"
+            raw == "control display wake failed" ->
+                "the display refused to light for screen control"
+            raw.startsWith("camera failed:") ->
+                "camera failed on the receiver phone — ${raw.removePrefix("camera failed: ").trim()}"
+            raw == "replaced by a newer realtime command" ->
+                "replaced by a newer realtime command (a second button tap?)"
+            raw.startsWith("the receiver phone's app was killed mid-session") ->
+                "$raw — check its battery settings (Huawei/EMUI: App launch → " +
+                    "Manage manually, all three toggles on)"
+            else -> raw
+        }
+    }
+
     /** Remote STOP (the owner's red button / a `stop` signal). */
     fun stopFromRemote(stopCreatedAtMs: Long = 0L) {
         // v1.18.0 (audit R2): stale-stop guard. A STOP whose signal was
@@ -1423,7 +1488,7 @@ class RealtimeService : LifecycleService() {
             )
             return
         }
-        sessionJob?.cancel()
+        sessionJob?.cancel("stopped by the owner (STOP button or stop signal)")
     }
 
     /**
@@ -1464,6 +1529,17 @@ class RealtimeService : LifecycleService() {
         instance = null
         currentSessionId = null
         runningKind = null
+        // v1.23.6 (SESSION AUTOPSY): the cancel REASON is what the runSession
+        // catch turns into the session's stopReason. A bare cancel() here
+        // produced a causeless "stop" — while THIS path (the service dying
+        // mid-session: an EMUI/ColorOS battery-manager kill, the app swiped
+        // from recents, or Android recycling the process) is precisely the
+        // case where the owner most needs to know WHY the other phone went
+        // silent mid-stream.
+        sessionJob?.cancel(
+            "the receiver phone's app was killed mid-session " +
+                "(ROM battery manager / removed from recents / process recycled)"
+        )
         graceJob?.cancel()
         graceJob = null
         engine?.stop()

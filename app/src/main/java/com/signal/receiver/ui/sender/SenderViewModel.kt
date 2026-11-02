@@ -2439,9 +2439,21 @@ init {
                                 )
                                 "stopped" -> {
                                     clearRtFrame()
+                                    // v1.23.6: the quiet card-vanish is over.
+                                    // A session ended BY THE OTHER SIDE now
+                                    // leaves its reason on screen (the kid's
+                                    // autopsy stopReason rides the phase
+                                    // message — RealtimeClient doc observer).
+                                    // The owner's own STOP never reaches this
+                                    // branch (stop(byOwner = true) fires no
+                                    // phase), and an empty message keeps the
+                                    // previous resultText untouched.
+                                    val endedText = message.trim()
                                     cur.copy(
                                         rt = RtUiState(checkOk = r.checkOk, checkText = r.checkText)
-                                            .let { it.copy(statusText = "") }
+                                            .let { it.copy(statusText = "") },
+                                        resultText = if (endedText.isNotEmpty()) endedText else cur.resultText,
+                                        isError = false,
                                     )
                                 }
                                 "failed" -> {

@@ -448,6 +448,47 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.6 — REALTIME SESSION AUTOPSY (by owner request: "realtime kaj korse na")
+
+Owner report (2026-11-02): network on, photos + screenshots arrive, but
+REALTIME (RT) sessions fail with the red "The other phone ended the
+session." — and there is no way to know WHY. Analysis found the message
+honest-but-blind: every kid-side teardown wrote a bare `status: "stop"`
+to the session doc, so a ROM-killed service, the 10-minute cap, a
+replacement command and a mid-stream camera failure all looked
+identical, and the actual reason died with the deleted doc.
+
+1. **The kid now records WHY it ended.** Every session-end path already
+   cancelled its coroutine scope with a reason string — which only ever
+   reached logcat. `runSession` catches the CancellationException BEFORE
+   its teardown finally, translates the reason
+   (`friendlyEndReason`: 10-min cap / owner-closed-link / owner-STOP /
+   no-answer timeout / camera failure / control display wake / replaced
+   by a newer command / app-killed-by-ROM), and writes it NEXT TO the
+   terminal status in ONE Firestore write (`endSession` — status +
+   `stopReason` in the same snapshot, no split-delivery race). The
+   service-destroyed path (EMUI battery-manager kill, recents swipe)
+   now carries its own reason too — the case the owner most needs.
+2. **The owner's screen shows the reason.** "The other phone ended the
+   session. Reason: <why>" + the same kidDiag block the "failed" path
+   always carried (kid/owner candidate counts, relay verdict). Works in
+   CHECK REALTIME (red check line) AND live RT sessions. An OLD kid
+   that writes no reason gets an honest "No reason was recorded —
+   older version, or killed without a chance to report."
+3. **A live RT session ended by the other side no longer vanishes
+   silently** — the card used to just disappear; the reason now lands
+   in the result line. (The owner's own STOP is unchanged and silent,
+   as before.)
+4. **No rules change, no wire break:** `stopReason` is a new kid-
+   writable field (not in the frozen list), old owners ignore it and
+   old kids simply write nothing. One extra legacy check: the kid
+   `stopForReplacement` / warm-hold / stale-stop guard paths are
+   untouched.
+
+If RT still fails after this, the screen itself will now name the
+cause (e.g. "app was killed mid-session — check its battery settings",
+or the relay=0 candidate verdicts) instead of a guessing game.
+
 ## v1.23.5 — SNAPSHOT ORDER FLIPPED: FRONT PHOTO FIRST (by owner request)
 
 Owner request (2026-11-02): "camera jehetu chhobi tolay — prothome

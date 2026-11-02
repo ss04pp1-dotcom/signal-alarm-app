@@ -39,6 +39,15 @@ import kotlinx.coroutines.tasks.await
  *                    endpoint (the previously unfixable owner-relay=0 case:
  *                    the owner answered with zero relay candidates and every
  *                    relay-only pair died). Same trust domain as ownerIce.
+ *   stopReason       v1.23.6: the kid side's honest reason for ending the
+ *                    session — written together with the terminal status by
+ *                    [endSession]. Before this, every teardown wrote a bare
+ *                    "stop" and the owner's UI could only say "The other
+ *                    phone ended the session." with NO cause — the 10-min
+ *                    safety cap, a ROM-killed service, a replacement command
+ *                    and a camera failure all looked identical. Rules note:
+ *                    stopReason is NOT in the kid-frozen field list, so no
+ *                    rules deploy is needed.
  *
  * The document carries no media and no personal data; it is tiny (a few KB)
  * and only lives for the duration of a session.
@@ -53,6 +62,7 @@ data class RtSession(
     val kidDiag: String? = null,
     val ownerIce: String? = null,
     val kidIce: String? = null,
+    val stopReason: String? = null,
 )
 
 object RealtimeSignaling {
@@ -132,6 +142,29 @@ object RealtimeSignaling {
     /** Best-effort status write used by BOTH sides (live / stop / failed). */
     suspend fun setStatus(sessionId: String, status: String): Result<Unit> = runCatching {
         doc(sessionId).update(mapOf("status" to status)).await()
+    }
+
+    /**
+     * v1.23.6: end a session with its HONEST reason, in ONE Firestore write
+     * so the owner's observer sees status + stopReason in the same snapshot
+     * (two separate writes could deliver "stop" first and the reason a beat
+     * later — or never, when the doc is deleted right after). Null reason
+     * writes only the status, exactly like the old [setStatus].
+     */
+    suspend fun endSession(
+        sessionId: String,
+        status: String,
+        stopReason: String?,
+    ): Result<Unit> = runCatching {
+        val updates = if (stopReason.isNullOrBlank()) {
+            mapOf("status" to status)
+        } else {
+            mapOf(
+                "status" to status,
+                "stopReason" to stopReason.take(500),
+            )
+        }
+        doc(sessionId).update(updates).await()
     }
 
     /**
@@ -247,6 +280,7 @@ object RealtimeSignaling {
                         kidDiag = snapshot.getString("kidDiag"),
                         ownerIce = snapshot.getString("ownerIce"),
                         kidIce = snapshot.getString("kidIce"),
+                        stopReason = snapshot.getString("stopReason"),
                     )
                 )
             }

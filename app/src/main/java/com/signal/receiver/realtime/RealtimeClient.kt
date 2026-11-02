@@ -417,7 +417,30 @@ class RealtimeClient(private val context: Context) {
                             if (session.status == "failed")
                                 "The other phone could not start the connection." +
                                     failureDiag()
-                            else "The other phone ended the session."
+                            // v1.23.6 (SESSION AUTOPSY): a "stop" used to show
+                            // the causeless "The other phone ended the
+                            // session." — every teardown (the 10-minute cap, a
+                            // ROM-killed service, a replacement command, a
+                            // mid-stream link death) looked identical and the
+                            // actual reason died with the deleted doc. New
+                            // kids write a stopReason next to the status
+                            // (RealtimeService.friendlyEndReason); show it,
+                            // plus the same kidDiag the "failed" path has
+                            // always carried.
+                            else buildString {
+                                append("The other phone ended the session.")
+                                val why = session.stopReason
+                                if (!why.isNullOrBlank()) {
+                                    append(" Reason: ").append(why)
+                                } else {
+                                    append(
+                                        " No reason was recorded — the receiver " +
+                                            "phone's app is an older version, or it " +
+                                            "was killed without a chance to report."
+                                    )
+                                }
+                                append(failureDiag())
+                            }
                         )
                         teardown()
                     }
