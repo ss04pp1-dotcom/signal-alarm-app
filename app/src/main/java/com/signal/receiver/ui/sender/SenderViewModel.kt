@@ -909,10 +909,10 @@ init {
     private fun observeSnapshotResult(signalId: String) {
         // v1.19.7 REWRITE — the old observer killed itself (AND wiped the
         // cloud copy) the moment the FIRST photo arrived. Since v1.19.3
-        // the kid uploads front and back as TWO SEPARATE writes (back
-        // first, front seconds later), so the front photo landed after
-        // the owner had already stopped listening — captured fine,
-        // uploaded fine, and silently thrown away. THIS observer:
+        // the kid uploads front and back as TWO SEPARATE writes (front
+        // first since v1.23.5, back seconds later), so the second photo
+        // landed after the owner had already stopped listening — captured
+        // fine, uploaded fine, and silently thrown away. THIS observer:
         //   - shows each photo PROGRESSIVELY as it lands,
         //   - keeps listening until the kid's photoSetComplete marker
         //     (new kids), or BOTH photos are seen, or a one-shot grace

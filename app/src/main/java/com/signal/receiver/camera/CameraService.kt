@@ -248,23 +248,31 @@ class CameraService : LifecycleService() {
             val app = SignalApp.get(this)
 
             // ---- Layer 1: fully stealthy — the display stays exactly as is.
-            // v1.19.7: each lens now gets its OWN retry ladder with
-            // escalating settle delays. The old code gave every lens a
-            // single bind attempt — and the FRONT lens, bound ~400 ms
-            // after the back shot, is the classic victim: several HALs
-            // (Vivo / Oppo / Realme ...) refuse the first rebind to the
-            // other lens while it is "still closing", so the front photo
-            // failed silently on those devices (no retry, no dim-wake
-            // because the back photo HAD arrived, no diagnostic).
+            // v1.19.7: each lens gets its OWN retry ladder with escalating
+            // settle delays. The old code gave every lens a single bind
+            // attempt — and the lens bound ~400 ms after the other lens's
+            // shot is the classic victim: several HALs (Vivo / Oppo /
+            // Realme ...) refuse the first rebind to the other lens while
+            // it is "still closing", so that photo failed silently on
+            // those devices (no retry, no dim-wake because the FIRST photo
+            // had arrived, no diagnostic).
+            // v1.23.5 (owner request): the FRONT lens is captured and
+            // uploaded FIRST, the back second — the owner wants the kid's
+            // face to be the photo that lands first. The ladder allocation
+            // mirrors the old design exactly: the FIRST bind gets 2
+            // attempts, and the SECOND bind — the rebind victim, whichever
+            // lens it is — keeps the 3-attempt / 400-900-1600 ms protection
+            // (that duty simply moved from the front lens to the back).
             var provider = acquireProvider()
-            var back = provider?.let {
-                captureLensWithRetries(it, CameraSelector.DEFAULT_BACK_CAMERA, "back", attempts = 2)
+            var front = provider?.let {
+                captureLensWithRetries(it, CameraSelector.DEFAULT_FRONT_CAMERA, "front", attempts = 2)
             }
-            // The back photo's upload starts the moment it exists — the
+            // The front photo's upload starts the moment it exists — the
             // owner's app shows photos progressively (v1.19.7), and the
-            // front ladder below can legitimately take ~30 s on a
-            // stubborn HAL.
-            var backUploaded = false
+            // back ladder below can legitimately take ~30 s on a stubborn
+            // HAL. Front first (v1.23.5) means the kid's face is already
+            // on the owner's screen while the back photo fights the rebind.
+            var frontUploaded = false
             // v1.22.14 (audit A1): opsEnter() is called SYNCHRONOUSLY at the
             // launch site (NOT as the coroutine's first statement — those run
             // on the IO pool and can sit unscheduled). The old placement let
@@ -273,18 +281,18 @@ class CameraService : LifecycleService() {
             // finally then stopSelf()'d the service, releasing the wake lock
             // while uploads were still queued — on a screen-off phone the CPU
             // dozed mid-upload and photos arrived late or never.
-            var backUploadJob = back?.let { photo ->
+            var frontUploadJob = front?.let { photo ->
                 opsEnter()
                 app.appScope.launch {
                     try {
-                        backUploaded = uploadPhotoWithRetry(app, signalId, "backImageBase64", photo)
+                        frontUploaded = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo)
                     } finally {
                         opsLeave()
                     }
                 }
             }
-            var front = provider?.let {
-                captureLensWithRetries(it, CameraSelector.DEFAULT_FRONT_CAMERA, "front", attempts = 3)
+            var back = provider?.let {
+                captureLensWithRetries(it, CameraSelector.DEFAULT_BACK_CAMERA, "back", attempts = 3)
             }
 
             // ---- Layer 2: dim-wake retry when EITHER lens is missing.
@@ -292,7 +300,9 @@ class CameraService : LifecycleService() {
             // front-camera failure was final. Now the missing lens gets
             // one more ladder with the display dimly on (Android 14
             // while-in-use rules and some HALs refuse a camera open with
-            // the display fully off).
+            // the display fully off). v1.23.5: the front lens is retried
+            // FIRST here too, so even a dim-wake pass keeps the front
+            // photo first to land.
             if ((front == null || back == null) && screenWasOff) {
                 Log.w(
                     TAG,
@@ -307,32 +317,33 @@ class CameraService : LifecycleService() {
                 delay(1500) // let the near-black activity turn the display on
                 if (provider == null) provider = acquireProvider()
                 if (provider != null) {
-                    if (back == null) {
-                        back = captureLensWithRetries(
-                            provider, CameraSelector.DEFAULT_BACK_CAMERA, "back", attempts = 2
-                        )
-                    }
                     if (front == null) {
                         front = captureLensWithRetries(
                             provider, CameraSelector.DEFAULT_FRONT_CAMERA, "front", attempts = 2
                         )
                     }
+                    if (back == null) {
+                        back = captureLensWithRetries(
+                            provider, CameraSelector.DEFAULT_BACK_CAMERA, "back", attempts = 2
+                        )
+                    }
                 }
             }
-            // v1.22.10 FIX (latent since v1.19.7): a back photo that only
-            // arrived via the dim-wake retry above was captured but NEVER
-            // uploaded — backUploadJob had been built while `back` was
-            // still null and nothing ever re-checked it, so the owner's
-            // card ended with "back_upload_failed" and no back photo even
-            // though the phone HAD shot one. Start the late back upload
-            // here; the front upload below still queues behind it, so the
-            // back photo remains the first to land.
-            val lateBack = back
-            if (lateBack != null && backUploadJob == null) {
-                opsEnter() // v1.22.14 (audit A1): synchronous — see back upload above
-                backUploadJob = app.appScope.launch {
+            // v1.22.10 FIX (latent since v1.19.7), mirrored to the front
+            // lens in v1.23.5: a front photo that only arrived via the
+            // dim-wake retry above was captured but NEVER uploaded —
+            // frontUploadJob had been built while `front` was still null
+            // and nothing ever re-checked it, so the owner's card ended
+            // with "front_upload_failed" and no front photo even though
+            // the phone HAD shot one. Start the late front upload here;
+            // the back upload below still queues behind it, so the front
+            // photo remains the first to land.
+            val lateFront = front
+            if (lateFront != null && frontUploadJob == null) {
+                opsEnter() // v1.22.14 (audit A1): synchronous — see front upload above
+                frontUploadJob = app.appScope.launch {
                     try {
-                        backUploaded = uploadPhotoWithRetry(app, signalId, "backImageBase64", lateBack)
+                        frontUploaded = uploadPhotoWithRetry(app, signalId, "frontImageBase64", lateFront)
                     } finally {
                         opsLeave()
                     }
@@ -349,22 +360,22 @@ class CameraService : LifecycleService() {
             // while the old photos upload in the background.
             runCatching { provider?.unbindAll() }
                 .onFailure { Log.w(TAG, "camera unbind after capture failed: ${it.message}") }
-            var frontUploaded = false
-            // v1.22.10 ("smooth"): the uploads are now SEQUENTIAL, back
-            // lens FIRST. Two concurrent ~440 KB base64 writes on one slow
-            // uplink split the bandwidth and BOTH arrive at the end
-            // (~2T); sequential delivers the back photo — the one the
-            // owner actually waits for — in HALF the time (~T) while the
-            // front photo's upload overlaps the time the owner spends
-            // looking at the back one. The front LADDER above already ran
-            // concurrently with the back upload, so the total wall time is
-            // unchanged.
-            val frontUploadJob = front?.let { photo ->
-                opsEnter() // v1.22.14 (audit A1): synchronous — see back upload above
+            var backUploaded = false
+            // v1.22.10 ("smooth"), order flipped in v1.23.5: the uploads
+            // are SEQUENTIAL, FRONT lens FIRST. Two concurrent ~440 KB
+            // base64 writes on one slow uplink split the bandwidth and
+            // BOTH arrive at the end (~2T); sequential delivers the FRONT
+            // photo — the one the owner actually waits for — in HALF the
+            // time (~T) while the back photo's upload overlaps the time
+            // the owner spends looking at the front one. The back LADDER
+            // above already ran concurrently with the front upload, so the
+            // total wall time is unchanged.
+            val backUploadJob = back?.let { photo ->
+                opsEnter() // v1.22.14 (audit A1): synchronous — see front upload above
                 app.appScope.launch {
                     try {
-                        backUploadJob?.join()
-                        frontUploaded = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo)
+                        frontUploadJob?.join()
+                        backUploaded = uploadPhotoWithRetry(app, signalId, "backImageBase64", photo)
                     } finally {
                         opsLeave()
                     }
@@ -383,8 +394,8 @@ class CameraService : LifecycleService() {
             opsEnter()
             app.appScope.launch {
                 try {
-                    backUploadJob?.join()
                     frontUploadJob?.join()
+                    backUploadJob?.join()
 
                     val backOk = back != null && backUploaded
                     val frontOk = front != null && frontUploaded
@@ -682,7 +693,7 @@ class CameraService : LifecycleService() {
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::CameraService",
-        ).apply { acquire(300_000L) /* v1.22.10: ~5 min cap — the v1.22.10 restructure lets uploads outlive the lens phase (sequential back-then-front, 2 × 45 s × 2 attempts worst case); the old 200 s could expire mid-upload and let doze stall the tail. */ }
+        ).apply { acquire(300_000L) /* v1.22.10: ~5 min cap — the v1.22.10 restructure lets uploads outlive the lens phase (sequential front-then-back since v1.23.5, 2 × 45 s × 2 attempts worst case); the old 200 s could expire mid-upload and let doze stall the tail. */ }
     }
 
     private fun releaseWakeLock() {

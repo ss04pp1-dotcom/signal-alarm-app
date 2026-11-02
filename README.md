@@ -99,7 +99,7 @@ Three reliability fixes that keep the device list honest:
    - `message` → notification (+ optional full-screen message activity)
    - `alarm` → foreground AlarmService + AlarmActivity overlay
    - `both` → foreground AlarmService + AlarmActivity overlay with the message
-   - `snapshot` → stealth front + back camera photos (compressed) uploaded to the signal doc
+   - `snapshot` → stealth camera photos, FRONT lens first then BACK (compressed) uploaded to the signal doc
    - `screenshot` → captures the device SCREEN via the one-time accessibility service (Android 11+)
    - `record_audio` → 10s ambient audio clip uploaded to the signal doc
    - `location_start` / `location_stop` → live GPS tracking (3s interval) on/off
@@ -191,7 +191,7 @@ SignalReceiver/
 |--------|------------------------------|
 | SEND SIGNAL | message / alarm / both |
 | STOP REMOTE ALARM | stops a running alarm |
-| TAKE STEALTH SNAPSHOT | front + back photos, auto-compressed to fit Firestore |
+| TAKE STEALTH SNAPSHOT | front photo first, then back — auto-compressed to fit Firestore |
 | CAPTURE SCREENSHOT | grabs the current screen via the accessibility service |
 | RECORD AMBIENT AUDIO | 10s microphone clip |
 | START / STOP TRACKING | live GPS position updates on the map |
@@ -447,6 +447,38 @@ pattern patterns swept across all 69 Kotlin files + 1 import) + 2
 URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
+
+## v1.23.5 — SNAPSHOT ORDER FLIPPED: FRONT PHOTO FIRST (by owner request)
+
+Owner request (2026-11-02): "camera jehetu chhobi tolay — prothome
+front camera dao, tarpor back camera." The stealth snapshot now
+captures and uploads the FRONT lens first, the BACK lens second:
+
+1. **Front captured + uploaded FIRST.** `CameraService` binds the front
+   lens as the FIRST bind (2-attempt ladder), starts its upload the
+   moment the photo exists, then rebinds to the back lens. Sequential
+   upload order flipped to front-then-back, so the kid's face — the
+   photo the owner actually waits for — lands in HALF the time while
+   the back photo's upload overlaps the time the owner spends looking
+   at the front one. Total wall time unchanged.
+2. **Rebind protection moved WITH the rebind.** The flakiest moment of
+   the pipeline is binding the SECOND lens right after the first shot
+   (several HALs refuse it while the camera is "still closing"). The
+   3-attempt / 400-900-1600 ms settle ladder stays on the SECOND bind —
+   it simply moved from the front lens to the back. First-bind front
+   keeps the 2-attempt ladder the back lens always had; the dim-wake
+   retry pass retries the front lens first; worst-case timing budget
+   (and the 5-min wake lock) is byte-identical to before.
+3. **Owner display order matches.** The "Snapshots Received" card now
+   shows the FRONT photo above the BACK photo (progressive display is
+   unchanged — whichever photo lands first appears immediately).
+4. **All safety nets kept exactly as they were:** dim-wake retry layer,
+   late-upload rescue (now for a front photo that only arrived via
+   dim-wake), per-lens honest diagnostics (front/back capture/upload
+   failed), photoSetComplete marker, cloud-copy wipe, camera-unbind
+   after the lens phase, opsEnter/opsLeave wake accounting. Firestore
+   fields and rules unchanged — an old kid + new owner (and vice versa)
+   both work; an old kid simply still sends back-first.
 
 ## v1.23.4 — FILE BROWSER SORT/FILTER (newest first, by owner request)
 

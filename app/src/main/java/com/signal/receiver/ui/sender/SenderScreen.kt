@@ -607,6 +607,14 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     
+                    if (state.frontImageBase64 != null) {
+                        Text("Front Camera:")
+                        val bitmap = decodedStillBitmap(state.frontImageBase64)
+                        if (bitmap != null) {
+                            Image(bitmap = bitmap.asImageBitmap(), contentDescription = "Front Camera", modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
+                        }
+                    }
+
                     if (state.backImageBase64 != null) {
                         Text("Back Camera:")
                         // v1.22.3 (audit H11): async decode — see
@@ -614,14 +622,6 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         val bitmap = decodedStillBitmap(state.backImageBase64)
                         if (bitmap != null) {
                             Image(bitmap = bitmap.asImageBitmap(), contentDescription = "Back Camera", modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
-                        }
-                    }
-                    
-                    if (state.frontImageBase64 != null) {
-                        Text("Front Camera:")
-                        val bitmap = decodedStillBitmap(state.frontImageBase64)
-                        if (bitmap != null) {
-                            Image(bitmap = bitmap.asImageBitmap(), contentDescription = "Front Camera", modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
                         }
                     }
                 }
