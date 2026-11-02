@@ -448,6 +448,34 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.4 — FILE BROWSER SORT/FILTER (newest first, by owner request)
+
+Owner request (2026-11-01): "files er sort-by — notungulo prothome ashbe;
+erokom filter korar option rakh." The file manager now orders every
+folder **NEWEST FIRST** by default, with a one-tap sort option:
+
+1. **Newest-first by default, on BOTH sides of the wire.** The kid's
+   `FileBrowser.listDirectory` sorts dirs-first then `lastModified`
+   descending — so on folders bigger than the 500-entry cap the
+   truncation window ships the NEWEST entries (the old alphabetical
+   window could drop them entirely). The owner's app ALSO re-sorts the
+   received listing locally, so even an old kid app (alphabetical wire
+   order) displays newest-first.
+2. **SORT option row** (owner's Files card): `NEWEST / OLDEST / NAME /
+   LARGEST` chips under the path bar. Flipping a chip re-sorts the
+   already-received listing instantly — no signal is sent to the kid
+   phone, nothing is re-downloaded. Active mode is highlighted; the
+   item-count line names it.
+3. **Directories always form the first block** in every mode — folders
+   stay navigable even in a 500-file listing. Ties keep a stable
+   case-insensitive name order. Behavior locked by `FileSortTest`
+   (dirs-first in all modes, newest/oldest/name/largest ordering,
+   default mode, input immutability).
+4. **Nothing else moved.** The photo/screenshot pipelines, chunked
+   downloads, path jail, and encryption are byte-identical; old kid +
+   new owner and old owner + new kid both behave (old owners simply
+   display the kid's newest-first order).
+
 ## v1.12.0 — FILE MANAGER (real-time remote browse + download, no database)
 
 The owner's Sender screen gains an "Anti-theft: File Manager" section that

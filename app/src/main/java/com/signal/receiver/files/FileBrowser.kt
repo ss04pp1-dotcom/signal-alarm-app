@@ -30,8 +30,14 @@ import java.io.File
  *   }
  *
  *   n = file name, d = is-directory, s = size bytes (files only), m = last
- *   modified epoch ms. Dirs sort first, then files, both case-insensitive
- *   alphabetical — the order a parent expects in a file manager.
+ *   modified epoch ms. Dirs sort first, then files — v1.23.4: within each
+ *   group NEWEST FIRST (lastModified descending), the order the owner's
+ *   file browser defaults to (owner request 2026-11-01: "notungulo prothome
+ *   ashbe"). This ALSO decides the truncation window: a folder with more
+ *   than FILE_LIST_MAX_ENTRIES entries ships the NEWEST ones, so the
+ *   owner's local re-sort (name / oldest / largest) works on the entries
+ *   that actually matter. Old owner apps simply display the received
+ *   order — newest first, exactly the new default.
  *
  * SECURITY — path safety: only paths that canonicalize INSIDE the primary
  * external storage root are listed. A tampered signal (or a hand-crafted
@@ -151,10 +157,14 @@ object FileBrowser {
 
         val children = dir.listFiles() ?: return null
 
-        // Dirs first, then files; case-insensitive; stable within a group.
+        // v1.23.4: dirs first, then NEWEST first within each group — so a
+        // truncated listing (> FILE_LIST_MAX_ENTRIES) carries the newest
+        // photos / videos / downloads, which is what the owner's default
+        // view (and the owner request behind it) wants at the top. The
+        // owner's app re-sorts its copy locally for the other modes.
         val sorted = children.sortedWith(
             compareByDescending<File> { it.isDirectory }
-                .thenBy { it.name.lowercase() }
+                .thenByDescending { safeLastModified(it) }
         )
 
         val total = sorted.size

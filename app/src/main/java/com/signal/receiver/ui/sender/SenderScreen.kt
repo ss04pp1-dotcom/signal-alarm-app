@@ -1,6 +1,7 @@
 package com.signal.receiver.ui.sender
 
 import androidx.compose.foundation.background
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -2077,6 +2078,48 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         }
                     }
 
+                    // --- v1.23.4 SORT ROW: newest first by default -------
+                    // Owner request 2026-11-01: "files er sort-by: notungulo
+                    // prothome ashbe — erokom filter korar option rakho".
+                    // One tap re-sorts the ALREADY-received listing locally
+                    // (no new request to the kid phone). Directories always
+                    // stay as the first block so folders stay navigable.
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "SORT:",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(end = 4.dp),
+                        )
+                        FileSortMode.entries.forEach { mode ->
+                            val selected = state.files.sortMode == mode
+                            TextButton(
+                                onClick = { viewModel.setFileSort(mode) },
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                                    horizontal = 8.dp, vertical = 0.dp,
+                                ),
+                                modifier = Modifier
+                                    .padding(end = 4.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        if (selected) Amber.copy(alpha = 0.22f)
+                                        else androidx.compose.ui.graphics.Color.Transparent
+                                    ),
+                            ) {
+                                Text(
+                                    mode.name,
+                                    color = if (selected) Amber
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
+                    }
+
                     // --- Status line (requesting / error / counts) ---
                     if (state.files.requesting) {
                         Text(state.files.statusText, color = Amber, style = MaterialTheme.typography.bodySmall)
@@ -2084,20 +2127,20 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         Text(state.files.statusText, color = Error, style = MaterialTheme.typography.bodySmall)
                     } else if (state.files.truncated) {
                         Text(
-                            "Showing the first ${state.files.entries.size} of ${state.files.total} " +
+                            "Showing the newest ${state.files.entries.size} of ${state.files.total} " +
                                 "entries (folders first) — open a subfolder to see more.",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodySmall,
                         )
                     } else if (state.files.total > 0) {
                         Text(
-                            "${state.files.total} items",
+                            "${state.files.total} items — ${state.files.sortMode.label.lowercase()}",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
 
-                    // --- Entries (dirs first — same order the kid sent) ---
+                    // --- Entries (dirs first, then the selected sort) ---
                     if (!state.files.requesting || state.files.entries.isNotEmpty()) {
                         var showAll by remember(state.files.path) { mutableStateOf(false) }
                         val shown = if (showAll) state.files.entries

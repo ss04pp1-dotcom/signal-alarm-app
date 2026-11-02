@@ -174,6 +174,59 @@ data class FileEntry(
     val lastModified: Long,
 )
 
+/**
+ * v1.23.4 FILE SORT MODE — the owner's file-browser ordering (owner
+ * request 2026-11-01: "files er sort-by: notungulo prothome ashbe — erokom
+ * filter korar option rakho"). [NEWEST] is the DEFAULT so the newest
+ * photos / videos / downloads sit at the top of every folder; the row of
+ * chips in the browser flips between modes instantly (local re-sort of
+ * the already-received listing — no new request to the kid phone).
+ *
+ * Ordering contract shared by BOTH sides (see [sortFileEntries]):
+ *   - directories ALWAYS form the first block (a file manager the parent
+ *     can navigate — folders never drown in a 500-file list),
+ *   - the chosen mode orders each block.
+ * The kid side (FileBrowser.listDirectory) pre-sorts NEWEST-first for the
+ * same reason, so the 500-entry truncation window carries the NEWEST
+ * entries — the owner's re-sort can only reorder what arrived.
+ */
+enum class FileSortMode(val label: String) {
+    NEWEST("Newest first"),
+    OLDEST("Oldest first"),
+    NAME("Name A-Z"),
+    LARGEST("Largest first"),
+}
+
+/**
+ * v1.23.4: order a listing for display. Dirs first, then the mode within
+ * each block; ties keep a stable case-insensitive name order. Pure
+ * function — unit-tested, used by the ViewModel on arrival and on every
+ * mode flip.
+ */
+fun sortFileEntries(entries: List<FileEntry>, mode: FileSortMode): List<FileEntry> {
+    // The MODE's key is PRIMARY; the name is only the tiebreaker for
+    // entries that compare equal (same mtime / same size) so the order
+    // stays deterministic.
+    val inGroup = when (mode) {
+        FileSortMode.NEWEST ->
+            compareByDescending<FileEntry> { it.lastModified }
+                .thenBy { it.name.lowercase() }
+        FileSortMode.OLDEST ->
+            compareBy<FileEntry> { it.lastModified }
+                .thenBy { it.name.lowercase() }
+        FileSortMode.NAME ->
+            compareBy<FileEntry> { it.name.lowercase() }
+        FileSortMode.LARGEST ->
+            compareByDescending<FileEntry> { it.size }
+                .thenBy { it.name.lowercase() }
+    }
+    return entries.sortedWith(
+        compareByDescending<FileEntry> { it.isDir }.thenComparator { a, b ->
+            inGroup.compare(a, b)
+        }
+    )
+}
+
 /** v1.12.0 FILE MANAGER — browse state (real-time listings, no database). */
 data class FileBrowserUiState(
     /** True once the first listing arrived — the UI swaps from intro card
@@ -184,6 +237,10 @@ data class FileBrowserUiState(
     /** Kid's storage root (parents of this = "up" stops at here). */
     val root: String = "",
     val entries: List<FileEntry> = emptyList(),
+    /** v1.23.4: the owner's chosen ordering — NEWEST by default (the
+     *  request this field answers). Flipping it re-sorts [entries]
+     *  locally; it never triggers a new request. */
+    val sortMode: FileSortMode = FileSortMode.NEWEST,
     /** Real entry count (may exceed [entries] when truncated at 500). */
     val total: Int = 0,
     val truncated: Boolean = false,

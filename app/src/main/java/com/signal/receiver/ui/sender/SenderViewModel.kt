@@ -3688,6 +3688,23 @@ init {
     /** Re-request the currently displayed folder (refresh button). */
     fun refreshFiles() { browseFiles(_ui.value.files.path.ifBlank { null }) }
 
+    /**
+     * v1.23.4: flip the file browser's ordering (owner request: "notungulo
+     * prothome ashbe — erokom filter korar option rakho"). Purely LOCAL:
+     * the already-received listing is re-sorted instantly — no signal is
+     * sent, nothing is re-downloaded, the kid phone is not touched.
+     */
+    fun setFileSort(mode: FileSortMode) {
+        val f = _ui.value.files
+        if (f.sortMode == mode) return
+        _ui.value = _ui.value.copy(
+            files = f.copy(
+                sortMode = mode,
+                entries = sortFileEntries(f.entries, mode),
+            ),
+        )
+    }
+
     /** Close the file manager (listeners die with the gate in onCleared). */
     fun closeFileManager() {
         filesJob?.cancel()
@@ -3710,7 +3727,12 @@ init {
                                 active = true, requesting = false, isError = false,
                                 path = listing.path,
                                 root = listing.root,
-                                entries = listing.entries,
+                                // v1.23.4: sort into the owner's chosen
+                                // order (NEWEST by default) — the kid may be
+                                // an OLD app sending alphabetical order.
+                                entries = sortFileEntries(
+                                    listing.entries, _ui.value.files.sortMode,
+                                ),
                                 total = listing.total,
                                 truncated = listing.truncated,
                                 statusText = "",
