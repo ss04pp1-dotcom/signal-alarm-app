@@ -169,26 +169,17 @@ jobs:
           set -u
           API="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces"
           AUTH="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
-          NS_ID="$(curl -s -H "$AUTH" "$API?per_page=100" | python3 -c '
-            import json, sys
-            try:
-                d = json.load(sys.stdin)
-                for n in d.get("result") or []:
-                    if n.get("title") == "signal-alarm-rate-limit":
-                        print(n.get("id", "")); break
-            except Exception:
-                pass' || true)"
+          # v1.23.7 fixup: the parsers are ONE-LINERS on purpose — a
+          # multi-line python -c inside this YAML block scalar either
+          # shipped over-indented (module-level IndentationError on the
+          # runner) or under-indented (broke the YAML). A bad/unparseable
+          # API body makes python exit non-zero and the || true hands an
+          # EMPTY id to the fail-open branch below — same net behavior.
+          NS_ID="$(curl -s -H "$AUTH" "$API?per_page=100" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((n["id"] for n in d.get("result") or [] if n.get("title")=="signal-alarm-rate-limit"), ""))' || true)"
           if [ -z "$NS_ID" ]; then
             CREATE="$(curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
               -d '{"title":"signal-alarm-rate-limit"}' "$API" || true)"
-            NS_ID="$(printf '%s' "$CREATE" | python3 -c '
-              import json, sys
-              try:
-                  d = json.load(sys.stdin)
-                  if d.get("success"):
-                      print(d["result"]["id"])
-              except Exception:
-                  pass' || true)"
+            NS_ID="$(printf '%s' "$CREATE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["result"]["id"] if d.get("success") else "")' || true)"
             [ -n "$NS_ID" ] && echo "Created new rate-limit KV namespace: $NS_ID"
           fi
           if [ -n "$NS_ID" ]; then
