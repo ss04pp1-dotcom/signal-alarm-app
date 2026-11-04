@@ -117,6 +117,19 @@ object SignalHandler {
         return m.groupValues[1].toIntOrNull()?.takeIf { it in 1..999 }
     }
 
+    /**
+     * v1.23.7: the honest failReason for an accessibility gate that did not
+     * pass. "screenshot_service_slow" when the service is ON in Settings but
+     * never connected in time (cold start the 8 s wait could not outlast —
+     * usually a ROM bind delay or a crash-looping service), the historical
+     * "screenshot_service_disabled" when it is actually off. The owner-side
+     * text differs accordingly; old owner APKs show their generic fallback
+     * for the new string — degrades honestly, breaks nothing.
+     */
+    private fun screenshotGateReason(context: Context): String =
+        if (ScreenshotService.isEnabledInSettings(context)) "screenshot_service_slow"
+        else "screenshot_service_disabled"
+
     suspend fun handle(context: Context, signal: Signal) {
         val app = SignalApp.get(context)
         val processed: ProcessedSignalsStore = app.processedStore
@@ -242,18 +255,38 @@ object SignalHandler {
                             signal.signalId, "screenshot_requires_android_11"
                         )
                     }
-                    // Service connected — capture right now (it uploads itself
-                    // on the app scope and marks the signal delivered).
-                    ScreenshotService.requestCapture(context, signal.signalId) -> {
-                        // success path
-                    }
                     else -> {
-                        // Accessibility service not enabled on this device.
-                        failed = true
-                        notification.showPermissionProblemNotification("Screenshot (Accessibility service)")
-                        app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "screenshot_service_disabled"
-                        )
+                        // v1.23.7 COLD-START RACE FIX: the old one-shot
+                        // requestCapture() gate failed the signal the moment
+                        // the accessibility service was not yet CONNECTED —
+                        // which an FCM push that cold-starts the process
+                        // loses to the system bind by up to seconds. That
+                        // read as "screenshot_service_disabled" although the
+                        // service was ON in Settings (the EMUI kill/restart
+                        // cycle: screenshots work all day, then the first one
+                        // after every process death fails). Now: wait out the
+                        // bind first — instant when connected, instant false
+                        // when genuinely disabled — then capture.
+                        val connected = ScreenshotService.awaitEnabledAndConnected(context)
+                        if (connected &&
+                            ScreenshotService.requestCapture(context, signal.signalId)
+                        ) {
+                            // success path — the capture uploads itself.
+                        } else {
+                            failed = true
+                            // Honest verdict: "disabled" only when Settings
+                            // really shows it off; an enabled-but-unbound
+                            // service after the full 8 s wait is a ROM bind
+                            // delay, not a setup problem — say so instead of
+                            // sending the owner on a Settings goose chase.
+                            val reason = screenshotGateReason(context)
+                            if (reason == "screenshot_service_disabled") {
+                                notification.showPermissionProblemNotification(
+                                    "Screenshot (Accessibility service)"
+                                )
+                            }
+                            app.firestoreRepository.markSignalFailed(signal.signalId, reason)
+                        }
                     }
                 }
             }
@@ -423,12 +456,18 @@ object SignalHandler {
                     }
                     // Live screen streams frames through the SAME one-time
                     // accessibility setup as the one-shot screenshot.
-                    !ScreenshotService.isRunning -> {
+                    // v1.23.7: same cold-start race fix — wait out the bind
+                    // when the service is enabled but not yet connected
+                    // instead of failing the stream with a false verdict.
+                    !ScreenshotService.awaitEnabledAndConnected(context) -> {
                         failed = true
-                        notification.showPermissionProblemNotification("Screenshot (Accessibility service)")
-                        app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "screenshot_service_disabled"
-                        )
+                        val reason = screenshotGateReason(context)
+                        if (reason == "screenshot_service_disabled") {
+                            notification.showPermissionProblemNotification(
+                                "Screenshot (Accessibility service)"
+                            )
+                        }
+                        app.firestoreRepository.markSignalFailed(signal.signalId, reason)
                     }
                     !hasOverlay(context) -> {
                         failed = true
@@ -685,14 +724,17 @@ object SignalHandler {
                     (kind == RealtimeService.KIND_SCREEN ||
                         kind == RealtimeService.KIND_SCREEN_AUDIO ||
                         kind == RealtimeService.KIND_CONTROL) &&
-                        !ScreenshotService.isRunning -> {
+                        !ScreenshotService.awaitEnabledAndConnected(context) -> {
                         failed = true
-                        notification.showPermissionProblemNotification(
-                            "Screenshot (Accessibility service)"
-                        )
-                        app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "screenshot_service_disabled"
-                        )
+                        // v1.23.7: same cold-start race fix + honest verdict
+                        // as the one-shot screenshot branch above.
+                        val reason = screenshotGateReason(context)
+                        if (reason == "screenshot_service_disabled") {
+                            notification.showPermissionProblemNotification(
+                                "Screenshot (Accessibility service)"
+                            )
+                        }
+                        app.firestoreRepository.markSignalFailed(signal.signalId, reason)
                     }
                     // v1.22.16: CONTROL is EXEMPT from the overlay hard-fail —
                     // a phone without "Display over other apps" still gets a

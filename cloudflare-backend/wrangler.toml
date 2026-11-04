@@ -60,13 +60,18 @@ ENFORCE_APP_CHECK = ""
 # (iss/aud check) — see src/worker.js appCheckOk. Public value, not a secret.
 PROJECT_NUMBER = "1042705255107"
 
-# v1.22.5 (audit) — OPTIONAL cross-isolate rate-limit KV namespace.
+# v1.22.5 (audit) — cross-isolate rate-limit KV namespace.
 # Without this binding the Worker still enforces the per-isolate sliding
-# window from v1.18.0 (behavior unchanged); with it, rate limits become
-# GLOBAL across all isolates (see the two-layer limiter in src/worker.js).
-# Enable once (from cloudflare-backend/):
+# window from v1.18.0; with it, rate limits become GLOBAL across all
+# isolates (see the two-layer limiter in src/worker.js).
+# v1.23.7: the binding is now ACTIVE. The namespace id below is a
+# placeholder — .github/workflows/deploy-backends.yml finds (or creates)
+# the "signal-alarm-rate-limit" namespace via the Cloudflare API right
+# before `wrangler deploy` and substitutes the real id in; the deploy
+# hard-fails if the substitution does not happen, so the placeholder
+# can never reach production. Local manual deploys: create the
+# namespace once and paste the id here yourself —
 #   npx wrangler kv namespace create RATE_LIMIT_KV
-#   -> paste the printed id below, uncomment, redeploy (`npx wrangler deploy`)
-# [[kv_namespaces]]
-# binding = "RATE_LIMIT_KV"
-# id = "<printed-by-wrangler-kv-namespace-create>"
+[[kv_namespaces]]
+binding = "RATE_LIMIT_KV"
+id = "__RATE_LIMIT_KV_ID__"

@@ -153,6 +153,58 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: '22' }
 
+      - name: Ensure RATE_LIMIT_KV namespace (v1.23.7)
+        working-directory: cloudflare-backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          # v1.23.7: wrangler.toml now ships the cross-isolate rate-limit KV
+          # binding with a PLACEHOLDER id. Find (or create) the
+          # "signal-alarm-rate-limit" namespace and substitute the real id
+          # before `wrangler deploy`. If the token cannot manage KV, strip
+          # the binding and warn instead — the Worker treats the binding as
+          # OPTIONAL (per-isolate limits, exactly the pre-v1.23.7 behavior),
+          # so a permission gap can never block the Worker deploy itself.
+          set -u
+          API="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces"
+          AUTH="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          NS_ID="$(curl -s -H "$AUTH" "$API?per_page=100" | python3 -c '
+            import json, sys
+            try:
+                d = json.load(sys.stdin)
+                for n in d.get("result") or []:
+                    if n.get("title") == "signal-alarm-rate-limit":
+                        print(n.get("id", "")); break
+            except Exception:
+                pass' || true)"
+          if [ -z "$NS_ID" ]; then
+            CREATE="$(curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+              -d '{"title":"signal-alarm-rate-limit"}' "$API" || true)"
+            NS_ID="$(printf '%s' "$CREATE" | python3 -c '
+              import json, sys
+              try:
+                  d = json.load(sys.stdin)
+                  if d.get("success"):
+                      print(d["result"]["id"])
+              except Exception:
+                  pass' || true)"
+            [ -n "$NS_ID" ] && echo "Created new rate-limit KV namespace: $NS_ID"
+          fi
+          if [ -n "$NS_ID" ]; then
+            sed -i "s|__RATE_LIMIT_KV_ID__|$NS_ID|" wrangler.toml
+            echo "RATE_LIMIT_KV namespace bound: $NS_ID"
+          else
+            echo "::warning::Could not list/create the rate-limit KV namespace (token lacks Workers KV permission?). Deploying WITHOUT the global rate limiter — per-isolate limits stay active (pre-v1.23.7 behavior)."
+            sed -i '/^\[\[kv_namespaces\]\]$/,$d' wrangler.toml
+          fi
+          # Belt and braces: a placeholder id that survived would fail the
+          # deploy with a confusing namespace-not-found error later.
+          if grep -q '__RATE_LIMIT_KV_ID__' wrangler.toml; then
+            echo "::error::KV placeholder survived the substitution — refusing to deploy an invalid wrangler.toml."
+            exit 1
+          fi
+
       - name: Deploy Worker
         working-directory: cloudflare-backend
         env:

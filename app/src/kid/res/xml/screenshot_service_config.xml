@@ -1,31 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  KID-FLAVOR OVERRIDE of the accessibility service configuration
-  (v1.22.31 AUTO-GRANT BOT). The main/flavor-less config stays deliberately
-  minimal — no events, no window content — for the full (owner) build.
+  KID-FLAVOR OVERRIDE of the accessibility service configuration.
 
-  Kid build adds, on top of the base capabilities:
-   - accessibilityEventTypes (window state + content changed) and
-     canRetrieveWindowContent → the auto-grant bot can see permission
-     dialogs / Settings pages and press their buttons.
-   - accessibilityFeedbackType + notificationTimeout → required plumbing
-     once events are subscribed; 100 ms throttles CONTENT_CHANGED floods.
-   - v1.22.33 flagRetrieveInteractiveWindows → getWindows() now returns
-     the real window list, so the bot's 220 ms poll can see and press a
-     permission dialog even when it is NOT the active window (some EMUI
-     dialogs surface that way — the "dialog sat unpressed" field bug).
+  v1.23.0 removed the auto-grant bot (owner request) and deliberately
+  kept this file's extra flags for ONE release so no config-shaped
+  surprise rode that update. v1.23.7 is the planned follow-up: the bot
+  is long gone and NOTHING in the codebase reads window content or
+  consumes accessibility events anymore (verified: no
+  rootInActiveWindow / getWindows / AccessibilityNodeInfo call sites;
+  ControlProtocol.kt documents that text injection is deliberately
+  NOT implemented). The window subscriptions only made the OS push
+  dead events into a no-op onAccessibilityEvent on every screen
+  change — wasted CPU/RAM on the kid phone and a needless
+  "reads screen content" flag for security scanners.
 
-  Everything is inert unless the permission chain arms a grant task, and
-  the bot never acts inside the app's own UI. Like the v1.22.0
-  canPerformGestures addition, these flags take effect on ALREADY-ENABLED
-  services when the APK is updated — no re-enable, no new prompt.
+  The kid build now matches the main/flavor-less config exactly:
+   - canTakeScreenshot="true"  → silent frame capture (API 30+).
+   - canPerformGestures="true" → inject taps / swipes / pattern
+     strokes + navigation keys on the owner's demand (v1.22.0).
+  Flags removed from an ALREADY-ENABLED service take effect on this
+  app update — no re-enable, no new prompt, screenshot/control paths
+  untouched (they never needed the removed flags).
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:canTakeScreenshot="true"
     android:canPerformGestures="true"
-    android:canRetrieveWindowContent="true"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
-    android:accessibilityFlags="flagRetrieveInteractiveWindows"
-    android:accessibilityFeedbackType="feedbackGeneric"
-    android:notificationTimeout="100"
     android:description="@string/screenshot_service_description" />

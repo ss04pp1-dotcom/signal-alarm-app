@@ -43,6 +43,13 @@ internal fun screenshotFailureText(reason: String?): String = when (reason) {
         "Screenshot failed — on the receiver phone enable the app's accessibility " +
             "service in Settings → Accessibility ('Signal Screenshot' on the owner " +
             "build, 'Device Guard Service' on the kid build). One-time setup."
+    "screenshot_service_slow" ->
+        // v1.23.7: the service is ON in Settings but its app-side connection
+        // never came up in time (cold start / ROM bind delay) — NOT a setup
+        // problem; the owner should just try again.
+        "The accessibility service is ON on the receiver phone but did not " +
+            "start in time (its app may have just restarted). Wait a few " +
+            "seconds and try again."
     "screenshot_requires_android_11" ->
         "Screenshot failed — the receiver phone is below Android 11 and " +
             "cannot capture its screen."
@@ -104,6 +111,11 @@ internal fun friendlyLiveFailure(reason: String): String = when (reason) {
         "Display over other apps is disabled on that phone — enable it in the app there."
     "screenshot_service_disabled" ->
         "The Accessibility service is not enabled on that phone (needed for screen view)."
+    "screenshot_service_slow" ->
+        // v1.23.7: enabled but never connected in time (cold start / ROM
+        // bind delay) — retry, do not chase Settings.
+        "The Accessibility service is enabled on that phone but did not start " +
+            "in time — try again in a few seconds."
     "screenshot_requires_android_11" ->
         "That phone is too old for screen capture (needs Android 11)."
     "live_video_camera_init_failed" ->

@@ -3,7 +3,9 @@ package com.signal.receiver.screenshot
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
 import android.accessibilityservice.AccessibilityService.ScreenshotResult
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -12,17 +14,20 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import androidx.core.content.ContextCompat
 import com.signal.receiver.SignalApp
 import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.realtime.ControlProtocol
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -55,10 +60,9 @@ import java.io.ByteArrayOutputStream
  *    and only responds to the explicit screenshot command (config XML).
  *  - v1.23.0: the AUTO-GRANT BOT is REMOVED (owner request — the service
  *    never presses prompts on the user's behalf anymore), so the kid
- *    flavor's extra window subscriptions are pure legacy; the service
- *    only performs its capture + screen-control duties. The kid config
- *    keeps its flags for one release so no config-shaped surprise rides
- *    the update (flags alone read nothing).
+ *    flavor's extra window subscriptions were pure legacy; v1.23.7 finally
+ *    slimmed the kid config to match this minimal service (capture +
+ *    screen control only, no events, no window content).
  */
 class ScreenshotService : AccessibilityService() {
 
@@ -741,6 +745,16 @@ class ScreenshotService : AccessibilityService() {
          *  recognize the click (still a plain tap, well under long-press). */
         private const val CONTROL_TAP_MS = 60L
 
+        /** v1.23.7: how long a signal handler waits for an ENABLED
+         *  accessibility service to finish binding after a cold process
+         *  start (FCM wake / ROM restart). The system bind lands within
+         *  a couple of seconds when it lands at all; 8 s stays well
+         *  inside the owner's 45 s screenshot ceiling. */
+        private const val CONNECT_WAIT_TIMEOUT_MS = 8_000L
+
+        /** v1.23.7: poll cadence while waiting for that bind. */
+        private const val CONNECT_POLL_MS = 400L
+
         private val mainHandler = Handler(Looper.getMainLooper())
 
         /**
@@ -756,6 +770,66 @@ class ScreenshotService : AccessibilityService() {
 
         /** True when the accessibility service is enabled AND connected. */
         val isRunning: Boolean get() = instance != null
+
+        /**
+         * v1.23.7: is OUR service switched ON in the system's Accessibility
+         * settings? This reads the enabled-services list, not the live
+         * connection — the two diverge exactly in the cold-start window
+         * (enabled, binding still in flight) that used to be misdiagnosed.
+         *
+         * Android 13+ returns only the CALLING app's own services here —
+         * ours is the only one this process asks about, so the answer is
+         * complete on every API level.
+         */
+        fun isEnabledInSettings(appContext: Context): Boolean {
+            val am = appContext.getSystemService(Context.ACCESSIBILITY_SERVICE)
+                as? AccessibilityManager ?: return false
+            val expected = ComponentName(appContext, ScreenshotService::class.java)
+            return runCatching {
+                am.getEnabledAccessibilityServiceList(
+                    AccessibilityServiceInfo.FEEDBACK_ALL_MASK
+                ).any { info ->
+                    val si = info.resolveInfo?.serviceInfo ?: return@any false
+                    ComponentName(si.packageName, si.name) == expected
+                }
+            }.getOrDefault(false)
+        }
+
+        /**
+         * v1.23.7 COLD-START RACE FIX. `instance == null` has two very
+         * different causes and every gate used to conflate them:
+         *
+         *  1. The service is genuinely OFF in Settings (kid turned it off,
+         *     ROM reset it) → fail fast, verdict unchanged.
+         *  2. The service is ON but not yet CONNECTED — an FCM push that
+         *     cold-starts the process races the system's accessibility
+         *     bind: SignalHandler runs within milliseconds while
+         *     onServiceConnected() lands up to seconds later. The old
+         *     one-shot check read this as "screenshot_service_disabled",
+         *     a FALSE verdict — the owner re-checked Settings, found the
+         *     service on, and the screenshot "just didn't work" until the
+         *     process happened to stay warm (classic EMUI kill/restart
+         *     cycle: works all day, fails every morning).
+         *
+         * This gate now distinguishes them: instant true when already
+         * connected, instant false when disabled, and up to
+         * [CONNECT_WAIT_TIMEOUT_MS] of patient polling when the bind is
+         * merely in flight. Safe to call from any signal handler — each
+         * signal runs on its own coroutine, so the wait never delays
+         * another command.
+         */
+        suspend fun awaitEnabledAndConnected(
+            appContext: Context,
+            timeoutMs: Long = CONNECT_WAIT_TIMEOUT_MS,
+        ): Boolean {
+            if (instance != null) return true
+            if (!isEnabledInSettings(appContext)) return false
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            while (instance == null && SystemClock.elapsedRealtime() < deadline) {
+                delay(CONNECT_POLL_MS)
+            }
+            return instance != null
+        }
 
         /**
          * Entry point used by SignalHandler. Safe no-op when the service is

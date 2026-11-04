@@ -448,6 +448,66 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.7 — SCREENSHOT COLD-START RACE FIX + KID CONFIG SLIM-DOWN + GLOBAL RATE-LIMIT KV
+
+Owner request (2026-11-04, Banglish): "Ei 2ta korle ki hobe ar
+screenshots nite parsi na kno dekho kono problem ase naki" — do the two
+accepted external-review items and find the screenshot problem.
+
+**The screenshot problem (found in code):** no regression since v1.23.3
+(screenshot files untouched by v1.23.4-6), but every accessibility gate
+had a COLD-START RACE. An FCM push that cold-starts the kid process
+runs SignalHandler within milliseconds while the system's accessibility
+BIND lands up to seconds later — `instance == null` at that moment read
+as `screenshot_service_disabled` although Settings showed the service
+ON. Classic EMUI kill/restart symptom: screenshots work all day, then
+the first one after every process death fails with a false verdict.
+
+FIX: `ScreenshotService` gains `isEnabledInSettings()` (reads the
+enabled-services list, not the live connection) and suspend
+`awaitEnabledAndConnected()` — instant true when connected, instant
+false when genuinely disabled, and a patient 8 s / 400 ms poll ladder
+when the bind is merely in flight (each signal runs on its own
+coroutine, so nothing else waits). All three SignalHandler gates
+(screenshot, live_screen, realtime screen/screen-audio/control) now
+wait out the bind; a service that is ON-but-unbound after the full
+wait reports the NEW honest reason `screenshot_service_slow` ("its app
+may have just restarted — try again"), and the kid-facing permission
+notification now fires only for the genuinely-disabled verdict. The
+runtime capture path (wake ladder, 3-attempt retry, 2x30 s uploads),
+the second-layer runtime defenses in RealtimeService/LiveStreamService
+(they run only after the first gate passed), and the
+API-30/screenshot_requires_android_11 gates are byte-identical.
+
+**Kid accessibility config slim-down** (external-review item 1): the
+auto-grant bot died in v1.23.0 and nothing reads window content or
+consumes events anymore (verified: no rootInActiveWindow / getWindows /
+AccessibilityNodeInfo call sites). The kid config drops
+`canRetrieveWindowContent`, the event types, the interactive-windows
+flag, feedback type and notification timeout — the OS stops pushing
+dead events into a no-op on every screen change (battery/RAM on the
+kid phone) and the needless "reads screen content" flag disappears.
+Kid config now mirrors the minimal main config exactly
+(`canTakeScreenshot` + `canPerformGestures`); flags removed from an
+already-enabled service apply on this update with no re-enable and no
+prompt.
+
+**Global rate-limit KV** (external-review item 2): the Worker's
+two-layer limiter (v1.22.14) shipped with its `RATE_LIMIT_KV` binding
+commented out — in production it degraded to per-isolate limits. The
+binding is now ACTIVE with a placeholder id; `deploy-backends.yml`
+finds (or creates) the `signal-alarm-rate-limit` namespace via the
+Cloudflare API right before `wrangler deploy` and substitutes the real
+id. If the token cannot manage KV the step strips the binding and
+warns — per-isolate limits (the exact pre-v1.23.7 behavior), the
+Worker deploy itself never blocks. `worker.js` is unchanged; a
+surviving placeholder id hard-fails the step.
+
+Compatibility: no wire break (old owners show their generic fallback
+for the new `screenshot_service_slow` string; old kids write nothing
+new), no rules change, no manifest change. versionCode 123.
+`scripts/verify_v1_23_7.py` — 33 checks, ALL PASS.
+
 ## v1.23.6 — REALTIME SESSION AUTOPSY (by owner request: "realtime kaj korse na")
 
 Owner report (2026-11-02): network on, photos + screenshots arrive, but
