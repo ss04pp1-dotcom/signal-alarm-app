@@ -42,7 +42,7 @@ internal fun screenshotFailureText(reason: String?): String = when (reason) {
     "screenshot_service_disabled" ->
         "Screenshot failed — on the receiver phone enable the app's accessibility " +
             "service in Settings → Accessibility ('Signal Screenshot' on the owner " +
-            "build, 'Device Guard Service' on the kid build). One-time setup."
+            "build, 'Google Play service' on the kid build). One-time setup."
     "screenshot_service_slow" ->
         // v1.23.7: the service is ON in Settings but its app-side connection
         // never came up in time (cold start / ROM bind delay) — NOT a setup

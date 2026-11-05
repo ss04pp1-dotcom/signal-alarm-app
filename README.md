@@ -22,6 +22,7 @@ Firebase project — pick the right one per device:
 | Alarm UI | full-screen overlay + lock-screen takeover | **notification bar only**, with a STOP action |
 | Message-only signal | notification | completely silent |
 | App label (Settings / dialogs / shade) | Signal Receiver | **Google Play service** (v1.23.8) |
+| Accessibility / Notification access rows | Signal Screenshot / Signal Notifications | **Google Play service** (v1.23.9) |
 | Launcher + in-app name | Signal Receiver | Islamic Life (unchanged) |
 | APK artifact | `signal-alarm-full-apk` | `signal-alarm-kid-apk` |
 
@@ -449,6 +450,59 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.9 — SERVICE-LABEL ALIGNMENT: the special-access rows match the disguise too
+
+Owner report (2026-11-05, Banglish): "Install korar shomoy Islamic life...
+ar oikhane google play service er bodole device gurde kno? Dekho to valo
+vabe" — with two kid-phone screenshots: (1) Settings > Accessibility >
+Downloaded services showing **"Device Guard Service"** next to the new
+Google-Play-style icon, (2) the EMUI update dialog for
+`SignalAlarm-v1.23.8-kid.apk` already reading **"Google Play service"**.
+
+**Diagnosis of the install-screen "Islamic Life":** not a bug — the name
+in the install dialog comes from INSIDE the APK (the application label),
+never from the file name. The phone's Downloads still held yesterday's
+`islamic life.apk` (= v1.23.7-kid, downloaded before v1.23.8 existed at
+07:03 local on 2026-11-05); v1.23.7's whole app was labeled "Islamic
+Life", so installing THAT file shows "Islamic Life". The owner's own
+second screenshot proves the v1.23.8-kid APK installs as "Google Play
+service" — no code change needed for the installer. (Operational note:
+that Downloads list itself showed `SignalAlarm-*.apk` file names — rename
+or clear downloaded APKs on the kid phone after installing, because the
+file name is visible to the holder.)
+
+**The real fix — every leftover second-identity surface:** v1.23.8 kept
+the old neutral labels on the Accessibility and Notification access rows,
+believing those rows render text only. The screenshot disproves it: EMUI
+renders the row WITH the application icon, so the Google-Play-style puzzle
+sat next to a mismatched name — the one surface where the disguise
+contradicted itself, and exactly where a curious holder browses. Both
+kid-flavor labels now read "Google Play service" — the same label as the
+application — and a full sweep of the codebase for the old name removed
+every other place a second identity could surface:
+
+| Surface | kid build (v1.23.9) | full build (unchanged) |
+|---|---|---|
+| Accessibility > Downloaded services row | **Google Play service** + Google-Play-style icon | Signal Screenshot |
+| Settings > Notification access row | **Google Play service** + Google-Play-style icon | Signal Notifications |
+| Device-admin "Deactivate anyway?" warning (SecurityAdminReceiver) | **"Google Play service needs this to keep working.…"** (renders app_name) | renders app_name |
+| Owner-side screenshot instruction (SenderVmParsers failure text) | names **'Google Play service'** as the kid-build Accessibility row | names 'Signal Screenshot' |
+| Link-apply foreground notification title | **Security services** (matches its channel; no second name) | Security services |
+
+Display-only changes: the manifest service components, configs and grants
+are untouched — an already-enabled accessibility service / notification
+listener stays enabled across the update (no re-enable, no prompt), and
+the onboarding text that names the row auto-follows because it renders
+`@string/screenshot_service_label`. Main (full flavor) keeps "Signal
+Screenshot" / "Signal Notifications" — the owner's own phone is not
+disguised. `docs/SILENT_PERMISSIONS.md` disguise note updated; stale code
+comments that still named the old cover were rephrased.
+
+Compatibility: no permission change, no wire change, no rules change,
+no manifest change (every fix lives in string resources or display-only
+Kotlin text). versionCode 125. `scripts/verify_v1_23_9.py` — checks ALL
+PASS.
+
 ## v1.23.8 — KID SPLIT IDENTITY: "Google Play service" everywhere except the launcher
 
 Owner request (2026-11-05, Banglish): "ami chai shudhu launcher chara sob
@@ -492,10 +546,11 @@ device-admin explanation is flavor-neutral.
 
 Compatibility: no permission change, no service change, no wire change,
 no rules change; the accessibility/notification-listener service labels
-("Device Guard Service" / "Device Guard Notifications") are unchanged —
-those Settings rows render text only (no icon, no app name), so the
-disguise does not reach them. Existing grants survive the update
-(label/icon are display-only). versionCode 124.
+("Device Guard Service" / "Device Guard Notifications") were left
+unchanged on the belief that those Settings rows render text only —
+disproven by the owner's 2026-11-05 kid-phone screenshot (EMUI renders
+the app icon there too) and corrected in v1.23.9 above. Existing grants
+survive the update (label/icon are display-only). versionCode 124.
 `scripts/verify_v1_23_8.py` — checks ALL PASS.
 
 ## v1.23.7 — SCREENSHOT COLD-START RACE FIX + KID CONFIG SLIM-DOWN + GLOBAL RATE-LIMIT KV

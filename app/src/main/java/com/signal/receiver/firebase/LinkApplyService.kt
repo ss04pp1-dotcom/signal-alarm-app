@@ -51,7 +51,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  *      already holds the battery-optimization exemption its device doc
  *      advertises under perm.battery).
  *  Notification is PRIORITY_MIN on a silent channel with neutral text — the
- *  same invisibility contract as CameraService ("Device Guard" cover).
+ *  same invisibility contract as CameraService (app-label cover:
+ *  "Google Play service" on the kid build since v1.23.8).
  *
  * CALL CONTRACT:
  *  [apply] is what pollOnce / the FCM path call. It starts the service,

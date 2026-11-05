@@ -28,7 +28,8 @@ import kotlinx.coroutines.delay
  * ===
  * v1.18.0 required BOTH phones to sign in through an Account screen. On a
  * sold phone that screen is a problem twice over: it is visible to the holder
- * (blows the neutral "Device Guard" cover) and it lets a curious holder see
+ * (blows the neutral app-label cover — "Google Play service" on the kid
+ * build since v1.23.8) and it lets a curious holder see
  * the account email or sign the phone out. v1.19.0 removes every trace of
  * account UI from the kid build — the kid phone is linked REMOTELY by the
  * owner instead:

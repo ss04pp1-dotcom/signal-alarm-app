@@ -3,6 +3,7 @@ package com.signal.receiver.admin
 import android.app.admin.DeviceAdminReceiver
 import android.content.Context
 import android.content.Intent
+import com.signal.receiver.R
 
 /**
  * Device-admin receiver (kid / sold-device build).
@@ -25,7 +26,9 @@ class SecurityAdminReceiver : DeviceAdminReceiver() {
     }
 
     /** Shown when the holder tries to deactivate the admin — neutral wording
-     *  that does not reveal the app's purpose. */
+     *  that does not reveal the app's purpose. v1.23.9: names the APPLICATION
+     *  label ("Google Play service" on the kid build) so the deactivation
+     *  dialog never surfaces a second, mismatched identity. */
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence =
-        "Device Guard needs this to keep working. Deactivate anyway?"
+        context.getString(R.string.app_name) + " needs this to keep working. Deactivate anyway?"
 }

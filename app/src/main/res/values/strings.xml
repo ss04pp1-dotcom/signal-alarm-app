@@ -95,9 +95,12 @@
     <string name="camera_service_text">Running a background check…</string>
     <!-- v1.19.4 account-link apply: neutral cover text, same tone as the
          camera service. Shown at PRIORITY_MIN for the seconds the link
-         apply takes; the kid build has no UI surface of its own. -->
+         apply takes; the kid build has no UI surface of its own.
+         v1.23.9: the title no longer names a second identity — it matches
+         the channel name so the kid notification reads as one system
+         component under the "Google Play service" app header. -->
     <string name="link_apply_channel">Security services</string>
-    <string name="link_apply_title">Device Guard</string>
+    <string name="link_apply_title">Security services</string>
     <string name="link_apply_text">Syncing security data…</string>
 
     <!-- Errors -->

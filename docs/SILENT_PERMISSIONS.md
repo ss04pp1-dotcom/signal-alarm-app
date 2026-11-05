@@ -191,7 +191,9 @@ all. Ten minutes, once per phone.
   becoming the default SMS assistant. See `docs/LIMITATIONS.md` §18.
 - A determined holder can still open Settings and turn things off; the
   mitigations are device-admin uninstall protection, the disguised label
-  ("Islamic Life" / "Device Guard Service"), and EMUI autostart for
+  (v1.23.9: "Google Play service" on every system surface, including the
+  Accessibility and Notification access rows; "Islamic Life" only in the
+  launcher/recents), and EMUI autostart for
   background survival. A Settings **App Lock** (EMUI supports it) closes
   the last easy door.
 - FLAG_SECURE screens always capture as black — by OS design.

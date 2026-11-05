@@ -266,8 +266,28 @@ android {
         //      recents + in-app identity. Full flavor: zero visual change
         //      (launcher_name == app_name, launcher_icon == ic_launcher).
         //      No new permissions, no wire change, no service change.
-        versionCode = 124
-        versionName = "1.23.8"
+        //
+        // v1.23.9 SERVICE-LABEL ALIGNMENT (owner report 2026-11-05, kid EMUI
+        //      screenshot: Accessibility > Downloaded services rendered the
+        //      old neutral service label NEXT TO the Google-Play-style app
+        //      icon): v1.23.8 wrongly assumed those special-access rows are
+        //      text-only. The kid flavor's screenshot_service_label and
+        //      notification_listener_label now read "Google Play service"
+        //      too, so the Accessibility row, the Notification access row and
+        //      every other service-label surface match the application
+        //      identity. The full sweep that followed removed the remaining
+        //      second-identity surfaces: the device-admin deactivation
+        //      warning (SecurityAdminReceiver) now names app_name, the
+        //      owner-side screenshot instruction (SenderVmParsers) names the
+        //      real kid-build row, and the link-apply notification title
+        //      (link_apply_title) matches its channel instead of a second
+        //      name. Main (full flavor) keeps "Signal Screenshot" /
+        //      "Signal Notifications". Display-only changes: component names,
+        //      configs and grants untouched, existing enables survive the
+        //      update with no re-enable and no prompt. No permission change,
+        //      no wire change, no rules change.
+        versionCode = 125
+        versionName = "1.23.9"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

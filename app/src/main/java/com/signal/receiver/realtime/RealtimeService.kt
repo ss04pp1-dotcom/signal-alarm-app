@@ -50,8 +50,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  *      the owner taps STOP (status -> "stop"), the 10-minute safety cap,
  *      the connection fails, or the owner never answers (40 s watchdog).
  *
- * The kid holder only sees the same quiet "Device Guard" style notification
- * the other capture services already show.
+ * The kid holder only sees the same quiet app-label cover notification
+ * ("Google Play service" since v1.23.8) the other capture services show.
  */
 class RealtimeService : LifecycleService() {
 
