@@ -25,6 +25,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -32,9 +33,12 @@ import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import com.signal.receiver.R
@@ -57,6 +61,24 @@ fun KidStatusScreen(
 ) {
     val state by viewModel.ui.collectAsState()
     LaunchedEffect(Unit) { viewModel.refresh() }
+
+    // v1.23.10 LIVE STATUS: this screen lists the same OK/Pending rows as
+    // the Setup screen, so returning from a Settings walk must re-read
+    // them too — previously only a fresh navigation did (the rows sat
+    // stale exactly like the Setup screen's did, field report 2026-11-05:
+    // "setup theke permission deuyar poro setup screen e OK ashe na").
+    // LOCAL-ONLY refresh (no network), same ON_RESUME pattern the owner
+    // Settings screen and the Setup screen use.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshPermissions()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     // v1.19.13: the owner's chosen name for THIS phone (set on the owner's
     // app via Sender -> gear -> pencil, pushed to this device's cloud doc).

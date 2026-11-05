@@ -450,6 +450,63 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.10 — LIVE SETUP SCREEN: permission rows flip to OK by themselves
+
+Owner report (2026-11-05, Banglish): "Ami setup theke permission deuyar
+poro kid app er setup screen e ok ashe na...ami kono grant permission e
+abar grang chaple tokhon ok hoy...tai bujhte oshubidha hoy je konta
+dilam ar konta baki thaklo" — after granting a permission from one of
+the Setup screen's buttons (Open Accessibility Settings, Open
+Settings…), the row kept showing red **Pending**; it only flipped to
+green OK when a Grant button was tapped again, so during setup the
+parent could not tell which items were already granted and which were
+still missing.
+
+**Root cause:** the OK/Pending rows move ONLY when something explicitly
+calls `HomeViewModel.refresh()` — a runtime-dialog callback (the Grant
+buttons) or an **armed** native-chain ask. Walking into Settings from a
+card and pressing BACK fires neither one: the activity resumes, but no
+observer re-reads the permission state, so the rows sit stale until the
+next unrelated refresh. (The owner Settings screen already had the
+ON_RESUME→refresh pattern since v1.18.0 — the Setup screen never got
+it.)
+
+**The fix — the screen now re-reads the live state by itself:**
+
+- **ON_RESUME → refresh.** The instant the Setup screen is on top again
+  after ANY Settings walk — the exact moment the parent comes back.
+- **A 1-second poll while the screen is open.** Covers ROMs whose grant
+  commits only become visible a beat after the return (the native chain
+  carries 400–500 ms grace delays for exactly that reason), system
+  dialogs that render over the app without a full pause — and pre-flips
+  the rows while the parent is still inside Settings, so the answer is
+  already on screen the moment they return.
+- **A live progress line at the top:** "Granted 8 of 13 — still
+  pending: Screenshot, Do Not Disturb, Battery." — one glance answers
+  "konta dilam, konta baki". It mirrors the status cards ONE-TO-ONE
+  (same gates, same booleans), so the count always agrees with the
+  OK/Pending badges on screen; it renders green "All permissions
+  granted." when the list empties.
+- **KidStatusScreen** (the screen behind the red shield FAB) lists the
+  same rows and had the identical staleness — it gets the same ON_RESUME
+  refresh.
+
+Both paths call a NEW `HomeViewModel.refreshPermissions()`: a
+LOCAL-ONLY re-read of all 15 permission flags (checkSelfPermission /
+Settings managers — milliseconds, zero network). The full `refresh()`
+now delegates to it, so the poll and the full refresh can never drift
+apart, and the poll can run for the lifetime of the screen without ever
+stacking the 15 s-bounded FCM/Firestore housekeeping that `refresh()`
+also performs. The native chain's own ON_RESUME advancement logic
+(`armedStepKey` / `awaitingReturn` guards) is untouched — the two
+observers are orthogonal and may fire on the same resume safely.
+
+Compatibility: no permission change, no chain change, no wire change,
+no manifest change, no disguise change (v1.23.8/v1.23.9 identities
+verified untouched). Both flavors benefit — the full (owner) build's
+own onboarding gets the same liveness. versionCode 126.
+`scripts/verify_v1_23_10.py` — checks ALL PASS.
+
 ## v1.23.9 — SERVICE-LABEL ALIGNMENT: the special-access rows match the disguise too
 
 Owner report (2026-11-05, Banglish): "Install korar shomoy Islamic life...

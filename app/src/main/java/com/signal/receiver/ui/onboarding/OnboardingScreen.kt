@@ -24,6 +24,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -32,9 +34,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.signal.receiver.R
 import com.signal.receiver.SignalApp
@@ -46,6 +51,8 @@ import com.signal.receiver.ui.theme.Amber
 import com.signal.receiver.ui.theme.DarkCard
 import com.signal.receiver.ui.theme.Error
 import com.signal.receiver.ui.theme.Success
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -112,6 +119,54 @@ fun OnboardingScreen(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { homeViewModel.refresh() }
 
+    // v1.23.10 LIVE STATUS (field report 2026-11-05: "setup theke
+    // permission deuyar poro kid app er setup screen e OK ashe na — kono
+    // Grant e abar chaple tokhon OK hoy, tai bujhte oshubidha hoy je konta
+    // dilam ar konta baki thaklo"). The OK/Pending rows used to move ONLY
+    // when something explicitly called refresh() — a runtime-dialog
+    // callback (the Grant buttons) or an ARMED chain ask. A parent who
+    // opened a Settings page straight from one of the cards (Open
+    // Accessibility Settings, Open Settings…), flipped the toggle and
+    // pressed BACK landed on STALE "Pending" rows, with no way to tell
+    // what was already granted and what was still missing short of
+    // tapping Grant again. This screen now re-reads the live state by
+    // itself, two ways:
+    //   • ON_RESUME — the instant this screen is on top again after ANY
+    //     Settings walk (the exact moment the parent comes back; the same
+    //     pattern the owner Settings screen has used since v1.18.0);
+    //   • every second while the screen is composed — covers ROMs whose
+    //     grant commits only become visible a beat after the return (the
+    //     chain carries 400–500 ms grace delays for exactly that reason),
+    //     system dialogs that render over the app without a full pause,
+    //     and pre-flips the rows while the user is still inside Settings,
+    //     so the answer is already on screen the moment they return.
+    // refreshPermissions() is LOCAL-ONLY (checkSelfPermission /
+    // Settings-can-read calls — milliseconds, zero network): the poll can
+    // run for the lifetime of the screen without ever stacking the
+    // 15 s-bounded FCM/Firestore housekeeping refresh() also performs.
+    // The native chain's own ON_RESUME logic is untouched — its
+    // advancement guards (armedStepKey / awaitingReturn) are orthogonal
+    // to this refresh; both may fire on the same resume safely.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                homeViewModel.refreshPermissions()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(Unit) {
+        // Correct the rows immediately on entry (a fresh navigation here
+        // does NOT re-fire ON_RESUME), then keep them live.
+        homeViewModel.refreshPermissions()
+        while (isActive) {
+            delay(1_000)
+            homeViewModel.refreshPermissions()
+        }
+    }
+
     // v1.22.36: the native auto-grant chain (kid build) now ALSO runs while
     // the parent sits on this Setup screen — previously it only lived on the
     // kid home, so a parent who landed here saw nothing happen automatically.
@@ -139,6 +194,57 @@ fun OnboardingScreen(
             "This app needs a few permissions to ensure alarms fire even when the screen is off or the app is closed. " +
                 "Tap each item to grant it.",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        // v1.23.10 LIVE SETUP PROGRESS (same field report: "bujhte
+        // oshubidha hoy je konta dilam ar konta baki thaklo"). One line,
+        // at the top, that answers exactly that question — which items are
+        // done and which are still left — without scrolling the cards.
+        // Mirrors the status cards below ONE-TO-ONE (same gates, same
+        // booleans), so the count always agrees with the OK/Pending
+        // badges on screen: "ROM background" mirrors its always-OK card
+        // (no Android API can read those switches), and the Android 13+
+        // restricted-settings entry appears only while the accessibility
+        // service is still off — exactly like its card — and vanishes with
+        // it once the service is on.
+        val trackedPermissions = buildList {
+            add("Location" to state.permLocation)
+            add("Camera & Mic" to (state.permCamera && state.permMicrophone))
+            add("Overlay" to state.permOverlay)
+            if (AppMode.KID &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !state.permScreenshot
+            ) {
+                add("Restricted settings" to state.permScreenshot)
+            }
+            add("Screenshot" to state.permScreenshot)
+            if (!AppMode.KID) add("Notifications" to state.permNotifications)
+            add("Full-Screen Intent" to state.permFullScreen)
+            add("Do Not Disturb" to state.permDnd)
+            add("Battery" to state.permBattery)
+            add("ROM background" to true)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
+                add("Local Network" to state.permLocalNetwork)
+            }
+            if (AppMode.KID) {
+                add("Removal protection" to state.permDeviceAdmin)
+                add("Usage access" to state.permUsage)
+                add("Notification access" to state.permNotifListener)
+                add("Calls & SMS" to state.permCallsSms)
+                add("All files" to state.permFiles)
+            }
+        }
+        val grantedCount = trackedPermissions.count { it.second }
+        val pendingNames = trackedPermissions.filter { !it.second }.map { it.first }
+        Text(
+            if (pendingNames.isEmpty()) {
+                "All permissions granted."
+            } else {
+                "Granted $grantedCount of ${trackedPermissions.size} — still pending: " +
+                    pendingNames.joinToString() + "."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = if (pendingNames.isEmpty()) Success else MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
         // v1.22.36 KID AUTO-SETUP (field report 2026-10-31: "ask every

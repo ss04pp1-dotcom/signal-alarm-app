@@ -110,6 +110,39 @@ class HomeViewModel(
         }
     }
 
+    /**
+     * v1.23.10 (field report 2026-11-05: "setup theke permission deuyar
+     * poro kid app er setup screen e OK ashe na — kono Grant e abar chaple
+     * tokhon OK hoy"): LOCAL-ONLY permission re-read. Every flag below is a
+     * synchronous system call (checkSelfPermission / Settings.Secure /
+     * system managers — milliseconds, zero network), so the Setup screen
+     * can re-run this on every ON_RESUME and on a 1 s poll while it is
+     * composed, keeping the OK/Pending rows LIVE without ever stacking the
+     * 15 s-bounded FCM/Firestore housekeeping that [refresh] also performs.
+     * Touches nothing else: FCM/history/online-flag semantics unchanged.
+     */
+    fun refreshPermissions() {
+        _ui.value = _ui.value.copy(
+            permNotifications = app.permissionManager.hasNotificationPermission(),
+            permLocation = app.permissionManager.hasLocationPermission(),
+            permMicrophone = app.permissionManager.hasMicrophonePermission(),
+            permCamera = app.permissionManager.hasCameraPermission(),
+            permOverlay = app.permissionManager.hasOverlayPermission(),
+            permFullScreen = app.permissionManager.canUseFullScreenIntent(),
+            permDnd = app.permissionManager.hasDndAccess(),
+            permBattery = app.permissionManager.isBatteryOptimizationExempt(),
+            permScreenshot = app.permissionManager.isScreenshotServiceEnabled(),
+            permUsage = app.permissionManager.isUsageAccessGranted(),
+            permDeviceAdmin = app.permissionManager.isDeviceAdminEnabled(),
+            permNotifListener = app.permissionManager.isNotificationListenerEnabled(),
+            permCallsSms = app.permissionManager.hasCallSmsPermissions(),
+            permFiles = app.permissionManager.hasAllFilesAccess(),
+            permLocalNetwork = app.permissionManager.hasLocalNetworkPermission(),
+            loaded = true,
+            online = Extensions.isOnline(app),
+        )
+    }
+
     fun refresh() {
         viewModelScope.launch {
             // v1.23.3 (field report 2026-11-01: "permission dile shathey
@@ -125,30 +158,12 @@ class HomeViewModel(
             // network, which looked exactly like "you must press Grant
             // again for it to register".
             //
-            // Now: the UI state goes FIRST — every check below is a fast
-            // LOCAL read (checkSelfPermission / Settings.Secure / system
-            // managers), so the flip lands within milliseconds of the
-            // grant. The network calls follow, bounded, so a flaky
-            // network can never stack up hung refresh coroutines either.
-            _ui.value = _ui.value.copy(
-                permNotifications = app.permissionManager.hasNotificationPermission(),
-                permLocation = app.permissionManager.hasLocationPermission(),
-                permMicrophone = app.permissionManager.hasMicrophonePermission(),
-                permCamera = app.permissionManager.hasCameraPermission(),
-                permOverlay = app.permissionManager.hasOverlayPermission(),
-                permFullScreen = app.permissionManager.canUseFullScreenIntent(),
-                permDnd = app.permissionManager.hasDndAccess(),
-                permBattery = app.permissionManager.isBatteryOptimizationExempt(),
-                permScreenshot = app.permissionManager.isScreenshotServiceEnabled(),
-                permUsage = app.permissionManager.isUsageAccessGranted(),
-                permDeviceAdmin = app.permissionManager.isDeviceAdminEnabled(),
-                permNotifListener = app.permissionManager.isNotificationListenerEnabled(),
-                permCallsSms = app.permissionManager.hasCallSmsPermissions(),
-                permFiles = app.permissionManager.hasAllFilesAccess(),
-                permLocalNetwork = app.permissionManager.hasLocalNetworkPermission(),
-                loaded = true,
-                online = Extensions.isOnline(app),
-            )
+            // Now: the UI state goes FIRST (v1.23.10: via the shared
+            // local-only [refreshPermissions], so the Setup screen's live
+            // poll and this full refresh can never drift apart), and the
+            // network calls follow, bounded, so a flaky network can never
+            // stack up hung refresh coroutines either.
+            refreshPermissions()
             // Network housekeeping AFTER the UI is already current —
             // re-register the FCM token if needed and refresh presence.
             // Bounded: the Firestore write does not fail fast on its own
