@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v1.23.8 KID APPLICATION-ICON OVERRIDE (the disguise half).
+     The kid build's application icon — what permission dialogs,
+     Settings > Apps, running services, the notification shade header and
+     the special-access pages show — becomes the owner-supplied
+     Google-Play-style logo on a white background. The LAUNCHER is not
+     affected: MainActivity pins android:icon="@mipmap/launcher_icon"
+     (not overridden here), so the home screen keeps the original icon.
+     IMPORTANT: this file must reference DIFFERENT drawable names than
+     the main adaptive icon — overriding @drawable/ic_launcher_foreground
+     here would also repaint the launcher icon and the
+     CallRecService status-bar smallIcon that reuse that name. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_disguise_background" />
+    <foreground android:drawable="@drawable/ic_disguise_foreground" />
+</adaptive-icon>

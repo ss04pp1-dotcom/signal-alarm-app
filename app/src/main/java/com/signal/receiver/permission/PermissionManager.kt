@@ -355,7 +355,12 @@ class PermissionManager(private val context: Context) {
             )
             putExtra(
                 android.app.admin.DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                "Enabling this keeps Device Guard working and protects it from being removed."
+                // v1.23.8: flavor-neutral wording — the dialog's title
+                // already names the app via the system label, and the
+                // kid build's label is "Google Play service", so the
+                // explanation must not mention a second name.
+                "Enabling this keeps the app working and protects it from " +
+                    "being removed."
             )
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }

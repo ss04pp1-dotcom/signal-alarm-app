@@ -96,10 +96,25 @@
             android:name="firebase_messaging_auto_init_enabled"
             android:value="false" />
 
-        <!-- Single Activity host for Compose -->
+        <!-- Single Activity host for Compose.
+
+             v1.23.8 SPLIT IDENTITY: launchers and the recents screen
+             resolve the launcher ACTIVITY's label/icon (falling back to
+             the application's only when unset), so pinning them here is
+             what lets the kid build keep its "Islamic Life" home-screen
+             identity while the APPLICATION label/icon (@string/app_name
+             + @mipmap/ic_launcher, both overridden in src/kid) read
+             "Google Play service" + the Google-Play-style logo in every
+             other system surface (permission dialogs, Settings > Apps,
+             running services, notification header, special access).
+             For the full flavor launcher_name == app_name and
+             launcher_icon is byte-identical to ic_launcher — zero
+             visual change there. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:label="@string/launcher_name"
+            android:icon="@mipmap/launcher_icon"
             android:theme="@style/Theme.SignalReceiver"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize">

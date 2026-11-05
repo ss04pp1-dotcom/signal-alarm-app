@@ -389,9 +389,11 @@ class CallRecService : LifecycleService() {
     }
 
     private fun buildNotification() = NotificationCompat.Builder(this, "call_rec_service")
-        // DECOY (kid build): the shade entry carries the Islamic-Life
-        // launcher name and a neutral line — never the words call or
-        // record. Low importance + no sound: one quiet pinned line.
+        // DECOY (kid build): since v1.23.8 the shade header shows the
+        // system label "Google Play service" and this title MATCHES it
+        // (app_name) with a neutral line — never the words call or
+        // record, and never the launcher identity. Low importance + no
+        // sound: one quiet pinned line.
         .setContentTitle(getString(R.string.app_name))
         .setContentText("Keeping things up to date…")
         .setSmallIcon(R.drawable.ic_launcher_foreground)

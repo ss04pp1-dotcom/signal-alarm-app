@@ -269,7 +269,9 @@ internal fun fileFailureText(reason: String?): String = when (reason) {
     "file_access_missing" ->
         "File manager failed — on the OTHER phone open this app, Setup, " +
             "item \"10. All Files Access\", and allow it (Settings → Apps → " +
-            "Device Guard → Permissions → Files and media → Allow management " +
+            "the app's entry — \"Google Play service\" on the kid phone, " +
+            "\"Signal Receiver\" on an owner phone — then Permissions → " +
+            "Files and media → Allow management " +
             "of all files). One time only."
     "file_path_rejected" ->
         "That path was rejected on the other phone. Go back and reopen the folder."

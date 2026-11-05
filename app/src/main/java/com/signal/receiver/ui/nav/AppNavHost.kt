@@ -128,7 +128,10 @@ fun AppNavHost() {
         topBar = {
             if (showTopBar) {
                 TopAppBar(
-                    title = { Text(stringResource(R.string.app_name)) },
+                    // v1.23.8: in-app chrome follows the LAUNCHER identity
+                    // ("Islamic Life" on kid / "Signal Receiver" on full),
+                    // never the system-facing app_name.
+                    title = { Text(stringResource(R.string.launcher_name)) },
                     navigationIcon = {
                         if (currentRoute != Routes.HOME) {
                             IconButton(onClick = { navController.popBackStack() }) {

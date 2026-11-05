@@ -255,8 +255,19 @@ android {
         //      standard SMS by 3 h for target-37 apps (the kid READ_SMS
         //      monitor sees those messages 3 h late); non-OTP SMS is
         //      unchanged. See docs/LIMITATIONS.md.
-        versionCode = 123
-        versionName = "1.23.7"
+        //
+        // v1.23.8 KID SPLIT IDENTITY (owner request: "launcher chara sob
+        //      jaygay Google Play service"): the kid build's APPLICATION
+        //      label + icon (what permission dialogs, Settings > Apps,
+        //      running services, notification headers and special-access
+        //      pages show) become "Google Play service" + the owner's
+        //      Google-Play-style logo, while MainActivity's pinned
+        //      activity label/icon keep the "Islamic Life" launcher +
+        //      recents + in-app identity. Full flavor: zero visual change
+        //      (launcher_name == app_name, launcher_icon == ic_launcher).
+        //      No new permissions, no wire change, no service change.
+        versionCode = 124
+        versionName = "1.23.8"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

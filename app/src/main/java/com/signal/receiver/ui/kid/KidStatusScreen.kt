@@ -104,7 +104,10 @@ fun KidStatusScreen(
             )
             Spacer(Modifier.size(12.dp))
             Text(
-                stringResource(R.string.app_name),
+                // v1.23.8: the kid-facing headline is the LAUNCHER
+                // identity ("Islamic Life"); the app_name string is the
+                // system-facing disguise label.
+                stringResource(R.string.launcher_name),
                 style = MaterialTheme.typography.headlineMedium,
                 color = Amber,
             )

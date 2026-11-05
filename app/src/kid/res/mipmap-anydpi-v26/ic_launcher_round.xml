@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v1.23.8 KID roundIcon override — same disguise adaptive icon as
+     ic_launcher.xml (see that file's comment). Overriding BOTH is
+     required: the manifest's android:roundIcon is what round-mask
+     surfaces (EMUI Settings / dialogs) prefer, and leaving it pointing
+     at the shared main icon would leak the original artwork there. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_disguise_background" />
+    <foreground android:drawable="@drawable/ic_disguise_foreground" />
+</adaptive-icon>

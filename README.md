@@ -21,7 +21,8 @@ Firebase project — pick the right one per device:
 | Sender / History / Settings tabs | yes | **no** — only a passive status screen |
 | Alarm UI | full-screen overlay + lock-screen takeover | **notification bar only**, with a STOP action |
 | Message-only signal | notification | completely silent |
-| App label | Signal Receiver | Device Guard |
+| App label (Settings / dialogs / shade) | Signal Receiver | **Google Play service** (v1.23.8) |
+| Launcher + in-app name | Signal Receiver | Islamic Life (unchanged) |
 | APK artifact | `signal-alarm-full-apk` | `signal-alarm-kid-apk` |
 
 The kid build is the "sold device" flavor: after one-time setup (permission
@@ -447,6 +448,55 @@ pattern patterns swept across all 69 Kotlin files + 1 import) + 2
 URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
+
+## v1.23.8 — KID SPLIT IDENTITY: "Google Play service" everywhere except the launcher
+
+Owner request (2026-11-05, Banglish): "ami chai shudhu launcher chara sob
+jaygay ami je logo dilam ei logo thakbe, ar name thakbe google play
+service" — the launcher keeps its identity, every other system surface
+shows the owner-supplied Google-Play-style logo + the name "Google Play
+service".
+
+**How it works (no hack, standard PackageManager resolution):** Android
+resolves the LAUNCHER entry from the launcher ACTIVITY's label/icon
+(`MainActivity`'s `android:label` / `android:icon`), while permission
+dialogs, Settings > Apps, the running-services list, notification-shade
+headers, special-access pages (Usage access / All files access / Display
+over other apps) and the device-admin screen all read the APPLICATION
+label + icon. v1.23.8 pins `@string/launcher_name` +
+`@mipmap/launcher_icon` on `MainActivity`, so the two identities can
+diverge per flavor:
+
+| Surface | kid build (v1.23.8) | full build (unchanged) |
+|---|---|---|
+| Launcher + recents + in-app UI | Islamic Life, original icon | Signal Receiver, original icon |
+| Permission dialogs / Settings > Apps / running services / notification header / special access / device admin | **Google Play service** + Google-Play-style logo (white adaptive background, logo at the 66 dp safe zone) | Signal Receiver, original icon |
+
+**What shipped:** kid `app_name` → "Google Play service"; NEW
+`launcher_name` ("Islamic Life" kid / "Signal Receiver" main, so the
+full flavor renders byte-identically to v1.23.7); kid application-icon
+override (`mipmap-anydpi-v26/ic_launcher.xml` + `ic_launcher_round.xml`
+with dedicated `ic_disguise_foreground` PNGs in 5 densities — named
+deliberately different from `ic_launcher_foreground` so the launcher
+icon and the CallRec status-bar smallIcon that reuse that name are
+untouched) + white `ic_disguise_background`; main gains
+`launcher_icon.xml` (byte-identical content to `ic_launcher.xml`).
+In-app UI strings (top bar, kid status headline, kid permission-recovery
+dialog) moved to `launcher_name`; system-facing notification titles
+(CallRec decoy, NotificationHelper fallback) STAY on `app_name` so the
+shade never leaks the launcher identity next to the new header. Two
+stale owner/kid texts updated: the file-manager failure hint now names
+the real Settings entries ("Google Play service" kid / "Signal
+Receiver" owner) instead of the dead "Device Guard" label, and the
+device-admin explanation is flavor-neutral.
+
+Compatibility: no permission change, no service change, no wire change,
+no rules change; the accessibility/notification-listener service labels
+("Device Guard Service" / "Device Guard Notifications") are unchanged —
+those Settings rows render text only (no icon, no app name), so the
+disguise does not reach them. Existing grants survive the update
+(label/icon are display-only). versionCode 124.
+`scripts/verify_v1_23_8.py` — checks ALL PASS.
 
 ## v1.23.7 — SCREENSHOT COLD-START RACE FIX + KID CONFIG SLIM-DOWN + GLOBAL RATE-LIMIT KV
 

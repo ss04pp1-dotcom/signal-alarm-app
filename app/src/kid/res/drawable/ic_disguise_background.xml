@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v1.23.8 KID disguise adaptive-icon background: plain white, the
+     same canvas the real Google Play Store icon paints its logo on.
+     Deliberately NOT named ic_launcher_background — that name is the
+     main launcher icon's background and must stay untouched in this
+     flavor. -->
+<color xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="#FFFFFF" />

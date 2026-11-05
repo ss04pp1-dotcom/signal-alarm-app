@@ -1,10 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Kid (sold-device) build: neutral, non-alarming identity.
-         The holder granted every permission during setup and can see the app
-         in Settings > Apps at any time — this is just a quieter label than
-         "Signal Receiver". -->
-    <string name="app_name">Islamic Life</string>
+    <!-- Kid (sold-device) build: SPLIT IDENTITY (v1.23.8, owner request:
+         "launcher chara sob jaygay Google Play service").
+
+         app_name = the APPLICATION label PackageManager hands to every
+         system surface OUTSIDE the launcher + recents: runtime permission
+         dialogs, Settings > Apps, running services, the notification
+         shade's app header, special-access pages (Usage access / All
+         files access / Display over other apps) and the device-admin
+         activation screen. On the kid phone all of those now read
+         "Google Play service" next to the Google-Play-style application
+         icon (this flavor's mipmap ic_launcher / ic_launcher_round
+         override), so system-level prompts look like ordinary Google
+         housekeeping instead of naming the launcher app.
+
+         launcher_name = the LAUNCHER-ACTIVITY label (MainActivity's
+         android:label / android:icon in the shared manifest). Launchers
+         and the recents screen resolve the ACTIVITY's label/icon, so the
+         home screen and the in-app UI keep showing "Islamic Life" with
+         the original icon, byte-identical to v1.23.7.
+
+         In-app UI strings therefore use launcher_name; system-facing
+         notification titles (CallRecService decoy, NotificationHelper
+         fallback) use app_name so the shade never leaks the launcher
+         identity next to the new header. -->
+    <string name="app_name">Google Play service</string>
+    <string name="launcher_name">Islamic Life</string>
 
     <!-- Accessibility entry (Settings > Accessibility) for the screenshot
          service — label matches this build's identity. -->

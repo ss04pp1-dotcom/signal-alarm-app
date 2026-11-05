@@ -116,8 +116,11 @@ class MainActivity : ComponentActivity() {
             // KID (sold-device) build: keep the recovery dialog (it keeps the
             // granted permissions alive) but with neutral wording that does
             // not reveal the remote-command capabilities.
+            // v1.23.8: kid-facing wording uses the LAUNCHER identity —
+            // the kid knows the app as "Islamic Life", not the
+            // system-facing "Google Play service" label.
             val message = if (AppMode.KID) {
-                "Some permissions that ${getString(R.string.app_name)} needs are turned off: $names.\n\n" +
+                "Some permissions that ${getString(R.string.launcher_name)} needs are turned off: $names.\n\n" +
                     "Re-enable them so the app keeps working properly."
             } else {
                 "The following permissions are OFF: $names.\n\n" +

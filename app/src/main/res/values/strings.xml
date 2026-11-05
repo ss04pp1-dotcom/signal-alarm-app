@@ -1,6 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Signal Receiver</string>
+    <!-- v1.23.8 LAUNCHER-ACTIVITY label (MainActivity's android:label).
+         Launchers and the recents screen resolve the launcher ACTIVITY's
+         label/icon, not the application label — the kid build overrides
+         this to keep its "Islamic Life" home-screen identity while every
+         other system surface (app_name) reads "Google Play service". For
+         the full flavor the two are identical, so nothing changes here. -->
+    <string name="launcher_name">Signal Receiver</string>
     <string name="app_short_name">Signal</string>
 
     <!-- Channels -->

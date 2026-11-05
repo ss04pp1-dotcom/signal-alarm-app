@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v1.23.8 LAUNCHER-ACTIVITY icon (MainActivity's android:icon).
+     Launchers and the recents screen resolve the launcher ACTIVITY's
+     icon, not the application icon. Byte-identical content to
+     ic_launcher.xml: for the full flavor nothing changes, and the kid
+     flavor does NOT override this resource — the kid home screen keeps
+     the exact v1.23.7 icon while the kid's APPLICATION icon
+     (@mipmap/ic_launcher, overridden in src/kid) becomes the
+     Google-Play-style disguise icon every other system surface shows. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>
