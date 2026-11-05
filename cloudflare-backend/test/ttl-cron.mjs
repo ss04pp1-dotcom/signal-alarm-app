@@ -1,6 +1,10 @@
 // Mock-based sanity test for the v1.19.2 Worker `scheduled` TTL handler.
 // Stubs global fetch with fake Firestore REST responses and runs one cron
 // pass; catches undefined-symbol/runtime errors that `node --check` cannot.
+// v1.23.11: the cron pass now ALSO probes the silence watchdog (a third
+// query: devices.lastSeen). In THIS mock no device is stale, so the
+// watchdog stops right after its probe — the TTL expectations below gain
+// exactly that one query and nothing else.
 import worker from '../src/worker.js';
 
 const SA = {
@@ -105,7 +109,7 @@ const report = {
 const ok =
   !waitUntilError &&
   tokens.length === 1 &&
-  queries.length === 2 &&
+  queries.length === 3 &&
   deletes.length === 2 &&
   deletes.some((d) => d.url.includes('/signals/signals-1')) &&
   deletes.some((d) => d.url.includes('/rt_sessions/rt_sessions-1'));
@@ -115,7 +119,8 @@ if (waitUntilError) console.error('waitUntil error: ' + (waitUntilError && waitU
 
 if (!ok) {
   console.error(
-    'FAIL: expected 1 token call, 2 queries (signals + rt_sessions on createdAt), ' +
+    'FAIL: expected 1 token call, 3 queries (signals + rt_sessions on ' +
+      'createdAt + the v1.23.11 watchdog devices/lastSeen probe), ' +
       '2 deletes (signals/signals-1 + rt_sessions/rt_sessions-1)'
   );
   process.exit(1);

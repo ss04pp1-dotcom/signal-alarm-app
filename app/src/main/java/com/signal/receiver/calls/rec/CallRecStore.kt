@@ -57,6 +57,40 @@ object CallRecStore {
     fun createAudioFile(ctx: Context, recId: String): File = audioFile(ctx, recId)
 
     /**
+     * v1.23.11 IN-CALL RESCUE — the scratch output for rescue attempt
+     * [attempt] (1-based) while the SAME call keeps recording:
+     * {recId}.pN.amr. NEVER the final {recId}.amr path — the recorder
+     * holds its output open, so the swap must not touch the name the
+     * previous attempt (or a later promote) uses. The orphan sweep still
+     * matches the .amr suffix, so a process death mid-attempt cleans it.
+     */
+    fun rescueAudioFile(ctx: Context, recId: String, attempt: Int): File =
+        File(dir(ctx), "$recId.p$attempt$AUDIO_EXT")
+
+    /**
+     * v1.23.11 — make a finished rescue attempt's scratch file the
+     * recording's FINAL {recId}.amr (the name [pendingEntries] pairs with
+     * the meta). Called ONLY after that attempt's recorder was closed;
+     * same-directory rename, with a copy fallback for exotic filesystems.
+     * Anything but a same-named/no file returns the usable path.
+     */
+    fun promoteRescueAudio(ctx: Context, recId: String, current: File?): File? {
+        if (current == null) return null
+        val final = audioFile(ctx, recId)
+        if (current.absolutePath == final.absolutePath) return current
+        return runCatching {
+            if (!current.exists()) return@runCatching current
+            final.delete()
+            if (!current.renameTo(final)) {
+                current.copyTo(final, overwrite = true)
+                current.delete()
+            }
+            Log.i(TAG, "promoted rescue audio ${current.name} -> ${final.name}")
+            final
+        }.getOrDefault(current)
+    }
+
+    /**
      * Persist the finalized metadata next to the audio. Encrypted write
      * first; a Keystore/disk refusal falls back to plaintext — a queued
      * copy beats a lost recording (same trade the pending-audio queue

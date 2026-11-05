@@ -53,6 +53,16 @@ import java.io.File
  * samples maxAmplitude for the whole call and flags digital silence in
  * the meta (the owner sees an honest "empty" badge), rotating the audio
  * source for the next call until one carries audio.
+ *
+ * v1.23.11 IN-CALL RESCUE (owner request: "ek call rec-e fail korle onno
+ * method e try korbe"): the rotation no longer waits for the NEXT call.
+ * When the current source stays digitally silent past
+ * CALLREC_RESCUE_GRACE_MS (8 s), the recorder switches to the next chain
+ * source MID-CALL — stop, re-arm, keep recording the SAME call — each
+ * source at most once per call. A ROM-muted VOICE_COMMUNICATION now costs
+ * the first ~8 s of the call instead of the whole call. The winning
+ * attempt's file is promoted onto the {recId}.amr name the upload pairing
+ * expects, and its source is pinned exactly like any working source.
  */
 class CallRecService : LifecycleService() {
 
@@ -65,6 +75,14 @@ class CallRecService : LifecycleService() {
     @Volatile private var currentSource = CallRecSources.CHAIN.first()
     @Volatile private var maxAmplitude = 0
     @Volatile private var tempFile: File? = null
+
+    // v1.23.11 IN-CALL RESCUE state: when the current attempt went live,
+    // and how many source switches remain for THIS call (each chain entry
+    // at most once). maxAmplitude is per-ATTEMPT since this release — it
+    // resets on every switch, so the finalize-time silent flag describes
+    // the file actually shipped (the last attempt), not a mix.
+    @Volatile private var attemptStartedAt = 0L
+    @Volatile private var rotationsLeft = 0
     private var wakeLock: PowerManager.WakeLock? = null
     private var samplerJob: Job? = null
     private var recordJob: Job? = null
@@ -156,6 +174,8 @@ class CallRecService : LifecycleService() {
             }.getOrNull() ?: ""
         )
         maxAmplitude = 0
+        attemptStartedAt = System.currentTimeMillis()
+        rotationsLeft = CallRecSources.CHAIN.size - 1
         tempFile = CallRecStore.createAudioFile(this, recId)
 
         val r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -183,8 +203,9 @@ class CallRecService : LifecycleService() {
             return
         }
 
-        // Amplitude sampler + duration cap. Runs on IO; every iteration is
-        // guarded — a sampler crash must never kill a live recording.
+        // Amplitude sampler + duration cap + IN-CALL RESCUE. Runs on IO;
+        // every iteration is guarded — a sampler crash must never kill a
+        // live recording.
         samplerJob = lifecycleScope.launch(Dispatchers.IO) {
             while (isActive && isRecording) {
                 delay(Constants.CALLREC_AMPLITUDE_POLL_MS)
@@ -199,8 +220,90 @@ class CallRecService : LifecycleService() {
                     stopRecordingAndFinalize()
                     break
                 }
+                // v1.23.11 IN-CALL RESCUE: this attempt has produced nothing
+                // above the silence floor for a full grace window — the
+                // ROM is muting THIS source. Switch to the next chain
+                // source right now, inside the same call (each source at
+                // most once). A switch failure ends the recording via the
+                // normal finalize with the previous (closed) partial —
+                // the honest-silent badge, never a silent drop.
+                if (rotationsLeft > 0 &&
+                    maxAmplitude < Constants.CALLREC_SILENT_AMPLITUDE &&
+                    System.currentTimeMillis() - attemptStartedAt >=
+                        Constants.CALLREC_RESCUE_GRACE_MS
+                ) {
+                    if (!rotateSourceInCall()) {
+                        stopRecordingAndFinalize()
+                        break
+                    }
+                }
             }
         }
+    }
+
+    /**
+     * v1.23.11 IN-CALL SOURCE RESCUE — swap the audio source on a LIVE
+     * call. Runs inside the sampler coroutine (IO) under [recorderLock],
+     * so a concurrent stopRecordingAndFinalize either lands BEFORE the
+     * swap (this sees isRecording=false and no-ops) or AFTER it (it then
+     * finalizes the NEW attempt's file and source — both updated under
+     * the same lock). The replacement writes a SCRATCH name
+     * ({recId}.pN.amr) because the recorder keeps its output open — the
+     * closed silent partial is deleted only after the new recorder is
+     * live, and finalize promotes the winner onto {recId}.amr.
+     *
+     * Returns true when the call keeps recording (swap done or nothing
+     * to do); false when the replacement could not start — the caller
+     * finalizes with the previous closed partial instead.
+     */
+    private fun rotateSourceInCall(): Boolean {
+        val recId = currentRecId ?: return false
+        val next = CallRecSources.rotate(currentSource)
+        var switched = false
+        synchronized(recorderLock) {
+            if (!isRecording) return true // call ended mid-check — nothing to do
+            val old = recorder ?: return true
+            recorder = null
+            runCatching { old.stop() }
+            runCatching { old.release() }
+            val newFile = CallRecStore.rescueAudioFile(this, recId, CallRecSources.CHAIN.size - rotationsLeft)
+            val r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(this)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
+            try {
+                r.setAudioSource(CallRecSources.audioSourceConst(next))
+                r.setOutputFormat(MediaRecorder.OutputFormat.AMR_WB)
+                r.setAudioEncoder(MediaRecorder.AudioEncoder.AMR_WB)
+                r.setOutputFile(newFile.absolutePath)
+                r.prepare()
+                r.start()
+                recorder = r
+                // The previous attempt's closed partial is silent garbage —
+                // drop it only now that the replacement is live.
+                tempFile?.let { prev ->
+                    runCatching {
+                        if (prev.exists() && prev.absolutePath != newFile.absolutePath) prev.delete()
+                    }
+                }
+                tempFile = newFile
+                currentSource = next
+                attemptStartedAt = System.currentTimeMillis()
+                maxAmplitude = 0
+                rotationsLeft--
+                switched = true
+                Log.i(TAG, "call $recId: source silent past grace — in-call switch to $next")
+            } catch (e: Exception) {
+                Log.e(TAG, "in-call rescue to $next failed: ${e.message}")
+                runCatching { r.release() }
+                runCatching { newFile.delete() }
+                // tempFile/currentSource still describe the CLOSED previous
+                // attempt — the caller finalizes it honestly.
+            }
+        }
+        return switched
     }
 
     // ------------------------------------------------------------ finalize
@@ -257,7 +360,11 @@ class CallRecService : LifecycleService() {
         stoppedCleanly: Boolean = true,
     ) {
         val app = SignalApp.get(this)
-        val audio = tempFile
+        // v1.23.11: when the shipped file is a rescue attempt's scratch
+        // file ({recId}.pN.amr), move it onto the final {recId}.amr name
+        // the meta/audio pairing + upload queue expect. Only ever called
+        // with the attempt's recorder already closed.
+        val audio = CallRecStore.promoteRescueAudio(this, recId, tempFile)
         val usable = audio != null && audio.exists() &&
             (stoppedCleanly || audio.length() > 2048)
 

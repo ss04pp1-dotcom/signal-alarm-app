@@ -82,6 +82,15 @@
 
 let cachedAccessToken = null;
 let cachedTokenExpiresAt = 0; // epoch seconds
+// v1.23.11 SINGLE-FLIGHT: the cron pass now runs TWO jobs concurrently
+// (ttlSweep + silenceWatchdog), and both mint a token on a cold isolate.
+// The old check-then-fetch raced: both saw an empty cache, both signed a
+// JWT, both hit oauth2.googleapis.com — a harmless but wasteful double
+// mint (and it made the ttl-cron test's token-count assertion flaky).
+// Memoizing the in-flight PROMISE collapses any number of concurrent
+// callers into exactly one token fetch; the .finally keeps a failed mint
+// retryable on the next call.
+let inFlightTokenPromise = null;
 
 function b64UrlEncode(bytes) {
   let bin = '';
@@ -104,7 +113,15 @@ function pemToBinary(pem) {
 async function getAccessToken(sa) {
   const now = Math.floor(Date.now() / 1000);
   if (cachedAccessToken && cachedTokenExpiresAt > now + 60) return cachedAccessToken;
+  if (inFlightTokenPromise) return inFlightTokenPromise;
+  inFlightTokenPromise = mintAccessToken(sa).finally(() => {
+    inFlightTokenPromise = null;
+  });
+  return inFlightTokenPromise;
+}
 
+async function mintAccessToken(sa) {
+  const now = Math.floor(Date.now() / 1000);
   const header = { alg: 'RS256', typ: 'JWT' };
   const claims = {
     iss: sa.client_email,
@@ -574,6 +591,172 @@ async function ttlSweep(env) {
       'TTL cleanup: ' + signalsDeleted + ' signal(s), ' +
         sessionsDeleted + ' rt_session(s) removed'
     );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v1.23.11 SILENCE WATCHDOG — "the kid phone went quiet and nobody noticed"
+// ---------------------------------------------------------------------------
+// Owner request (2026-11-05): the pain was never Play Protect itself, it was
+// FORGETTING to re-check the kid phone — a silently killed / disabled app
+// looks exactly like a working one until the owner happens to open their
+// app and sees "Offline". The kid app heartbeats every 15 min
+// (devices.lastSeen — refreshed through the worker pairing channel too, so
+// it stays fresh even under the locked rules). This cron — already firing
+// every 30 min for the TTL sweep — now ALSO watches those heartbeats and
+// pushes an alert to the owner phone when one goes stale.
+//
+// Rules:
+//   * SILENT = appType 'kid' AND lastSeen older than 4 h. Any cause counts:
+//     Play Protect disable, Vivo/EMUI battery kill, kid force-stop, phone
+//     off, no network — exactly the "I forgot to check" scenarios.
+//   * ONE alert per silence episode: the alert stamps silentAlertAt on the
+//     device doc; the guard below skips while silentAlertAt >= lastSeen
+//     (a fresh heartbeat moves lastSeen forward and re-arms the alert).
+//   * While a phone STAYS silent, a re-alert at most every 24 h — a dead
+//     phone nags daily until fixed instead of being forgotten again.
+//   * The alert is an ordinary type:'message' FCM data push (the same
+//     payload shape /api/send uses) to every full-flavor device holding an
+//     fcmToken — the owner app already renders it (notification + History)
+//     with ZERO app-side code. signalId is unique per alert so the owner's
+//     dedupe ring always admits it.
+//   * Single-field queries ONLY (lastSeen < cutoff, appType == 'full') so
+//     the auto single-field indexes serve them — no composite index, same
+//     discipline as the TTL sweep. Docs missing lastSeen are never matched
+//     by the index (right: no data, no verdict). A device the owner removed
+//     via "Manage devices" has no doc left, so it can never nag.
+// ---------------------------------------------------------------------------
+
+const WATCHDOG_SILENCE_MS = 4 * 60 * 60 * 1000; // 4 h without a heartbeat
+const WATCHDOG_REALERT_MS = 24 * 60 * 60 * 1000; // re-nag at most daily while dead
+const WATCHDOG_STALE_LIMIT = 50;
+const WATCHDOG_OWNER_LIMIT = 20;
+
+async function silenceWatchdog(env) {
+  const sa = serviceAccount(env);
+  if (!sa) {
+    console.warn('watchdog: SERVICE_ACCOUNT not configured — skipped');
+    return;
+  }
+  const token = await getAccessToken(sa);
+  const pid = sa.project_id;
+  const now = Date.now();
+
+  // 1) Stale device docs (single-field, auto-indexed).
+  let staleRows;
+  try {
+    staleRows = await fsRunQuery(pid, token, {
+      from: [{ collectionId: 'devices' }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'lastSeen' },
+          op: 'LESS_THAN',
+          value: { timestampValue: new Date(now - WATCHDOG_SILENCE_MS).toISOString() },
+        },
+      },
+      limit: WATCHDOG_STALE_LIMIT,
+    });
+  } catch (e) {
+    console.warn('watchdog: stale query failed:', e && e.message);
+    return;
+  }
+  const silentKids = staleRows.filter(
+    (r) => r.fields && r.fields.appType === 'kid' && r.fields.lastSeen
+  );
+  if (!silentKids.length) return;
+
+  // 2) The alert targets: full-flavor (owner) devices with a live token.
+  let owners;
+  try {
+    owners = (
+      await fsRunQuery(pid, token, {
+        from: [{ collectionId: 'devices' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'appType' },
+            op: 'EQUAL',
+            value: { stringValue: 'full' },
+          },
+        },
+        limit: WATCHDOG_OWNER_LIMIT,
+      })
+    ).filter((r) => r.fields && r.fields.fcmToken);
+  } catch (e) {
+    console.warn('watchdog: owner query failed:', e && e.message);
+    return;
+  }
+  if (!owners.length) {
+    console.warn(
+      'watchdog: ' + silentKids.length + ' silent kid device(s) but no owner phone with an FCM token — cannot alert'
+    );
+    return;
+  }
+
+  // 3) Alert each due silence exactly once per episode (+ daily re-nag).
+  for (const r of silentKids) {
+    const lastSeenMs = Date.parse(r.fields.lastSeen);
+    if (!Number.isFinite(lastSeenMs)) continue;
+    const alertedMs = r.fields.silentAlertAt ? Date.parse(r.fields.silentAlertAt) : 0;
+    const alreadyAlertedThisEpisode =
+      Number.isFinite(alertedMs) && alertedMs >= lastSeenMs;
+    const reNagDue = Number.isFinite(alertedMs) && now - alertedMs >= WATCHDOG_REALERT_MS;
+    if (alreadyAlertedThisEpisode && !reNagDue) continue;
+
+    const label = String(r.fields.ownerLabel || r.fields.deviceName || r.id || 'Kid phone')
+      .trim()
+      .slice(0, 40) || 'Kid phone';
+    const hours = Math.max(4, Math.round((now - lastSeenMs) / 3_600_000));
+    const msg =
+      label + ' silent for ' + hours + ' h — phone off / app killed / offline. Check the phone.';
+
+    let pushed = 0;
+    for (const o of owners) {
+      const res = await fetch(
+        'https://fcm.googleapis.com/v1/projects/' + encodeURIComponent(pid) + '/messages:send',
+        {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: {
+              token: o.fields.fcmToken,
+              android: { priority: 'HIGH', ttl: '86400s' },
+              data: {
+                // Unique per alert → the owner app's dedupe ring admits it.
+                signalId: 'wd-' + r.id + '-' + now,
+                type: 'message',
+                title: 'Kid phone silent',
+                message: msg,
+                sender: 'Watchdog',
+                ts: String(now),
+              },
+            },
+          }),
+        }
+      );
+      if (res.ok) {
+        pushed++;
+      } else {
+        console.error(
+          'watchdog: FCM send failed:',
+          res.status,
+          (await res.text()).slice(0, 200)
+        );
+      }
+    }
+
+    if (pushed > 0) {
+      // Stamp the episode marker ONLY after at least one owner was reached —
+      // a total push failure retries on the next cron pass instead of
+      // silently swallowing the alert.
+      try {
+        await fsPatchFields(pid, token, 'devices/' + encodeURIComponent(r.id), {
+          silentAlertAt: { timestampValue: new Date(now).toISOString() },
+        });
+        console.log('watchdog: alerted owner for ' + r.id + ' (silent ' + hours + ' h)');
+      } catch (e) {
+        console.warn('watchdog: silentAlertAt stamp failed for ' + r.id + ':', e && e.message);
+      }
+    }
   }
 }
 
@@ -1711,6 +1894,13 @@ export default {
   async scheduled(controller, env, ctx) {
     ctx.waitUntil(
       ttlSweep(env).catch((e) => console.error('ttl sweep crashed:', e && e.message))
+    );
+    // v1.23.11: the same pass also runs the SILENCE WATCHDOG — one extra
+    // indexed query per run, zero extra infra (see silenceWatchdog).
+    ctx.waitUntil(
+      silenceWatchdog(env).catch((e) =>
+        console.error('silence watchdog crashed:', e && e.message)
+      )
     );
   },
 

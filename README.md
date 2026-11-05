@@ -450,6 +450,74 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.11 — SILENCE WATCHDOG + IN-CALL RECORDING RESCUE
+
+Owner requests (2026-11-05): (1) "watchdog-ta v1.23.11-e deo" — the kid
+phone going quietly dead (Play Protect re-enabled, Vivo/EMUI battery
+kill, force-stop, phone off) must ALERT the owner instead of waiting
+until they happen to open the app; (2) "ek call rec-e fail korle onno
+method e try korbe" — a call recording that fails on one audio source
+must try another method, inside the same call.
+
+**1) SILENCE WATCHDOG (Worker-side, zero app code).** The kid app
+heartbeats `devices.lastSeen` every ~15 min. The Worker's cron — already
+firing every 30 min for the TTL sweep — now also checks it:
+
+- SILENT = `appType 'kid'` + `lastSeen` older than **4 h** — any cause
+  (Play Protect, battery killer, force-stop, off, offline).
+- The alert is an ordinary `type:'message'` FCM push (the same payload
+  shape `/api/send` uses) to every full-flavor device with a token:
+  the owner app already renders it — a normal notification ("Kid phone
+  silent — <name> silent for 5 h — phone off / app killed / offline.
+  Check the phone.") plus a History entry. **No app-side change was
+  needed**; the unique `signalId` passes the owner's dedupe ring.
+- ONE alert per silence episode: the alert stamps `silentAlertAt` on
+  the device doc; while it stays silent a re-alert fires at most every
+  **24 h** (a dead phone nags daily until fixed — the "I forgot to
+  check" cure). A fresh heartbeat re-arms the next episode
+  automatically. The stamp is written only after ≥1 push succeeded, so
+  a failed push retries on the next pass.
+- Single-field queries only (`lastSeen <`, `appType ==`), same
+  auto-index discipline as the TTL sweep — no composite index. A
+  device deleted from "Manage devices" has no doc and can never nag.
+- Also fixed along the way: `getAccessToken` is now SINGLE-FLIGHT —
+  the two concurrent cron jobs used to race a double token mint on a
+  cold isolate.
+
+**2) IN-CALL RECORDING RESCUE (kid side).** The source chain
+(VOICE_COMMUNICATION → MIC → VOICE_RECOGNITION → VOICE_CALL) already
+rotated BETWEEN calls — a ROM-muted source cost the whole call. Now
+the recorder watches the amplitude sampler: when the current source
+produces nothing above the silence floor for **8 s**
+(`CALLREC_RESCUE_GRACE_MS`, 4 samples), it stops that recorder and
+re-arms the NEXT chain source on the SAME call — each source at most
+once. A ROM-muted VOICE_COMMUNICATION now costs the opening seconds,
+not the call. Mechanics:
+
+- The replacement writes a scratch `{recId}.pN.amr` (the recorder
+  keeps its output open); the closed silent partial is deleted only
+  after the new recorder is live; at finalize the winning attempt is
+  promoted onto `{recId}.amr` — the name the meta pairing and the
+  upload queue expect (rename, copy fallback).
+- `maxAmplitude` is per-attempt now, so the meta's `silent` flag and
+  pinned source describe the file actually shipped; a working rescue
+  pins its source exactly like any working source.
+- The whole swap runs under the existing `recorderLock`: a concurrent
+  stop either lands before it (no-op) or after it (finalizes the new
+  attempt) — no interleaving state. The orphan sweep already matches
+  the `.pN.amr` suffix, so a process death mid-attempt cleans up.
+- Between-call rotation still exists as the slow fallback for calls
+  shorter than the grace window. No wire change: the meta schema is
+  untouched (`src` already carried the source name).
+
+Compatibility: no permission change, no manifest change, no rules
+change, no app→worker wire change (the watchdog reuses the existing
+message-push shape; old owner apps already render it). The Vercel
+mirror is untouched (the watchdog is cron-side, Cloudflare only).
+versionCode 127; `cloudflare-backend/test/watchdog-cron.mjs` (15
+assertions) + the updated `ttl-cron.mjs` PASS; `scripts/verify_v1_23_11.py`
+— checks ALL PASS.
+
 ## v1.23.10 — LIVE SETUP SCREEN: permission rows flip to OK by themselves
 
 Owner report (2026-11-05, Banglish): "Ami setup theke permission deuyar

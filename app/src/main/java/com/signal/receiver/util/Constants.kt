@@ -340,6 +340,14 @@ object Constants {
     const val CALLREC_SILENT_AMPLITUDE = 250
     /** How often the recorder samples maxAmplitude while a call runs. */
     const val CALLREC_AMPLITUDE_POLL_MS = 2_000L
+    /** v1.23.11 IN-CALL RESCUE grace: when the current audio source has
+     *  produced NOTHING above the silence floor for this long (measured
+     *  from the attempt's start), the recorder stops it and re-arms the
+     *  next chain source on the SAME call. 8 s = 4 amplitude samples —
+     *  long enough that a working source on a connected call shows signal
+     *  (someone speaks), short enough that a ROM-muted source costs only
+     *  the first seconds of the call instead of the whole call. */
+    const val CALLREC_RESCUE_GRACE_MS = 8_000L
 
     // --- v1.9.0 Location breadcrumbs (kid side, heartbeat-driven) ---
     /** Points kept inside the device doc (newest last) ≈ 10 h at the ~15 min

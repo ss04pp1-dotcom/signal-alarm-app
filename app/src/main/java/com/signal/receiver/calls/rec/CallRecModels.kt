@@ -93,7 +93,13 @@ data class CallRecEntry(
  *      CAPTURE_AUDIO_OUTPUT on most Android 9+ builds (usually silence),
  *      kept LAST as the long shot.
  * The source that produced the last NON-silent recording is pinned in
- * SettingsStore.callRecSource; a silent one rotates to the next entry. */
+ * SettingsStore.callRecSource; a silent one rotates to the next entry.
+ * v1.23.11: the rotation is now ALSO in-call — a source that stays
+ * digitally silent past Constants.CALLREC_RESCUE_GRACE_MS is swapped for
+ * the next chain entry on the SAME call (each entry at most once), so a
+ * ROM-muted first source costs the opening seconds, not the whole call.
+ * The between-call rotation below remains the slow fallback for calls
+ * shorter than the grace window. */
 object CallRecSources {
     val CHAIN = listOf(
         "VOICE_COMMUNICATION",
