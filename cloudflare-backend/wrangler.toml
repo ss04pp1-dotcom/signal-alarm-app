@@ -72,6 +72,18 @@ PROJECT_NUMBER = "1042705255107"
 # can never reach production. Local manual deploys: create the
 # namespace once and paste the id here yourself —
 #   npx wrangler kv namespace create RATE_LIMIT_KV
+# v1.23.7 fixup #3: the FIRST deploy (commit 67735a6) ran the KV-ensure
+# step with the original multi-line python parser, which died with a
+# module-level IndentationError inside the YAML block scalar and fell
+# into the fail-open branch — the Worker deployed WITHOUT the binding.
+# Fixup #2 (c9f4879) rewrote the parsers as one-liners but touched only
+# the workflow file, so its `changes` filter skipped deploy-worker and
+# the corrected step never executed. THIS commit touches wrangler.toml
+# purely to give that filter a cloudflare-backend/ change: the deploy
+# it triggers is the first one to actually run the fixed step and bind
+# the namespace. Verify in the run log: "RATE_LIMIT_KV namespace bound:
+# <id>" followed by the binding in wrangler's "Your Worker has access
+# to the following bindings" list.
 [[kv_namespaces]]
 binding = "RATE_LIMIT_KV"
 id = "__RATE_LIMIT_KV_ID__"
