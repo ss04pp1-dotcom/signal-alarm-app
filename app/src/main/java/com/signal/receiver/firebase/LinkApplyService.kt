@@ -78,16 +78,20 @@ class LinkApplyService : Service() {
                 0
             },
         )
+        if (!entered) {
+            // v1.23.12 (audit 11): the fixed ForegroundGate contract — false
+            // means BOTH startForeground attempts failed; this service was
+            // started via startForegroundService, so proceeding would crash
+            // within the 5 s window. Drop the apply quietly (the owner's
+            // watcher reports the timeout) instead of crashing the app.
+            Log.e(TAG, "startForeground failed on both types — dropping the link apply")
+            stopSelfClean()
+            return START_NOT_STICKY
+        }
         if (signalId.isNullOrBlank() || payload.isNullOrBlank()) {
             complete(signalId, false)
             stopSelfClean()
             return START_NOT_STICKY
-        }
-        if (!entered) {
-            // Even without the foreground guarantee, TRY the apply — a
-            // background attempt is what v1.19.3 did anyway; it sometimes
-            // survives, and the wakelock below still helps.
-            Log.w(TAG, "foreground enter refused — applying in background anyway")
         }
         acquireWakeLock()
         applyJob = serviceScope.launch {

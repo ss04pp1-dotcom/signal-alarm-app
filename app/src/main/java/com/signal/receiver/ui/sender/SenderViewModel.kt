@@ -1604,8 +1604,13 @@ init {
     /** Signal ids the kid already picked up (delivered) — the others get
      *  status=stopped so their delayed pushes are skipped by the kid. */
     private val livePickedUp = mutableSetOf<String>()
-    /** Doc-key dedupe "{sid}:{seq}" — seq numbers restart per retry signal. */
-    private val liveSeenDocs = mutableSetOf<String>()
+    /** Doc-key dedupe "{sid}:{seq}" — seq numbers restart per retry signal.
+     *  v1.23.12 (audit H1): CONCURRENT set — it was a plain HashSet mutated
+     *  from the Firestore snapshot-listener thread while the Main thread
+     *  cleared it at end-of-stream (lost dedupe → double playback; a
+     *  theoretical CME besides). */
+    private val liveSeenDocs: MutableSet<String> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet()
     /** v1.21.5 (audit N3): the live session's reorder buffers, by signal id —
      *  flushed at end-of-stream so a tail behind a lost chunk is neither
      *  lost playback nor a leaked chunk doc. */
@@ -1848,23 +1853,47 @@ init {
     }
 
     private fun startLiveCollectorFor(signalId: String, kind: String) {
-        liveCollectors += viewModelScope.launch {
+        // v1.23.12 (audit H1): the collector runs on IO — the consumer loop
+        // below (decrypt + decode + state writes) must never touch Main.
+        liveCollectors += viewModelScope.launch(Dispatchers.IO) {
             // v1.21.4 (audit M8): per-signal reorder buffer — chunks feed
             // through it so playback/rendering sees strictly seq-ordered
             // data regardless of parallel-upload completion order.
             val reorderer = ChunkReorderer()
             synchronized(liveReorderers) { liveReorderers[signalId] = reorderer }
-            app.firestoreRepository.observeLiveChunks(
-                signalId,
-                onChunk = { seq, chunkKind, data ->
-                    // Dedupe by sid+seq — seq restarts on every retry signal.
-                    if (!liveSeenDocs.add("$signalId:$seq")) return@observeLiveChunks
-                    for ((oseq, okind, odata) in reorderer.offer(seq, chunkKind, data)) {
-                        handleLiveChunk(signalId, oseq, okind, odata)
-                    }
-                },
-                onError = { },
-            ).collect { /* events arrive via onChunk */ }
+            // v1.23.12 (audit H1): CHANNEL HOP — the LIVE chunk body used to
+            // run INLINE on the Firestore snapshot-listener thread: AES
+            // decrypt per chunk, WAV→PCM decode, UI state copies and the
+            // delete write all rode the ONE thread that delivers EVERY
+            // snapshot in the process. The FILE download path got this exact
+            // fix in v1.22.3 (audit H8 — "one slow decrypt stalled every
+            // other snapshot delivery; ANR territory"); LIVE never did.
+            // Now the listener thread only dedupes + buffers, and a single
+            // IO consumer owns the heavy body — strictly ordered per stream.
+            val pipe = kotlinx.coroutines.channels.Channel<Triple<Int, String, String>>(
+                kotlinx.coroutines.channels.Channel.UNLIMITED
+            )
+            val producer = launch {
+                try {
+                    app.firestoreRepository.observeLiveChunks(
+                        signalId,
+                        onChunk = { seq, chunkKind, data ->
+                            // Dedupe by sid+seq — seq restarts on every retry signal.
+                            if (!liveSeenDocs.add("$signalId:$seq")) return@observeLiveChunks
+                            for (ordered in reorderer.offer(seq, chunkKind, data)) {
+                                pipe.trySend(ordered)
+                            }
+                        },
+                        onError = { },
+                    ).collect { /* events arrive via onChunk */ }
+                } finally {
+                    pipe.close()
+                }
+            }
+            for ((oseq, okind, odata) in pipe) {
+                handleLiveChunk(signalId, oseq, okind, odata)
+            }
+            producer.cancel()
         }
     }
 
@@ -1874,6 +1903,13 @@ init {
      * on arrival order — see ChunkReorderer for why that garbled audio).
      */
     private fun handleLiveChunk(signalId: String, seq: Int, chunkKind: String, data: String) {
+        // v1.23.12 (audit H1): STRAGGLER GUARD — a chunk decoded after the
+        // session ended (the collector was cancelled but one chunk was
+        // already inside the pipe) must not resurrect playback:
+        // stopLiveAudio() already released the AudioTrack and cleared the
+        // queue, and pumpLiveAudio would have built a fresh track to play
+        // one stale tail. Mirrors the idle-watchdog's st.active check.
+        if (!_ui.value.live.active) return
         // v1.19.10 idle-finish watchdog: every landing chunk
         // pushes it back. Chunk cadence is 1.2-2 s, so 45 s of
         // total silence means the stream hit its max length or
@@ -1908,12 +1944,11 @@ init {
                 bytes = plainBytes,
                 seq = _liveFrame.value.seq + 1,
             )
-            _ui.value = _ui.value.copy(
-                live = _ui.value.live.copy(
-                    phase = "live",
-                    statusText = "",
-                )
-            )
+            // v1.23.12 (audit H1): atomic update — this now runs on the IO
+            // consumer thread while Main-thread writers (stop button,
+            // end-of-stream) can interleave; the old read-modify-write could
+            // silently drop their changes.
+            _ui.update { it.copy(live = it.live.copy(phase = "live", statusText = "")) }
         } else {
             // WAV in, raw PCM out; playback stays gapless even
             // against an older receiver that still sends 5 s chunks.
@@ -1922,12 +1957,7 @@ init {
             val pcm = wavToPcm(plainBytes) ?: return
             synchronized(livePcmLock) { livePcmQueue.addLast(pcm) }
             pumpLiveAudio()
-            _ui.value = _ui.value.copy(
-                live = _ui.value.live.copy(
-                    phase = "live",
-                    statusText = "",
-                )
-            )
+            _ui.update { it.copy(live = it.live.copy(phase = "live", statusText = "")) }
         }
         // Consume server-side too (keeps Firestore storage clean).
         app.firestoreRepository.deleteLiveChunk(signalId, seq)
@@ -2180,11 +2210,15 @@ init {
                         if (written <= 0) return@launch
                         off += written
                     }
-                    _ui.value = _ui.value.copy(
-                        live = _ui.value.live.copy(
-                            audioChunksPlayed = _ui.value.live.audioChunksPlayed + 1
+                    // v1.23.12 (audit H1): atomic update — this pump runs on
+                    // IO and can interleave with Main-thread state writers.
+                    _ui.update {
+                        it.copy(
+                            live = it.live.copy(
+                                audioChunksPlayed = it.live.audioChunksPlayed + 1
+                            )
                         )
-                    )
+                    }
                 }
             } catch (_: Exception) {
                 // Track released mid-write (STOP LIVE) — quiet exit.

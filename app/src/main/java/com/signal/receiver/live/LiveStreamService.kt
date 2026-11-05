@@ -246,7 +246,19 @@ class LiveStreamService : LifecycleService() {
         }
 
         val entered = ForegroundGate.enter(this, NOTIF_ID, buildNotification(), typedFgs(kind))
-        if (!entered) Log.w(TAG, "typed FGS rejected — running via fallback type")
+        if (!entered) {
+            // v1.23.12 (audit 11): with the FIXED ForegroundGate contract,
+            // false means BOTH the typed AND the dataSync startForeground
+            // failed — this service is NOT foreground at all, and streaming
+            // on would end in a ForegroundServiceDidNotStartInTimeException
+            // crash within seconds. (The old contract returned false even
+            // when the fallback had SUCCEEDED, which the previous
+            // "running via fallback type" log line here assumed.)
+            Log.e(TAG, "startForeground failed on both types — failing the stream instead of crashing")
+            reportFailure(signalId, "foreground_service_refused")
+            stopSelfClean()
+            return START_NOT_STICKY
+        }
 
         // v1.19.8 WAKE-BURST COALESCING. The owner's cold-wake loop sends up
         // to 7 signals, 25 s apart, while this phone is frozen. When the ROM

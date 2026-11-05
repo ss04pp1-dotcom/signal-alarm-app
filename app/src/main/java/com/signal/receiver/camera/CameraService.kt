@@ -161,7 +161,19 @@ class CameraService : LifecycleService() {
     private fun stopForReplacement() {
         val sid = activeSignalId
         if (sid != null) reportFailure(sid, "camera_replaced_by_newer_command")
-        stopSelfClean()
+        // v1.23.12 (audit 7): cancel the LENS LADDER only, and let pendingOps
+        // own the stop. The old direct stopSelfClean() bypassed the drain:
+        // a front/back upload still in flight lost its foreground service +
+        // wake lock mid-transfer — exactly the screen-off doze-stall the
+        // v1.22.14 (audit A1) drain was built to prevent. The cancelled
+        // job's own finally calls opsLeave(); the LAST in-flight upload's
+        // opsLeave() is the one that stops the service after the transfer
+        // lands. Only when NOTHING is in flight (no ladder, no uploads) is
+        // there nobody left to call opsLeave() — stop here.
+        captureJob?.cancel()
+        if (pendingOps.get() == 0) {
+            stopSelfClean()
+        }
     }
 
     override fun onCreate() {
@@ -195,7 +207,18 @@ class CameraService : LifecycleService() {
         // attempt the capture either way — many devices allow it through the
         // fallback type — and the dim-wake retry layer recovers the rest.
         val entered = ForegroundGate.enter(this, NOTIF_ID, buildNotification(), cameraFgsType())
-        if (!entered) Log.w(TAG, "camera FGS type rejected — running via fallback type")
+        if (!entered) {
+            // v1.23.12 (audit 11): the fixed contract — false means BOTH the
+            // typed AND the dataSync entry failed (not "running via fallback"
+            // as the old comment assumed). A non-foreground service started
+            // via startForegroundService crashes within the 5 s window, so
+            // continuing the capture is pointless — fail this signal
+            // honestly instead.
+            Log.e(TAG, "startForeground failed on both types — failing the capture")
+            reportFailure(signalId, "foreground_service_refused")
+            stopSelfClean()
+            return START_NOT_STICKY
+        }
 
         if (captureJob?.isActive == true) {
             // A capture is already running for an earlier signal; don't

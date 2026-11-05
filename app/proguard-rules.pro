@@ -1,6 +1,9 @@
-# Keep Firebase classes
--keep class com.google.firebase.** { *; }
--keep class com.google.android.gms.** { *; }
+# v1.23.12 (audit): the blanket "-keep class com.google.firebase.** { *; }"
+# and "com.google.android.gms.** { *; }" rules that used to sit here are
+# GONE — both SDKs ship their own consumer rules inside their AARs, and the
+# blanket keeps pinned thousands of entry points, defeating the entire
+# shrinker the day minify turns on. (minify is OFF today; this file is the
+# contract for when it flips, and it must not start life as a no-op.)
 -dontwarn com.google.firebase.**
 -dontwarn com.google.android.gms.**
 

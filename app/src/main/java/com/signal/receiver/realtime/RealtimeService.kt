@@ -772,7 +772,16 @@ class RealtimeService : LifecycleService() {
                                     // is possible — claim + start the relay-only
                                     // retry NOW (ICE itself told us direct is
                                     // dead; no reason to wait for watchdog E).
+                                    // v1.23.12 (audit H2, service-side
+                                    // half): liveness check BEFORE claiming
+                                    // the retry — a late FAILED racing session
+                                    // teardown must never start a zombie
+                                    // engine with a hot mic on a dead session
+                                    // (the engine-side stopped-guard is the
+                                    // primary fix; this closes the claim
+                                    // window from the other end).
                                     !relayRetried.get() && dead != null &&
+                                        sessionScope.isActive &&
                                         canRelayNow(retryServers) && claimRelayRetry() -> {
                                         Log.i(
                                             TAG,
@@ -1015,41 +1024,63 @@ class RealtimeService : LifecycleService() {
 
             // A) Signaling: owner's answer + ICE candidates + remote stop.
             launch {
-                RealtimeSignaling.observe(sessionId).collect { session ->
-                    if (session == null) return@collect
-                    // v1.15.1: keep the freshest owner-shared credentials —
-                    // used by the retry re-resolve if attempt 1 dies.
-                    session.ownerIce?.let { ownerIceJson.compareAndSet(null, it) }
-                    if (session.status == "stop" || session.status == "failed") {
-                        this@coroutineScope.cancel("session ended by status")
-                        return@collect
-                    }
-                    // v1.14.0: apply every NEW answer (the owner re-answers our
-                    // relay-retry offer) to the engine that is live right now.
-                    val answer = session.answerSdp
-                    val engNow = currentEngine.get()
-                    if (answer != null && engNow != null &&
-                        lastAppliedAnswer.get() != answer
-                    ) {
-                        lastAppliedAnswer.set(answer)
-                        // v1.21.10 (audit C): remember WHICH engine took this
-                        // answer — the watchdog needs per-engine truth, not
-                        // just “some answer was applied”.
-                        answeredEngine.set(engNow)
-                        // v1.17.2: timestamp the FIRST applied answer — the
-                        // proactive relay watchdog (E below) counts its 15 s
-                        // direct-path budget from this moment.
-                        answerAppliedAt.compareAndSet(0L, SystemClock.elapsedRealtime())
-                        engNow.onRemoteAnswer(answer)
-                    }
-                    session.ownerCandidates.forEach { c ->
-                        // v1.22.5 (audit R3): cap the diagnostic set.
-                        if (ownerCandidatesSeen.size < maxOwnerCandidatesSeen) {
-                            ownerCandidatesSeen.add(c)
+                // v1.23.12 (audit 14): RE-ATTACH LOOP around the session observer.
+                // RealtimeSignaling closes its flow on a HARD Firestore listener
+                // failure (the SDK retries transient network loss internally, so a
+                // normal completion here means the session doc became unwatchable —
+                // e.g. a rules blip mid-deploy). The old code let this coroutine
+                // simply END: the kid went deaf to the owner's stop/failed STATUS
+                // (pc-level CLOSED events and the 10-min cap still bounded the
+                // session, but a mid-negotiation stop was only seen after the 40 s
+                // answer watchdog). Re-attach with backoff — every re-attach
+                // re-delivers the CURRENT doc and all consumers below are idempotent
+                // (lastAppliedAnswer guard, applied-candidates set). Session-scope
+                // cancellation propagates out of collect/delay as usual.
+                var observerLosses = 0
+                while (true) {
+                    RealtimeSignaling.observe(sessionId).collect { session ->
+                        if (session == null) return@collect
+                        // v1.15.1: keep the freshest owner-shared credentials —
+                        // used by the retry re-resolve if attempt 1 dies.
+                        session.ownerIce?.let { ownerIceJson.compareAndSet(null, it) }
+                        if (session.status == "stop" || session.status == "failed") {
+                            this@coroutineScope.cancel("session ended by status")
+                            return@collect
                         }
-                        val eng2 = currentEngine.get()
-                        if (eng2 != null && applied.add(c)) eng2.onRemoteCandidate(c)
+                        // v1.14.0: apply every NEW answer (the owner re-answers our
+                        // relay-retry offer) to the engine that is live right now.
+                        val answer = session.answerSdp
+                        val engNow = currentEngine.get()
+                        if (answer != null && engNow != null &&
+                            lastAppliedAnswer.get() != answer
+                        ) {
+                            lastAppliedAnswer.set(answer)
+                            // v1.21.10 (audit C): remember WHICH engine took this
+                            // answer — the watchdog needs per-engine truth, not
+                            // just “some answer was applied”.
+                            answeredEngine.set(engNow)
+                            // v1.17.2: timestamp the FIRST applied answer — the
+                            // proactive relay watchdog (E below) counts its 15 s
+                            // direct-path budget from this moment.
+                            answerAppliedAt.compareAndSet(0L, SystemClock.elapsedRealtime())
+                            engNow.onRemoteAnswer(answer)
+                        }
+                        session.ownerCandidates.forEach { c ->
+                            // v1.22.5 (audit R3): cap the diagnostic set.
+                            if (ownerCandidatesSeen.size < maxOwnerCandidatesSeen) {
+                                ownerCandidatesSeen.add(c)
+                            }
+                            val eng2 = currentEngine.get()
+                            if (eng2 != null && applied.add(c)) eng2.onRemoteCandidate(c)
+                        }
                     }
+                    observerLosses++
+                    Log.w(
+                        TAG,
+                        "session observer lost (hard failure #" + observerLosses +
+                            ") — re-attaching in " + (if (observerLosses < 3) 5 else 30) + " s"
+                    )
+                    delay(if (observerLosses < 3) 5_000L else 30_000L)
                 }
             }
 

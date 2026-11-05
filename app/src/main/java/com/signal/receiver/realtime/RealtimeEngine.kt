@@ -1183,6 +1183,18 @@ class RealtimeEngine(
         }
 
         override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
+            // v1.23.12 (audit H2): EVERY state is stopped-guarded now, not
+            // just CLOSED. A FAILED dispatched between stop() (relay-retry
+            // swap / session end) and the executor's pc.close() used to reach
+            // the service's "failed" handler, which could claim the relay
+            // retry on a DEAD session and start a zombie engine with a hot
+            // mic nobody owns — the next audio session then opened a second
+            // AudioRecord beside it and BOTH delivered silence (the exact
+            // failure mode the v1.21.3 concurrent-capture fix exists to
+            // prevent). Same suppression discipline the SDP callbacks
+            // already carry (pcEpoch guards); a CONNECTED on a dead engine
+            // is likewise a no-op (no net monitor restart).
+            if (stopped) return
             when (newState) {
                 PeerConnection.PeerConnectionState.CONNECTED -> {
                     listener.onStateChanged("connected")
@@ -1212,6 +1224,8 @@ class RealtimeEngine(
                     // whole session on it). stop() sets this flag BEFORE the
                     // teardown closes the pc, so the echo is always suppressed
                     // and only a CLOSED on a LIVE engine is delivered.
+                    // (v1.23.12: redundant with the guard at the top of
+                    // onConnectionChange — kept as self-documenting belt.)
                     if (!stopped) listener.onStateChanged("closed")
                 }
                 else -> Unit

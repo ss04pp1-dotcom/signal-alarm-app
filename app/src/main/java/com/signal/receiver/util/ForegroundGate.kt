@@ -44,9 +44,15 @@ object ForegroundGate {
      * @param type the intended foreground-service type (e.g.
      *        [ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION]). Pass 0 on API
      *        levels where the type does not exist.
-     * @return true only when the intended type was accepted. False means the
-     *         caller MUST NOT continue its real work — report the failure and
-     *         stop the service.
+     * @return v1.23.12 (audit 11) contract: TRUE when the service is
+     *         foreground under EITHER the intended type OR the dataSync
+     *         fallback — real work may proceed. FALSE only when BOTH attempts
+     *         failed (no foreground status at all): the caller must report
+     *         the failure and stop WITHOUT doing its real work. (The old
+     *         contract returned false even when the fallback had SUCCEEDED,
+     *         and the callers read it both ways — LiveStreamService kept
+     *         streaming on a service that might never have been foreground,
+     *         RealtimeService failed sessions the fallback had saved.)
      */
     fun enter(service: Service, id: Int, notification: Notification, type: Int): Boolean {
         return try {
@@ -61,13 +67,17 @@ object ForegroundGate {
                     service, id, notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
                 )
+                // v1.23.12 (audit 11): the fallback SUCCEEDED — the service
+                // IS foreground (under dataSync). Report success: the caller
+                // may do its real work with the usual reduced-type caveat.
+                true
             } catch (t2: Throwable) {
                 // Should be impossible (dataSync only needs an install-time
                 // permission) — but never rethrow: a crash here defeats the
-                // whole point.
+                // whole point. The caller sees false and stops honestly.
                 Log.e(TAG, "dataSync fallback failed too", t2)
+                false
             }
-            false
         }
     }
 }

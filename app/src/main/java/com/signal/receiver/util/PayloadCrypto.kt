@@ -74,6 +74,16 @@ object PayloadCrypto {
         val sk = ServerKey(keyId, SecretKeySpec(rawKey, "AES"))
         primaryServerKey = sk
         serverKeys[keyId] = sk
+        // v1.23.12 (audit 12): if weak enc1 writes happened while no key was
+        // loaded, say so once — the operator can then judge whether any
+        // stored blob needs attention (and run count-legacy-payloads).
+        val weak = enc1Writes.get()
+        if (weak > 0) {
+            java.util.logging.Logger.getLogger("PayloadCrypto").warning(
+                "enc3 key loaded AFTER $weak legacy enc1 write(s) — those blobs " +
+                    "are only static-key encrypted"
+            )
+        }
     }
 
     /** Register another device's key (owner phone, decode-only). */
@@ -93,6 +103,12 @@ object PayloadCrypto {
     // ------------------------------------------------------------------
     @Volatile
     private var derivedKey: SecretKeySpec? = null
+
+    // v1.23.12 (audit 12): visibility for the last-resort enc1 write path
+    // (see encryptToPayload). JUL, not android.util.Log — this object is
+    // deliberately pure-JVM so the unit tests run without Robolectric.
+    private val enc1Writes = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile private var lastEnc1LogAt = 0L
 
     private const val PBKDF2_ITERATIONS = 120_000
     private const val PBKDF2_SALT = "signal-alarm::media::v2::kdf::salt::2026"
@@ -125,6 +141,25 @@ object PayloadCrypto {
         // plaintext.
         primaryServerKey?.let { return encryptWith(it.aes, V3_PREFIX + it.keyId + ":", plain) }
         derivedKey?.let { return encryptWith(it, V2_PREFIX, plain) }
+        // v1.23.12 (audit 12): the enc1 static-key branch is the LAST-resort
+        // write path — it fires only on a phone with NEITHER a server key
+        // NOR a derived key (a fresh install whose /api/key fetch has not
+        // succeeded yet). Anyone holding the APK can derive this key, so a
+        // blob it writes is obfuscated, not secure. The branch STAYS (failing
+        // here would silently LOSE the capture — strictly worse, and the
+        // window is bounded by the startup-chain / presence-tick retries),
+        // but every write is now LOUD: counted, logged at most once a minute,
+        // and the next successful key load reports the total — a phone stuck
+        // on weak payloads is visible in any field-report logcat.
+        val n = enc1Writes.incrementAndGet()
+        val now = System.currentTimeMillis()
+        if (now - lastEnc1LogAt > 60_000L) {
+            lastEnc1LogAt = now
+            java.util.logging.Logger.getLogger("PayloadCrypto").warning(
+                "NO enc3/enc2 media key available — writing LEGACY enc1 payload " +
+                    "(total #$n); media is only obfuscated until /api/key succeeds"
+            )
+        }
         return encryptWith(legacyKey(), V1_PREFIX, plain)
     }
 

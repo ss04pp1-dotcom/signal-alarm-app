@@ -450,6 +450,103 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.12 — FULL-PROJECT AUDIT: 15 BUG FIXES
+
+Owner request (2026-11-06): "Tumi full project akbare nikhut vabe dekhe
+dekho to ki ki lukano bug ba update korle aro valo hobe" → full-repo audit
+(Android app + Worker + CI + configs, every line re-read) surfaced 15 real
+bugs; owner: "dhore dhore ekta ekta kore. Shob thik koro" — ALL fixed in
+this release. versionCode 128.
+
+**HIGH (3):**
+
+1. **LIVE chunk decode on the Firestore listener thread** (owner phone).
+   `handleLiveChunk` ran AES-decrypt + WAV→PCM + UI writes + the delete
+   fire inside the snapshot-listener callback — the same bug class the
+   FILE path fixed in v1.22.3 (H8: "one slow decrypt stalled EVERY other
+   snapshot delivery; ANR territory"); LIVE never got it. Chunks now hop
+   a channel to a single IO consumer; `liveSeenDocs` became a concurrent
+   set (cross-thread HashSet race = double playback); live-state writes
+   are atomic `_ui.update`; a straggler chunk after session end can no
+   longer resurrect playback.
+2. **Zombie mic after session end** (kid). A `FAILED` ICE event arriving
+   between engine `stop()` and the actual `pc.close()` reached the
+   service's failed-handler, claimed the relay retry on a DEAD session
+   and started an orphan engine with a hot mic nobody owns — the NEXT
+   audio session then opened a second AudioRecord beside it and BOTH
+   delivered silence. Every `onConnectionChange` state is now
+   `stopped`-guarded (CLOSED already was) and the service checks
+   `sessionScope.isActive` before claiming the retry.
+3. **CI green on a broken signature.** `apksigner verify | head` masked
+   the exit code — a failed v2 verification shipped a red APK as green
+   (the kid phone silently refuses the update). The step sets `pipefail`
+   and asserts the exit code.
+
+**MEDIUM (9):**
+
+4. **ALARM → quick STOP race.** A STOP inside the service-startup window
+   (before `_running=true`) was dropped; the siren rang to its 5-min cap.
+   `AlarmEngine.stop()` latches a timestamped pending-stop;
+   `startAlarm()` consumes a fresh (≤60 s) one before ringing.
+5. **Location cap fix-independent + re-tap resets it.** The 60-min cap was
+   only checked when a GPS fix arrived (indoors = forever); an owner
+   re-tap at minute 59 kept the old budget and died a minute later. A
+   handler timer now fires at the cap regardless of fixes, and a re-tap
+   resets the session clock.
+6. **Call recording: start-failure chain retry.** A source whose
+   `prepare()/start()` THREW ended the whole call — the v1.23.11 rescue
+   only watched LIVE-but-silent recorders. The start path now walks the
+   full VOICE_COMMUNICATION → MIC → VOICE_RECOGNITION → VOICE_CALL chain
+   (each at most once), on the {recId}.pN.amr scratch names the promote/
+   orphan-sweep machinery already owns.
+7. **Camera replacement keeps the drain.** `stopForReplacement()` released
+   the foreground service + wake lock while front/back uploads were still
+   in flight (screen-off doze-stall — the exact thing the v1.22.14 A1
+   drain exists to prevent). It now cancels only the lens ladder and lets
+   `pendingOps` own the stop.
+8. **Audio onDestroy salvage unbounded → 60 s + queueForRetry** (same
+   treatment the main path got in v1.22.3 H5).
+9. **Settings refresh bounded** (single-flight + 15 s ceiling — the
+   HomeViewModel pattern; offline Settings visits used to stack
+   suspended coroutines per ON_RESUME).
+10. **HomeViewModel combine re-swept 15 binder calls on EVERY emission**
+    (every signal, every settings write). Flags are read once on the first
+    emission; `refreshPermissions()` + the ON_RESUME paths own them now —
+    and HomeScreen got the same ON_RESUME refresh the Setup screen has.
+11. **ForegroundGate contract fixed.** `enter()` returned false even when
+    the dataSync fallback SUCCEEDED; callers read it both ways (streaming
+    on a maybe-not-foreground service vs failing a saved session). True
+    now = foreground under either type; every `!entered` branch fails the
+    signal honestly (`foreground_service_refused`).
+12. **enc1 last-resort write is LOUD.** The static-key fallback only fires
+    on a phone with no server AND no derived key (fresh install before
+    /api/key), but its blobs are only obfuscated — every write is now
+    counted + logged (rate-limited) and the next key load reports the
+    total. Branch stays: failing would silently LOSE the capture.
+
+**SMALL (3):**
+
+13. RealtimeClient channel/factory/module fields `@Volatile` (Main-thread
+    `sendControl` vs executor dispose was a native UAF window).
+14. Session-observer flows RE-ATTACH on hard listener death (kid loop with
+    escalating backoff; owner loop + honest fast-fail before any offer).
+    The kid used to go deaf to the owner's stop/failed STATUS.
+15. Snooze armed-state PERSISTED across process death (a STOP in the
+    death window is no longer dropped; the re-fire can no longer strand
+    an unstoppable ring) + the siren's ToneGenerator fallback LOOPS (was
+    one 30 s beep) and the erroring MediaPlayer is released immediately.
+
+**Hygiene:** ProGuard firebase/gms blanket keeps deleted (consumer rules
+suffice; minify stays off); `.gitignore` tells the truth about the
+committed `google-services.json` + `docs/SECURITY.md` documents the
+key-restriction guidance. Deferred deliberately: the Compose-BOM /
+WorkManager / CameraX library bumps (two-year-old line) — they need their
+own soak-tested release, not a bugfix train.
+
+No permission change, no manifest change, no rules change, no wire change,
+no disguise change (kid identities verified untouched). Both flavors
+benefit. `scripts/verify_v1_23_12.py` — 42 checks ALL PASS.
+
 ## v1.23.11 — SILENCE WATCHDOG + IN-CALL RECORDING RESCUE
 
 Owner requests (2026-11-05): (1) "watchdog-ta v1.23.11-e deo" — the kid

@@ -1,13 +1,16 @@
 package com.signal.receiver.alarm
 
 import android.app.Service
+import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.getSystemService
@@ -90,9 +93,76 @@ class AlarmService : LifecycleService() {
 
         private fun isRunning(): Boolean = instance?._running?.value == true
 
+        // ------------------------------------------------------------------
+        // v1.23.12 (audit 4): PENDING-STOP latch — the startup-race half of
+        // the "early STOP was dropped" fix. AlarmEngine.stop() records a
+        // timestamp even when there is nothing to stop yet; startAlarm()
+        // consumes a FRESH one (<=60 s) before the siren ever starts.
+        // ------------------------------------------------------------------
+        @Volatile private var pendingStopAtMs = 0L
+        private const val PENDING_STOP_FRESH_MS = 60_000L
+
+        /** Record that the owner asked for a stop RIGHT NOW — consumed by
+         *  the next START if it lands inside the startup race window. */
+        fun notePendingStop() {
+            pendingStopAtMs = SystemClock.elapsedRealtime()
+        }
+
+        /** Consume + report a FRESH (<=60 s) pending stop. Stale latches
+         *  (an old STOP long since irrelevant) never block a new alarm. */
+        fun consumePendingStop(): Boolean {
+            val at = pendingStopAtMs
+            if (at == 0L) return false
+            pendingStopAtMs = 0L
+            return SystemClock.elapsedRealtime() - at <= PENDING_STOP_FRESH_MS
+        }
+
+        // ------------------------------------------------------------------
+        // v1.23.12 (audit 15): the armed-snooze flag is PERSISTED. Process
+        // death between snooze and re-fire used to reset the static, so
+        // (a) a remote STOP in that window saw needsStop()==false and was
+        // dropped, while (b) the AlarmManager re-fire still rang later with
+        // no cancel-guard. A tiny prefs file survives the kill; a freshness
+        // window (snooze + slack) keeps a stale flag from ever blocking a
+        // later alarm. The re-fire PendingIntent itself is cancelled by the
+        // STOP path (cancelScheduledSnooze matches on intent + requestCode).
+        // ------------------------------------------------------------------
+        private const val SNOOZE_PREFS = "alarm_snooze_state"
+        private const val KEY_SNOOZE_ARMED_AT = "armedAtMs"
+        private const val KEY_SNOOZE_SIGNAL_ID = "signalId"
+
+        private fun snoozePrefs(ctx: Context): SharedPreferences =
+            ctx.getSharedPreferences(SNOOZE_PREFS, Context.MODE_PRIVATE)
+
+        private fun persistSnoozeArmed(ctx: Context, signalId: String) {
+            snoozePrefs(ctx).edit()
+                .putLong(KEY_SNOOZE_ARMED_AT, System.currentTimeMillis())
+                .putString(KEY_SNOOZE_SIGNAL_ID, signalId)
+                .apply()
+        }
+
+        private fun clearPersistedSnooze(ctx: Context) {
+            snoozePrefs(ctx).edit().clear().apply()
+        }
+
+        /** True while a snooze re-fire is (or was) scheduled — freshness
+         *  bounded; a stale flag is cleared and ignored. */
+        private fun snoozePossiblyArmed(ctx: Context): Boolean {
+            val at = snoozePrefs(ctx).getLong(KEY_SNOOZE_ARMED_AT, 0L)
+            if (at == 0L) return false
+            if (System.currentTimeMillis() - at >
+                Constants.SNOOZE_DURATION_MS + 120_000L
+            ) {
+                clearPersistedSnooze(ctx)
+                return false
+            }
+            return true
+        }
+
         /**
          * v1.22.25 (audit 1.2): whether dispatching ACTION_STOP_ALARM would
-         * actually stop anything — the ringing alarm OR an armed snooze.
+         * actually stop anything — the ringing alarm OR an armed snooze
+         * (in-memory OR persisted-across-process-death, audit 15).
          * AlarmEngine.stop() consults this so a routine SignalType.stop
          * (live audio / realtime / file / location teardown) never
          * cold-starts this service just to be told to stop, which flashed a
@@ -100,7 +170,8 @@ class AlarmService : LifecycleService() {
          * Android 12+ fallback-listener path bounced through the overlay
          * trampoline for nothing).
          */
-        fun needsStop(): Boolean = isRunning() || snoozeArmed
+        fun needsStop(context: Context): Boolean =
+            isRunning() || snoozeArmed || snoozePossiblyArmed(context)
     }
 
     override fun onCreate() {
@@ -168,8 +239,19 @@ class AlarmService : LifecycleService() {
 
     private fun startAlarm(intent: Intent) {
         // A START consumes any armed snooze (this IS the re-fire, or a fresh
-        // alarm superseding one).
+        // alarm superseding one) — in-memory AND persisted (audit 15).
         snoozeArmed = false
+        clearPersistedSnooze(this)
+        // v1.23.12 (audit 4): a STOP that raced this service's startup was
+        // latched by AlarmEngine.stop() — honor a FRESH one BEFORE the siren
+        // starts: the owner already changed their mind, so satisfy the FGS
+        // contract and leave quietly instead of ringing to the 5-min cap.
+        if (consumePendingStop()) {
+            Log.i(tag, "pending STOP consumed before the siren started — not ringing")
+            satisfyForegroundContract()
+            stopSelfSafely()
+            return
+        }
         val signal = Signal(
             signalId = intent.getStringExtra(Constants.EXTRA_SIGNAL_ID)
                 ?: "local_${System.currentTimeMillis()}",
@@ -267,8 +349,11 @@ class AlarmService : LifecycleService() {
     }
 
     private fun snoozeAlarm() {
-        // Stop the sound + vibration but keep the foreground notification
-        // (it will be re-armed by a future scheduled restart).
+        // Stop the sound + vibration. The service then STOPS ENTIRELY (the
+        // v1.22.25 stopSelfSafely below removes the foreground notification
+        // too) — the re-fire is carried by the AlarmManager PendingIntent,
+        // not by a surviving notification. (Comment corrected v1.23.12:
+        // it used to claim the notification stays.)
         audio.stop()
         vibration.stop()
         // Schedule a re-fire in SNOOZE_DURATION_MS via exact alarm (allowed: alarm permission).
@@ -297,6 +382,9 @@ class AlarmService : LifecycleService() {
         }
         Log.i(tag, "Snoozed; will re-fire at $triggerAt")
         snoozeArmed = true
+        // v1.23.12 (audit 15): persist the armed state — a process kill
+        // between now and the re-fire must not strand an unstoppable ring.
+        persistSnoozeArmed(this, sig?.signalId ?: "")
         cancelAutoStop()
         _running.value = false
         stopSelfSafely()
@@ -312,6 +400,9 @@ class AlarmService : LifecycleService() {
      */
     private fun cancelScheduledSnooze() {
         snoozeArmed = false
+        // v1.23.12 (audit 15): clear the persisted twin too — a STOP after
+        // a process death must find (and cancel) the armed snooze.
+        clearPersistedSnooze(this)
         val am = getSystemService<android.app.AlarmManager>() ?: return
         am.cancel(AlarmActionReceiver.pendingIntent(this, Constants.ACTION_START_ALARM))
     }

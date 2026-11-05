@@ -64,7 +64,19 @@ class AlarmEngine(
         // path, bouncing through the overlay trampoline for nothing. Only
         // dispatch the stop when there IS something to stop: a ringing alarm
         // or an armed snooze.
-        if (!AlarmService.needsStop()) return
+        //
+        // v1.23.12 (audit 4): BUT that guard had a hole — a STOP landing in
+        // the window between startForSignal() dispatching
+        // startForegroundService() and the service setting _running=true
+        // (several hundred ms) saw "nothing to stop" and DROPPED the
+        // command; the siren then rang to its 5-min cap while the owner
+        // tapped a dead STOP button. stop() now ALSO records a timestamped
+        // pending-stop latch, and startAlarm() consumes a FRESH one (<=60 s)
+        // before the siren ever starts. In-memory only — it covers the
+        // startup race, not process death (the PERSISTED snooze flag covers
+        // that half; see AlarmService).
+        AlarmService.notePendingStop()
+        if (!AlarmService.needsStop(context)) return
         // Send a stop intent to the service.
         val stopIntent = Intent(context, AlarmService::class.java).apply {
             action = Constants.ACTION_STOP_ALARM

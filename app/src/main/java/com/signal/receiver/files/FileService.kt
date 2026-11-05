@@ -139,7 +139,17 @@ class FileService : LifecycleService() {
         }
 
         val entered = ForegroundGate.enter(this, NOTIF_ID, buildNotification(), typedFgs())
-        if (!entered) Log.w(TAG, "typed FGS rejected — running via fallback type")
+        if (!entered) {
+            // v1.23.12 (audit 11): the fixed contract — false means BOTH the
+            // typed and the dataSync entry failed (not "running via fallback"
+            // as the old log line assumed). A non-foreground service started
+            // via startForegroundService crashes within the 5 s window —
+            // fail this action honestly instead.
+            Log.e(TAG, "startForeground failed on both types — failing the file action")
+            reportFailure(signalId, "foreground_service_refused")
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         // One action at a time: a previous run (if any) is replaced.
         workJob?.cancel()

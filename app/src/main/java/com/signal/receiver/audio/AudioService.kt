@@ -449,9 +449,21 @@ class AudioService : LifecycleService() {
                         runCatching {
                             val bytes = f.readBytes()
                             if (bytes.isNotEmpty()) {
-                                app.firestoreRepository.updateSignalAudio(
-                                    sid, Base64.encodeToString(bytes, Base64.DEFAULT)
-                                )
+                                val base64 = Base64.encodeToString(bytes, Base64.DEFAULT)
+                                // v1.23.12 (audit 8): the B9 salvage had NO
+                                // ceiling — the MAIN path got 60 s +
+                                // queueForRetry in v1.22.3 (audit H5), but this
+                                // clone kept the UNBOUNDED write: destroyed
+                                // while offline, this coroutine hung forever,
+                                // f.delete() never ran and the owner's card
+                                // sat on its wait ceiling. Same treatment as
+                                // the main path now.
+                                val result = withTimeoutOrNull(60_000L) {
+                                    app.firestoreRepository.updateSignalAudio(sid, base64)
+                                }
+                                if (result == null || result.isFailure) {
+                                    queueForRetry(sid, base64)
+                                }
                             }
                             f.delete()
                         }.onFailure {

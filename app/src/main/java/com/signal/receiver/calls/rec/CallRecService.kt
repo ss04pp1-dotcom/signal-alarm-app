@@ -162,7 +162,15 @@ class CallRecService : LifecycleService() {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0,
         )
         if (!entered) {
-            Log.w(TAG, "typed FGS refused — recording with reduced survival")
+            // v1.23.12 (audit 11): the fixed contract — false means BOTH the
+            // typed AND the dataSync entry failed, the service never became
+            // foreground, and recording on would crash within the 5 s FGS
+            // window. Drop this call honestly instead (the next call retries
+            // the whole chain from scratch).
+            Log.e(TAG, "startForeground failed on both types — call $recId not recorded")
+            isRecording = false
+            stopSelf()
+            return
         }
 
         acquireWakeLock()
@@ -173,30 +181,66 @@ class CallRecService : LifecycleService() {
                 SignalApp.get(this).settingsStore.data.first().callRecSource
             }.getOrNull() ?: ""
         )
-        maxAmplitude = 0
-        attemptStartedAt = System.currentTimeMillis()
-        rotationsLeft = CallRecSources.CHAIN.size - 1
-        tempFile = CallRecStore.createAudioFile(this, recId)
 
-        val r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            MediaRecorder(this)
-        } else {
-            @Suppress("DEPRECATION")
-            MediaRecorder()
+        // v1.23.12 (audit 6): START-FAILURE CHAIN RETRY. The v1.23.11
+        // in-call rescue only watched a recorder that was ALREADY LIVE (a
+        // silent source mid-call) — a source whose prepare()/start() THREW
+        // (ROM refuses VOICE_CALL outright, mic routing hiccup) ended the
+        // whole recording before the sampler ever ran, even though the next
+        // chain source would have worked. The start path now walks the same
+        // VOICE_COMMUNICATION -> MIC -> VOICE_RECOGNITION -> VOICE_CALL
+        // chain, each source at most once per call: attempt 1 writes the
+        // normal {recId}.amr, later attempts the {recId}.pN.amr scratch
+        // names the v1.23.11 promote/orphan-sweep machinery already owns.
+        var file = CallRecStore.createAudioFile(this, recId)
+        var attemptsUsed = 0
+        var started = false
+        while (!started) {
+            val src = currentSource
+            val r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(this)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
+            try {
+                r.setAudioSource(CallRecSources.audioSourceConst(src))
+                r.setOutputFormat(MediaRecorder.OutputFormat.AMR_WB)
+                r.setAudioEncoder(MediaRecorder.AudioEncoder.AMR_WB)
+                r.setOutputFile(file.absolutePath)
+                r.prepare()
+                r.start()
+                recorder = r
+                started = true
+                Log.i(
+                    TAG,
+                    "recording call $recId (source=$src, chain attempt ${attemptsUsed + 1}/" +
+                        "${CallRecSources.CHAIN.size})"
+                )
+            } catch (e: Exception) {
+                Log.e(
+                    TAG,
+                    "recorder start failed (source=$src, attempt ${attemptsUsed + 1}): ${e.message}"
+                )
+                runCatching { r.release() }
+                runCatching { file.delete() }
+                attemptsUsed++
+                if (attemptsUsed >= CallRecSources.CHAIN.size) break
+                currentSource = CallRecSources.rotate(src)
+                file = CallRecStore.rescueAudioFile(this, recId, attemptsUsed)
+            }
         }
-        try {
-            r.setAudioSource(CallRecSources.audioSourceConst(currentSource))
-            r.setOutputFormat(MediaRecorder.OutputFormat.AMR_WB)
-            r.setAudioEncoder(MediaRecorder.AudioEncoder.AMR_WB)
-            r.setOutputFile(tempFile?.absolutePath)
-            r.prepare()
-            r.start()
-            recorder = r
-            isRecording = true
-            Log.i(TAG, "recording call $recId (source=$currentSource)")
-        } catch (e: Exception) {
-            Log.e(TAG, "recorder start failed (source=$currentSource): ${e.message}")
-            runCatching { r.release() }
+        tempFile = file
+        attemptStartedAt = System.currentTimeMillis()
+        maxAmplitude = 0
+        // The in-call silence rescue gets whatever sources the start chain
+        // did NOT burn (each chain entry still at most once per call).
+        rotationsLeft = (CallRecSources.CHAIN.size - 1 - attemptsUsed).coerceAtLeast(0)
+        if (!started) {
+            // Every chain source refused to start — the honest empty drop
+            // (no meta entry; the owner sees nothing for an unrecordable
+            // call, same as a sub-1-second call today).
+            Log.e(TAG, "all ${CallRecSources.CHAIN.size} sources failed to start — call $recId dropped")
             isRecording = false
             finalizeEntry(recId, startedAt, elapsedMs = 0L, silent = true)
             stopSelf()

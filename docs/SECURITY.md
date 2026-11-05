@@ -229,3 +229,20 @@ per-device enc3 keys); App Check is a high wall, not a mathematical one
 damage). The rt_sessions shared-writability residual was CLOSED by the
 v1.22.3 audit H1 binding — in the repo rules; see "Deployed rules state"
 at the top for the production gap and how to close it.
+
+## google-services.json is committed on purpose (v1.23.12 note)
+
+`app/google-services.json` is tracked in git (force-added when CI first
+needed it) and the old `.gitignore` rule contradicting that is removed.
+This is intentional and safe **as long as one console setting is verified**:
+the file contains the Firebase Android API key (`AIza…`), which Google
+treats as a PUBLIC client identifier — it is embedded in every distributed
+APK by design, so committing it adds zero exposure.
+
+**Action for the operator (one-time):** in the Firebase console →
+Project settings → Cloud messaging (or Google Cloud console → Credentials),
+confirm that API key is restricted to *Android apps* of this project's
+package name + the release signing SHA-1 (the rotation history is in
+BUILD_RELEASE.md). A package+SHA-1-restricted Android key cannot be abused
+from another app or from scripts. If it is unrestricted, restrict it — that
+is the actual protection, not gitignore.

@@ -286,8 +286,8 @@ android {
         //      configs and grants untouched, existing enables survive the
         //      update with no re-enable and no prompt. No permission change,
         //      no wire change, no rules change.
-        versionCode = 127
-        versionName = "1.23.11"
+        versionCode = 128
+        versionName = "1.23.12"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

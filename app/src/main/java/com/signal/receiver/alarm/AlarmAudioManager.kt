@@ -7,6 +7,8 @@ import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.media.ToneGenerator
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.core.content.getSystemService
 import com.signal.receiver.R
@@ -52,6 +54,14 @@ class AlarmAudioManager(
     private var player: MediaPlayer? = null
     private var toneGenerator: ToneGenerator? = null
     @Volatile private var running = false
+
+    // v1.23.12 (audit 16): the fallback tone RE-TRIGGER. ToneGenerator's
+    // startTone plays AT MOST one tone — the old fallback fired a single
+    // 30 s beep and then went silent while the service believed it was
+    // ringing for up to 5 min (FGS up, vibration on, no sound). A
+    // main-handler loop re-fires the beep every 25 s while [running].
+    private val toneHandler = Handler(Looper.getMainLooper())
+    private var toneRepeatRunnable: Runnable? = null
 
     // v1.22.25 (audit 1.6): the pre-alarm STREAM_ALARM volume, restored on
     // stop — the alarm used to leave the stream forced to the alarm setting
@@ -116,6 +126,7 @@ class AlarmAudioManager(
 
     private fun stopInternal() {
         running = false
+        cancelToneRepeat()
         runCatching { player?.stop() }
         runCatching { player?.release() }
         player = null
@@ -183,8 +194,15 @@ class AlarmAudioManager(
             setVolume(1f, 1f)
             prepare()
             start()
-            setOnErrorListener { _, what, extra ->
+            setOnErrorListener { failed, what, extra ->
                 Log.w(TAG, "MediaPlayer error what=$what extra=$extra — switching to ToneGenerator")
+                // v1.23.12 (audit 16): the erroring player used to linger
+                // held (error state) until the next stop() — stop/release it
+                // NOW and drop the field reference so stopInternal() cannot
+                // double-release a live one by mistake.
+                runCatching { failed.stop() }
+                runCatching { failed.release() }
+                if (player === failed) player = null
                 fallbackTone()
                 true
             }
@@ -195,12 +213,36 @@ class AlarmAudioManager(
 
     private fun fallbackTone() {
         running = true
+        playFallbackToneOnce()
+        cancelToneRepeat()
+        val r = Runnable {
+            if (running) {
+                playFallbackToneOnce()
+                toneHandler.postDelayed(toneRepeatRunnable ?: return@Runnable, TONE_REPEAT_MS)
+            }
+        }
+        toneRepeatRunnable = r
+        toneHandler.postDelayed(r, TONE_REPEAT_MS)
+    }
+
+    /** One 30 s beep burst on the (reused) ToneGenerator. */
+    private fun playFallbackToneOnce() {
         runCatching {
-            val tg = ToneGenerator(AudioManager.STREAM_ALARM, 100)
-            toneGenerator = tg
+            val tg = toneGenerator ?: ToneGenerator(AudioManager.STREAM_ALARM, 100)
+                .also { toneGenerator = it }
             tg.startTone(ToneGenerator.TONE_PROP_BEEP, 30_000)
         }
     }
 
-    companion object { private const val TAG = "AlarmAudioManager" }
+    private fun cancelToneRepeat() {
+        toneRepeatRunnable?.let { toneHandler.removeCallbacks(it) }
+        toneRepeatRunnable = null
+    }
+
+    companion object {
+        private const val TAG = "AlarmAudioManager"
+
+        /** Re-fire the fallback beep before the previous 30 s burst ends. */
+        private const val TONE_REPEAT_MS = 25_000L
+    }
 }

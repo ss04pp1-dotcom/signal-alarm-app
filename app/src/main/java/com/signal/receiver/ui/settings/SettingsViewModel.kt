@@ -60,10 +60,27 @@ class SettingsViewModel(
         }.stateIn(viewModelScope, SharingStarted.Eagerly, SettingsUiState())
 
     
+    // v1.23.12 (audit 9): single-flight + 15 s ceiling. HomeViewModel.refresh()
+    // has had both since v1.23.3 (its own comment documents WHY: the Firestore
+    // write does not fail fast while offline, and runCatching cannot rescue a
+    // suspension that never resumes). This screen's refresh() had NEITHER and
+    // fires on every ON_RESUME of Settings — an offline owner visiting
+    // Settings repeatedly stacked suspended coroutines for the VM's lifetime
+    // with no visible error.
+    private var refreshInFlight = false
+
     fun refresh() {
+        if (refreshInFlight) return
         viewModelScope.launch {
-            runCatching { app.fcmRegistrar.ensureRegistered() }
-            _refreshTrigger.value += 1
+            refreshInFlight = true
+            try {
+                kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                    runCatching { app.fcmRegistrar.ensureRegistered() }
+                }
+                _refreshTrigger.value += 1
+            } finally {
+                refreshInFlight = false
+            }
         }
     }
     fun setVibration(v: Boolean) = viewModelScope.launch { app.settingsStore.setVibrationEnabled(v) }

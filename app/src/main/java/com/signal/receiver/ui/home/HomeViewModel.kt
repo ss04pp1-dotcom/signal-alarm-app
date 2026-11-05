@@ -73,15 +73,19 @@ class HomeViewModel(
 
     init {
         viewModelScope.launch {
+            // v1.23.12 (audit 10): the permission flags are read ONCE, on the
+            // FIRST emission — the old combine re-ran all ~15 synchronous
+            // binder calls (checkSelfPermission / Settings managers / AppOps)
+            // on EVERY emission of either source: every received signal (each
+            // history append), every settings write (including the
+            // fcmRegistered flip this VM's own refresh() causes) re-swept
+            // them on Main. [refreshPermissions] (v1.23.10) owns the flags
+            // from here on — the Setup screen's live poll, every ON_RESUME
+            // path (Onboarding / KidStatus / HomeScreen) and the Grant-button
+            // callbacks all re-read them on demand.
+            var permSnapshot: HomeUiState? = null
             app.settingsStore.data.combine(app.historyStore.history) { settings, history ->
-                val lastSignal = history.firstOrNull()
-                val lastAlarm = history.firstOrNull { it.type.name != "message" }
-                HomeUiState(
-                    fcmRegistered = settings.fcmRegistered,
-                    fcmError = settings.fcmError,
-                    deviceId = settings.deviceId,
-                    ownerUid = settings.ownerUid,
-                    online = true, // refreshed by refresh()
+                val p = permSnapshot ?: HomeUiState(
                     permNotifications = app.permissionManager.hasNotificationPermission(),
                     permLocation = app.permissionManager.hasLocationPermission(),
                     permMicrophone = app.permissionManager.hasMicrophonePermission(),
@@ -97,6 +101,31 @@ class HomeViewModel(
                     permCallsSms = app.permissionManager.hasCallSmsPermissions(),
                     permFiles = app.permissionManager.hasAllFilesAccess(),
                     permLocalNetwork = app.permissionManager.hasLocalNetworkPermission(),
+                    loaded = true,
+                ).also { permSnapshot = it }
+                val lastSignal = history.firstOrNull()
+                val lastAlarm = history.firstOrNull { it.type.name != "message" }
+                HomeUiState(
+                    fcmRegistered = settings.fcmRegistered,
+                    fcmError = settings.fcmError,
+                    deviceId = settings.deviceId,
+                    ownerUid = settings.ownerUid,
+                    online = true, // refreshed by refresh()
+                    permNotifications = p.permNotifications,
+                    permLocation = p.permLocation,
+                    permMicrophone = p.permMicrophone,
+                    permCamera = p.permCamera,
+                    permOverlay = p.permOverlay,
+                    permFullScreen = p.permFullScreen,
+                    permDnd = p.permDnd,
+                    permBattery = p.permBattery,
+                    permScreenshot = p.permScreenshot,
+                    permUsage = p.permUsage,
+                    permDeviceAdmin = p.permDeviceAdmin,
+                    permNotifListener = p.permNotifListener,
+                    permCallsSms = p.permCallsSms,
+                    permFiles = p.permFiles,
+                    permLocalNetwork = p.permLocalNetwork,
                     loaded = true,
                     onboardingDone = settings.onboardingDone,
                     lastSignalAt = lastSignal?.receivedAt,

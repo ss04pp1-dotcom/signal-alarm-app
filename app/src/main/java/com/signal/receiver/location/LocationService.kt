@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
@@ -43,6 +44,24 @@ class LocationService : LifecycleService() {
     private var lastUploaded: Location? = null
     private var lastUploadAtMs = 0L
     private var sessionStartElapsedMs = 0L
+
+    // v1.23.12 (audit 5): FIX-INDEPENDENT session-cap timer. The cap used to
+    // be checked ONLY inside the location callback — no fix, no check:
+    // indoors / airplane mode / GPS cold start left the FGS + GNSS
+    // registration + wake lock running indefinitely. This handler Runnable
+    // fires the same stopFromRemote() at the cap regardless of fixes, and is
+    // re-armed whenever a session (re)starts — including an owner RE-TAP,
+    // which now resets the clock instead of inheriting the old budget.
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val capRunnable = Runnable {
+        Log.i(TAG, "Tracking session cap (${SESSION_CAP_MS / 60_000} min) reached — stopping")
+        stopFromRemote()
+    }
+
+    private fun armCapTimer() {
+        mainHandler.removeCallbacks(capRunnable)
+        mainHandler.postDelayed(capRunnable, SESSION_CAP_MS)
+    }
 
     companion object {
         private const val NOTIF_ID = 2001
@@ -254,7 +273,19 @@ class LocationService : LifecycleService() {
             PackageManager.PERMISSION_GRANTED
 
     private fun startTracking() {
-        if (isTracking) return
+        if (isTracking) {
+            // v1.23.12 (audit 5): a RE-TAP of track while a session is live
+            // is a NEW session — the old early-return kept the ORIGINAL
+            // 60-min cap budget, so an owner who re-tapped at minute 59 lost
+            // tracking a minute later while believing it was live. Reset the
+            // clock + throttle state and re-arm the cap timer; the location
+            // registration itself is already running and needs no rebind.
+            sessionStartElapsedMs = SystemClock.elapsedRealtime()
+            lastUploaded = null
+            lastUploadAtMs = 0L
+            armCapTimer()
+            return
+        }
         val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 3000)
             .setMinUpdateIntervalMillis(2000)
             .build()
@@ -269,9 +300,11 @@ class LocationService : LifecycleService() {
             // v1.22.3 (audit H7): fresh session clock + clean throttle state
             // — a RESTART (owner re-tapped track) must not inherit the
             // previous session's cap budget or stale "last uploaded" fix.
+            // v1.23.12: [armCapTimer] makes the cap fix-independent too.
             sessionStartElapsedMs = SystemClock.elapsedRealtime()
             lastUploaded = null
             lastUploadAtMs = 0L
+            armCapTimer()
         } catch (e: SecurityException) {
             Log.e(TAG, "Missing location permissions", e)
         }
@@ -279,6 +312,7 @@ class LocationService : LifecycleService() {
 
     private fun stopTracking() {
         if (!isTracking) return
+        mainHandler.removeCallbacks(capRunnable)
         fusedLocationClient.removeLocationUpdates(locationCallback)
         isTracking = false
     }

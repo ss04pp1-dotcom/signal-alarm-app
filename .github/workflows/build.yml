@@ -111,6 +111,7 @@ jobs:
       - name: Verify APK contents + signatures (A4)
         run: |
           set -e
+          set -o pipefail
           AAPT="$(find $ANDROID_HOME/build-tools -name aapt2 | sort -V | tail -1)"
           for APK in release/*.apk; do
             echo "== $APK =="
@@ -132,7 +133,16 @@ jobs:
             # Signature: v2 scheme must verify.
             "$AAPT" dump badging "$APK" > /dev/null
             APKSIGNER="$(find $ANDROID_HOME/build-tools -name apksigner | sort -V | tail -1)"
-            "$APKSIGNER" verify --print-certs "$APK" | head -3
+            # v1.23.12 (audit H3): apksigner's verdict used to ride a pipe
+            # into `head` — without pipefail a FAILED verification exited the
+            # pipeline 0 and a broken-signature APK shipped GREEN (the kid
+            # phone then refuses the update and nobody knows why). Capture
+            # first (command substitution keeps the exit code), THEN print.
+            CERTS="$($APKSIGNER verify --print-certs "$APK")" || {
+              echo "::error::$APK: signature verification FAILED"
+              exit 1
+            }
+            echo "$CERTS" | head -3
             # Zip integrity.
             unzip -t "$APK" > /dev/null || { echo "::error::$APK: zip check failed"; exit 1; }
           done
