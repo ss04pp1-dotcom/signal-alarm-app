@@ -445,6 +445,12 @@ class FirestoreRepository(
             put("usage", pm.isUsageAccessGranted())
             put("accessibility", pm.isScreenshotServiceEnabled())
             put("exactAlarms", pm.canScheduleExactAlarms())
+            // v1.23.20 POWER & KEEP-ALIVE: Data Saver restriction — a phone
+            // whose saver is ON (and the app not whitelisted) blocks the
+            // Firestore signal listener on metered networks; the owner sees
+            // "Data saver on" in the picker instead of a mystery "phone
+            // went offline". Absent key on old builds = not applicable.
+            put("dataSaver", pm.isDataSaverExempt())
             put("deviceAdmin", pm.isDeviceAdminEnabled())
             // v1.9.0: the two new kid-side monitoring grants — so the owner
             // sees from a distance when the notification listener or the

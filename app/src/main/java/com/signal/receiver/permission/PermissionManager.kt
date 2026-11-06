@@ -4,6 +4,7 @@ import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -192,6 +193,16 @@ class PermissionManager(private val context: Context) {
                     "com.hihonor.systemmanager.optimize.process.ProtectActivity"
                 )
             ),
+            // Huawei — Protected Apps (EMUI 3.x/4.x; later EMUI folded it
+            // into the startup manager below, but the component still
+            // resolves on some EMUI 9/10 builds and opens the battery
+            // manager when it does not).
+            Intent().setComponent(
+                ComponentName(
+                    "com.huawei.systemmanager",
+                    "com.huawei.systemmanager.optimize.process.ProtectActivity"
+                )
+            ),
             // vivo / iQOO — background power management ("allow high
             // background power consumption"). Without this, vivo ROMs cut the
             // app's network after a few minutes of screen-off even when the
@@ -267,6 +278,30 @@ class PermissionManager(private val context: Context) {
         }
         runCatching { context.startActivity(fallback) }
         return false
+    }
+
+    /**
+     * v1.23.20: a short human label for the OEM background-settings button
+     * — "Auto-start (Huawei)" on the known ROMs, null on stock Android
+     * (the button then says just "Background settings" and opens the
+     * battery-optimization list, which is the right stock surface).
+     */
+    fun oemBackgroundLabel(): String? {
+        val m = Build.MANUFACTURER.lowercase()
+        val b = Build.BRAND.lowercase()
+        return when {
+            m.contains("huawei") || b.contains("huawei") -> "Auto-start / protected apps (Huawei)"
+            m.contains("honor") || b.contains("honor") -> "Auto-start / protected apps (Honor)"
+            m.contains("vivo") || b.contains("vivo") || m.contains("iqoo") || b.contains("iqoo") ->
+                "Background power (vivo)"
+            m.contains("xiaomi") || m.contains("redmi") || b.contains("xiaomi") || b.contains("poco") ->
+                "Autostart (Xiaomi)"
+            m.contains("oppo") || m.contains("realme") || m.contains("oneplus") ||
+                b.contains("oppo") || b.contains("realme") || b.contains("oneplus") ->
+                "Auto-start (Oppo/Realme/OnePlus)"
+            m.contains("samsung") || b.contains("samsung") -> "Battery (Samsung Device care)"
+            else -> null
+        }
     }
 
     // --- Accessibility service (remote screenshot capture) ---
@@ -382,6 +417,72 @@ class PermissionManager(private val context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
         val am = context.getSystemService<android.app.AlarmManager>() ?: return false
         return am.canScheduleExactAlarms()
+    }
+
+    /**
+     * v1.23.20 (POWER & KEEP-ALIVE): opens the system "Alarms & reminders"
+     * special-access page — the ONLY fix when a ROM (or the user) revoked
+     * the exact-alarm grant. Before this the app could SEE the revoked
+     * state ([canScheduleExactAlarms] is even reported to the owner's
+     * phone) but offered no way to repair it: the heartbeat chain then
+     * silently degraded to inexact Doze-tolerant alarms. Android 12+ only;
+     * below S the grant cannot be revoked so there is nothing to open.
+     */
+    fun openExactAlarmSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+            data = Uri.parse("package:${context.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+            .onFailure {
+                // Some ROMs lack the per-app page — fall back to the full
+                // special-access list where the app can be found by name.
+                runCatching {
+                    context.startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.fromParts("package", context.packageName, null)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    )
+                }
+            }
+    }
+
+    // --- Data Saver (v1.23.20 POWER & KEEP-ALIVE) ---
+
+    /**
+     * True when background data for THIS app is not restricted by the
+     * system's Data Saver. Data Saver being ON (and the app not
+     * whitelisted) does not just save battery — it blocks the Firestore
+     * signal listener and throttles media uploads on metered networks,
+     * which reads on the owner's phone as "the kid phone went offline".
+     * DISABLED (saver off) and WHITELISTED (saver on but this app allowed)
+     * are both fine; only ENABLED is the bad state.
+     */
+    fun isDataSaverExempt(): Boolean {
+        val cm = context.getSystemService<ConnectivityManager>() ?: return true
+        return runCatching {
+            cm.restrictBackgroundStatus != ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+        }.getOrDefault(true)
+    }
+
+    /**
+     * Opens the per-app page where "Background data" can be allowed while
+     * Data Saver is on (Settings → Apps → this app → Mobile data & Wi-Fi →
+     * Background data on most ROMs). Falls back to the app details page
+     * on ROMs that do not expose the direct action.
+     */
+    fun openDataSaverSettings() {
+        val intent = Intent(Settings.ACTION_IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS).apply {
+            data = Uri.parse("package:${context.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { intent.resolveActivity(context.packageManager) }.getOrNull() != null) {
+            runCatching { context.startActivity(intent) }
+            return
+        }
+        openAppSettings()
     }
 
     // --- Notification listener (v1.9.0 WhatsApp/Messenger notification report) ---

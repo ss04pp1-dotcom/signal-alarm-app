@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
@@ -193,6 +194,9 @@ class RealtimeService : LifecycleService() {
 
     private var sessionJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
+
+    /** v1.23.20: session Wi-Fi lock (see acquireWakeLock). */
+    private var wifiLock: WifiManager.WifiLock? = null
     private var engine: RealtimeEngine? = null
     private var engineScope: CoroutineScope? = null
 
@@ -1671,12 +1675,38 @@ class RealtimeService : LifecycleService() {
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::RealtimeStream",
-        ).apply { acquire(11 * 60_000L) }
+        ).apply { acquire(Constants.RT_WAKE_LOCK_MS) }
+        // v1.23.20 (POWER & KEEP-ALIVE): Wi-Fi lock for the whole session —
+        // with the screen off, ROMs drop the radio into power-save (long
+        // DTIM beacons) and a live stream turns into choppy bursts. Same
+        // lifetime as the wake lock (released in releaseWakeLock, auto-dies
+        // with the process; WifiLock has no timeout variant, but every
+        // terminal path funnels through releaseWakeLock).
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE)
+                as? WifiManager ?: return
+            if (wifiLock?.isHeld != true) {
+                wifiLock = wm.createWifiLock(wifiLockMode(), "SignalReceiver::RealtimeWifi").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        }.onFailure { Log.w(TAG, "wifi lock failed: ${it.message}") }
     }
+
+    /** LOW_LATENCY on Android 10+; the deprecated HIGH_PERF below. */
+    @Suppress("DEPRECATION")
+    private fun wifiLockMode(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        else
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
 
     private fun releaseWakeLock() {
         runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
         wakeLock = null
+        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+        wifiLock = null
     }
 
     private fun buildNotification() = NotificationCompat.Builder(this, CHANNEL_ID)

@@ -1,6 +1,9 @@
 package com.signal.receiver.realtime
 
 import android.content.Context
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.signal.receiver.SignalApp
@@ -361,6 +364,18 @@ class RealtimeClient(private val context: Context) {
         this.kind = kind
         this.listener = listener
         this.speakerPref = speakerOn
+        // v1.23.20 (POWER & KEEP-ALIVE): the owner's phone stays awake for
+        // the whole session too. Before this ONLY the kid side held a wake
+        // lock: an owner who pressed power (live audio with the phone in
+        // the pocket, the classic nighttime listen) let the ROM freeze the
+        // cached process — the stream went silent while the kid side kept
+        // sending. PARTIAL keeps the CPU on with the screen off; the Wi-Fi
+        // lock keeps the radio out of its screen-off power-save mode
+        // (LOW_LATENCY on Android 10+, HIGH_PERF below), which is what
+        // stops the choppy-every-few-seconds audio over Wi-Fi. Both time
+        // out at the session cap + margin (leak guard) and are released in
+        // teardown() on every terminal path — stop, fail, every watchdog.
+        acquireSessionPower()
         listener.onPhase("connecting", "Waiting for the other phone to wake and connect…")
 
         scope.launch {
@@ -2069,6 +2084,7 @@ class RealtimeClient(private val context: Context) {
     private fun teardown() {
         if (tornDown) return
         tornDown = true
+        releaseSessionPower()
         connectDeadline?.cancel()
         // v1.23.13 (realtime re-audit): the mid-stream loss watchdog dies
         // with the session — scope.cancel() below would catch it too, but an
@@ -2106,5 +2122,49 @@ class RealtimeClient(private val context: Context) {
         }
         scope.cancel()
         executor.shutdown()
+    }
+
+    // ----------------------------------------------------------------
+    // v1.23.20 (POWER & KEEP-ALIVE): owner-side session power.
+    //
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    private fun acquireSessionPower() {
+        runCatching {
+            val pm = context.applicationContext
+                .getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            if (wakeLock?.isHeld != true) {
+                wakeLock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "SignalReceiver::RtOwner",
+                ).apply { acquire(Constants.RT_WAKE_LOCK_MS) }
+            }
+        }.onFailure { Log.w(TAG, "owner wake lock failed: ${it.message}") }
+        runCatching {
+            val wm = context.applicationContext
+                .getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            if (wifiLock?.isHeld != true) {
+                wifiLock = wm.createWifiLock(wifiLockMode(), "SignalReceiver::RtOwnerWifi").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        }.onFailure { Log.w(TAG, "owner wifi lock failed: ${it.message}") }
+    }
+
+    /** LOW_LATENCY on Android 10+; the deprecated HIGH_PERF below. */
+    @Suppress("DEPRECATION")
+    private fun wifiLockMode(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        else
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+
+    private fun releaseSessionPower() {
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
+        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+        wifiLock = null
     }
 }

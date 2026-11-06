@@ -450,6 +450,86 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.20 — POWER & KEEP-ALIVE: every power option, both phones awake through realtime
+
+Owner request (2026-11-06): "Power ar kono baranor option nai? Thakle ami
+shob option chai joto option ase" — every power/keep-alive option the
+platform offers — plus "realtime er shob kisu akbare verify koro phone ke
+jeno jagate pare shegulou dekho shob kisu dekhe kaj koro": the full
+realtime chain re-verified start-to-end with special attention to the
+things that keep a phone awake. versionCode 136.
+
+**The realtime wake chain, re-verified end to end (all layers already
+sound after v1.23.13–19):** FCM HIGH-priority push wakes the kid app →
+SignalHandler dispatch (stale-wake doc check, cold-wake retry ladder,
+trampoline for foreground-needing kinds) → RealtimeService enters a typed
+foreground service (mic / camera / dataSync per kind) and holds a
+PARTIAL_WAKE_LOCK for 11 min ≥ the 10-min session cap → engine + capture
+→ 4-min warm hold after every session. Owner side: re-attach loop on
+listener loss, batched candidate flush, connect deadline (35 s), mid-stream
+link-loss watchdog (45 s), no-frames / data-channel / screen-frames
+watchdogs, session autopsy. Snapshot during a session: the
+ScreenshotHoldService escort + the shared takeScreenshot rate gate
+(v1.23.14/15). What the re-read DID find — six real power gaps, all
+closed in this release:
+
+1. **OWNER-SIDE SESSION POWER (the big one).** RealtimeClient — the
+   owner's half of every realtime session — held NO wake lock. The kid
+   phone stayed awake, but an owner who pressed the power button
+   mid-session (live audio with the phone in the pocket, the classic
+   nighttime listen) handed the process to the ROM's freezer: the stream
+   went silent while the kid side kept sending. The owner's client now
+   holds `PARTIAL_WAKE_LOCK` + a `WifiLock` for the whole session
+   (`RT_WAKE_LOCK_MS` = session cap + 1 min, released on every terminal
+   path in `teardown()` — stop, fail, every watchdog).
+2. **Wi-Fi lock on the kid side.** With the screen off, ROMs drop the
+   Wi-Fi radio into power-save mode (long DTIM beacons) and a live stream
+   turns into choppy bursts. RealtimeService now takes a `WifiLock`
+   (LOW_LATENCY on Android 10+, HIGH_PERF below) beside its existing wake
+   lock — same lifetime, released together.
+3. **Heartbeat tick stays awake.** The exact-alarm broadcast window grants
+   ~10 s of process priority by contract, but the presence tick may
+   legally run to its 55 s ceiling — on a dozing phone the CPU could
+   suspend mid-tick. The alarm receiver now holds a PARTIAL wake lock for
+   the tick (65 s, auto-expiring leak guard) and releases it in its
+   `finally`.
+4. **Exact-alarm repair path.** `canScheduleExactAlarms()` has been
+   REPORTED to the owner's phone since v1.8.0, but no UI anywhere could
+   open the "Alarms & reminders" special-access page a revoked grant
+   needs. `openExactAlarmSettings()` now exists — a row in the new
+   Settings card (owner) and an optional kid chain step (self-skips
+   below Android 12, where the grant cannot be revoked).
+5. **Data Saver, handled at last.** A ROM's Data Saver ON with this app
+   not whitelisted blocks the Firestore signal listener and media uploads
+   on metered networks — it reads on the owner's phone as "the phone went
+   offline" with both sides online. `isDataSaverExempt()` +
+   `openDataSaverSettings()` (the per-app Background-data page, with an
+   app-details fallback), surfaced in both UIs, reported in the device
+   doc's perm map (`dataSaver`), and flagged in the owner's picker
+   ("Data saver on"; absent key on old builds = not applicable).
+6. **OEM background settings for the OWNER.** The manufacturer intent
+   walk (Honor autostart + protected apps, Huawei — now including the
+   EMUI Protected Apps component — vivo background power, iQOO, Xiaomi,
+   Oppo, Samsung, Asus, with the battery-optimization list fallback)
+   lived only in the kid chain's EMUI step. The owner's vivo phone now
+   gets the same one-tap button, labeled per manufacturer
+   (`oemBackgroundLabel()`).
+
+**Where it all shows up:** Settings → **Power & Keep-Alive** (new card):
+Battery Optimization, Exact Alarms (Android 12+), Background Data
+(Data Saver off), and the OEM background/auto-start button — each with a
+live status and the exact Settings page that repairs it. The kid phone's
+Setup chain gains the two optional steps (exact alarms, data saver) that
+never block completion. The device picker on the owner's phone flags a
+kid phone whose Data Saver restriction came back.
+
+NO wire change, NO rules change (the kid's own-doc merge write already
+covers the new perm key), NO manifest change (the existing WAKE_LOCK
+permission covers WifiLock), NO Worker change, disguise untouched, every
+prior realtime behavior untouched (link-loss watchdog, escort, capture
+gate, TURN self-healing, CrashGuard, Security Powers — all regression-
+checked by the release script).
+
 ## v1.23.19 — SECURITY POWERS: Find Hub parity (remote wipe, new unlock PIN) + camera block + wrong-PIN watch
 
 Owner request (2026-11-06): "Eigula shoho aro kisu jog kora jabe?" — next

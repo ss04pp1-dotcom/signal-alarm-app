@@ -28,6 +28,8 @@ data class SettingsUiState(
     val permFullScreen: Boolean = false,
     val permDnd: Boolean = false,
     val permBattery: Boolean = false,
+    val permExactAlarms: Boolean = false,
+    val permDataSaver: Boolean = false,
     val message: String? = null,
 )
 
@@ -55,6 +57,12 @@ class SettingsViewModel(
                 permFullScreen = app.permissionManager.canUseFullScreenIntent(),
                 permDnd = app.permissionManager.hasDndAccess(),
                 permBattery = app.permissionManager.isBatteryOptimizationExempt(),
+                // v1.23.20 POWER & KEEP-ALIVE: the two grants that keep the
+                // phone reachable in the background — the exact-alarm
+                // special access (heartbeat) and Data Saver exemption
+                // (Firestore listener + uploads).
+                permExactAlarms = app.permissionManager.canScheduleExactAlarms(),
+                permDataSaver = app.permissionManager.isDataSaverExempt(),
                 message = msg,
             )
         }.stateIn(viewModelScope, SharingStarted.Eagerly, SettingsUiState())

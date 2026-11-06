@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.PowerManager
 import android.util.Log
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Constants
@@ -48,6 +49,18 @@ class HeartbeatAlarmReceiver : BroadcastReceiver() {
         // the WorkManager backup kept the phone alive.
         HeartbeatScheduler.scheduleNext(context)
         val pending = goAsync()
+        // v1.23.20 (POWER & KEEP-ALIVE): hold the CPU for the whole tick.
+        // The exact-alarm broadcast window grants ~10 s of process priority
+        // by contract, but presenceTick may legally run up to its 55 s
+        // ceiling — on a dozing phone the CPU could suspend mid-tick and
+        // land a half-done heartbeat. PARTIAL for [Constants.
+        // HEARTBEAT_TICK_WAKE_MS] (auto-expires if the process dies — the
+        // lease guard), released in the finally below.
+        val tickLock = runCatching {
+            (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SignalReceiver::HeartbeatTick")
+                ?.apply { acquire(Constants.HEARTBEAT_TICK_WAKE_MS) }
+        }.getOrNull()
         // v1.23.18: CrashGuard shield — a failure in the tick can no longer
         // take the process down (the 15-min alarm is the definition of
         // "ektu por por" if it ever threw).
@@ -74,6 +87,7 @@ class HeartbeatAlarmReceiver : BroadcastReceiver() {
                         .onFailure { Log.w(TAG, "Alarm presence tick failed: ${it.message}") }
                 }
             } finally {
+                runCatching { tickLock?.takeIf { it.isHeld }?.release() }
                 pending.finish()
             }
         }

@@ -447,8 +447,59 @@ android {
         //      stands) and ordered a full start-to-end verification: all
         //      prior release scripts re-run at this tree, every feature
         //      check passing.
-        versionCode = 135
-        versionName = "1.23.19"
+        // v1.23.20: POWER & KEEP-ALIVE — every power option the platform
+        //      offers (owner request: "Power ar kono baranor option nai?
+        //      Thakle ami shob option chai joto option ase" + "realtime er
+        //      shob kisu akbare verify koro phone ke jeno jagate pare").
+        //      The realtime wake chain was re-verified end to end first
+        //      (FCM HIGH push -> SignalHandler dispatch/trampoline ->
+        //      RealtimeService typed FGS + PARTIAL wake lock (11 min >=
+        //      10-min cap) -> 4-min warm hold; owner: re-attach loop,
+        //      candidate flush, connect/link-loss/no-frames/DC watchdogs;
+        //      screenshot escort + capture gate during sessions) — every
+        //      layer already sound. THE GAPS, all closed here:
+        //      (1) OWNER-SIDE SESSION POWER — RealtimeClient held NO wake
+        //          lock: an owner who pressed power mid-session (live audio,
+        //          phone in pocket) let the ROM freeze the cached process
+        //          and the stream died while the kid kept sending. It now
+        //          holds PARTIAL_WAKE_LOCK + WifiLock for the whole session
+        //          (RT_WAKE_LOCK_MS = cap + 1 min, released on every
+        //          terminal path in teardown()).
+        //      (2) WI-FI LOCK, KID SIDE — RealtimeService adds a WifiLock
+        //          beside its wake lock: with the screen off, ROMs drop the
+        //          radio into power-save and a live stream turns into
+        //          choppy bursts. LOW_LATENCY on Android 10+, HIGH_PERF
+        //          below.
+        //      (3) HEARTBEAT TICK WAKE — the exact-alarm broadcast grants
+        //          ~10 s of priority but presenceTick may run to its 55 s
+        //          ceiling; the receiver now holds PARTIAL for the tick
+        //          (HEARTBEAT_TICK_WAKE_MS) and releases it in its finally.
+        //      (4) EXACT-ALARM REPAIR PATH — canScheduleExactAlarms() was
+        //          reported to the owner since v1.8.0 but NO UI could open
+        //          the "Alarms & reminders" special access page.
+        //          openExactAlarmSettings() now exists, surfaced in the new
+        //          Power & Keep-Alive Settings card (owner) and as an
+        //          optional kid chain step (self-skips below Android 12).
+        //      (5) DATA SAVER — never handled: saver ON + not whitelisted
+        //          blocks the Firestore signal listener and media uploads on
+        //          metered networks (reads as "phone went offline").
+        //          isDataSaverExempt() + openDataSaverSettings() (per-app
+        //          Background data page), surfaced in both UIs + reported in
+        //          the device doc perm map (dataSaver key) + flagged in the
+        //          owner's picker ("Data saver on"; absent key on old
+        //          builds = not applicable).
+        //      (6) OEM BACKGROUND SETTINGS FOR THE OWNER — the manufacturer
+        //          intents (Honor x2, Huawei x2 incl. the EMUI Protected
+        //          Apps component added here, vivo, iQOO, Xiaomi, Oppo,
+        //          Samsung, Asus) lived only in the kid chain's EMUI step;
+        //          the owner's vivo phone now gets the same one-tap button
+        //          (labeled per manufacturer via oemBackgroundLabel()).
+        //      NO wire change, NO rules change (kid's own-doc merge write
+        //      already covers the new perm key), NO manifest change (WAKE_LOCK
+        //      permission already covers WifiLock), NO Worker change,
+        //      disguise untouched, every prior realtime behavior untouched.
+        versionCode = 136
+        versionName = "1.23.20"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

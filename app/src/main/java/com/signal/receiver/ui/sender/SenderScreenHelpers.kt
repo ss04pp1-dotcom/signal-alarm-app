@@ -149,6 +149,9 @@ internal fun permHealthLabel(device: DeviceInfo): String? {
         if (p["accessibility"] != true) add("Accessibility")
         if (p["usage"] != true) add("Usage access")
         if (p["exactAlarms"] != true) add("Exact alarms")
+        // v1.23.20: absent key (old build) = not applicable, same pattern
+        // as "notifications" — only a PRESENT false is a genuine flag.
+        if (p["dataSaver"] == false) add("Data saver on")
         if (p["deviceAdmin"] != true && device.appType == "kid") add("Device admin")
         // v1.9.0 monitoring grants — only meaningful on the protected phone,
         // and only flagged when that phone REPORTS them as off. A v1.8.0 phone

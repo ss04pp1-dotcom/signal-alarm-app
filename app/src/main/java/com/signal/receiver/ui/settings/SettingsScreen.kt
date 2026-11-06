@@ -197,6 +197,50 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
             }
         }
 
+        // --- v1.23.20 POWER & KEEP-ALIVE (owner request: "Power ar kono
+        // baranor option nai? Thakle ami shob option chai") — EVERY
+        // background-survival grant the platform offers, each with a live
+        // status and the exact Settings page that repairs it. ---
+        SettingsCard("Power & Keep-Alive") {
+            Text(
+                "These settings keep this phone's app alive and reachable in " +
+                    "the background — battery savers and ROM power managers are " +
+                    "what make commands arrive late or not at all. All of them " +
+                    "should say Granted / On.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            StatusRow("Battery Optimization", state.permBattery) {
+                viewModel.permissionManager.requestBatteryOptimizationExemption()
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                StatusRow("Exact Alarms (Alarms & reminders)", state.permExactAlarms) {
+                    viewModel.permissionManager.openExactAlarmSettings()
+                }
+            }
+            StatusRow("Background Data (Data Saver off)", state.permDataSaver) {
+                viewModel.permissionManager.openDataSaverSettings()
+            }
+            OutlinedButton(
+                onClick = { viewModel.permissionManager.openManufacturerBackgroundSettings() },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Text(
+                    viewModel.permissionManager.oemBackgroundLabel()
+                        ?: "Background / auto-start settings"
+                )
+            }
+            Text(
+                "The last button opens this phone manufacturer's own background " +
+                    "manager (auto-start / protected apps / background power). " +
+                    "No app can toggle these for you — allow this app there once " +
+                    "and it survives every battery sweep.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
         // --- Test actions ---
         SettingsCard("Tests") {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

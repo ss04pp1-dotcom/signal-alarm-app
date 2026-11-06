@@ -322,6 +322,38 @@ private fun nativeSteps(): List<NativePermStep> {
             check = { it.isUsageAccessGranted() },
             open = { it.openUsageAccessSettings() },
         ),
+        // v1.23.20 POWER & KEEP-ALIVE — the two platform grants that keep
+        // this phone REACHABLE in the background, both optional (a refused
+        // step must never hang the setup badge; FCM + the WorkManager
+        // backup keep working without them, just less reliably):
+        //  - EXACT ALARMS (Android 12+ only — the check self-skips below
+        //    S, where the grant cannot be revoked): "Alarms & reminders"
+        //    special access; without it the 15-min heartbeat alarm chain
+        //    degrades to inexact Doze-tolerant fires.
+        //  - DATA SAVER: when the ROM's Data Saver is on and this app is
+        //    not whitelisted, the Firestore signal LISTENER and media
+        //    uploads get blocked on metered networks — commands arrive
+        //    minutes late or never. The fix page is the per-app
+        //    "Background data" toggle.
+        NativePermStep(
+            key = "exact_alarms",
+            isRuntime = false,
+            isSettingsWalk = true,
+            optional = true,
+            check = {
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                    it.canScheduleExactAlarms()
+            },
+            open = { it.openExactAlarmSettings() },
+        ),
+        NativePermStep(
+            key = "data_saver",
+            isRuntime = false,
+            isSettingsWalk = true,
+            optional = true,
+            check = { it.isDataSaverExempt() },
+            open = { it.openDataSaverSettings() },
+        ),
         // EMUI AUTOSTART (optional, Huawei/Honor only): the startup-manager
         // switches are THE thing that keeps EMUI from killing the
         // monitoring stack after a few screen-off hours -- and no Android

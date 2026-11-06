@@ -122,6 +122,15 @@ object Constants {
      *  even if the other phone still runs a very old app build. */
     const val IDENTIFY_RING_MS = 6_000L
     const val WORK_NAME_HEARTBEAT = "heartbeat_work"
+    /**
+     * v1.23.20 (POWER & KEEP-ALIVE): the exact-alarm broadcast grants only
+     * ~10 s of process priority by contract, but presenceTick may legally
+     * run up to its 55 s ceiling — on a dozing phone the CPU can suspend
+     * mid-tick and the heartbeat lands half-done. The receiver now holds a
+     * PARTIAL_WAKE_LOCK for the tick (ceiling + margin) and releases it in
+     * its finally; auto-expires as a leak guard if the process is killed.
+     */
+    const val HEARTBEAT_TICK_WAKE_MS = 65_000L
 
     // --- v1.12.0 FILE MANAGER (real-time browse + chunked download) ---
     /** Max entries per directory listing. Keeps the encrypted JSON well
@@ -191,6 +200,17 @@ object Constants {
     // --- REALTIME (WebRTC P2P, v1.7.0) ---
     /** Hard safety cap — a direct realtime session never streams forever. */
     const val RT_SESSION_MAX_MS = 10 * 60 * 1000L        // 10 min
+    /**
+     * v1.23.20 (POWER & KEEP-ALIVE): how long BOTH sides of a realtime
+     * session hold their CPU wake lock + Wi-Fi lock — the session cap
+     * plus one minute of teardown margin. Kid side held a hardcoded
+     * 11-minute lock before; the owner side held NOTHING: an owner who
+     * locked the screen mid-session (live-audio listening with the phone
+     * in the pocket — the classic nighttime use) let the ROM freeze the
+     * cached process's network and the stream died while the kid side was
+     * still sending. Both sides now hold the pair for the whole session.
+     */
+    const val RT_WAKE_LOCK_MS = RT_SESSION_MAX_MS + 60_000L
     /** Kid side: give up if the owner's SDP answer never arrives. */
     const val RT_ANSWER_TIMEOUT_MS = 40_000L
     /** Owner side: how long to wait for the kid to wake + offer (check +
