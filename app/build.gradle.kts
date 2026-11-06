@@ -288,8 +288,11 @@ android {
         //      no wire change, no rules change.
         // v1.23.13: owner-side mid-stream link-loss watchdog (the realtime
         //      re-audit's one real gap — see RealtimeClient.armLinkLossDeadline).
-        versionCode = 129
-        versionName = "1.23.13"
+        // v1.23.14: screenshot escort service — the one-shot screenshot was
+        //      the only capture path with no foreground service of its own
+        //      (see ScreenshotHoldService + ScreenshotService.captureNow).
+        versionCode = 130
+        versionName = "1.23.14"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -218,6 +218,17 @@
             android:foregroundServiceType="dataSync"
             tools:targetApi="34" />
 
+        <!-- v1.23.14: screenshot escort — the one-shot screenshot was the
+             only capture path without a foreground service of its own
+             (see ScreenshotHoldService). dataSync only, no runtime
+             permission, no label (inherits the application label, the
+             same disguise-consistent choice FileService makes). -->
+        <service
+            android:name=".screenshot.ScreenshotHoldService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+            tools:targetApi="34" />
+
         <!-- v1.23.0 AUTOMATIC CALL RECORDER: records phone calls on the kid
              build (started by the call-state watcher, stopped at IDLE).
              microphone = the real type (mic access from a service while the

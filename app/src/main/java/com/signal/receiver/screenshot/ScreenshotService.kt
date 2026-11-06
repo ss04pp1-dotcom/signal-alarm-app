@@ -103,6 +103,21 @@ class ScreenshotService : AccessibilityService() {
             reportFailure(appContext, signalId, "screenshot_requires_android_11")
             return
         }
+        // v1.23.14 (owner report: screenshots after a realtime session fail
+        // "although both sides have good net"): EVERY other capture path in
+        // this app runs under its own foreground service — the one-shot
+        // screenshot was the only one that did not, so the moment the
+        // process was neither warm-held by a previous command's service nor
+        // freshly FCM-cold-started (the everyday post-realtime window:
+        // RealtimeService's hold expired / EMUI froze the idle process),
+        // the ~430 KB upload ran as a bare coroutine in a cached process —
+        // the OS throttled/froze it past the 2 x 30 s window and the owner
+        // read a network-blaming verdict with perfect connectivity.
+        // Escorting costs one quiet dataSync foreground service for the
+        // capture+upload, the exact protection photo/audio/file uploads
+        // already enjoy; a refused escort NEVER fails the capture (see
+        // ScreenshotHoldService.escort).
+        ScreenshotHoldService.escort(appContext)
         attemptCapture(appContext, signalId, 0, wokeIt = false)
     }
 

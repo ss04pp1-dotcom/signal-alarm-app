@@ -450,6 +450,70 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.14 — SCREENSHOT ESCORT: snapshots reliable right after realtime
+
+Owner request (2026-11-06): "onek shomoy realtime tarpor Snapshot abar
+screenshot kaj kore na... kintu 2 pashei onek valo net. Tahole kivabe i
+korle dekho to ektu gobeshona research kore kivabe kaj ta korle reliable
+hobe" — a researched root-cause analysis of why one-shot screenshots fail
+after realtime sessions even with perfect connectivity on both phones.
+versionCode 130.
+
+**The finding — the screenshot was the ONLY capture path with no
+foreground service.** Camera photos, audio recordings, location, call
+recordings, file browse/download, live streams and realtime sessions all
+run under their own dataSync foreground service and then warm-hold the
+process for 4 minutes (`LIVE_WARM_HOLD_MS`) — the repo's own documented
+EMUI lesson (FileService): *without that hold the ROM freezes the process
+~30 s after each command and the next command "sits in the push queue for
+minutes."* The one-shot screenshot never got the treatment: the capture
+rides the accessibility binding, and the ~430 KB encrypted base64 upload
+runs as a bare `appScope` coroutine guarded only by a PARTIAL wake lock
+(CPU: yes. Process priority and unrestricted network: no.)
+
+That hole was masked while another service happened to be warm-holding
+the process, and it bites exactly in the owner's window: a realtime
+session ends → RealtimeService's own 4-minute hold expires (or EMUI
+kills/freezes the idle process outright — WebRTC-heavy apps are its
+favorite target) → the owner taps Snapshot → FCM wakes a CACHED process →
+the capture still works (the accessibility binding delivers it) but the
+big Firestore write now runs in a process the OS may freeze or throttle →
+it stalls past the 2 × 30 s upload window → the owner reads "check the
+receiver phone's internet connection" while both sides have perfect
+network. Intermittent by nature — it depends on whether EMUI already
+killed the process (cold-start FCM window then makes it work) or left it
+cached (throttled → fail). Photo/audio commands sent in the same window
+never showed the problem because their services re-foreground the process
+first.
+
+**The fix — `ScreenshotHoldService` (new, ~180 lines):**
+
+1. `ScreenshotService.captureNow` — the moment a screenshot command is
+   accepted (before the capture ladder even starts) — calls
+   `ScreenshotHoldService.escort()`: a tiny dataSync foreground service
+   (the exact ForegroundGate pattern FileService uses; no runtime
+   permission; NOTIF_ID 2009; neutral camera_service notification
+   strings; no manifest label so the kid build inherits "Google Play
+   service") lifts the process for the whole capture + compress + upload.
+2. The hold tapers: 90 s escort window (covers the 3-attempt capture
+   ladder with wake settles, compress, and the 2 × 30 s upload attempts)
+   then continues into the shared 4-minute `LIVE_WARM_HOLD_MS` grace —
+   so the owner's SECOND tap, and the snapshot sent after a realtime
+   session's own hold expired, land on a warm process. Same shape as
+   every other service's end-of-action hold.
+3. **A refused escort NEVER fails a screenshot**: `escort()` is
+   best-effort (runCatching around startForegroundService — Android 12+
+   cached-start restrictions, ROM quirks) and the capture proceeds
+   exactly as it did before this release. The only change in the failure
+   case is more honesty arriving, never less.
+
+Untouched: the capture ladder itself (3 attempts, code 1/3 retries, the
+two-layer display wake, lock-back), the live/realtime frame paths (they
+already run under their own FGS), upload sizes/timeouts, permissions,
+strings, wire format, rules, Worker, disguise identities. Both flavors
+get the escort. `scripts/verify_v1_23_14.py` — 18 checks ALL PASS
+(v1.23.13's script still passes everything except its version pin).
+
 ## v1.23.13 — REALTIME RE-AUDIT: MID-STREAM LINK-LOSS WATCHDOG
 
 Owner request (2026-11-06): "Koro.. Ar realtime er shob kisu thik ase naki
