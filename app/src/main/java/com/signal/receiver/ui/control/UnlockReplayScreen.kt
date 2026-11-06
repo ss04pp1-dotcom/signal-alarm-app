@@ -1,0 +1,313 @@
+package com.signal.receiver.ui.control
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * v1.23.22 UNLOCK REPLAY — its own dedicated screen, exactly as the owner
+ * asked ("akdom alada screen e alada feature hishebe").
+ *
+ * The lock screen itself can never be SEEN (the feed goes black on the
+ * keyguard — Android rule), but the control channel's injected taps DO
+ * land on it, which the owner proved by unlocking the phone blind. So:
+ * RECORD the unlock trail once in Screen Control (● REC UNLOCK), and this
+ * screen replays that exact trail any time with one press — same taps,
+ * same order, same pacing — while the live feed below shows the verdict
+ * (black = still locked, home screen = unlocked).
+ */
+@Composable
+fun UnlockReplayScreen(
+    vm: UnlockReplayViewModel = viewModel(),
+    onOpenControl: (() -> Unit)? = null,
+) {
+    val ui by vm.ui.collectAsState()
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Text(
+                "Unlock Replay",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                "Replay a recorded unlock with one press. The other phone's lock " +
+                    "screen shows black on any feed (Android rule) — but the recorded " +
+                    "taps still land on it. The feed below turns visible the moment " +
+                    "the phone unlocks: that is your confirmation.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        // -------------------------------------------------- target picker
+        if (!ui.active) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Row {
+                            Text("Target phone", style = MaterialTheme.typography.titleMedium)
+                            Spacer(Modifier.weight(1f))
+                            OutlinedButton(onClick = { vm.refreshDevices() }) {
+                                Text("Refresh")
+                            }
+                        }
+                        when {
+                            ui.loading -> Row {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.width(24.dp).height(24.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Loading devices…")
+                            }
+                            else -> {
+                                val others = ui.devices.filter { it.deviceId != ui.ownDeviceId }
+                                if (others.isEmpty()) {
+                                    Text(
+                                        "No other phone found — install the app on the " +
+                                            "other phone first.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                } else {
+                                    others.forEach { d ->
+                                        Row(
+                                            Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            RadioButton(
+                                                selected = ui.targetDeviceId == d.deviceId,
+                                                onClick = { vm.pickTarget(d.deviceId) },
+                                            )
+                                            Column {
+                                                Text(
+                                                    d.deviceName.ifBlank { "Phone" },
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                )
+                                                Text(
+                                                    if (d.appType == "kid") "kid phone" else "full app",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------- saved recordings
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Text("Saved unlock recordings", style = MaterialTheme.typography.titleMedium)
+                    if (ui.gestures.isEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "None yet. To record one:\n" +
+                                "1. Go to the Control tab and START CONTROL.\n" +
+                                "2. Press ● REC UNLOCK, then draw the phone's PIN / pattern " +
+                                "unlock (GUIDE overlays an approximate PIN pad to aim at).\n" +
+                                "3. The feed turning visible = it unlocked — press ■ STOP REC, " +
+                                "name it, SAVE.\n" +
+                                "It appears here, ready to replay any time.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (onOpenControl != null) {
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = onOpenControl,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("GO TO CONTROL TO RECORD ONE") }
+                        }
+                    } else {
+                        ui.gestures.forEach { g ->
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(g.name, style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        formatWhen(g.createdAtMs) + " · " +
+                                            g.steps.size + " step(s)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = { vm.deleteGesture(g.id) },
+                                    enabled = !ui.active,
+                                ) { Text("Delete") }
+                                Spacer(Modifier.width(8.dp))
+                                Button(
+                                    onClick = { vm.replay(g) },
+                                    enabled = !ui.active &&
+                                        ui.targetDeviceId.isNotBlank() &&
+                                        ui.targetDeviceId != ui.ownDeviceId,
+                                ) { Text("REPLAY") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------- status card
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = when {
+                        ui.error -> MaterialTheme.colorScheme.errorContainer
+                        ui.phase == "live" || ui.phase == "replaying" ->
+                            MaterialTheme.colorScheme.primaryContainer
+                        else -> MaterialTheme.colorScheme.surfaceVariant
+                    },
+                ),
+            ) {
+                Column(Modifier.padding(12.dp)) {
+                    when (ui.phase) {
+                        "connecting", "replaying" -> Row {
+                            CircularProgressIndicator(
+                                modifier = Modifier.width(24.dp).height(24.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(ui.statusText)
+                        }
+                        "live" -> Text(
+                            ui.statusText,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        "failed", "stopped" -> Text(
+                            ui.statusText.ifBlank { "Session ended." },
+                            color = if (ui.error) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                        else -> Text(
+                            "Pick a recording above and press REPLAY — the phone is " +
+                                "woken, connected, and the saved trail is sent step by " +
+                                "step, each tap confirmed before the next.",
+                        )
+                    }
+                    if (ui.phase == "replaying") {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "\"${ui.replayingGestureName}\" — step ${ui.replayStep} of ${ui.replayTotal}" +
+                                if (ui.replayLog.isNotBlank()) "\n${ui.replayLog}" else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------- live feed (the verdict)
+        if (ui.active && ui.frame != null) {
+            item {
+                val frame = ui.frame ?: return@item
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(8.dp)) {
+                        Text(
+                            "Live feed — black = still locked, home screen = unlocked",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Image(
+                            bitmap = frame.asImageBitmap(),
+                            contentDescription = "Live screen of the other phone",
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(frame.width.toFloat() / frame.height.toFloat()),
+                            contentScale = ContentScale.Fit,
+                        )
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------- end button
+        if (ui.active) {
+            item {
+                Button(
+                    onClick = { vm.stopSession() },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("END SESSION (locks its display back off)") }
+            }
+        }
+
+        // -------------------------------------------------- safety card
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Text("Read this once", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "• A replay sends EXACTLY the recorded trail — it cannot adapt. " +
+                            "If the phone's PIN / pattern CHANGED since the recording, the " +
+                            "replay will simply fail (still black) and the wrong attempts " +
+                            "COUNT on that phone.\n" +
+                            "• If you armed the failed-PIN WIPE power on that phone, a " +
+                            "stale replay can trip it — re-record after any PIN change, " +
+                            "and keep the wipe limit sensible.\n" +
+                            "• Replays work best when the phone is LOCKED. If it is " +
+                            "already unlocked, the taps land wherever they land.\n" +
+                            "• Recordings are stored ONLY on this phone (never uploaded).",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** "3 Jan 2026, 21:14" — never crashes on a bad stamp. */
+private fun formatWhen(atMs: Long): String = runCatching {
+    if (atMs <= 0L) "unknown date" else
+        SimpleDateFormat("d MMM yyyy, HH:mm", Locale.getDefault()).format(Date(atMs))
+}.getOrDefault("unknown date")

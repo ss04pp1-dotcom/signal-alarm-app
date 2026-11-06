@@ -53,6 +53,16 @@ data class ControlUiState(
     /** touch (tap+swipe driving) | draw (full path strokes) */
     val mode: String = "touch",
     val error: Boolean = false,
+    /** v1.23.22 UNLOCK REPLAY: RECORD is ON — every command that lands on
+     *  the other phone is being captured (with its pacing) for a later
+     *  one-press replay. */
+    val recording: Boolean = false,
+    /** How many steps the current recording holds (visible until saved /
+     *  discarded, so the owner can confirm before naming it). */
+    val recordStepCount: Int = 0,
+    /** v1.23.22: faint PIN-pad guide over the (black) keyguard feed —
+     *  approximate digit positions to aim blind taps at. */
+    val pinGuide: Boolean = false,
 )
 
 class ScreenControlViewModel(
@@ -68,6 +78,81 @@ class ScreenControlViewModel(
     /** Monotonic command sequence — every control message carries one. */
     private val seqCounter = java.util.concurrent.atomic.AtomicLong(0)
     private fun nextSeq(): Long = seqCounter.incrementAndGet()
+
+    // ------------------------------------------------- v1.23.22 recording
+
+    /** The in-progress recording (empty when not recording). */
+    private val recordBuf = ArrayList<RecordedStep>()
+
+    /** Wall clock of the last recorded step — the source of dtMs. */
+    private var recordLastAtMs = 0L
+
+    /**
+     * v1.23.22 UNLOCK REPLAY: start capturing. Every command that ACTUALLY
+     * LANDS on the other phone from now on (sendControl == true) is stored
+     * with its normalized coordinates and the pause that preceded it.
+     */
+    fun startRecording() {
+        recordBuf.clear()
+        recordLastAtMs = System.currentTimeMillis()
+        _ui.update { it.copy(recording = true, recordStepCount = 0) }
+    }
+
+    /**
+     * Stop capturing. The captured steps stay visible (recordStepCount)
+     * until the owner saves or discards — the UI offers the name dialog
+     * when there is anything to save.
+     */
+    fun stopRecording() {
+        _ui.update { it.copy(recording = false) }
+    }
+
+    /** Persist the captured steps under [name]; false when nothing to save. */
+    fun saveRecording(name: String): Boolean {
+        if (recordBuf.isEmpty()) {
+            _ui.update { it.copy(recording = false, recordStepCount = 0) }
+            return false
+        }
+        val gesture = UnlockGesture(
+            id = java.util.UUID.randomUUID().toString().replace("-", "").take(20),
+            name = UnlockGestureStore.cleanName(name),
+            createdAtMs = System.currentTimeMillis(),
+            targetDeviceId = _ui.value.targetDeviceId,
+            steps = recordBuf.take(UnlockGestureStore.MAX_STEPS)
+                .map { UnlockGestureStore.clampStep(it) },
+        )
+        UnlockGestureStore.save(app, gesture)
+        recordBuf.clear()
+        _ui.update {
+            it.copy(
+                recording = false, recordStepCount = 0,
+                lastAction = "Saved \"${gesture.name}\" (${gesture.steps.size} steps) — " +
+                    "replay it from Unlock Replay.",
+            )
+        }
+        return true
+    }
+
+    /** Throw the captured steps away (also used after a save). */
+    fun discardRecording() {
+        recordBuf.clear()
+        _ui.update { it.copy(recording = false, recordStepCount = 0) }
+    }
+
+    /** v1.23.22: toggle the approximate PIN-pad guide over the feed. */
+    fun togglePinGuide() {
+        _ui.update { it.copy(pinGuide = !it.pinGuide) }
+    }
+
+    /** Append one landed command to the recording (called on send success). */
+    private fun recordStep(build: (dtMs: Long) -> RecordedStep) {
+        if (!_ui.value.recording) return
+        val now = System.currentTimeMillis()
+        val dt = (now - recordLastAtMs).coerceIn(40L, UnlockGestureStore.MAX_DT_MS)
+        recordLastAtMs = now
+        recordBuf.add(build(dt))
+        _ui.update { it.copy(recordStepCount = recordBuf.size) }
+    }
 
     init {
         viewModelScope.launch {
@@ -117,6 +202,10 @@ class ScreenControlViewModel(
     fun startControl() {
         if (_ui.value.targetDeviceId.isBlank()) return
         if (_ui.value.active) return
+        // v1.23.22 hygiene: a leftover unsaved recording from a PREVIOUS
+        // session must never silently keep growing into the next one —
+        // the save dialog only exists while live, so the trail dies here.
+        discardRecording()
         _ui.update {
             it.copy(
                 active = true, phase = "connecting", error = false,
@@ -215,6 +304,9 @@ class ScreenControlViewModel(
     }
 
     fun stopControl() {
+        // v1.23.22: ending the session kills any unsaved recording —
+        // the save dialog cannot be reached after this.
+        discardRecording()
         rtClient?.stop(byOwner = true)
         rtClient = null
         _ui.update { it.copy(active = false, phase = "stopped", statusText = "Session ended.") }
@@ -238,7 +330,9 @@ class ScreenControlViewModel(
     /** TOUCH mode tap. nx/ny are normalized 0..1 against the feed. */
     fun sendTap(nx: Double, ny: Double) {
         val c = rtClient ?: return
-        if (!c.sendControl(ControlProtocol.tapJson(nextSeq(), nx, ny))) {
+        if (c.sendControl(ControlProtocol.tapJson(nextSeq(), nx, ny))) {
+            recordStep { dt -> RecordedStep("tap", nx = nx, ny = ny, dtMs = dt) }
+        } else {
             noteNotLive()
         }
     }
@@ -246,7 +340,12 @@ class ScreenControlViewModel(
     /** TOUCH mode drag — one straight stroke from start to end. */
     fun sendSwipe(nx1: Double, ny1: Double, nx2: Double, ny2: Double, durationMs: Long) {
         val c = rtClient ?: return
-        if (!c.sendControl(ControlProtocol.swipeJson(nextSeq(), nx1, ny1, nx2, ny2, durationMs))) {
+        if (c.sendControl(ControlProtocol.swipeJson(nextSeq(), nx1, ny1, nx2, ny2, durationMs))) {
+            recordStep { dt ->
+                RecordedStep("swipe", nx = nx1, ny = ny1, nx2 = nx2, ny2 = ny2,
+                    durMs = durationMs, dtMs = dt)
+            }
+        } else {
             noteNotLive()
         }
     }
@@ -257,7 +356,12 @@ class ScreenControlViewModel(
         val c = rtClient ?: return
         val pts = points.take(ControlProtocol.MAX_PATH_POINTS)
             .map { ControlProtocol.Pt(it.first, it.second) }
-        if (!c.sendControl(ControlProtocol.pathJson(nextSeq(), pts, durationMs))) {
+        if (c.sendControl(ControlProtocol.pathJson(nextSeq(), pts, durationMs))) {
+            recordStep { dt ->
+                RecordedStep("path", points = pts.map { it.nx to it.ny },
+                    durMs = durationMs, dtMs = dt)
+            }
+        } else {
             noteNotLive()
         }
     }
@@ -265,7 +369,9 @@ class ScreenControlViewModel(
     /** Quick navigation key: home | back | recents | notifs | lock. */
     fun sendKey(action: String) {
         val c = rtClient ?: return
-        if (!c.sendControl(ControlProtocol.keyJson(nextSeq(), action))) {
+        if (c.sendControl(ControlProtocol.keyJson(nextSeq(), action))) {
+            recordStep { dt -> RecordedStep("key", action = action, dtMs = dt) }
+        } else {
             noteNotLive()
         }
     }

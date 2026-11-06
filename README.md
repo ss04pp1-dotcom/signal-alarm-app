@@ -450,6 +450,52 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.22 — UNLOCK REPLAY: record the blind unlock once, replay it with one press
+
+Owner request (2026-11-07): "Ami dekhlam screen control diye lock screen e
+chap diye unlock kora jay kintu kalo hoye thake screen tai bojha jay
+na...tai vablam screen er kothay kivabe touch holo sheita record niye oi
+same ta diye unlock kora jay jodi" — the owner proved by hand what the
+platform allows: the CONTROL session's injected taps DO land on the other
+phone's LOCK screen (the accessibility gesture channel is trusted there)
+even though the feed shows black, because the keyguard can never be
+captured. So the unlock trail itself can be captured and replayed.
+versionCode 138.
+
+* **● REC UNLOCK (Control tab, while live)** — every command that actually
+  LANDS on the other phone (tap / swipe / DRAW path stroke / nav key) is
+  captured with its normalized coordinates AND its pacing (the recorded
+  pause before each step). Stop recording → name it → SAVE. Honest gating:
+  only acknowledged-sent commands are recorded, the step count shows live,
+  and the black→visible feed flip is the built-in success oracle while
+  recording (still black = it did not unlock, discard and retry).
+* **GUIDE (Control tab, while live)** — a faint, explicitly approximate
+  1-9 + 0 PIN-pad grid over the black keyguard feed, so blind PIN taps
+  have something to aim at. Marked as estimates; verified once while
+  recording.
+* **Unlock Replay (its OWN dedicated screen**, entered from the Control
+  tab — the "alada screen e alada feature" rule): lists the saved
+  recordings (name, date, step count, delete). REPLAY wakes the other
+  phone, connects a CONTROL session through the same cold-wake retry
+  ladder, waits for LIVE, then re-sends the recorded trail step by step —
+  each step paced by its recorded pause and gated on the kid's per-command
+  ack (a new gesture cancels the in-flight one, so waiting matters) —
+  then keeps the session live so the owner watches the verdict: the feed
+  turning from black to the home screen = unlocked.
+* **Storage** — recordings live ONLY in the owner phone's private
+  `filesDir/unlock_gestures/` (atomic writes, newest-20 prune); nothing
+  is uploaded, ever.
+* **Safety notes surfaced in the UI** — a replay sends EXACTLY the
+  recorded trail: if the phone's PIN/pattern changed, it fails (and wrong
+  attempts count); if the failed-PIN WIPE power is armed, a stale replay
+  can trip it; replays are meant for a locked phone.
+
+ZERO wire change (replay = the existing v1.22.0 `ctl:` commands, same
+ControlProtocol builders), ZERO kid-side change, ZERO manifest change,
+ZERO rules change, ZERO Worker change, disguise untouched, every prior
+realtime/security/power behavior untouched (regression-checked by the
+verify script). `scripts/verify_v1_23_22.py` — ALL PASS.
+
 ## v1.23.21 — POWER CONSOLE: every device-admin power, each on its own screen
 
 Owner request (2026-11-06): "Ei permission e joto gulor option ase...shob

@@ -537,8 +537,16 @@ android {
         //      the owner UI. Kid flavor shows nothing new (its chain gains
         //      only the optional step); disguise + all prior features
         //      untouched.
-        versionCode = 137
-        versionName = "1.23.21"
+        // v1.23.22 UNLOCK REPLAY: owner-side only — ● REC UNLOCK captures
+        //      the control session's landed commands (taps/swipes/paths/
+        //      keys + pacing) into filesDir/unlock_gestures/, and the new
+        //      standalone Unlock Replay screen re-sends a saved trail step
+        //      by step, ack-gated, through the EXISTING v1.22.0 control
+        //      protocol. No wire change, no kid-side change, no manifest
+        //      change, no rules change. Plus the approximate PIN-pad GUIDE
+        //      overlay for blind keyguard taps.
+        versionCode = 138
+        versionName = "1.23.22"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

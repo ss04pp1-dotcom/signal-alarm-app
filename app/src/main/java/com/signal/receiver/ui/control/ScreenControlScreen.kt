@@ -15,12 +15,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,6 +40,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.foundation.Image
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -59,12 +63,24 @@ import kotlin.math.hypot
  * The kid's display stays at near-zero brightness the whole time: "off" to
  * the eye, fully working underneath; it locks itself back off when the
  * session ends.
+ *
+ * v1.23.22 UNLOCK REPLAY: while live, ● REC captures every command that
+ * lands (taps / strokes / keys + their pacing) — stop it, name it, and the
+ * trail is saved for one-press replay on the dedicated Unlock Replay
+ * screen. GUIDE overlays an approximate PIN-pad on the black keyguard feed
+ * so blind PIN taps have something to aim at.
  */
 @Composable
 fun ScreenControlScreen(
     vm: ScreenControlViewModel = viewModel(),
+    onOpenReplay: (() -> Unit)? = null,
 ) {
     val ui by vm.ui.collectAsState()
+
+    // v1.23.22: the name dialog for a just-stopped recording (offered only
+    // when there are steps to save).
+    var showSaveDialog by remember { mutableStateOf(false) }
+    var saveName by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -222,6 +238,53 @@ fun ScreenControlScreen(
                         onClick = { vm.setMode("draw") },
                         enabled = ui.mode != "draw",
                     ) { Text("DRAW (pattern)") }
+                    // v1.23.22: approximate PIN-pad guide over the black
+                    // keyguard feed — aim the blind taps somewhere.
+                    OutlinedButton(
+                        onClick = { vm.togglePinGuide() },
+                        enabled = !ui.pinGuide,
+                    ) { Text("GUIDE") }
+                }
+            }
+            item {
+                // v1.23.22 UNLOCK REPLAY: the record toggle. While ON, every
+                // command that lands on the other phone is captured with
+                // its pacing; turning it OFF with steps in the buffer opens
+                // the save dialog.
+                val recColors = if (ui.recording) {
+                    ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                } else {
+                    ButtonDefaults.buttonColors()
+                }
+                Button(
+                    onClick = {
+                        if (!ui.recording) {
+                            vm.startRecording()
+                        } else {
+                            vm.stopRecording()
+                            if (ui.recordStepCount > 0) {
+                                saveName = ""
+                                showSaveDialog = true
+                            }
+                        }
+                    },
+                    colors = recColors,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (ui.recording) "■ STOP REC (${ui.recordStepCount})" else "● REC UNLOCK")
+                }
+                if (ui.recording) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Recording every touch that lands — draw the PIN / pattern " +
+                            "unlock now. The feed turning visible = it worked; " +
+                            "still black = it did not unlock (discard and retry).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
                 }
             }
             item {
@@ -264,6 +327,19 @@ fun ScreenControlScreen(
             }
         }
 
+        // -------------------------------------------------- v1.23.22 replay entry
+        // Saved unlock recordings live on their OWN dedicated screen (the
+        // user's "each feature on its own screen" rule): this button is
+        // only the door to it.
+        if (!ui.active && onOpenReplay != null) {
+            item {
+                OutlinedButton(
+                    onClick = onOpenReplay,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("UNLOCK REPLAY — saved unlock recordings") }
+            }
+        }
+
         // -------------------------------------------------- how-it-works
         if (!ui.active) {
             item {
@@ -278,6 +354,12 @@ fun ScreenControlScreen(
                                 "• Unlock: switch to DRAW and trace its pattern, or tap " +
                                 "the PIN digits in TOUCH. You must KNOW the PIN / " +
                                 "pattern — there is no bypass, by design.\n" +
+                                "• v1.23.22: press ● REC UNLOCK first and the whole " +
+                                "unlock trail is SAVED — later, Unlock Replay sends the " +
+                                "exact same trail again with one press.\n" +
+                                "• GUIDE draws an approximate PIN pad over the black " +
+                                "lock screen — positions are estimates; verify once " +
+                                "while recording.\n" +
                                 "• Banking apps and other FLAG_SECURE screens show as " +
                                 "black — the feed cannot see them (Android rule).\n" +
                                 "• Sessions cap at 10 minutes; ending locks the other " +
@@ -288,6 +370,49 @@ fun ScreenControlScreen(
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------ v1.23.22 save dialog
+    if (showSaveDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showSaveDialog = false
+                vm.discardRecording()
+            },
+            title = { Text("Save this unlock recording?") },
+            text = {
+                Column {
+                    Text(
+                        "${ui.recordStepCount} recorded step(s). Name it — you will " +
+                            "replay it by this name from the Unlock Replay screen.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = saveName,
+                        onValueChange = { saveName = it },
+                        singleLine = true,
+                        label = { Text("Name (e.g. \"kid PIN\")") },
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.saveRecording(saveName)
+                        showSaveDialog = false
+                    },
+                ) { Text("SAVE") }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = {
+                        showSaveDialog = false
+                        vm.discardRecording()
+                    },
+                ) { Text("DISCARD") }
+            },
+        )
     }
 }
 
@@ -450,6 +575,48 @@ private fun ControlFeed(vm: ScreenControlViewModel, ui: ControlUiState) {
                     color = Color(0xFF3DFF88),
                     style = Stroke(width = 3.dp.toPx()),
                 )
+            }
+        }
+        // v1.23.22 PIN-PAD GUIDE: on the LOCK screen the feed is black — the
+        // keyguard can never be captured — yet injected taps DO land there.
+        // This faint, approximate 1-9 + 0 grid gives blind PIN taps something
+        // to aim at. Positions are estimates for a standard phone PIN pad;
+        // the owner verifies once while recording (feed turning visible =
+        // the digits were right).
+        if (ui.pinGuide) {
+            Canvas(Modifier.fillMaxSize()) {
+                val cols = floatArrayOf(0.315f, 0.5f, 0.685f)
+                val rows = floatArrayOf(0.52f, 0.64f, 0.76f)
+                val ring = Color.White.copy(alpha = 0.28f)
+                val label = android.graphics.Paint().apply {
+                    isAntiAlias = true
+                    textAlign = android.graphics.Paint.Align.CENTER
+                    textSize = 14.dp.toPx()
+                    color = 0xB3FFFFFF.toInt() // 70% white
+                }
+                var digit = 1
+                rows.forEach { ry ->
+                    cols.forEach { cx ->
+                        val x = cx * size.width
+                        val y = ry * size.height
+                        drawCircle(ring, radius = 16.dp.toPx(), center = Offset(x, y),
+                            style = Stroke(width = 1.5.dp.toPx()))
+                        drawIntoCanvas { c ->
+                            c.nativeCanvas.drawText(
+                                digit.toString(), x, y + label.textSize / 3f, label,
+                            )
+                        }
+                        digit++
+                    }
+                }
+                // The 0, centered under the 8.
+                val zx = 0.5f * size.width
+                val zy = 0.88f * size.height
+                drawCircle(ring, radius = 16.dp.toPx(), center = Offset(zx, zy),
+                    style = Stroke(width = 1.5.dp.toPx()))
+                drawIntoCanvas { c ->
+                    c.nativeCanvas.drawText("0", zx, zy + label.textSize / 3f, label)
+                }
             }
         }
     }

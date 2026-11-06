@@ -39,6 +39,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.signal.receiver.R
 import com.signal.receiver.ui.control.ScreenControlScreen
+import com.signal.receiver.ui.control.UnlockReplayScreen
 import com.signal.receiver.ui.history.HistoryScreen
 import com.signal.receiver.ui.home.HomeScreen
 import com.signal.receiver.ui.kid.KidHomeScreen
@@ -68,6 +69,12 @@ object Routes {
     const val POWER = "power"
     /** Route pattern for one feature's dedicated screen. */
     const val POWER_FEATURE = "power_feature/{key}"
+    /** v1.23.22 UNLOCK REPLAY — the saved-unlock-recordings screen: its
+     *  own dedicated page (the user's same "each feature on its own
+     *  screen" rule), entered from the Control tab. A replay is pure
+     *  owner-side automation of the existing control protocol — no wire,
+     *  no kid-side, no manifest change. */
+    const val UNLOCK_REPLAY = "unlock_replay"
 }
 
 private data class BottomItem(
@@ -196,7 +203,14 @@ fun AppNavHost() {
             if (!AppMode.KID) {
                 composable(Routes.SENDER) { SenderScreen() }
                 composable(Routes.HISTORY) { HistoryScreen() }
-                composable(Routes.CONTROL) { ScreenControlScreen() }
+                // v1.23.22: the Control tab now carries the door to the
+                // Unlock Replay screen (the recordings live on their OWN
+                // dedicated page, not a sub-card of Control).
+                composable(Routes.CONTROL) {
+                    ScreenControlScreen(
+                        onOpenReplay = { navController.navigate(Routes.UNLOCK_REPLAY) },
+                    )
+                }
                 composable(Routes.SETTINGS) { SettingsScreen() }
                 // v1.23.21 POWER CONSOLE — the hub (its own bottom-bar tab)
                 // plus one dedicated screen per power, addressed by key.
@@ -206,6 +220,17 @@ fun AppNavHost() {
                     arguments = listOf(navArgument("key") { type = NavType.StringType }),
                 ) { entry ->
                     PowerFeatureScreen(entry.arguments?.getString("key"))
+                }
+                // v1.23.22 UNLOCK REPLAY — the standalone replay screen
+                // (full build only, like every owner feature).
+                composable(Routes.UNLOCK_REPLAY) {
+                    UnlockReplayScreen(
+                        onOpenControl = {
+                            navController.navigate(Routes.CONTROL) {
+                                launchSingleTop = true
+                            }
+                        },
+                    )
                 }
             }
             composable(Routes.ONBOARDING) { 
