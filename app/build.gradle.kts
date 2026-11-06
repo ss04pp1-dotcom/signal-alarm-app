@@ -461,9 +461,12 @@ android {
             //     (WorkManager worker class-name strings, kotlinx.
             //     serialization serializer lookups) keeps matching even if
             //     a keep rule were ever incomplete.
-            //   * proguard-android.txt (NOT -optimize.txt): the optimizer
-            //     is OFF - R8 never inlines or rewrites code bodies; it
-            //     only REMOVES code no kept entry point can reach.
+            //   * -dontoptimize (proguard-rules.pro): the optimizer is
+            //     OFF - R8 never inlines or rewrites code bodies; it
+            //     only REMOVES code no kept entry point can reach. (AGP
+            //     9.4 rejects the old non-optimizing default file, so
+            //     the optimize default is used + -dontoptimize pinned -
+            //     the officially suggested workaround.)
             //   * -keep class com.signal.receiver.** { *; }: every class
             //     of ours survives whole (measured 1,818 of 47,095 dex
             //     descriptors = 3.9%; the shrink prize is all library
@@ -489,7 +492,13 @@ android {
             isMinifyEnabled = true
             isShrinkResources = false
             proguardFiles(
-                getDefaultProguardFile("proguard-android.txt"),
+                // AGP 9.4: the classic non-optimizing default
+                // (proguard-android.txt) is REJECTED outright ("no longer
+                // supported since it includes -dontoptimize"). The same
+                // no-optimizer behavior comes from the officially
+                // suggested workaround: the optimize default + an explicit
+                // -dontoptimize pinned in proguard-rules.pro.
+                getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
             // v1.18.0 (A1/A3): release signs with the secret-provided key when

@@ -14,10 +14,13 @@
 #     the tree (WorkManager worker class names, kotlinx.serialization
 #     serializer lookups) keeps matching its strings even if a rule below
 #     were ever incomplete.
-#   • The optimizer is off (proguard-android.txt, not -optimize.txt) — code
-#     bodies are never inlined or rewritten; only unreachable code is
-#     removed.
+#   • -dontoptimize + -dontobfuscate: code bodies are never inlined,
+#     rewritten or renamed; only unreachable code is removed. (AGP 9.4
+#     rejects the old non-optimizing proguard-android.txt default file
+#     outright, so the optimize default is used with -dontoptimize pinned
+#     here — the officially suggested workaround.)
 -dontobfuscate
+-dontoptimize
 
 # v1.23.16 — readable stacks: keep source positions alongside the names
 # (with -dontobfuscate these stay the original file/line values).

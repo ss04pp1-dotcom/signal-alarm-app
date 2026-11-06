@@ -37,13 +37,16 @@ check("changelog comment mentions v1.23.16 slim-down",
 check("top note says SHRINK-ONLY", "v1.23.16: minify is ON" in g)
 
 print("== 2. release buildType: shrink-only R8 ==")
+g = read("app/build.gradle.kts")
+p = read("app/proguard-rules.pro")
 check("isMinifyEnabled = true (release)", "isMinifyEnabled = true" in g)
 check("isShrinkResources = false (nothing to win in res/)",
       "isShrinkResources = false" in g)
-check('non-optimizing proguard file (proguard-android.txt)',
-      'getDefaultProguardFile("proguard-android.txt")' in g)
-check("optimizing proguard file GONE",
-      'getDefaultProguardFile("proguard-android-optimize.txt")' not in g)
+check("optimize default (AGP 9.4 requirement) + -dontoptimize pinned",
+      'getDefaultProguardFile("proguard-android-optimize.txt")' in g
+      and "-dontoptimize" in p)
+check("rejected non-optimizing default NOT used",
+      'getDefaultProguardFile("proguard-android.txt")' not in g)
 check("debug buildType untouched (minify off)",
       g.count("isMinifyEnabled = false") >= 1)
 check("both flavors still exist (create full + kid)",
@@ -54,7 +57,7 @@ check("Crashlytics mapping-upload no-op block intact",
       "uploadCrashlyticsMappingFile" in g and "onlyIf { false }" in g)
 
 print("== 3. proguard-rules.pro: the shrink-only contract ==")
-p = read("app/proguard-rules.pro")
+# (p already read in section 2 — the AGP 9.4 check there needs -dontoptimize)
 # only ACTIVE rules count for the negative checks — the header comments
 # deliberately QUOTE the old blanket rules as history.
 p_active = "\n".join(l for l in p.split("\n") if not l.lstrip().startswith("#"))
@@ -103,6 +106,7 @@ expected = {
     "app/build.gradle.kts",
     "app/proguard-rules.pro",
     "scripts/verify_v1_23_16.py",
+    "scripts/check_apk_v1_23_16.py",
 }
 check(f"only intended files changed ({len(files)}): {sorted(files)}",
       set(files) <= expected)

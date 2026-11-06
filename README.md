@@ -473,22 +473,12 @@ reliability call: "reliability beats 13 MB"). versionCode 132.
   in the tree (WorkManager worker class-name strings, kotlinx.serialization
   serializer lookups) keeps matching its strings even if a keep rule were
   ever incomplete.
-- `proguard-android.txt` instead of `-optimize.txt` — the optimizer is OFF:
-  code bodies are never inlined or rewritten. R8 only REMOVES code no kept
-  entry point can reach.
-- `-keep class com.signal.receiver.** { *; }` — every class of our own
-  survives whole. Measured: 1,818 of 47,095 dex descriptors (3.9%) — the
-  blanket keep costs ~nothing and closes every "our class got stripped"
-  path in one line (Firestore reflective model mapping wherever a POJO
-  lives, serialization graphs, any future reflective lookup).
-- The v1.22.7 R8-sensitive list each already had a belt-and-braces rule
-  since v1.22.5: WebRTC JNI (`-keep class org.webrtc.**`), reflective
-  WorkManager workers (`-keep class * extends androidx.work.ListenableWorker`),
-  kotlinx.serialization (`$$serializer` + Companion + model package),
-  osmdroid (blanket).
-- `isShrinkResources` stays **false** — the entire res/ tree is 0.64 MB +
-  0.81 MB arsc; there is nothing to win and the tree has zero dynamic
-  resource lookups (`getIdentifier`), so why add a risk class for nothing.
+`-dontoptimize` + `-dontobfuscate` (proguard-rules.pro) — the
+  optimizer is OFF: code bodies are never inlined or rewritten. R8
+  only REMOVES code no kept entry point can reach. (AGP 9.4 rejects
+  the old non-optimizing `proguard-android.txt` default outright, so
+  the optimize default is used with `-dontoptimize` pinned — the
+  officially suggested workaround.)
 
 Untouched: every Kotlin source file, the manifest, every dependency, every
 resource — the feature code is byte-for-byte v1.23.15's; only the release
