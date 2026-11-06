@@ -450,6 +450,73 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.18 — CRASH DIAGNOSIS & SURVIVABILITY: the owner app's "ektu por por" crashes made visible (and the background class eliminated)
+
+Owner request (2026-11-06): "Akhon amar wner app khali ektu por por crash
+kortese" — the OWNER app started crashing every little while. versionCode
+134.
+
+**The forensics first.** Every owner-side path that runs without the user
+touching anything was re-read end to end — the SignalApp startup chain and
+presence tick, the 15-minute heartbeat alarm receiver + WorkManager backup,
+FcmService push handling, the SignalsListener Firestore fallback, the
+SenderViewModel's 60-second device refresh and every watch ladder — every
+one of them is already runCatching / timeout guarded; none of them can
+throw an uncaught Kotlin exception by inspection. Then the packaging theory
+was closed with fresh evidence: **a descriptor-level dex diff of the
+shipped v1.23.15-full vs v1.23.17-full APKs** (`scripts/dex_diff_full.py`
+— the v1.23.16 audit had only diffed the KID flavor, and the OWNER phone
+runs the FULL flavor): removed-in-FULL-but-KEPT-in-KID = **0 classes**,
+`com/signal/receiver` fully intact (the only deltas are javac's
+`$$ExternalSyntheticLambda` classes re-emitted as R8 outlines — the known
+benign rewrite), org/webrtc, the three WorkManager workers, every
+`$$serializer` and the play-core integrity surface all intact. The shrink
+did not remove a single class the owner build needs. Conclusion: the
+crash's stack exists only on the phone — so this release makes the phone
+carry it to us, and removes the one crash class that can be removed
+blindly.
+
+**1. SEE IT — CrashGuard (`util/CrashGuard.kt`, new).** The default
+uncaught-exception handler is now ours, chained IN FRONT of the previous
+one (Crashlytics keeps working exactly as before — our handler writes,
+then delegates). Every uncaught exception on any thread is serialized to
+`filesDir/last_crash.txt` (atomic tmp+rename) before the process dies:
+timestamp, app version + flavor + build, Android SDK + device, process
+uptime, thread name, exception class/message, the full stack capped at 120
+frames, and a 48-entry breadcrumb ring of what the app was doing (app
+start, presence ticks, FCM arrivals with their signal type, heartbeat
+alarm fires, realtime CONNECTED / failed). At the next process start the
+report is archived: `crash_history.log` keeps the last 20 one-line headers
+("when | survived? | what") and the full text is preserved for the viewer.
+
+**2. SURVIVE IT — the background-scope shield.** `CrashGuard.handler` (a
+`CoroutineExceptionHandler`) is now installed on every long-lived
+background scope in the app: `SignalApp.appScope`, `SignalsListener`,
+`FcmService`, the heartbeat alarm receiver, `RealtimeClient`, and every
+`RealtimeService` session engine scope. An uncaught exception in any of
+them — the textbook "the app died while I wasn't even touching it, every
+little while" class, since these are exactly the things that run
+periodically — is now CAUGHT: logged, recorded into the same report file
+marked `survived: true`, and the scope keeps running. The UI thread is
+deliberately NOT faked-alive (Android kills the process after a main-thread
+uncaught exception no matter what a handler returns) — those crashes are
+covered by the report instead. A flapping background failure records its
+first occurrence per process (the logcat keeps every repeat).
+
+**3. Settings → App Health (new card).** Shows "No app issues recorded."
+or the last report's summary + time (red for a crash, neutral for
+"Recovered automatically"), the total event count, with **Details**
+(scrollable full report, Copy button) and **Share** (any messenger — the
+one-tap way the crash text travels off the phone). Works on both flavors;
+the report is strictly local (no network upload, no rules change, no new
+endpoint).
+
+Untouched: the wire format, Firestore rules, permissions, the manifest,
+the Worker, the disguise identities, every v1.23.13–17 realtime behavior
+(link-loss watchdog, escort, capture gate, TURN self-healing).
+`scripts/verify_v1_23_18.py` — 46 checks ALL PASS (v1.23.17's script still
+passes everything except its own version pins + git file set).
+
 ## v1.23.17 — REALTIME POST-MORTEM: dead TURN credentials fixed (Worker + app self-healing)
 
 Owner request (2026-11-06): "Realtime thik vabe kaj korse na kno? Realtime

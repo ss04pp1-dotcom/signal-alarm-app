@@ -9,6 +9,7 @@ import android.os.Build
 import android.util.Log
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Constants
+import com.signal.receiver.util.CrashGuard
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -47,7 +48,11 @@ class HeartbeatAlarmReceiver : BroadcastReceiver() {
         // the WorkManager backup kept the phone alive.
         HeartbeatScheduler.scheduleNext(context)
         val pending = goAsync()
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        // v1.23.18: CrashGuard shield — a failure in the tick can no longer
+        // take the process down (the 15-min alarm is the definition of
+        // "ektu por por" if it ever threw).
+        CrashGuard.crumb("heartbeat alarm fired")
+        CoroutineScope(SupervisorJob() + Dispatchers.IO + CrashGuard.handler).launch {
             try {
                 val app = SignalApp.get(context)
                 // presenceTick (not plain heartbeat): self-heals a failed

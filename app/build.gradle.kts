@@ -370,8 +370,46 @@ android {
         //      permission change - a dead-credential situation now
         //      self-corrects on the very next session instead of persisting
         //      for hours.
-        versionCode = 133
-        versionName = "1.23.17"
+        // v1.23.18: CRASH DIAGNOSIS & SURVIVABILITY (owner request: "Akhon
+        //      amar wner app khali ektu por por crash kortese" — the OWNER
+        //      app started crashing every little while). Forensics first:
+        //      every owner-side periodic path re-read (startup chain,
+        //      heartbeat alarm + worker, FCM, SignalsListener, Sender
+        //      ViewModel's 60s refresh + watch ladders, RealtimeClient
+        //      watchdogs) — all already runCatching-guarded; AND a fresh
+        //      descriptor-level dex diff of the shipped v1.23.15-full vs
+        //      v1.23.17-full APKs (scripts/dex_diff_full.py — the v1.23.16
+        //      audit had only diffed the KID flavor) proving the shrink
+        //      removed NOTHING the full flavor needs: removed-in-FULL-but-
+        //      KEPT-in-KID = 0 classes, com/signal/receiver intact (only
+        //      benign javac->R8 lambda outline rewrites), org/webrtc +
+        //      workers + serializers + play-integrity all intact. So the
+        //      crash leaves no readable paper trail — the answer is on the
+        //      phone. THE FIX (both flavors):
+        //      (1) SEE IT — CrashGuard (new, util): the default uncaught-
+        //          exception handler is CHAINED in front of Crashlytics'
+        //          (Crashlytics stays fully functional); every uncaught
+        //          exception on any thread is serialized to a local report
+        //          (time, version+flavor, Android SDK, thread, full capped
+        //          stack, breadcrumb ring of what the app was doing) BEFORE
+        //          the process dies; at next start it is archived and
+        //          Settings -> App Health shows it with Copy / Share so the
+        //          exact cause finally travels off the phone.
+        //      (2) SURVIVE IT — CrashGuard.handler (CoroutineException-
+        //          Handler) now shields every long-lived background scope
+        //          (appScope, SignalsListener, FcmService, heartbeat alarm,
+        //          RealtimeClient, RealtimeService session engines): an
+        //          uncaught background throw that USED to kill the whole
+        //          process (the textbook "app crashed while idle, ektu por
+        //          por" class) is now caught, recorded as SURVIVED into the
+        //          same report, and the scope keeps running.
+        //      (3) App Health card in Settings (new section) + crumbs at
+        //          strategic points (app start, presence tick, FCM arrival,
+        //          heartbeat fire, realtime CONNECTED/failed).
+        //      NO wire change, NO rules change, NO permission change, NO
+        //      manifest change, NO Worker change, disguise untouched.
+        versionCode = 134
+        versionName = "1.23.18"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -20,6 +20,7 @@ import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Constants
+import com.signal.receiver.util.CrashGuard
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -478,7 +479,10 @@ class RealtimeService : LifecycleService() {
         // Job.cancel() is thread-safe; the scope's finally then stops the
         // engine, exactly like a remote STOP would.
         val sessionScope = this
-        val eScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        // v1.23.18: CrashGuard shield — an uncaught throw in a session
+        // coroutine is recorded (SURVIVED) instead of killing the kid's
+        // process mid-monitoring.
+        val eScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CrashGuard.handler)
         engineScope = eScope
         val applied = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 

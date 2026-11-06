@@ -9,6 +9,7 @@ import com.signal.receiver.model.Signal
 import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.util.Constants
+import com.signal.receiver.util.CrashGuard
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,7 +39,7 @@ import kotlinx.coroutines.launch
 class FcmService : FirebaseMessagingService() {
 
     private val tag = "FcmService"
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CrashGuard.handler)
 
     override fun onMessageReceived(message: RemoteMessage) {
         val data = message.data
@@ -46,6 +47,7 @@ class FcmService : FirebaseMessagingService() {
             Log.w(tag, "Empty data payload; ignoring.")
             return
         }
+        CrashGuard.crumb("fcm message ${data[Constants.FCM_KEY_TYPE] ?: "?"}")
         val signal = parse(data) ?: run {
             Log.w(tag, "Invalid signal payload: $data")
             return

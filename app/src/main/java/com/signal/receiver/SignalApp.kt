@@ -23,6 +23,7 @@ import com.signal.receiver.storage.MediaKeyStore
 import com.signal.receiver.storage.ProcessedSignalsStore
 import com.signal.receiver.storage.SettingsStore
 import com.signal.receiver.storage.SignalHistoryStore
+import com.signal.receiver.util.CrashGuard
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -49,7 +50,9 @@ import java.util.concurrent.TimeUnit
  */
 class SignalApp : Application(), Configuration.Provider {
 
-    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // v1.23.18: CrashGuard.handler — an uncaught background failure is
+    // RECORDED and the app keeps running instead of dying (see CrashGuard).
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CrashGuard.handler)
 
     /**
      * v1.22.5 (audit dedup): the six capture services (audio / live stream /
@@ -100,6 +103,14 @@ class SignalApp : Application(), Configuration.Provider {
     override fun onCreate() {
         super.onCreate()
         instance = this
+
+        // v1.23.18: crash diagnosis FIRST — every uncaught exception from
+        // this point on (any thread) is written to a local report before
+        // the previous handler (Crashlytics / system) runs, and any report
+        // the previous process died writing is archived for Settings ->
+        // App Health. Must precede everything that can throw.
+        runCatching { CrashGuard.install(this) }
+            .onFailure { Log.w(TAG, "CrashGuard install deferred: ${it.message}") }
 
         // v1.21.0: Firebase App Check — silent Play Integrity attestation on
         // release builds (permissive debug factory on debug builds so local
@@ -326,6 +337,7 @@ class SignalApp : Application(), Configuration.Provider {
      * phone within one heartbeat cycle (~15 min) at the latest.
      */
     suspend fun presenceTick() {
+        CrashGuard.crumb("presence tick")
         // v1.21.0: the full ordered chain (sign-in -> derived-key restore ->
         // pairing -> media keys -> registration) on EVERY wake path, so a
         // deferred step heals within one heartbeat cycle (~15 min). A phone

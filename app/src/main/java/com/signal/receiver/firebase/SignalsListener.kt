@@ -15,6 +15,7 @@ import com.signal.receiver.handler.SignalHandler
 import com.signal.receiver.model.Signal
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.util.Constants
+import com.signal.receiver.util.CrashGuard
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -79,7 +80,7 @@ object SignalsListener {
     @Volatile private var started = false
     @Volatile private var lastCatchUpAt = 0L
     @Volatile private var poked = false
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CrashGuard.handler)
 
     /**
      * v1.21.4 (audit F1): doc ids this listener instance already dispatched.

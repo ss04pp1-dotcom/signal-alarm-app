@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Constants
+import com.signal.receiver.util.CrashGuard
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -163,7 +164,7 @@ class RealtimeClient(private val context: Context) {
 
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
     private val eglBase = EglBase.create()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CrashGuard.handler)
     private val appliedCandidates = ConcurrentHashMap.newKeySet<String>()
 
     /** v1.21.5 (audit N1): submit a task to the client executor WITHOUT the
@@ -851,6 +852,7 @@ class RealtimeClient(private val context: Context) {
                 when (newState) {
                     PeerConnection.PeerConnectionState.CONNECTED -> {
                         wasConnected = true
+                        CrashGuard.crumb("realtime CONNECTED")
                         // v1.23.13 (realtime re-audit): the link is (back) up —
                         // stand down the mid-stream loss watchdog (a self-heal
                         // after a WiFi hand-off, or the kid's relay retry made
@@ -1389,6 +1391,7 @@ class RealtimeClient(private val context: Context) {
     private fun fail(message: String) {
         if (stopped) return
         stopped = true
+        CrashGuard.crumb("realtime failed: ${message.take(80)}")
         listener?.onPhase("failed", message)
         val sid = sessionId
         if (sid != null) {

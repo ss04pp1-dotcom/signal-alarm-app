@@ -35,22 +35,32 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.ui.theme.Amber
 import com.signal.receiver.ui.theme.DarkCard
 import com.signal.receiver.ui.theme.Error
 import com.signal.receiver.ui.theme.Success
 import com.signal.receiver.util.Constants
+import com.signal.receiver.util.CrashGuard
 
 private const val RINGTONE_PICKER_REQUEST = 1001
 
@@ -154,6 +164,9 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
             InfoRow("Owner UID", state.ownerUid ?: "—")
         }
 
+        // --- v1.23.18 App Health (crash reports) ---
+        DiagnosticsSection()
+
         // --- Backend Configuration (FIXED since v1.10.5 — not editable) ---
         SettingsCard("Push Backend") {
             InfoRow("Primary (Cloudflare)", Constants.PUSH_PRIMARY_URL)
@@ -211,6 +224,132 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
         state.message?.let { msg ->
             Text(msg, color = Success)
         }
+    }
+}
+
+/**
+ * v1.23.18 — App Health: the crash-diagnosis card. [CrashGuard] writes a
+ * full report file whenever the process dies from an uncaught exception
+ * (or records a SURVIVED background failure without dying); this section
+ * shows the last report + the recent history with Copy / Share so the
+ * exact cause can travel off the phone in one tap.
+ */
+@Composable
+private fun DiagnosticsSection() {
+    val context = LocalContext.current
+    var showDetails by remember { mutableStateOf(false) }
+
+    // Loaded once per composition entry (re-entering the screen re-reads
+    // the files); Clear updates it locally.
+    var report by remember { mutableStateOf<String?>(null) }
+    var history by remember { mutableStateOf<List<String>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        report = withContext(Dispatchers.IO) { CrashGuard.lastReport(context) }
+        history = withContext(Dispatchers.IO) { CrashGuard.history(context) }
+    }
+
+    SettingsCard("App Health") {
+        if (report == null) {
+            Text(
+                "No app issues recorded.",
+                color = Success,
+            )
+        } else {
+            val survived = report!!.lineSequence()
+                .firstOrNull { it.startsWith("survived: ") } == "survived: true"
+            val time = report!!.lineSequence()
+                .firstOrNull { it.startsWith("time: ") }
+                ?.removePrefix("time: ") ?: ""
+            val exc = report!!.lineSequence()
+                .firstOrNull { it.startsWith("exception: ") }
+                ?.removePrefix("exception: ") ?: "unknown"
+            Text(
+                (if (survived) "Recovered automatically: " else "Last app issue: ") +
+                    "${exc.take(90)}",
+                color = if (survived) MaterialTheme.colorScheme.onSurface else Error,
+            )
+            if (time.isNotBlank()) {
+                Text(
+                    time,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (history.size > 1) {
+                Text(
+                    "${history.size} events recorded in total.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { showDetails = true },
+                enabled = report != null,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+            ) { Text("Details") }
+            OutlinedButton(
+                onClick = {
+                    context.startActivity(
+                        android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(
+                                android.content.Intent.EXTRA_TEXT,
+                                report ?: "",
+                            )
+                            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    )
+                },
+                enabled = report != null,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+            ) { Text("Share") }
+            OutlinedButton(
+                onClick = {
+                    CrashGuard.clear(context)
+                    report = null
+                },
+                enabled = report != null,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+            ) { Text("Clear") }
+        }
+    }
+
+    if (showDetails && report != null) {
+        val clipboard = LocalClipboardManager.current
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showDetails = false },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(report ?: ""))
+                }) { Text("Copy") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { showDetails = false }) {
+                    Text("Close")
+                }
+            },
+            title = { Text("Report", color = Amber) },
+            text = {
+                androidx.compose.foundation.layout.Column(
+                    modifier = Modifier
+                        .height(320.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        report ?: "",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            },
+        )
     }
 }
 
