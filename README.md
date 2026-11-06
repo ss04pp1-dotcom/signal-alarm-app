@@ -475,7 +475,8 @@ control itself, honest refusal texts. Two groups:
   * **Wrong-PIN Auto-Wipe** (`setMaximumFailedPasswordsForWipe`) —
     typed-confirmation danger picker, `<limit-password/>` added to the
     policy XML;
-  * **Wrong-PIN Lockout** (`setPasswordAttemptTimeout`);
+  * **PIN History** (`setPasswordHistoryLength` — the last N PINs
+    cannot be reused when the unlock next changes);
   * **Screen Lock Timeout** cap (`setMaximumTimeToLock`);
   * **Screen Capture Block** (`setScreenCaptureDisabled`) — with the
     honest warning that while ON it also blacks the owner's own
@@ -498,7 +499,7 @@ control itself, honest refusal texts. Two groups:
 
 **Wire (the camBlockedOn self-heal shape, scaled to fourteen keys):** ONE
 new `admin_power` signal whose message carries a single `key=value`, ONE
-compact `powerCfg` string on the kid's device doc (`"mf=3;pl=30000;…"`).
+compact `powerCfg` string on the kid's device doc (`"mf=3;ph=3;…"`).
 The owner merge-writes the full cfg FIRST, then fires the one-key signal
 (instant effect); the kid's every presence tick (~15 min) RE-ASSERTS the
 whole state — a missed signal, a re-enabled admin, a ROM hiccup, a

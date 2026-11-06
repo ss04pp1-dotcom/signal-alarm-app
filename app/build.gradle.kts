@@ -511,9 +511,9 @@ android {
         //          WIPE_EXTERNAL_STORAGE SD-card erase / camera block);
         //      (3) every REMAINING plain-admin DevicePolicyManager power:
         //          setMaximumFailedPasswordsForWipe (wrong-PIN auto-wipe,
-        //          <limit-password/> added to the policy XML), wrong-PIN
-        //          lockout (setPasswordAttemptTimeout), screen-lock timeout
-        //          cap (setMaximumTimeToLock), screen-capture block
+        //          <limit-password/> added to the policy XML), PIN history
+        //          (setPasswordHistoryLength — the last N PINs cannot be
+        //          reused), screen-lock timeout cap (setMaximumTimeToLock), screen-capture block
         //          (setScreenCaptureDisabled, with the honest warning that
         //          it also blacks the owner's own snapshots/live screen),
         //          the six keyguard powers (fingerprint / face+iris /

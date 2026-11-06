@@ -218,18 +218,19 @@ object PowerCatalog {
             ),
         ),
         PowerFeature(
-            key = "pl",
-            title = "Wrong-PIN Lockout",
-            subtitle = "How long the phone stays locked after wrong tries",
+            key = "ph",
+            title = "PIN History",
+            subtitle = "The last N PINs cannot be reused",
             kind = PowerKind.PICKER,
-            description = "After wrong unlock attempts the phone refuses further " +
-                "tries for this long (the platform's escalating lockout floor). " +
-                "Slows PIN guessing from minutes to hours.",
+            description = "The platform's own anti-cycling power: when that " +
+                "phone's unlock next changes, it cannot go BACK to any of its " +
+                "last N PINs/passwords (a kid cycling 4 PINs to fool usage " +
+                "reports keeps moving forward). Off by default.",
             options = listOf(
-                PowerOption(0, "Off (Android's own escalation)"),
-                PowerOption(30_000, "30 seconds"),
-                PowerOption(60_000, "1 minute"),
-                PowerOption(300_000, "5 minutes"),
+                PowerOption(0, "Off (no rule)"),
+                PowerOption(3, "Last 3 PINs blocked"),
+                PowerOption(5, "Last 5 PINs blocked"),
+                PowerOption(10, "Last 10 PINs blocked"),
             ),
         ),
         PowerFeature(

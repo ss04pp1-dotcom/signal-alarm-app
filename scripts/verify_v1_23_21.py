@@ -48,7 +48,7 @@ check("changelog names the owner request",
 
 print("== 2. AdminPowers — the codec + every DPM applier ==")
 ap = read(f"{APP}/admin/AdminPowers.kt")
-for key in ("mf", "pl", "lt", "cb", "fp", "fc", "sm", "nf", "cm", "sc",
+for key in ("mf", "ph", "lt", "cb", "fp", "fc", "sm", "nf", "cm", "sc",
             "at", "mp", "st", "so"):
     check(f"codec key '{key}' in the canonical list", f'"{key}"' in ap.split("private val KEYS")[1][:400])
 check("encode canonical order", "fun encode(map: Map<String, Long>): String" in ap)
@@ -57,7 +57,10 @@ check("merge preserves other keys", "fun merge(base: String?, key: String, value
 check("applyOne validates the key", 'power_unknown_key' in ap)
 check("setMaximumFailedPasswordsForWipe applied",
       "setMaximumFailedPasswordsForWipe" in ap)
-check("setPasswordAttemptTimeout applied", "setPasswordAttemptTimeout" in ap)
+check("setPasswordHistoryLength applied (PIN history power)",
+      "setPasswordHistoryLength" in ap)
+check("the hallucinated setPasswordAttemptTimeout is gone",
+      "setPasswordAttemptTimeout" not in ap)
 check("setMaximumTimeToLock applied (0 -> MAX_VALUE cap removed)",
       "setMaximumTimeToLock" in ap and "Long.MAX_VALUE" in ap)
 check("setScreenCaptureDisabled applied", "setScreenCaptureDisabled" in ap)
@@ -93,7 +96,8 @@ check("AdminPowers.kt braces balanced", ap.count("{") == ap.count("}"))
 
 print("== 3. wire — one signal + one cfg doc field ==")
 st = read(f"{APP}/model/SignalType.kt")
-check("admin_power signal type declared", "admin_power," in st)
+check("admin_power signal type declared exactly once",
+      st.count("admin_power,") == 1)
 fr = read(f"{APP}/firebase/FirestoreRepository.kt")
 check("setDevicePowerCfg merge-writes the whole cfg",
       "fun setDevicePowerCfg" in fr and '"powerCfg" to cfg.take(400)' in fr)
@@ -164,7 +168,7 @@ check("every catalog feature exists as an entry (22 + the declaration)",
 for key, title in (
     ("lock", "Lock Screen Now"), ("cam", "Camera Block"),
     ("pin", "Set New Unlock PIN"), ("wipe", "Factory Reset"),
-    ("mf", "Wrong-PIN Auto-Wipe"), ("pl", "Wrong-PIN Lockout"),
+    ("mf", "Wrong-PIN Auto-Wipe"), ("ph", "PIN History"),
     ("lt", "Screen Lock Timeout"), ("st", "Screen Timeout"),
     ("so", "Stay Awake While Charging"), ("cb", "Screen Capture Block"),
     ("fp", "Fingerprint Unlock Block"), ("fc", "Face Unlock Block"),

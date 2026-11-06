@@ -23,7 +23,7 @@ import kotlinx.coroutines.flow.first
  * powers:
  *
  *   mf — setMaximumFailedPasswordsForWipe  (auto-wipe after N wrong PINs)
- *   pl — setPasswordAttemptTimeout          (lockout after wrong PINs)
+ *   ph — setPasswordHistoryLength           (last N PINs cannot be reused)
  *   lt — setMaximumTimeToLock               (max time before screen locks)
  *   cb — setScreenCaptureDisabled           (FLAG_SECURE system-wide)
  *   fp — KEYGUARD_DISABLE_FINGERPRINT       (fingerprint unlock off)
@@ -38,7 +38,7 @@ import kotlinx.coroutines.flow.first
  *   so — Settings.System.STAY_ON_WHILE_PLUGGED_IN (stay awake charging)
  *
  * The state is one compact "powerCfg" string on the kid phone's device
- * doc ("mf=3;pl=30000;cb=1;…") — the exact camBlockedOn self-heal shape,
+ * doc ("mf=3;ph=3;cb=1;…") — the exact camBlockedOn self-heal shape,
  * one field instead of fourteen: the owner merge-writes the whole string
  * on any toggle, the admin_power signal is the fast path for one key,
  * and every presence tick (~15 min) re-asserts the FULL state so a
@@ -62,7 +62,7 @@ object AdminPowers {
 
     /** Ordered key list — the canonical encode order (stable wire format). */
     private val KEYS = listOf(
-        "mf", "pl", "lt", "cb", "fp", "fc", "sm", "nf", "cm", "sc",
+        "mf", "ph", "lt", "cb", "fp", "fc", "sm", "nf", "cm", "sc",
         "at", "mp", "st", "so",
     )
 
@@ -148,7 +148,7 @@ object AdminPowers {
         }.getOrDefault(false)
 
         // --- password-family powers (device admin) ---
-        if (cfg.containsKey("mf") || cfg.containsKey("pl") ||
+        if (cfg.containsKey("mf") || cfg.containsKey("ph") ||
             cfg.containsKey("mp")
         ) {
             if (!active) fail("device_admin_missing") else {
@@ -157,10 +157,13 @@ object AdminPowers {
                         dm.setMaximumFailedPasswordsForWipe(component, n.coerceIn(0, 100).toInt())
                     }.onFailure { fail("max_fail_wipe_refused") }
                 }
-                cfg["pl"]?.let { ms ->
+                // PIN history: the last N PINs/passwords cannot be reused
+                // when the phone's unlock changes next (setPasswordHistory-
+                // Length — the platform's own anti-cycling power).
+                cfg["ph"]?.let { n ->
                     runCatching {
-                        dm.setPasswordAttemptTimeout(component, ms.coerceIn(0, 3_600_000L))
-                    }.onFailure { fail("pin_lockout_refused") }
+                        dm.setPasswordHistoryLength(component, n.coerceIn(0, 50).toInt())
+                    }.onFailure { fail("pin_history_refused") }
                 }
                 cfg["mp"]?.let { n ->
                     runCatching {

@@ -160,7 +160,7 @@ data class DeviceInfo(
     /**
      * v1.23.21 POWER CONSOLE: the OWNER-written desired admin-power state
      * for this kid phone ("powerCfg" in the device doc — one compact
-     * "mf=3;pl=30000;cb=1;…" string, the camBlockedOn shape). The kid
+     * "mf=3;ph=3;cb=1;…" string, the camBlockedOn shape). The kid
      * parses + re-asserts the full state at every heartbeat. Null = the
      * owner never set any power (or that phone runs an older app).
      */

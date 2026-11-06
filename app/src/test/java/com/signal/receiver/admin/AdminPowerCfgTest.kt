@@ -31,7 +31,7 @@ class AdminPowerCfgTest {
     @Test
     fun parseRoundTripsEveryKey() {
         val original = mapOf(
-            "mf" to 5L, "pl" to 30_000L, "lt" to 15_000L, "cb" to 1L,
+            "mf" to 5L, "ph" to 3L, "lt" to 15_000L, "cb" to 1L,
             "fp" to 0L, "fc" to 1L, "sm" to 1L, "nf" to 0L, "cm" to 1L,
             "sc" to 1L, "at" to 0L, "mp" to 6L, "st" to 600_000L, "so" to 1L,
         )
@@ -102,8 +102,8 @@ class AdminPowerCfgTest {
 
     @Test
     fun mergeOverwritesSameKey() {
-        val base = AdminPowers.encode(mapOf("pl" to 30_000L))
-        assertEquals(mapOf("pl" to 300_000L), AdminPowers.parse(AdminPowers.merge(base, "pl", 300_000L)))
+        val base = AdminPowers.encode(mapOf("ph" to 3L))
+        assertEquals(mapOf("ph" to 10L), AdminPowers.parse(AdminPowers.merge(base, "ph", 10L)))
     }
 
     @Test
