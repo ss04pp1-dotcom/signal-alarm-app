@@ -219,6 +219,24 @@ object Constants {
      */
     const val RT_CONNECT_TIMEOUT_MS = 35_000L
     /**
+     * v1.23.13 (realtime re-audit): owner-side MID-STREAM link-loss grace.
+     * Every other owner watchdog is a START-of-stream check (no-frames and
+     * screen-frames retire at the FIRST frame; the connect deadline is
+     * cancelled at CONNECTED; the net monitor only reports) — and a FAILED
+     * arriving AFTER a real connect was deliberately ignored so the kid's
+     * relay-retry could rebuild the link. But when the kid phone DIES
+     * mid-stream (EMUI battery-manager kill, app swiped away, plane mode) it
+     * can never write the terminal session status, no retry offer is coming,
+     * and the owner's card sat on "Direct connection live" over a dead link
+     * until the user tapped STOP. This grace window is armed on every
+     * post-connect DISCONNECTED/FAILED and cancelled the moment the pc is
+     * CONNECTED again (self-heal via continual gathering, or the kid's relay
+     * retry). 45 s sits above ICE consent expiry (~30 s) and above the
+     * relay-retry rebuild+connect path (offer + 35 s connect window), and
+     * far below the kid's 10-minute cap that used to be the only bound.
+     */
+    const val RT_LINK_LOSS_GRACE_MS = 45_000L
+    /**
      * v1.17.2: kid side — after the owner's ANSWER is applied, how long
      * attempt 1 (all transports) gets to reach CONNECTED before the
      * relay-only retry starts PROACTIVELY, without waiting for libwebrtc's

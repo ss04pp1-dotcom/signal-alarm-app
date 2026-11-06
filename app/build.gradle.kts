@@ -286,8 +286,10 @@ android {
         //      configs and grants untouched, existing enables survive the
         //      update with no re-enable and no prompt. No permission change,
         //      no wire change, no rules change.
-        versionCode = 128
-        versionName = "1.23.12"
+        // v1.23.13: owner-side mid-stream link-loss watchdog (the realtime
+        //      re-audit's one real gap — see RealtimeClient.armLinkLossDeadline).
+        versionCode = 129
+        versionName = "1.23.13"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

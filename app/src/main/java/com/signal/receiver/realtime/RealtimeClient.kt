@@ -291,6 +291,19 @@ class RealtimeClient(private val context: Context) {
      *  cannot reach CONNECTED fails honestly instead of dangling. */
     private var connectDeadline: Job? = null
 
+    /** v1.23.13 (realtime re-audit): the pc reached CONNECTED at least once
+     *  — the mid-stream link-loss watchdog below only applies from then on
+     *  (a PRE-connect FAILED is the relay-retry path's business, unchanged). */
+    @Volatile private var wasConnected = false
+
+    /** v1.23.13 (realtime re-audit): armed on a post-connect DISCONNECTED /
+     *  FAILED, cancelled at the next CONNECTED — see
+     *  [Constants.RT_LINK_LOSS_GRACE_MS] for why this bound exists.
+     *  @Volatile: written from WebRTC callback threads, cancelled from the
+     *  executor (rebuild) and the teardown thread; the watchdog body's own
+     *  CONNECTED re-check makes a stale read benign either way. */
+    @Volatile private var linkLossDeadline: Job? = null
+
     /** v1.14.0: only the CURRENT pc's callbacks count. When a rebuild
      *  disposes the old pc, its late CLOSED/FAILED events must stay silent
      *  — the old shared observer treated them as real session events. */
@@ -604,6 +617,11 @@ class RealtimeClient(private val context: Context) {
                 // dispose the old pc FIRST — its late CLOSED/FAILED events
                 // must not be mistaken for this session ending.
                 val epoch = pcEpoch.incrementAndGet()
+                // v1.23.13 (realtime re-audit): the kid is retrying — stand
+                // down any mid-stream loss timer the dead attempt armed; the
+                // retry's own CONNECTED (or its 35 s connect deadline) owns
+                // the rest of the window.
+                linkLossDeadline?.cancel()
                 pc?.let { old ->
                     runCatching { old.close() }
                     runCatching { old.dispose() }
@@ -832,6 +850,12 @@ class RealtimeClient(private val context: Context) {
                 if (!current()) return
                 when (newState) {
                     PeerConnection.PeerConnectionState.CONNECTED -> {
+                        wasConnected = true
+                        // v1.23.13 (realtime re-audit): the link is (back) up —
+                        // stand down the mid-stream loss watchdog (a self-heal
+                        // after a WiFi hand-off, or the kid's relay retry made
+                        // it through).
+                        linkLossDeadline?.cancel()
                         connectDeadline?.cancel()
                         // Re-assert the output route at media start — some
                         // ROMs reset routing when the audio unit spins up.
@@ -905,7 +929,28 @@ class RealtimeClient(private val context: Context) {
                                     "to retry through the TURN relay…"
                             )
                             scheduleConnectDeadline()
+                        } else if (!stopped && wasConnected) {
+                            // v1.23.13 (realtime re-audit): the link DIED
+                            // mid-stream (post-connect FAILED = ICE consent
+                            // expired — the other phone went silent without a
+                            // clean close). Give the kid the full grace window
+                            // to relay-retry or self-heal, then end honestly
+                            // instead of sitting on a dead "live" card: when
+                            // the kid app was KILLED (battery manager / swipe /
+                            // plane mode) nothing else on ANY side will ever
+                            // end this session — every other owner watchdog
+                            // retired at the first frame long ago.
+                            armLinkLossDeadline()
                         }
+                    }
+                    PeerConnection.PeerConnectionState.DISCONNECTED -> {
+                        // v1.23.13 (realtime re-audit): a transient post-connect
+                        // hiccup (WiFi hand-off, brief radio loss). Most heal
+                        // on their own — continual gathering (v1.19.15) can
+                        // even move the link onto a fresh pair. The grace
+                        // window below is what decides if it never comes back;
+                        // CONNECTED cancels it the moment it does.
+                        if (!stopped && wasConnected) armLinkLossDeadline()
                     }
                     PeerConnection.PeerConnectionState.CLOSED -> {
                         if (!stopped) {
@@ -1386,6 +1431,47 @@ class RealtimeClient(private val context: Context) {
                 runCatching { RealtimeSignaling.setStatus(sid, "failed") }
             }
             teardown()
+        }
+    }
+
+    /**
+     * v1.23.13 (realtime re-audit): MID-STREAM link-loss watchdog — the
+     * missing owner-side bound. Armed on every post-connect
+     * DISCONNECTED/FAILED, cancelled at the next CONNECTED (self-heal or the
+     * kid's relay-retry rebuild — [createPcAndAnswer] cancels it too, so a
+     * late retry offer never fights a stale timer) and at teardown.
+     *
+     * WHY: every other owner watchdog is a START-of-stream check —
+     * no-frames and screen-frames retire at the FIRST frame, the connect
+     * deadline is cancelled at CONNECTED, the net monitor only reports — and
+     * a post-connect FAILED used to fall through the (!gotRtt) relay-retry
+     * branch with NO other branch, a silent no-op. When the kid phone dies
+     * mid-stream (EMUI battery-manager kill, app swiped away, plane mode) it
+     * can never write the terminal session status and no retry offer is
+     * coming: the owner's card sat on "Direct connection live" over a dead
+     * link — silent audio / a frozen frame — until the user tapped STOP.
+     * [Constants.RT_LINK_LOSS_GRACE_MS] (45 s) is long enough for ICE
+     * consent expiry (~30 s), a WiFi hand-off self-heal and a full
+     * relay-retry rebuild, and far shorter than the kid-side 10-minute cap
+     * that used to be the only bound on this scenario.
+     */
+    private fun armLinkLossDeadline() {
+        linkLossDeadline?.cancel()
+        linkLossDeadline = scope.launch {
+            delay(Constants.RT_LINK_LOSS_GRACE_MS)
+            if (stopped) return@launch
+            // Healed after the timer was armed but before this round ran?
+            // (CONNECTED normally cancels the timer; this is the belt for a
+            // race between the two.) A live pc means keep streaming.
+            if (pc?.connectionState() == PeerConnection.PeerConnectionState.CONNECTED) {
+                return@launch
+            }
+            fail(
+                "The direct connection was lost mid-stream — the other phone " +
+                    "went silent without ending the session (its app was probably " +
+                    "closed or killed by the phone's battery manager, or it went " +
+                    "offline). Tap the button again to start a new session."
+            )
         }
     }
 
@@ -1966,6 +2052,11 @@ class RealtimeClient(private val context: Context) {
         if (tornDown) return
         tornDown = true
         connectDeadline?.cancel()
+        // v1.23.13 (realtime re-audit): the mid-stream loss watchdog dies
+        // with the session — scope.cancel() below would catch it too, but an
+        // explicit cancel keeps the invariant readable.
+        linkLossDeadline?.cancel()
+        linkLossDeadline = null
         if (routedAudio) {
             runCatching { RtAudioRoute.restore(context) }
             routedAudio = false

@@ -450,6 +450,66 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.13 — REALTIME RE-AUDIT: MID-STREAM LINK-LOSS WATCHDOG
+
+Owner request (2026-11-06): "Koro.. Ar realtime er shob kisu thik ase naki
+dekhio" — a from-scratch re-read of the whole realtime subsystem after
+v1.23.12 (Engine, Service, Client, Signaling, the owner's live-chunk
+consumer, RtAudioRoute, TurnCredentials, ControlProtocol,
+LiveStreamService, ScreenControlViewModel — plus the v1.23.12 diffs).
+Verdict: everything v1.23.12 shipped is sound. ONE real gap found, closed
+here. versionCode 129.
+
+**The gap — the owner's realtime card could lie "live" forever.** Every
+owner-side watchdog is a START-of-stream check: the no-frames and
+screen-frames watchdogs retire at the FIRST frame, the 35 s connect
+deadline is cancelled the moment the pc reaches CONNECTED, and the net
+monitor only REPORTS quality. A `FAILED` pc event arriving AFTER a real
+connect fell through the `!gotRtt` relay-retry branch with no other
+branch — a silent no-op. So when the kid phone died mid-stream (EMUI
+battery-manager kill — the everyday case on the Huawei kid phone, app
+swiped away, plane mode) it could never write the terminal session
+status, no relay-retry offer was coming, and the owner's card sat on
+"Direct connection live" over a dead link — silent audio / a frozen
+frame — until the user tapped STOP. The kid's 10-minute cap bound the
+KID side only; the owner had NO bound at all. (The LIVE path never had
+this hole — its 45 s idle watchdog has covered mid-stream death since
+v1.19.10. Realtime was the asymmetry.)
+
+**The fix — `RealtimeClient.armLinkLossDeadline()`:**
+
+1. Every post-connect `DISCONNECTED`/`FAILED` arms a 45 s grace window
+   (`Constants.RT_LINK_LOSS_GRACE_MS`): 45 s sits above ICE consent
+   expiry (~30 s — how long libwebrtc takes to declare the remote truly
+   gone), above a WiFi-hand-off self-heal, and above a full relay-retry
+   rebuild (offer + the 35 s connect window), while staying far below
+   the kid-side 10-minute cap.
+2. The next `CONNECTED` cancels it — a self-heal (continual gathering,
+   v1.19.15, can move the link onto a fresh pair after a network switch)
+   or the kid's relay retry made it through; the rebuild path
+   (`createPcAndAnswer`) cancels it too, so a late retry offer never
+   fights a stale timer.
+3. If it fires on a still-dead link the session ends HONESTLY: phase
+   "failed" with the real cause ("the other phone went silent without
+   ending the session — its app was probably closed or killed by the
+   phone's battery manager, or it went offline"), the session-doc status
+   write rides the same `fail()` path every other owner failure uses,
+   and teardown cleans up. The timer body re-checks
+   `pc.connectionState() == CONNECTED` before failing — the belt for a
+   heal-vs-timer race.
+4. The PRE-connect FAILED branch is untouched: the kid's relay-retry
+   handshake (drop the dead pc, wait for the fresh offer) works exactly
+   as before — the new watchdog only owns the post-connect world.
+
+Also re-verified intact after the change: v1.23.12's H1 live-chunk
+channel hop, H2 zombie-mic guards (engine `stopped` + service
+`sessionScope.isActive`), #13 `@Volatile` client fields, #14 observer
+re-attach loops. All realtime kinds benefit (audio / camera /
+cam+audio / screen / screen+audio / control / check). No permission
+change, no manifest change, no rules change, no wire change, no Worker
+change, no disguise change. `scripts/verify_v1_23_13.py` — 22 checks
+ALL PASS.
+
 ## v1.23.12 — FULL-PROJECT AUDIT: 15 BUG FIXES
 
 Owner request (2026-11-06): "Tumi full project akbare nikhut vabe dekhe
