@@ -490,8 +490,14 @@ and `scripts/check_apk_v1_23_16.py` proves in the SHIPPED APKs that every
 critical class survived the shrinker (realtime engine + client + signaling,
 screenshot + escort, alarm, camera, audio, location, all three workers,
 serializers, WebRTC JNI surface, osmdroid, Crashlytics, Play Integrity)
-and that the icon mountain actually shrank (~11,500 icon classes ->
-the referenced few hundred). First install of this release: exercise the
+and that the icon mountain actually shrank. MEASURED ON THE SHIPPED
+ARTIFACTS: **33.99 -> 22.91 MB (full) / 22.95 MB (kid) — minus 11.1 MB
+(-32.6%)**; DEX 16.58 -> 5.49/5.50 MB compressed; icons-extended classes
+11,503 -> 85 (full) / 77 (kid); total dex descriptors 47,095 -> 19,513 /
+19,545; our package 1,818 -> 1,841 / 1,881 (fully intact — the blanket
+keep did its job). `scripts/check_apk_v1_23_16.py` — ALL PASS on both
+flavors (class survival + shrink counts + size thresholds + v2 signing
+block + manifest version). First install of this release: exercise the
 R8-sensitive paths once on each phone (realtime audio/screen/control,
 alarm, snapshot photo, screenshot, location, call recording) — the
 dex-level proof covers class survival; the real phone proves the rest.

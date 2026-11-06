@@ -55,11 +55,13 @@ def count_descriptors(dex_names, zf):
 
 def v2_block_present(apk_bytes):
     """Light check: an APK Signing Block v2 (id 0x7109871a) exists before
-    the CD (full verification is CI's apksigner job)."""
+    the CD (full verification is CI's apksigner job). Layout: the block
+    ends with size + the magic, so the ID-value records sit BEFORE the
+    magic string — the window must look BACKWARD from it."""
     i = apk_bytes.rfind(b"APK Sig Block 42")
     if i < 0:
         return False
-    window = apk_bytes[i:i + 2_000_000]
+    window = apk_bytes[max(0, i - 2_000_000):i]
     return struct.pack("<I", 0x7109871A) in window
 
 
@@ -92,9 +94,11 @@ OUR_CLASSES = [
     "com/signal/receiver/firebase/HeartbeatWorker",
     "com/signal/receiver/audio/PendingAudioWorker",
     "com/signal/receiver/calls/rec/CallRecUploadWorker",
-    # serialization (kotlinx.serializer reflective lookup)
+    # serialization (kotlinx.serializer reflective lookup; enums serialize
+    # via their Companion, classes via $$serializer — verified against the
+    # v1.23.15 unminified dex, which never had SignalType$$serializer)
     "com/signal/receiver/model/Signal$$serializer",
-    "com/signal/receiver/model/SignalType$$serializer",
+    "com/signal/receiver/model/SignalType$Companion",
     # firebase + decoy
     "com/signal/receiver/firebase/FirestoreRepository",
     "com/signal/receiver/firebase/FcmService",
