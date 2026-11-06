@@ -11,12 +11,14 @@ plugins {
     alias(libs.plugins.firebase.crashlytics)
 }
 
-// v1.22.7: minify is OFF again (see the release buildType note), so R8
-// produces no mapping file and the Crashlytics mapping-upload tasks are
-// skipped with NO-SOURCE — the release build stays network-free by itself.
-// The onlyIf { false } belt-and-braces block at the bottom of this file
-// stays in place so a future minify flip cannot break CI. With minify off,
-// Crashlytics stacks arrive UN-obfuscated (readable as-is).
+// v1.23.16: minify is ON — SHRINK-ONLY (see the release buildType note
+// for the full safety story). R8 removes unreachable library code but
+// never renames anything (-dontobfuscate) and never rewrites code bodies
+// (proguard-android.txt, not -optimize.txt), and every class of ours
+// survives a blanket keep in proguard-rules.pro. Because names are
+// untouched, Crashlytics stacks stay readable as-is; the mapping-upload
+// tasks stay no-ops (the onlyIf { false } belt-and-braces block at the
+// bottom of this file) and the release build stays network-free.
 
 android {
     namespace = "com.signal.receiver"
@@ -308,8 +310,35 @@ android {
         //      inside the owner's 45 s wait ceiling (the old 60 s could
         //      succeed AFTER the owner's gate closed — picture never shown,
         //      cloud copy left behind).
-        versionCode = 131
-        versionName = "1.23.15"
+        // v1.23.16: APK SLIM-DOWN, ZERO FEATURE CHANGE (owner request:
+        //      "app er shob feature akdom okhunno rekhe app kete soto kora
+        //      jabe? tobe kono feature e shamanno poriman shomosha houya
+        //      jabe na"). MEASURED FIRST, on the shipped v1.23.15 artifact:
+        //      33.99 MB total, of which DEX is 16.58 MB compressed (56.42 MB
+        //      raw — 47,095 class descriptors), WebRTC native libs 15.70 MB
+        //      (both arm ABIs — the v1.7.1 install-universality contract,
+        //      untouchable), res/ + resources.arsc only 1.45 MB (nothing to
+        //      win there). The fat was CODE NOBODY EXECUTES:
+        //      material-icons-extended ships ~11,500 icon classes of which
+        //      the UI references a few hundred, plus unused Play Services /
+        //      Guava / gRPC / protobuf / Firestore-internal / CameraX-video
+        //      code — because minify has been OFF since v1.22.7 (the
+        //      "reliability beats 13 MB" call). THE FIX: R8 SHRINK-ONLY in
+        //      the release buildType (see the buildType note for why this is
+        //      the most conservative minified build possible): our whole
+        //      package blanket-kept (measured: 1,818 of 47,095 descriptors =
+        //      3.9% — pinning it costs nothing), WebRTC/osmdroid/workers/
+        //      serializers already rule-pinned since v1.22.5, -dontobfuscate
+        //      (names survive — readable stacks + name-reflection safe),
+        //      optimizer OFF. Resource shrinking stays OFF (nothing to win,
+        //      zero getIdentifier() in the tree). NO Kotlin source change, NO
+        //      manifest change, NO dependency change: every feature is
+        //      byte-for-byte the v1.23.15 code, only the release packaging
+        //      amputates dead library code. Delivery proof:
+        //      scripts/check_apk_v1_23_16.py verifies in the SHIPPED APKs
+        //      that every critical class survived the shrinker.
+        versionCode = 132
+        versionName = "1.23.16"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -421,22 +450,46 @@ android {
 
     buildTypes {
         release {
-            // v1.22.7 (owner decision): shrinking is OFF again. v1.22.5 turned
-            // it on (AGP 8.7.3 fixed the old material-icons R8 crash and the
-            // APK dropped 33.7 -> 20.8 MB), but the release shipped WITHOUT
-            // real-device verification of the R8-sensitive paths (WebRTC JNI
-            // callbacks, reflective WorkManager workers, kotlinx.serialization
-            // and Firestore model reflection) — a mis-stripped path there is a
-            // RUNTIME failure on a phone we cannot debug remotely. Reliability
-            // beats 13 MB: minify stays off until the keep-rule set is proven
-            // on a real phone (install a minified LOCAL build, exercise
-            // realtime/alarm/camera/screenshot, then flip isMinifyEnabled back
-            // and watch CI). AGP 8.7.3 + the leaner proguard-rules.pro stay —
-            // re-enabling later is a two-line change. APK returns to ~33 MB.
-            isMinifyEnabled = false
+            // v1.23.16 (owner request "kete soto kora"): R8 SHRINK-ONLY -
+            // the most conservative possible first minified release,
+            // answering the v1.22.7 worry ("a mis-stripped path there is
+            // a RUNTIME failure on a phone we cannot debug remotely") by
+            // leaving nothing TO mis-strip:
+            //   * -dontobfuscate (proguard-rules.pro): NO renaming - every
+            //     class/method/field name survives, so Crashlytics stacks
+            //     stay readable AND every name-based reflection
+            //     (WorkManager worker class-name strings, kotlinx.
+            //     serialization serializer lookups) keeps matching even if
+            //     a keep rule were ever incomplete.
+            //   * proguard-android.txt (NOT -optimize.txt): the optimizer
+            //     is OFF - R8 never inlines or rewrites code bodies; it
+            //     only REMOVES code no kept entry point can reach.
+            //   * -keep class com.signal.receiver.** { *; }: every class
+            //     of ours survives whole (measured 1,818 of 47,095 dex
+            //     descriptors = 3.9%; the shrink prize is all library
+            //     fat - ~11,500 unused icons-extended classes, unused
+            //     Play Services / Guava / gRPC / protobuf, ...).
+            //   * The v1.22.7 R8-sensitive list each has a
+            //     belt-and-braces rule (in proguard-rules.pro since
+            //     v1.22.5): WebRTC JNI (blanket org.webrtc.**),
+            //     reflective WorkManager workers, kotlinx.serialization,
+            //     Firestore model classes, osmdroid.
+            //   * isShrinkResources stays false: res/ is 0.64 MB +
+            //     0.81 MB arsc - nothing to win, and the tree has zero
+            //     getIdentifier() dynamic lookups to risk.
+            // What ships is the SAME feature code as v1.23.15 with the
+            // dead library code amputated. CI's aapt2 badging + apksigner
+            // v2 verification cover the minified artifacts, and
+            // scripts/check_apk_v1_23_16.py proves class survival + the
+            // shrink in the shipped APKs. (v1.22.7 history: v1.22.5 had
+            // flipped full optimize+obfuscate on and measured 33.7 ->
+            // 20.8 MB, but shipped without real-device verification;
+            // that unproven shape is what v1.22.7 rolled back. This
+            // release is a deliberately weaker, safer subset of it.)
+            isMinifyEnabled = true
             isShrinkResources = false
             proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
+                getDefaultProguardFile("proguard-android.txt"),
                 "proguard-rules.pro"
             )
             // v1.18.0 (A1/A3): release signs with the secret-provided key when
@@ -586,13 +639,12 @@ dependencies {
     implementation("io.getstream:stream-webrtc-android:1.1.3")
 }
 
-// v1.22.5 (audit D4): minify is back on (see the release buildType note),
-// which re-activates Crashlytics' mapping-file upload tasks inside
-// assembleRelease. Uploading needs a FIREBASE_TOKEN this repo does not
-// have, so the upload tasks are turned into a no-op: the release build
-// stays network-free exactly as in v1.22.3/v1.22.4. Crash reports keep
-// flowing — only their stack frames stay R8-obfuscated until a
-// FIREBASE_TOKEN secret is added and this block is removed.
+// v1.22.5 (audit D4), refreshed v1.23.16: minify is ON (shrink-only),
+// so the Crashlytics mapping-upload tasks inside assembleRelease would
+// want a FIREBASE_TOKEN this repo does not have - they are turned into
+// a no-op: the release build stays network-free. With -dontobfuscate
+// the mapping R8 writes contains no renames, so Crashlytics stacks
+// remain readable as-is and this block is pure belt-and-braces.
 tasks.matching { it.name.startsWith("uploadCrashlyticsMappingFile") }.configureEach {
     onlyIf { false }
 }

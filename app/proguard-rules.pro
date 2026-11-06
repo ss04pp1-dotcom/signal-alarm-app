@@ -2,10 +2,39 @@
 # and "com.google.android.gms.** { *; }" rules that used to sit here are
 # GONE — both SDKs ship their own consumer rules inside their AARs, and the
 # blanket keeps pinned thousands of entry points, defeating the entire
-# shrinker the day minify turns on. (minify is OFF today; this file is the
-# contract for when it flips, and it must not start life as a no-op.)
+# shrinker. (v1.23.16: minify is ON now — this file is the LIVE contract.)
 -dontwarn com.google.firebase.**
 -dontwarn com.google.android.gms.**
+
+# v1.23.16 — THE SHRINK-ONLY CONTRACT. minify turned ON in the release
+# buildType as of v1.23.16, deliberately in its most conservative shape:
+#   • -dontobfuscate: R8 may REMOVE unreachable code but may never RENAME
+#     anything. Crashlytics stacks stay readable (the mapping upload is a
+#     no-op in CI — no FIREBASE_TOKEN), and every name-based reflection in
+#     the tree (WorkManager worker class names, kotlinx.serialization
+#     serializer lookups) keeps matching its strings even if a rule below
+#     were ever incomplete.
+#   • The optimizer is off (proguard-android.txt, not -optimize.txt) — code
+#     bodies are never inlined or rewritten; only unreachable code is
+#     removed.
+-dontobfuscate
+
+# v1.23.16 — readable stacks: keep source positions alongside the names
+# (with -dontobfuscate these stay the original file/line values).
+-keepattributes SourceFile,LineNumberTable
+
+# v1.23.16 — OUR OWN PACKAGE, KEPT WHOLE. Measured on the v1.23.15 APK:
+# all of com.signal.receiver is 1,818 of 47,095 dex descriptors (3.9%) —
+# pinning it costs ~nothing and closes EVERY "our class got stripped" path
+# in one line: Firestore's reflective model mapping wherever a POJO lives,
+# the DataStore/serialization graphs, any future Class.forName on our
+# classes (the one reflective load in the tree — the debug-only App Check
+# factory — targets a com.google.firebase class and stays
+# runCatching-guarded either way). The shrink prize is all in the
+# LIBRARIES (unused material-icons-extended, Play Services, Guava, gRPC,
+# protobuf, ...), which their own consumer rules + the targeted rules
+# below handle.
+-keep class com.signal.receiver.** { *; }
 
 # Keep Kotlin metadata (Compose + reflection)
 -keep class kotlin.Metadata { *; }
@@ -51,8 +80,9 @@
 -dontwarn org.osmdroid.**
 
 # WorkManager instantiates worker classes REFLECTIVELY from the class name
-# stored in each WorkSpec (PendingAudioWorker, HeartbeatWorker) — R8 must
-# never rename or remove them, or every queued background job dies.
+# stored in each WorkSpec (PendingAudioWorker, HeartbeatWorker,
+# CallRecUploadWorker) — R8 must never rename or remove them, or every
+# queued background job dies.
 -keep class * extends androidx.work.ListenableWorker {
     <init>(...);
 }

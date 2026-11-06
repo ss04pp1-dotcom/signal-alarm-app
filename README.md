@@ -450,6 +450,62 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.16 — APK SLIM-DOWN (shrink-only R8): every feature untouched, the download much smaller
+
+Owner request (2026-11-06): "app er shob feature akdom okhunno rekhe app
+kete soto kora jabe? tobe kono feature e shamanno poriman shomosha houya
+jabe na" — make the APK smaller with every feature intact. Measured first,
+on a fresh download of the shipped v1.23.15 artifact: **33.99 MB total, of
+which DEX is 16.58 MB compressed (56.42 MB raw — 47,095 class
+descriptors)**; WebRTC native libs 15.70 MB (both arm ABIs — the v1.7.1
+install-universality contract, untouchable); res/ + resources.arsc just
+1.45 MB. The fat was CODE NOBODY EXECUTES: **material-icons-extended ships
+~11,500 icon classes** of which the UI references a few hundred, plus
+unused Play Services / Guava / gRPC / protobuf / Firestore-internal /
+CameraX-video code — minify has been OFF since v1.22.7 (then an owner
+reliability call: "reliability beats 13 MB"). versionCode 132.
+
+**The fix — R8 SHRINK-ONLY, the most conservative minified build possible:**
+
+- `-dontobfuscate` (proguard-rules.pro) — R8 removes unreachable code but
+  renames NOTHING. Crashlytics stacks stay readable (the mapping upload
+  stays a no-op — CI stays network-free), and every name-based reflection
+  in the tree (WorkManager worker class-name strings, kotlinx.serialization
+  serializer lookups) keeps matching its strings even if a keep rule were
+  ever incomplete.
+- `proguard-android.txt` instead of `-optimize.txt` — the optimizer is OFF:
+  code bodies are never inlined or rewritten. R8 only REMOVES code no kept
+  entry point can reach.
+- `-keep class com.signal.receiver.** { *; }` — every class of our own
+  survives whole. Measured: 1,818 of 47,095 dex descriptors (3.9%) — the
+  blanket keep costs ~nothing and closes every "our class got stripped"
+  path in one line (Firestore reflective model mapping wherever a POJO
+  lives, serialization graphs, any future reflective lookup).
+- The v1.22.7 R8-sensitive list each already had a belt-and-braces rule
+  since v1.22.5: WebRTC JNI (`-keep class org.webrtc.**`), reflective
+  WorkManager workers (`-keep class * extends androidx.work.ListenableWorker`),
+  kotlinx.serialization (`$$serializer` + Companion + model package),
+  osmdroid (blanket).
+- `isShrinkResources` stays **false** — the entire res/ tree is 0.64 MB +
+  0.81 MB arsc; there is nothing to win and the tree has zero dynamic
+  resource lookups (`getIdentifier`), so why add a risk class for nothing.
+
+Untouched: every Kotlin source file, the manifest, every dependency, every
+resource — the feature code is byte-for-byte v1.23.15's; only the release
+packaging drops dead library code. The unit tests still run on unminified
+debug variants; CI's aapt2 badging + apksigner v2 verification cover the
+minified artifacts; `scripts/verify_v1_23_16.py` — 29 checks ALL PASS
+(v1.23.15's script still passes everything except its own version pins) —
+and `scripts/check_apk_v1_23_16.py` proves in the SHIPPED APKs that every
+critical class survived the shrinker (realtime engine + client + signaling,
+screenshot + escort, alarm, camera, audio, location, all three workers,
+serializers, WebRTC JNI surface, osmdroid, Crashlytics, Play Integrity)
+and that the icon mountain actually shrank (~11,500 icon classes ->
+the referenced few hundred). First install of this release: exercise the
+R8-sensitive paths once on each phone (realtime audio/screen/control,
+alarm, snapshot photo, screenshot, location, call recording) — the
+dex-level proof covers class survival; the real phone proves the rest.
+
 ## v1.23.15 — CAPTURE-COLLISION HARDENING: the full line-by-line realtime+snapshot re-audit
 
 Owner request (2026-11-06): "রিয়াল টাইম এর সব ফিচার এরপর স্ন্যাপশট সহ
