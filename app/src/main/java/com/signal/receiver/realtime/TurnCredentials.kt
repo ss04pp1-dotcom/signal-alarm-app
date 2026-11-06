@@ -232,6 +232,28 @@ object TurnCredentials {
     }.getOrNull()
 
     /**
+     * v1.23.17: drop every cached credential (memory + disk). Called when a
+     * relay-capable session still produced ZERO relay candidates on THIS
+     * phone — the signature of a DEAD credential: the Worker's pre-v1.23.17
+     * cache could serve an already-expired credential with a fresh-looking
+     * expiresAt (it stamped serve-time + 12 h on a credential minted hours
+     * earlier), and this cache then honored that lie for up to 10 MORE
+     * hours — every relay allocation 401'd and realtime died on carrier
+     * NATs until the app was restarted. Invalidating costs the NEXT session
+     * one fresh fetch (~1 s); it only ever runs after a session already
+     * failed, so a live session is never disturbed. A false positive (TURN
+     * merely blocked by the network, credential fine) loses nothing but
+     * that same single re-fetch.
+     */
+    fun invalidate(context: Context) {
+        memoryCache = null
+        memoryCacheExpiresAt = 0L
+        runCatching { File(context.filesDir, CACHE_FILE).delete() }
+            .onFailure { Log.w(TAG, "TURN cache delete failed: ${it.message}") }
+        Log.i(TAG, "TURN credential cache invalidated — this side produced 0 relay candidates")
+    }
+
+    /**
      * v1.15.2 KID-SIDE SEEDING: cache a credential JSON that arrived via the
      * session doc (the owner's copy — see RealtimeService). Without this,
      * a kid whose own network blocks the credential endpoint re-fails its

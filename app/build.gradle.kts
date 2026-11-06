@@ -337,8 +337,41 @@ android {
         //      amputates dead library code. Delivery proof:
         //      scripts/check_apk_v1_23_16.py verifies in the SHIPPED APKs
         //      that every critical class survived the shrinker.
-        versionCode = 132
-        versionName = "1.23.16"
+        // v1.23.17: REALTIME POST-MORTEM (owner request: "Realtime thik
+        //      vabe kaj korse na kno? Realtime chalu theke shuru kore api
+        //      app er shob kisu dekho push shoho shob dekho thik ase naki")
+        //      - a full audit of the realtime chain from session start
+        //      through push, backends, signaling, TURN and WebRTC, PLUS a
+        //      dex class-set diff of the shipped v1.23.15 vs v1.23.16 kid
+        //      APKs proving the shrink-only R8 build removed nothing
+        //      runtime-needed (25,795 descriptors removed: icons-extended
+        //      11,365, dead library code, and javac synthetic-lambda
+        //      rewrites; com/signal/receiver intact, org/webrtc intact,
+        //      play-core integrity intact, gRPC/protobuf/firestore intact).
+        //      The one REAL bug found was in the Cloudflare Worker's TURN
+        //      credential cache: it stamped expiresAt = SERVE-time + 12 h
+        //      on a credential MINTED when the cache entry was created, so a
+        //      long-lived isolate served ALREADY-DEAD credentials with a
+        //      fresh-looking expiry - both phones cached the lie for up to
+        //      10 more hours, every TURN allocation 401'd (relay=0 on both
+        //      sides), and realtime was dead on carrier NATs until the app
+        //      was restarted (the "realtime worked yesterday" pattern).
+        //      FIX (worker, auto-deployed by deploy-backends.yml): the
+        //      served expiresAt is now the credential's REAL death
+        //      (mint + 12 h) and the cache itself dies 10 h after the MINT
+        //      - every served credential keeps >= 2 h of true life.
+        //      FIX (app, self-healing): TurnCredentials.invalidate() - when
+        //      a relay-capable session still produced ZERO relay candidates
+        //      on this phone (the dead-credential signature), the memory +
+        //      disk caches are dropped so the NEXT session fetches fresh
+        //      credentials; wired into RealtimeService (attempt-1 dead +
+        //      relay-only-attempt-2 dead) and RealtimeClient (owner-side
+        //      failure report). No wire change, no rules change, no
+        //      permission change - a dead-credential situation now
+        //      self-corrects on the very next session instead of persisting
+        //      for hours.
+        versionCode = 133
+        versionName = "1.23.17"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

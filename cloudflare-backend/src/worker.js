@@ -803,10 +803,22 @@ function safeJsonParse(s) {
 // ---------------------------------------------------------------------------
 
 let cachedTurnBody = null;
-let cachedTurnExpiresAt = 0; // epoch ms
+let cachedTurnExpiresAt = 0; // epoch ms — the credential's REAL death
+// v1.23.17 (realtime post-mortem): when the cached credential was actually
+// MINTED. The old code stamped `expiresAt = now + 12h` on every SERVE —
+// but the credential was minted when the CACHE ENTRY was created, so a
+// long-lived isolate's cache handed out credentials that were ALREADY DEAD
+// (or hours from death) with a fresh-looking expiry. Honest clients honored
+// the lie and cached them for up to 10 MORE hours; every TURN allocation
+// then 401'd — relay=0 on both sides, realtime dead on carrier NATs until
+// the app was restarted (the "realtime worked yesterday, not today" bug).
+// The fix: track the mint time, serve the REAL expiry (mint + TTL), and let
+// the cache die 10 h after the MINT (never after the latest serve).
+let cachedTurnMintedAt = 0; // epoch ms
 const TURN_CRED_TTL_SEC = 43200; // 12 h
-// 10 h isolate window (>= 2 h of life in every served credential; the
-// response carries expiresAt so honest clients cache by REAL remaining life).
+// 10 h isolate window counted FROM THE MINT (>= 2 h of true life in every
+// served credential; the response carries the REAL expiresAt so honest
+// clients cache by true remaining life).
 const TURN_CACHE_MS = 10 * 3600 * 1000;
 
 async function handleTurn(request, env) {
@@ -883,6 +895,8 @@ async function handleTurn(request, env) {
       headers: { 'Content-Type': 'application/json' },
     });
   }
+  // v1.23.17: mintedAt anchors BOTH the served expiry and the cache window.
+  const mintedAt = Date.now();
   let res;
   try {
     res = await fetch(
@@ -914,13 +928,19 @@ async function handleTurn(request, env) {
   if (!data || !Array.isArray(data.iceServers) || data.iceServers.length === 0) {
     return json({ error: 'turn_bad_response' }, 502);
   }
-  // expiresAt (epoch ms) = the mint timestamp + the credential TTL. Clients
-  // (app v1.15.2+) cache by REAL remaining life — never past its death.
+  // expiresAt (epoch ms) = the MINT timestamp + the credential TTL — the
+  // credential's REAL death, unchanged no matter how late in the cache
+  // window this body is served. Clients (app v1.15.2+) cache by true
+  // remaining life — never past its death.
   cachedTurnBody = JSON.stringify({
     iceServers: data.iceServers,
-    expiresAt: now + TURN_CRED_TTL_SEC * 1000,
+    expiresAt: mintedAt + TURN_CRED_TTL_SEC * 1000,
   });
-  cachedTurnExpiresAt = now + TURN_CACHE_MS;
+  cachedTurnMintedAt = mintedAt;
+  // v1.23.17: the cache dies 10 h after the MINT (not after the latest
+  // serve): a credential is never served past mint+10h, so every holder
+  // sees >= 2 h of true life, and the next request after that re-mints.
+  cachedTurnExpiresAt = mintedAt + TURN_CACHE_MS;
   return new Response(cachedTurnBody, {
     status: 200,
     headers: { 'Content-Type': 'application/json' },

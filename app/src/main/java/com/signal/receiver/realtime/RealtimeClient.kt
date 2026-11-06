@@ -1486,6 +1486,21 @@ class RealtimeClient(private val context: Context) {
         val kidReport = s?.kidDiag
         val kidCounts = RealtimeEngine.countCandidates(s?.kidCandidates ?: emptyList())
         val own = RealtimeEngine.countCandidates(ownCandidates)
+        // v1.23.17 (realtime post-mortem): THIS phone had TURN servers
+        // configured (own fetch or the kid's shared copy) yet produced ZERO
+        // relay candidates — the dead-credential signature on the owner side
+        // (the pre-v1.23.17 Worker could serve an already-expired credential
+        // with a fresh-looking expiry, and this phone's cache honored the
+        // lie). Drop the cache so the NEXT session re-fetches fresh ones.
+        // Only ever reached on a FAILED session's report path, so nothing
+        // in-flight is disturbed; a false positive (TURN merely network-
+        // blocked) costs one ~1 s re-fetch next session.
+        val relayConfigured =
+            dynamicIceServers.any { srv -> srv.urls.any { it.startsWith("turn") } } ||
+                sharedKidIce.any { srv -> srv.urls.any { it.startsWith("turn") } }
+        if (relayConfigured && own.contains("relay=0")) {
+            TurnCredentials.invalidate(context)
+        }
         return buildString {
             if (!kidReport.isNullOrBlank()) {
                 append("\nKid phone: ").append(kidReport)

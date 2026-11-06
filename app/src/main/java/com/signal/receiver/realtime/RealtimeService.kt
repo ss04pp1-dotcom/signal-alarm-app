@@ -798,6 +798,24 @@ class RealtimeService : LifecycleService() {
                                                 "; owner " +
                                                 RealtimeEngine.countCandidates(ownerCandidatesSeen)
                                         )
+                                        // v1.23.17 (realtime post-mortem): attempt 1
+                                        // was relay-CAPABLE (credentials were
+                                        // resolved) yet THIS phone allocated
+                                        // ZERO relay candidates — the signature
+                                        // of a DEAD cached credential (the
+                                        // pre-v1.23.17 Worker could serve one
+                                        // with a fresh-looking expiry; see
+                                        // TurnCredentials.invalidate). Drop the
+                                        // cache so the NEXT session fetches
+                                        // fresh ones — THIS session's retry
+                                        // uses the servers already resolved
+                                        // into retryServers above, so nothing
+                                        // in-flight is disturbed.
+                                        if (dead.ownCandidateCounts()
+                                                .contains("relay=0")
+                                        ) {
+                                            TurnCredentials.invalidate(applicationContext)
+                                        }
                                         runCatching { dead.stop() }
                                         diag("attempt 2 started: relay-only engine (turn.cloudflare.com candidates only)")
                                         if (ownTurnJson == null) {
@@ -848,6 +866,17 @@ class RealtimeService : LifecycleService() {
                                             }
                                         }
                                         diag(verdict)
+                                        // v1.23.17 (realtime post-mortem): a
+                                        // RELAY-ONLY engine that still produced
+                                        // ZERO relay candidates is the clearest
+                                        // dead-credential signature there is —
+                                        // the credential was handed to WebRTC
+                                        // and every allocation was refused.
+                                        // Invalidate so the next session
+                                        // re-fetches fresh credentials.
+                                        if (kidCounts.contains("relay=0")) {
+                                            TurnCredentials.invalidate(applicationContext)
+                                        }
                                         eScope.launch {
                                             RealtimeSignaling.setStatus(sessionId, "failed")
                                         }

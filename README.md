@@ -450,6 +450,63 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.17 — REALTIME POST-MORTEM: dead TURN credentials fixed (Worker + app self-healing)
+
+Owner request (2026-11-06): "Realtime thik vabe kaj korse na kno? Realtime
+chalu theke shuru kore api app er shob kisu dekho push shoho shob dekho
+thik ase naki" — a full audit of the realtime chain from session start
+through push, both backends, Firestore signaling, TURN and WebRTC.
+versionCode 133.
+
+**First, the v1.23.16 shrink was proven innocent**: a dex class-set diff of
+the shipped v1.23.15 vs v1.23.16 kid APKs (all 4 dex string pools parsed
+per version) shows the 25,795 removed descriptors are exactly
+material-icons-extended (11,365), unreachable library code (Play Services /
+Guava / gRPC / protobuf / Firestore-internal / CameraX-video dead paths),
+and javac synthetic-lambda rewrites (D8 vs R8 desugaring — equivalent code,
+different synthetic names). `com/signal/receiver` intact, `org/webrtc`
+intact, `play.core.integrity` intact (76 → 77, one lambda outline), gRPC /
+protobuf / FCM / Crashlytics / WorkManager internals intact. Both backends
+probed live (401/403 auth walls answering correctly); `ENFORCE_APP_CHECK`
+is OFF (observation mode), so App Check cannot block anything; the
+rt_sessions rules and every realtime/kid/owner code path re-read clean.
+
+**The real bug — the Worker's TURN credential cache lied about expiry.**
+`handleTurn` stamped `expiresAt: now + 12h` on every SERVE, but the
+credential was MINTED when the cache entry was created. A long-lived
+isolate's cache therefore handed out credentials that were already dead
+(or hours from death) with a fresh-looking expiry. Honest clients honored
+the lie and cached them for up to 10 MORE hours (app TTL 10 h, capped by
+the bogus expiresAt) — every TURN allocation then 401'd: **relay=0 on both
+sides, the relay-only retry also dead, and realtime completely down on
+carrier-NAT networks until the app was restarted** — the exact "realtime
+worked yesterday, fails today" pattern. Intermittent by nature: it depends
+on how old the isolate's cache entry was when your phones last fetched.
+
+**Fix, Worker side (auto-deployed by deploy-backends.yml on this push):**
+the served `expiresAt` is now the credential's REAL death (`mint + 12h`),
+and the cache itself dies 10 h after the MINT — never after the latest
+serve — so every served credential keeps >= 2 h of true life and the next
+request after that re-mints.
+
+**Fix, app side (self-healing, both flavors):**
+`TurnCredentials.invalidate()` drops the memory + disk credential caches,
+and it is called wherever the dead-credential signature appears — a
+relay-capable session that still produced ZERO relay candidates on this
+phone: RealtimeService's attempt-1-dead branch and relay-only-attempt-2
+branch (kid side), RealtimeClient's failure report (owner side). The
+current session is never disturbed (it already failed); the NEXT session
+fetches fresh credentials. A false positive (TURN merely network-blocked)
+costs one ~1 s re-fetch. No wire change, no rules change, no permission
+change. After installing v1.23.17, one failed session is all it takes to
+flush a dead credential — no more app restarts to fix realtime.
+
+Untouched: everything else in the audit came back clean — the capture
+ladder, escort, watchdogs, relay-retry logic, candidate batching, push
+backends, pairing, rules. `scripts/verify_v1_23_17.py` — 30 checks ALL
+PASS (v1.23.16's script still passes everything except its own version
+pins + git file set).
+
 ## v1.23.16 — APK SLIM-DOWN (shrink-only R8): every feature untouched, the download much smaller
 
 Owner request (2026-11-06): "app er shob feature akdom okhunno rekhe app
