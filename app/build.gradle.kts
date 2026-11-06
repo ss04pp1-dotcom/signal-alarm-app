@@ -498,8 +498,47 @@ android {
         //      already covers the new perm key), NO manifest change (WAKE_LOCK
         //      permission already covers WifiLock), NO Worker change,
         //      disguise untouched, every prior realtime behavior untouched.
-        versionCode = 136
-        versionName = "1.23.20"
+        //
+        // v1.23.21: POWER CONSOLE — every device-admin power, EACH ON ITS
+        //      OWN SCREEN (owner request: "Ei permission e joto gulor option
+        //      ase...shob gula mane ei device admin ba jei permission name
+        //      i hok shei permission er fole joto gulo power feature ase
+        //      ami shob chai..akdom joto gulo shob.akdom alada screen e
+        //      alada feature hishebe"). A new bottom-bar POWER tab:
+        //      (1) the v1.23.20 keep-alive grants re-homed one screen each;
+        //      (2) the four v1.23.19 security powers re-homed one screen
+        //          each (lock / new PIN / wipe now with the optional
+        //          WIPE_EXTERNAL_STORAGE SD-card erase / camera block);
+        //      (3) every REMAINING plain-admin DevicePolicyManager power:
+        //          setMaximumFailedPasswordsForWipe (wrong-PIN auto-wipe,
+        //          <limit-password/> added to the policy XML), wrong-PIN
+        //          lockout (setPasswordAttemptTimeout), screen-lock timeout
+        //          cap (setMaximumTimeToLock), screen-capture block
+        //          (setScreenCaptureDisabled, with the honest warning that
+        //          it also blacks the owner's own snapshots/live screen),
+        //          the six keyguard powers (fingerprint / face+iris /
+        //          Smart Lock / lock-screen notifications / lock-screen
+        //          camera / lock-screen shortcuts+widgets via
+        //          setKeyguardDisabledFeatures), force network time
+        //          (setAutoTimeRequired), minimum PIN length
+        //          (setPasswordQuality + setPasswordMinimumLength);
+        //      (4) two WRITE_SETTINGS screen powers on the kid phone:
+        //          remote screen-off timeout (SCREEN_OFF_TIMEOUT, with the
+        //          original-value backup file for an honest restore) and
+        //          stay-awake-while-charging (STAY_ON_WHILE_PLUGGED_IN) —
+        //          the WRITE_SETTINGS appop declared + granted via a new
+        //          optional kid chain step (write_settings).
+        //      Wire: ONE new admin_power signal (message "key=value") +
+        //      ONE compact powerCfg device-doc string (the camBlockedOn
+        //      self-heal shape — owner merge-writes the full state, kid
+        //      applies one key on signal and RE-ASSERTS the whole state at
+        //      every presence tick). Codec unit-tested; every DPM call
+        //      runCatching-wrapped with honest refusal reasons surfaced in
+        //      the owner UI. Kid flavor shows nothing new (its chain gains
+        //      only the optional step); disguise + all prior features
+        //      untouched.
+        versionCode = 137
+        versionName = "1.23.21"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

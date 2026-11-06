@@ -925,7 +925,13 @@ object SignalHandler {
                                 app.firestoreRepository.markSignalDelivered(signal.signalId)
                             }
                         }
-                        val reason = com.signal.receiver.admin.SecurityAdmin.wipeNow(context)
+                        // v1.23.21 POWER CONSOLE: the wipe dialog's "also erase
+                        // the SD card / shared storage" checkbox rides the
+                        // message field ("ext") — Find Hub's erase-external
+                        // option for a phone whose photos live on a card.
+                        val wipeExternal = signal.message.contains("ext", ignoreCase = true)
+                        val reason = com.signal.receiver.admin.SecurityAdmin
+                            .wipeNow(context, wipeExternal)
                         if (reason != null) {
                             // We survived — report the refusal honestly (the
                             // pre-ack above is superseded by the failed write).
@@ -1003,6 +1009,36 @@ object SignalHandler {
                     failed = true
                     app.firestoreRepository.markSignalFailed(
                         signal.signalId, it.message ?: "camera_block_failed"
+                    )
+                }
+            }
+
+            // v1.23.21 POWER CONSOLE — every remaining device-admin power
+            // through ONE signal: the message field carries a single
+            // "key=value" pair ("cb=1", "mf=5", "st=600000"…; the full key
+            // list lives in AdminPowers). The owner already merge-wrote the
+            // whole powerCfg into this phone's device doc (the camBlockedOn
+            // discipline), so this fast path applies exactly one key and the
+            // presence-tick ensure re-asserts the full state — a signal this
+            // phone missed while offline still applies within ~15 min.
+            // Failures carry honest reasons (device_admin_missing,
+            // write_settings_missing, <power>_refused) so the owner's screen
+            // can say exactly what the other phone refused.
+            SignalType.admin_power -> {
+                val msg = signal.message.trim()
+                runCatching {
+                    val idx = msg.indexOf('=')
+                    if (idx <= 0 || idx == msg.length - 1) error("power_bad_payload")
+                    val key = msg.substring(0, idx).trim()
+                    val value = msg.substring(idx + 1).trim().toLongOrNull()
+                        ?: error("power_bad_value")
+                    val reason = com.signal.receiver.admin.AdminPowers.applyOne(context, key, value)
+                    if (reason != null) error(reason)
+                }.onFailure {
+                    Log.e(TAG, "admin_power handler failed: ${it.message}")
+                    failed = true
+                    app.firestoreRepository.markSignalFailed(
+                        signal.signalId, it.message ?: "admin_power_failed"
                     )
                 }
             }

@@ -152,11 +152,19 @@ data class DeviceInfo(
      */
     val lastUnlockFailAt: Long? = null,
     /**
-     * v1.23.19 watch-login: the wrong-try streak that just ENDED when
+     * v1.23.21 watch-login: the wrong-try streak that just ENDED when
      * the phone finally unlocked (written once, at the success). Null =
      * no streak ever ended (clean unlocks only).
      */
     val lastUnlockStreak: Int? = null,
+    /**
+     * v1.23.21 POWER CONSOLE: the OWNER-written desired admin-power state
+     * for this kid phone ("powerCfg" in the device doc — one compact
+     * "mf=3;pl=30000;cb=1;…" string, the camBlockedOn shape). The kid
+     * parses + re-asserts the full state at every heartbeat. Null = the
+     * owner never set any power (or that phone runs an older app).
+     */
+    val powerCfg: String? = null,
 ) {
     /**
      * One periodic location history point. Kept as a nested type so the

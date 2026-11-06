@@ -57,15 +57,21 @@ object SecurityAdmin {
         if (isAdminActive(context)) null else "device_admin_missing"
 
     /**
-     * Factory-reset the phone (internal storage — the dialog's "erase all
-     * data" wording). Returns null when the wipe was issued, an honest
-     * reason otherwise. NOTE: on success the process dies shortly after;
-     * callers must ack the command BEFORE calling this.
+     * Factory-reset the phone (the dialog's "erase all data" wording).
+     * Returns null when the wipe was issued, an honest reason otherwise.
+     * NOTE: on success the process dies shortly after; callers must ack
+     * the command BEFORE calling this. v1.23.21: [external] adds the
+     * WIPE_EXTERNAL_STORAGE flag — Find Hub's "also erase the SD card /
+     * shared storage" option (photos on a card, downloads on shared
+     * emulated storage) for a phone whose memories live there.
      */
-    fun wipeNow(context: Context): String? {
+    fun wipeNow(context: Context, external: Boolean = false): String? {
         val dpm = dpm(context) ?: return "wipe_failed"
         if (!isAdminActive(context)) return "device_admin_missing"
-        return runCatching { dpm.wipeData(0) }
+        val flags = if (external) {
+            android.app.admin.DevicePolicyManager.WIPE_EXTERNAL_STORAGE
+        } else 0
+        return runCatching { dpm.wipeData(flags) }
             .fold({ null }, {
                 Log.w(TAG, "wipeData refused: ${it.message}")
                 "wipe_failed"

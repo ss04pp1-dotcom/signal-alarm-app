@@ -107,6 +107,28 @@ enum class SignalType {
      * camera never costs the owner their own view.
      */
     camera_block,
+    /**
+     * v1.23.21 POWER CONSOLE — every remaining device-admin power, one
+     * signal. The message field carries a single "key=value" pair
+     * ("cb=1", "mf=5", "st=600000" …) — the keys are the AdminPowers
+     * codec's (mf/pl/lt/cb/fp/fc/sm/nf/cm/sc/at/mp/st/so). The owner's
+     * powerCfg device-doc field is the slow-path source of truth (merge-
+     * written BEFORE this signal fires, the camBlockedOn shape), the
+     * presence-tick ensure re-asserts the full state, so a signal the kid
+     * phone missed while offline still applies within ~15 min.
+     */
+    admin_power,
+    /**
+     * v1.23.21 POWER CONSOLE — every remaining device-admin power, one
+     * signal. The message field carries a single "key=value" pair
+     * ("cb=1", "mf=5", "st=600000" …) — the keys are the AdminPowers
+     * codec's (mf/pl/lt/cb/fp/fc/sm/nf/cm/sc/at/mp/st/so). The owner's
+     * powerCfg device-doc field is the slow-path source of truth (merge-
+     * written BEFORE this signal fires, the camBlockedOn shape), the
+     * presence-tick ensure re-asserts the full state, so a signal the kid
+     * phone missed while offline still applies within ~15 min.
+     */
+    admin_power,
     /** v1.19.0 ACCOUNT LINK: the owner remotely delivers the shared account
      *  (email + password, RSA-encrypted to THIS device's public key) to a
      *  phone that has no account UI — the sold/kid flavor. The receiver

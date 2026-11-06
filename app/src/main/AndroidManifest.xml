@@ -43,6 +43,15 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- v1.23.21 POWER CONSOLE: "Modify system settings" special access —
+         carries the owner's two remote SCREEN powers on the kid phone
+         (screen-off timeout + stay-awake-while-charging, Settings.System
+         writes). Declared + granted via the special-access page the
+         permission chain opens once; a refused grant never blocks
+         anything else (the kid answers write_settings_missing). -->
+    <uses-permission
+        android:name="android.permission.WRITE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
     <!-- v1.9.0 CALLS + SMS report: read the kid phone's call log and SMS
          inbox/sent box on the owner's demand (parental monitoring of the

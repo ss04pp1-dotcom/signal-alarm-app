@@ -195,6 +195,9 @@ class FirestoreRepository(
                 unlockFails = (doc.get("unlockFails") as? Long)?.toInt(),
                 lastUnlockFailAt = (doc.get("lastUnlockFailAt") as? Long),
                 lastUnlockStreak = (doc.get("lastUnlockStreak") as? Long)?.toInt(),
+                // v1.23.21 POWER CONSOLE: the owner-written desired admin-power
+                // state (one compact cfg string — see AdminPowers).
+                powerCfg = doc.getString("powerCfg")?.take(400),
             )
         }
     }
@@ -1588,6 +1591,33 @@ class FirestoreRepository(
     suspend fun readDeviceCamBlockedOn(deviceId: String): Boolean? = runCatching {
         fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
             .get().await().getBoolean("camBlockedOn")
+    }.getOrNull()
+
+    // =========================================================================
+    // v1.23.21 — POWER CONSOLE (every device-admin power, one cfg string)
+    // =========================================================================
+
+    /**
+     * Owner side: write the FULL desired admin-power cfg for ONE kid phone
+     * (field "powerCfg" on its device doc) — the setDeviceCamBlockedOn
+     * shape for the whole fourteen-key state at once. Merge-write; the kid
+     * applies + re-asserts it at its next heartbeat even when it never saw
+     * the matching admin_power signal.
+     */
+    suspend fun setDevicePowerCfg(deviceId: String, cfg: String): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .set(mapOf("powerCfg" to cfg.take(400)), com.google.firebase.firestore.SetOptions.merge())
+            .await()
+    }
+
+    /**
+     * Kid side: read the owner's desired admin-power cfg from THIS phone's
+     * device doc. Null when the owner never set any power — the ensure
+     * then returns without touching a single DPM call.
+     */
+    suspend fun readDevicePowerCfg(deviceId: String): String? = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .get().await().getString("powerCfg")
     }.getOrNull()
 
     /**

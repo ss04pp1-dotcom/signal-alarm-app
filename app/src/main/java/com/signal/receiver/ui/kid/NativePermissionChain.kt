@@ -354,6 +354,21 @@ private fun nativeSteps(): List<NativePermStep> {
             check = { it.isDataSaverExempt() },
             open = { it.openDataSaverSettings() },
         ),
+        // v1.23.21 POWER CONSOLE — MODIFY SYSTEM SETTINGS (optional): the
+        // WRITE_SETTINGS appop is what carries the owner's two remote
+        // SCREEN powers — the screen-off timeout (keep the display awake
+        // longer / lock it faster) and STAY-AWAKE-WHILE-CHARGING. Without
+        // the grant the kid phone answers "write_settings_missing" and
+        // the owner's Power Console says exactly that; every other power
+        // works without this step, so it must never gate completion.
+        NativePermStep(
+            key = "write_settings",
+            isRuntime = false,
+            isSettingsWalk = true,
+            optional = true,
+            check = { it.isWriteSettingsGranted() },
+            open = { it.openWriteSettingsSettings() },
+        ),
         // EMUI AUTOSTART (optional, Huawei/Honor only): the startup-manager
         // switches are THE thing that keeps EMUI from killing the
         // monitoring stack after a few screen-off hours -- and no Android

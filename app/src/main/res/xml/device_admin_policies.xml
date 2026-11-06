@@ -18,5 +18,14 @@
         <wipe-data />
         <disable-camera />
         <disable-keyguard-features />
+        <!-- v1.23.21 POWER CONSOLE: the password-policy family the owner's
+             new screens drive — setMaximumFailedPasswordsForWipe (auto-wipe
+             after N wrong PINs), setPasswordAttemptTimeout (wrong-PIN
+             lockout), setPasswordQuality + setPasswordMinimumLength
+             (minimum PIN length). Adding declarations to an ALREADY-ENABLED
+             admin takes effect at the next app update (Android parses the
+             live XML — no re-activation needed), same as the v1.23.19 set
+             above. -->
+        <limit-password />
     </uses-policies>
 </device-admin>

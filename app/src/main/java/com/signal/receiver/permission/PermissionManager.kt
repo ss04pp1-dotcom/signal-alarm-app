@@ -485,6 +485,39 @@ class PermissionManager(private val context: Context) {
         openAppSettings()
     }
 
+    // --- Modify system settings (v1.23.21 POWER CONSOLE) ---
+
+    /**
+     * v1.23.21 POWER CONSOLE: true when this app holds the "Modify system
+     * settings" special access (WRITE_SETTINGS appop). On the KID phone it
+     * is what lets the owner's Power Console set the SCREEN TIMEOUT and
+     * the STAY-AWAKE-WHILE-CHARGING power remotely (Settings.System
+     * writes are silently ignored without it — the kid then answers
+     * "write_settings_missing" so the owner sees exactly what to repair).
+     */
+    fun isWriteSettingsGranted(): Boolean = runCatching {
+        Settings.System.canWrite(context)
+    }.getOrDefault(false)
+
+    /**
+     * Opens the system "Modify system settings" special-access page for
+     * THIS app (Settings → Apps → Special app access → Modify system
+     * settings → this app). No API can flip the toggle for the holder —
+     * the parent allows it once and the two screen powers become remote.
+     * Falls back to the app details page on ROMs without the direct action.
+     */
+    fun openWriteSettingsSettings() {
+        val intent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS).apply {
+            data = Uri.parse("package:${context.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { intent.resolveActivity(context.packageManager) }.getOrNull() != null) {
+            runCatching { context.startActivity(intent) }
+            return
+        }
+        openAppSettings()
+    }
+
     // --- Notification listener (v1.9.0 WhatsApp/Messenger notification report) ---
 
     /**

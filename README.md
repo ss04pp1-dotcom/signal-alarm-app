@@ -450,6 +450,70 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.21 — POWER CONSOLE: every device-admin power, each on its own screen
+
+Owner request (2026-11-06): "Ei permission e joto gulor option ase...shob
+gula mane ei device admin ba jei permission name i hok shei permission er
+fole joto gulo power feature ase ami shob chai..akdom joto gulo
+shob.akdom alada screen e alada feature hishebe" — every power feature
+the special permissions enable, each one as a completely separate feature
+on its own screen. versionCode 137.
+
+**A new bottom-bar POWER tab** (owner/full build only, between Control
+and Settings) whose hub lists EVERY power with its live state; each entry
+opens the feature's own dedicated screen — description, live state, the
+control itself, honest refusal texts. Two groups:
+
+* **This Phone — Keep-Alive** (the v1.23.20 grants re-homed, one screen
+  each): Battery Optimization, Exact Alarms, Background Data, the OEM
+  auto-start / protected-apps page.
+* **Other Phone — Device Admin Powers** — the complete surface:
+  * the four v1.23.19 powers re-homed one screen each — Lock Screen
+    Now, Set New Unlock PIN, Camera Block, Factory Reset (which now also
+    offers the **SD-card / shared-storage erase** via
+    `WIPE_EXTERNAL_STORAGE`);
+  * **Wrong-PIN Auto-Wipe** (`setMaximumFailedPasswordsForWipe`) —
+    typed-confirmation danger picker, `<limit-password/>` added to the
+    policy XML;
+  * **Wrong-PIN Lockout** (`setPasswordAttemptTimeout`);
+  * **Screen Lock Timeout** cap (`setMaximumTimeToLock`);
+  * **Screen Capture Block** (`setScreenCaptureDisabled`) — with the
+    honest warning that while ON it also blacks the owner's own
+    Snapshot / Live Screen / Screen Control of that phone;
+  * **six keyguard powers** (`setKeyguardDisabledFeatures`): Fingerprint
+    Unlock, Face/Iris Unlock (API 28+ bits), Smart Lock (trust agents),
+    Lock-Screen Notifications, Lock-Screen Camera, Lock-Screen
+    Shortcuts+Widgets;
+  * **Force Network Time** (`setAutoTimeRequired` — ROMs that reserve it
+    for device owners answer honestly);
+  * **Minimum PIN Length** (`setPasswordQuality` +
+    `setPasswordMinimumLength`, applies to the next PIN set);
+  * **two WRITE_SETTINGS screen powers**: remote **Screen Timeout**
+    (`SCREEN_OFF_TIMEOUT`, presets to 24 h, with the original value
+    backed up privately so "System default" restores what the user had)
+    and **Stay Awake While Charging** (`STAY_ON_WHILE_PLUGGED_IN`) — the
+    WRITE_SETTINGS appop is declared and granted via a NEW optional kid
+    chain step (`write_settings`); without it the phone answers
+    `write_settings_missing`.
+
+**Wire (the camBlockedOn self-heal shape, scaled to fourteen keys):** ONE
+new `admin_power` signal whose message carries a single `key=value`, ONE
+compact `powerCfg` string on the kid's device doc (`"mf=3;pl=30000;…"`).
+The owner merge-writes the full cfg FIRST, then fires the one-key signal
+(instant effect); the kid's every presence tick (~15 min) RE-ASSERTS the
+whole state — a missed signal, a re-enabled admin, a ROM hiccup, a
+reboot, or a holder reverting a power in the phone's own Settings all
+heal within one cycle. The codec is a pure object, unit-tested
+(`AdminPowerCfgTest`: round-trips, unknown keys, bad values, duplicate
+keys, foreign separators, the `st=-1` sentinel); every DPM call is
+runCatching-wrapped and surfaces an honest reason on the owner's screen.
+
+`scripts/verify_v1_23_21.py` — 100 structural checks, ALL PASS. Kid
+flavor shows nothing new (its Setup chain gains only the optional
+write-settings step); disguise and every prior feature untouched (the
+Sender's Security Powers card and the Settings Power & Keep-Alive card
+both stay).
+
 ## v1.23.20 — POWER & KEEP-ALIVE: every power option, both phones awake through realtime
 
 Owner request (2026-11-06): "Power ar kono baranor option nai? Thakle ami

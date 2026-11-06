@@ -1,0 +1,373 @@
+package com.signal.receiver.admin
+
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
+import android.content.Context
+import android.os.Build
+import android.provider.Settings
+import android.util.Log
+import com.signal.receiver.SignalApp
+import kotlinx.coroutines.flow.first
+
+/**
+ * v1.23.21 POWER CONSOLE — every remaining device-admin power the platform
+ * offers a plain (non-device-owner) admin, plus the two WRITE_SETTINGS
+ * screen powers, in one toolbox (owner request: "ei device admin ba jei
+ * permission name i hok shei permission er fole joto gulo power feature
+ * ase ami shob chai — akdom alada screen e alada feature hishebe").
+ *
+ * v1.23.19 shipped the Find Hub four (wipe / new PIN / lock / camera
+ * block) + wrong-PIN telemetry; v1.23.20 shipped the keep-alive grants
+ * (battery / exact alarms / data saver / OEM background). This file
+ * completes the DevicePolicyManager surface and adds the two screen
+ * powers:
+ *
+ *   mf — setMaximumFailedPasswordsForWipe  (auto-wipe after N wrong PINs)
+ *   pl — setPasswordAttemptTimeout          (lockout after wrong PINs)
+ *   lt — setMaximumTimeToLock               (max time before screen locks)
+ *   cb — setScreenCaptureDisabled           (FLAG_SECURE system-wide)
+ *   fp — KEYGUARD_DISABLE_FINGERPRINT       (fingerprint unlock off)
+ *   fc — KEYGUARD_DISABLE_FACE / _IRIS      (face/iris unlock off)
+ *   sm — KEYGUARD_DISABLE_TRUST_AGENTS      (Smart Lock off)
+ *   nf — KEYGUARD_DISABLE_SECURE/UNREDACTED_NOTIFICATIONS + REMOTE_INPUT
+ *   cm — KEYGUARD_DISABLE_SECURE_CAMERA     (no camera from lock screen)
+ *   sc — KEYGUARD_DISABLE_SHORTCUTS_ALL + _WIDGETS_ALL
+ *   at — setAutoTimeRequired                (force network time)
+ *   mp — setPasswordQuality + setPasswordMinimumLength (minimum PIN length)
+ *   st — Settings.System.SCREEN_OFF_TIMEOUT (screen timeout; WRITE_SETTINGS)
+ *   so — Settings.System.STAY_ON_WHILE_PLUGGED_IN (stay awake charging)
+ *
+ * The state is one compact "powerCfg" string on the kid phone's device
+ * doc ("mf=3;pl=30000;cb=1;…") — the exact camBlockedOn self-heal shape,
+ * one field instead of fourteen: the owner merge-writes the whole string
+ * on any toggle, the admin_power signal is the fast path for one key,
+ * and every presence tick (~15 min) re-asserts the FULL state so a
+ * re-enabled admin, a ROM hiccup or a rebooted phone heals itself.
+ *
+ * EVERYTHING is deliberately conservative, exactly like SecurityAdmin:
+ * every DPM call is runCatching-wrapped and returns an honest reason
+ * string on failure (the owner's screen shows it — nothing fails
+ * silently), and a phone where the owner never set any power pays one
+ * tiny doc read per tick and nothing else.
+ */
+object AdminPowers {
+
+    private const val TAG = "AdminPowers"
+
+    /** Screen-timeout presets that are NOT "never" (ms). */
+    const val SCR_TIMEOUT_UNSET = -1L
+    const val SCR_TIMEOUT_DEFAULT = 0L
+
+    // ------------------------------------------------------------- codec
+
+    /** Ordered key list — the canonical encode order (stable wire format). */
+    private val KEYS = listOf(
+        "mf", "pl", "lt", "cb", "fp", "fc", "sm", "nf", "cm", "sc",
+        "at", "mp", "st", "so",
+    )
+
+    /**
+     * Encode a cfg map into the wire string ("mf=3;cb=1"). Unknown keys
+     * are dropped; every value is normalized to a Long.
+     */
+    fun encode(map: Map<String, Long>): String =
+        KEYS.filter { map.containsKey(it) }
+            .joinToString(";") { "$it=${map[it]}" }
+
+    /**
+     * Parse a powerCfg string. Tolerant by design (it crosses phones,
+     * versions and a tamperable doc): null/blank/garbage -> empty map;
+     * duplicate keys keep the LAST value; unparsable values are skipped.
+     */
+    fun parse(raw: String?): Map<String, Long> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val out = LinkedHashMap<String, Long>()
+        raw.split(';', ',', '&', '\n').forEach { part ->
+            val idx = part.indexOf('=')
+            if (idx > 0 && idx < part.length - 1) {
+                val k = part.substring(0, idx).trim()
+                val v = part.substring(idx + 1).trim().toLongOrNull()
+                if (k in KEYS && v != null) out[k] = v
+            }
+        }
+        return out
+    }
+
+    /** Merge one key=value into a base cfg string, returning the new wire
+     *  string (canonical order; all other keys preserved). */
+    fun merge(base: String?, key: String, value: Long): String {
+        val map = parse(base).toMutableMap()
+        map[key] = value
+        return encode(map)
+    }
+
+    // ---------------------------------------------------------- appliers
+
+    private fun dpm(context: Context): DevicePolicyManager? =
+        context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+
+    private fun admin(context: Context): ComponentName =
+        ComponentName(context, SecurityAdminReceiver::class.java)
+
+    /**
+     * Apply ONE power (fast path — the admin_power signal handler).
+     * Returns null on success, an honest reason string otherwise.
+     */
+    fun applyOne(context: Context, key: String, value: Long): String? {
+        if (key !in KEYS) return "power_unknown_key"
+        val cfg = HashMap<String, Long>()
+        cfg[key] = value
+        return applyAll(context, cfg)
+    }
+
+    /**
+     * Apply a whole cfg map (slow path — the presence-tick ensure).
+     * Returns the FIRST failure reason (null = everything applied), so
+     * the caller surfaces one honest string instead of a wall of text;
+     * every entry is still attempted (a failing key never blocks the
+     * rest — the same one-failure-doesn't-stop-the-chain discipline as
+     * the camera-block ensure).
+     */
+    fun applyAll(context: Context, cfg: Map<String, Long>): String? {
+        if (cfg.isEmpty()) return null
+        var firstFailure: String? = null
+
+        fun fail(reason: String) {
+            if (firstFailure == null) firstFailure = reason
+            Log.w(TAG, "power apply refused: $reason")
+        }
+
+        val dm = dpm(context)
+        if (dm == null) {
+            return "device_policy_missing"
+        }
+        val component = admin(context)
+        val active = runCatching { dm.isAdminActive(component) }.getOrDefault(false)
+        val writeSettingsOk = runCatching {
+            Settings.System.canWrite(context)
+        }.getOrDefault(false)
+
+        // --- password-family powers (device admin) ---
+        if (cfg.containsKey("mf") || cfg.containsKey("pl") ||
+            cfg.containsKey("mp")
+        ) {
+            if (!active) fail("device_admin_missing") else {
+                cfg["mf"]?.let { n ->
+                    runCatching {
+                        dm.setMaximumFailedPasswordsForWipe(component, n.coerceIn(0, 100).toInt())
+                    }.onFailure { fail("max_fail_wipe_refused") }
+                }
+                cfg["pl"]?.let { ms ->
+                    runCatching {
+                        dm.setPasswordAttemptTimeout(component, ms.coerceIn(0, 3_600_000L))
+                    }.onFailure { fail("pin_lockout_refused") }
+                }
+                cfg["mp"]?.let { n ->
+                    runCatching {
+                        if (n > 0) {
+                            dm.setPasswordQuality(
+                                component,
+                                DevicePolicyManager.PASSWORD_QUALITY_NUMERIC
+                            )
+                            dm.setPasswordMinimumLength(component, n.coerceIn(1, 16).toInt())
+                        } else {
+                            dm.setPasswordQuality(
+                                component,
+                                DevicePolicyManager.PASSWORD_QUALITY_UNSPECIFIED
+                            )
+                            dm.setPasswordMinimumLength(component, 0)
+                        }
+                    }.onFailure { fail("pin_policy_refused") }
+                }
+            }
+        }
+
+        // --- screen-lock timeout cap (device admin) ---
+        if (cfg.containsKey("lt")) {
+            if (!active) fail("device_admin_missing") else {
+                cfg["lt"]?.let { ms ->
+                    runCatching {
+                        // 0 = remove the cap (the platform's own default is
+                        // effectively "no limit"); any other value caps the
+                        // user's screen-lock timeout at that many ms.
+                        dm.setMaximumTimeToLock(
+                            component,
+                            if (ms <= 0L) Long.MAX_VALUE else ms.coerceIn(1_000L, 3_600_000L)
+                        )
+                    }.onFailure { fail("lock_timeout_refused") }
+                }
+            }
+        }
+
+        // --- screen-capture block (device admin) ---
+        if (cfg.containsKey("cb")) {
+            if (!active) fail("device_admin_missing") else {
+                cfg["cb"]?.let { on ->
+                    runCatching { dm.setScreenCaptureDisabled(component, on != 0L) }
+                        .onFailure { fail("capture_block_refused") }
+                }
+            }
+        }
+
+        // --- keyguard powers (device admin, one combined DPM call) ---
+        if (cfg.containsKey("fp") || cfg.containsKey("fc") ||
+            cfg.containsKey("sm") || cfg.containsKey("nf") ||
+            cfg.containsKey("cm") || cfg.containsKey("sc")
+        ) {
+            if (!active) fail("device_admin_missing") else {
+                var flags = 0
+                if ((cfg["fp"] ?: 0L) != 0L) {
+                    flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_FINGERPRINT
+                }
+                if ((cfg["fc"] ?: 0L) != 0L) {
+                    // Face + iris arrive with API 28; below that the bits
+                    // simply did not exist and stay unset (an Android 8-9
+                    // phone has neither sensor wired to them anyway).
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_FACE or
+                            DevicePolicyManager.KEYGUARD_DISABLE_IRIS
+                    }
+                }
+                if ((cfg["sm"] ?: 0L) != 0L) {
+                    flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_TRUST_AGENTS
+                }
+                if ((cfg["nf"] ?: 0L) != 0L) {
+                    flags = flags or
+                        DevicePolicyManager.KEYGUARD_DISABLE_SECURE_NOTIFICATIONS or
+                        DevicePolicyManager.KEYGUARD_DISABLE_UNREDACTED_NOTIFICATIONS or
+                        DevicePolicyManager.KEYGUARD_DISABLE_REMOTE_INPUT
+                }
+                if ((cfg["cm"] ?: 0L) != 0L) {
+                    flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_SECURE_CAMERA
+                }
+                if ((cfg["sc"] ?: 0L) != 0L) {
+                    flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_WIDGETS_ALL
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_SHORTCUTS_ALL
+                    }
+                }
+                runCatching { dm.setKeyguardDisabledFeatures(component, flags) }
+                    .onFailure { fail("keyguard_refused") }
+            }
+        }
+
+        // --- force network time (device admin; some ROMs reserve this for
+        //     device owners — the honest refusal travels to the owner) ---
+        if (cfg.containsKey("at")) {
+            if (!active) fail("device_admin_missing") else {
+                cfg["at"]?.let { on ->
+                    runCatching { dm.setAutoTimeRequired(component, on != 0L) }
+                        .onFailure { fail("auto_time_refused") }
+                }
+            }
+        }
+
+        // --- screen powers (WRITE_SETTINGS special access, NOT the admin) ---
+        if (cfg.containsKey("st") || cfg.containsKey("so")) {
+            val st = cfg["st"]
+            val so = cfg["so"]
+            if (!writeSettingsOk && (st != null && st != SCR_TIMEOUT_UNSET || so != null)) {
+                fail("write_settings_missing")
+            } else {
+                st?.let { ms ->
+                    if (ms == SCR_TIMEOUT_UNSET) return@let // untouched
+                    runCatching {
+                        if (ms == SCR_TIMEOUT_DEFAULT) {
+                            // Restore: the backup taken before the first
+                            // forced change (a sane 30 s when none exists).
+                            val backup = readBackupTimeout(context)
+                            Settings.System.putLong(
+                                context.contentResolver,
+                                Settings.System.SCREEN_OFF_TIMEOUT,
+                                backup,
+                            )
+                        } else {
+                            // Back up the phone's own timeout ONCE, so the
+                            // "System default" option can honestly restore
+                            // what the user had before we touched it.
+                            ensureBackupTimeout(context)
+                            Settings.System.putLong(
+                                context.contentResolver,
+                                Settings.System.SCREEN_OFF_TIMEOUT,
+                                ms.coerceIn(1_000L, 24 * 3_600_000L),
+                            )
+                        }
+                    }.onFailure { fail("scr_timeout_refused") }
+                }
+                so?.let { on ->
+                    runCatching {
+                        Settings.System.putInt(
+                            context.contentResolver,
+                            Settings.System.STAY_ON_WHILE_PLUGGED_IN,
+                            if (on != 0L) 7 else 0, // AC | USB | WIRELESS
+                        )
+                    }.onFailure { fail("stay_on_refused") }
+                }
+            }
+        }
+
+        return firstFailure
+    }
+
+    // -------------------------------------------------- timeout backup
+
+    private const val BACKUP_FILE = "power_scr_timeout_backup"
+
+    /** The phone's original screen timeout, captured before the first
+     *  forced change (0 = none captured yet). Private file, tiny, one long. */
+    private fun ensureBackupTimeout(context: Context) {
+        runCatching {
+            val f = context.getFileStreamPath(BACKUP_FILE)
+            if (!f.exists()) {
+                val current = runCatching {
+                    Settings.System.getLong(
+                        context.contentResolver,
+                        Settings.System.SCREEN_OFF_TIMEOUT,
+                    )
+                }.getOrDefault(30_000L)
+                context.openFileOutput(BACKUP_FILE, Context.MODE_PRIVATE).use {
+                    it.write(current.toString().toByteArray())
+                }
+            }
+        }.onFailure { Log.w(TAG, "timeout backup skipped: ${it.message}") }
+    }
+
+    private fun readBackupTimeout(context: Context): Long = runCatching {
+        val f = context.getFileStreamPath(BACKUP_FILE)
+        if (!f.exists()) return@runCatching 30_000L
+        f.readText().trim().toLongOrNull()?.coerceIn(1_000L, 24 * 3_600_000L)
+            ?: 30_000L
+    }.getOrDefault(30_000L)
+
+    // ------------------------------------------------------------ ensure
+
+    /**
+     * The every-wake slow path (kid flavor, presence tick): read the
+     * owner's desired powerCfg from THIS phone's device doc and RE-ASSERT
+     * the full state — the exact ensureCameraBlock discipline. That means
+     * EVERY tick, not just on change: DPM calls and the two Settings
+     * writes are cheap idempotent setters, and re-asserting is what heals
+     * a re-enabled admin, a ROM hiccup, a rebooted phone AND a holder who
+     * manually reverted a power in the phone's own Settings — the owner's
+     * choice wins again within ~15 min. A toggle the phone missed while
+     * offline applies the moment it reconnects; a phone where the owner
+     * never set anything pays one doc read and nothing else (blank cfg ->
+     * return before a single DPM call).
+     */
+    suspend fun ensure(app: SignalApp, deviceId: String) {
+        val raw = app.firestoreRepository.readDevicePowerCfg(deviceId) ?: return
+        if (raw.isBlank()) return
+        val cfg = parse(raw)
+        if (cfg.isEmpty()) return
+        val reason = runCatching { applyAll(app, cfg) }.getOrNull()
+        if (reason != null) {
+            // applyAll already tried every key individually and surfaced
+            // the first honest refusal (a partial apply DID happen); log
+            // it — the owner sees the same reason through the failed
+            // signal / the next manual toggle.
+            Log.w(TAG, "power ensure partial refusal: $reason")
+        } else {
+            Log.i(TAG, "power cfg asserted (${cfg.size} keys)")
+        }
+    }
+}

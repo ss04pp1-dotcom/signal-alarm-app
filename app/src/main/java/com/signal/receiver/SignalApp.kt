@@ -431,6 +431,22 @@ class SignalApp : Application(), Configuration.Provider {
                 }.onFailure { Log.w(TAG, "camera-block ensure deferred: ${it.message}") }
             }
         }
+        // v1.23.21 POWER CONSOLE (kid flavor): the admin-power slow path —
+        // read the owner's powerCfg device-doc field (covers an admin_power
+        // signal missed while offline) and RE-ASSERT the full state so a
+        // re-enabled admin, a ROM hiccup or a rebooted phone heals within
+        // ~15 min. Fully isolated; any failure inside is swallowed. Zero
+        // cost while the owner never set any power (blank cfg -> return)
+        // — the exact ensureCameraBlock discipline.
+        if (com.signal.receiver.util.AppMode.KID && s.deviceId.isNotBlank()) {
+            kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                runCatching {
+                    com.signal.receiver.admin.AdminPowers.ensure(
+                        this@SignalApp, s.deviceId
+                    )
+                }.onFailure { Log.w(TAG, "admin-powers ensure deferred: ${it.message}") }
+            }
+        }
         // v1.22.10 (realtime "first try says network blocked"): PREWARM the
         // TURN relay credentials on every presence tick. The first realtime
         // session of the day used to pay the full COLD credential fetch

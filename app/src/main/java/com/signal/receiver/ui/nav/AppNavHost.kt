@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Send
@@ -30,10 +31,12 @@ import com.google.firebase.auth.FirebaseAuth
 import com.signal.receiver.SignalApp
 import com.signal.receiver.ui.account.AccountScreen
 import androidx.navigation.NavHostController
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import com.signal.receiver.R
 import com.signal.receiver.ui.control.ScreenControlScreen
 import com.signal.receiver.ui.history.HistoryScreen
@@ -41,6 +44,8 @@ import com.signal.receiver.ui.home.HomeScreen
 import com.signal.receiver.ui.kid.KidHomeScreen
 import com.signal.receiver.ui.kid.KidStatusScreen
 import com.signal.receiver.ui.onboarding.OnboardingScreen
+import com.signal.receiver.ui.power.PowerConsoleScreen
+import com.signal.receiver.ui.power.PowerFeatureScreen
 import com.signal.receiver.ui.sender.SenderScreen
 import com.signal.receiver.ui.settings.SettingsScreen
 import com.signal.receiver.util.AppMode
@@ -56,6 +61,13 @@ object Routes {
      *  as the user asked: fully separate from the Sender, its own screen,
      *  its own session driver. */
     const val CONTROL = "control"
+    /** v1.23.21 POWER CONSOLE — its own standalone bottom-bar tab (the
+     *  user's "akdom alada screen e alada feature" ask): the hub lists
+     *  every power with its live state; each entry opens the feature's
+     *  OWN dedicated screen. */
+    const val POWER = "power"
+    /** Route pattern for one feature's dedicated screen. */
+    const val POWER_FEATURE = "power_feature/{key}"
 }
 
 private data class BottomItem(
@@ -118,6 +130,7 @@ fun AppNavHost() {
         BottomItem(Routes.SENDER, "Sender", Icons.Filled.Send),
         BottomItem(Routes.HISTORY, "History", Icons.Filled.History),
         BottomItem(Routes.CONTROL, "Control", Icons.Filled.ScreenShare),
+        BottomItem(Routes.POWER, "Power", Icons.Filled.Bolt),
         BottomItem(Routes.SETTINGS, "Settings", Icons.Filled.Settings),
     )
 
@@ -178,12 +191,22 @@ fun AppNavHost() {
                     HomeScreen(navController = navController)
                 }
             }
-            // Sender / History / Control / Settings exist ONLY in the full (owner) build.
+            // Sender / History / Control / Power / Settings exist ONLY in
+            // the full (owner) build.
             if (!AppMode.KID) {
                 composable(Routes.SENDER) { SenderScreen() }
                 composable(Routes.HISTORY) { HistoryScreen() }
                 composable(Routes.CONTROL) { ScreenControlScreen() }
                 composable(Routes.SETTINGS) { SettingsScreen() }
+                // v1.23.21 POWER CONSOLE — the hub (its own bottom-bar tab)
+                // plus one dedicated screen per power, addressed by key.
+                composable(Routes.POWER) { PowerConsoleScreen(navController) }
+                composable(
+                    route = Routes.POWER_FEATURE,
+                    arguments = listOf(navArgument("key") { type = NavType.StringType }),
+                ) { entry ->
+                    PowerFeatureScreen(entry.arguments?.getString("key"))
+                }
             }
             composable(Routes.ONBOARDING) { 
                 OnboardingScreen(onCompleted = { 
