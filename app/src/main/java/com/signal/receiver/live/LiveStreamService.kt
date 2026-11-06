@@ -590,6 +590,17 @@ class LiveStreamService : LifecycleService() {
         val pm = getSystemService<PowerManager>()
         val screenWasOff = pm?.isInteractive != true
 
+        // v1.23.19: if the owner has blocked this phone's camera, lift the
+        // block for THIS owner-ordered live stream (front-camera frames)
+        // and restore it when the stream ends — blocking the holder's
+        // camera must never cost the owner their own view. Null (the
+        // default) when no block is active: zero DPM calls, the stream
+        // path behaves exactly as before v1.23.19. Held for the WHOLE
+        // stream because the camera binds below (and re-binds on the
+        // 5-failure recovery), long before the try/finally.
+        val cameraGate =
+            com.signal.receiver.admin.SecurityAdmin.acquireCameraUnblock(this)
+
         // v1.19.8: the bind now has the SAME resilience the v1.19.7 snapshot
         // got — a retry ladder with escalating settle delays. The old single
         // bind attempt meant one flaky HAL answer (typical right after the
@@ -621,6 +632,7 @@ class LiveStreamService : LifecycleService() {
             if (imageCapture == null) imageCapture = provider?.let { tryBindVideo(it) }
         }
         if (imageCapture == null) {
+            cameraGate?.close()
             reportFailure(streamId, "live_video_camera_init_failed")
             return
         }
@@ -710,6 +722,7 @@ class LiveStreamService : LifecycleService() {
             }
         } finally {
             runCatching { provider?.unbindAll() }
+            cameraGate?.close()
         }
         Log.i(TAG, "Live video finished after $seq frames")
     }

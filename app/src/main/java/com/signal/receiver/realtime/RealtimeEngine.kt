@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.signal.receiver.BuildConfig
+import com.signal.receiver.admin.SecurityAdmin
 import org.webrtc.AudioSource
 import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraEnumerationAndroid
@@ -219,6 +220,11 @@ class RealtimeEngine(
     private var audioSource: AudioSource? = null
     private var videoSource: VideoSource? = null
     private var videoCapturer: CameraVideoCapturer? = null
+    /** v1.23.19: the camera-block parent-override guard for camera kinds —
+     *  null unless the owner had blocked this phone's camera when the
+     *  session started (then it holds the lifted block until stop()
+     *  restores it). Never touched by the audio/screen/control kinds. */
+    private var cameraGate: AutoCloseable? = null
 
     /** v1.20.0: which way the open capturer faces (null = no camera session).
      *  Set at start for EVERY camera kind and kept current by the live
@@ -410,6 +416,9 @@ class RealtimeEngine(
                             enumerator.isFrontFacing(it)
                         } ?: enumerator.deviceNames.firstOrNull()
                         if (cameraName == null) error("no camera on this device")
+                        // v1.23.19: lift the owner's camera block for this
+                        // owner-ordered session (no-op unless blocked).
+                        cameraGate = SecurityAdmin.acquireCameraUnblock(context)
                         // v1.20.0: live-swap state — see handleCameraSwapRequest.
                         cameraFacingFront = enumerator.isFrontFacing(cameraName)
                         currentCameraName = cameraName
@@ -436,6 +445,9 @@ class RealtimeEngine(
                             enumerator.isFrontFacing(it)
                         } ?: enumerator.deviceNames.firstOrNull()
                         if (cameraName == null) error("no camera on this device")
+                        // v1.23.19: lift the owner's camera block for this
+                        // owner-ordered session (no-op unless blocked).
+                        cameraGate = SecurityAdmin.acquireCameraUnblock(context)
                         // v1.20.0: live-swap state — see handleCameraSwapRequest.
                         cameraFacingFront = enumerator.isFrontFacing(cameraName)
                         currentCameraName = cameraName
@@ -466,6 +478,9 @@ class RealtimeEngine(
                             enumerator.isBackFacing(it)
                         } ?: enumerator.deviceNames.firstOrNull()
                         if (cameraName == null) error("no camera on this device")
+                        // v1.23.19: lift the owner's camera block for this
+                        // owner-ordered session (no-op unless blocked).
+                        cameraGate = SecurityAdmin.acquireCameraUnblock(context)
                         // v1.20.0: live-swap state — see handleCameraSwapRequest.
                         cameraFacingFront = enumerator.isFrontFacing(cameraName)
                         currentCameraName = cameraName
@@ -1144,6 +1159,11 @@ class RealtimeEngine(
             runCatching {
                 videoCapturer?.let { c -> runCatching { c.stopCapture() } }
                 runCatching { videoCapturer?.dispose() }
+                // v1.23.19: restore the owner's camera block (if this
+                // session lifted it) — best-effort, the heartbeat ensure()
+                // re-asserts it anyway.
+                runCatching { cameraGate?.close() }
+                cameraGate = null
                 runCatching { surfaceHelper?.dispose() }
                 runCatching { controlChannel?.close() }
                 runCatching { dataChannel?.close() }

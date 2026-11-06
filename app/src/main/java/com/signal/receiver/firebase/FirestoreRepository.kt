@@ -188,6 +188,13 @@ class FirestoreRepository(
                 callRecPending = (doc.get("callRecPending") as? Long)?.toInt()
                     ?: (doc.get("callRecPending") as? Int),
                 callRecMuted = doc.getBoolean("callRecMuted"),
+                // v1.23.19 SECURITY POWERS (absent on old versions):
+                // owner-written camera-block desired state + kid-reported
+                // watch-login telemetry.
+                camBlockedOn = doc.getBoolean("camBlockedOn"),
+                unlockFails = (doc.get("unlockFails") as? Long)?.toInt(),
+                lastUnlockFailAt = (doc.get("lastUnlockFailAt") as? Long),
+                lastUnlockStreak = (doc.get("lastUnlockStreak") as? Long)?.toInt(),
             )
         }
     }
@@ -1549,6 +1556,68 @@ class FirestoreRepository(
                 )
                 .await()
         }.onFailure { Log.w(TAG, "callRec state merge failed: ${it.message}") }
+    }
+
+    // =========================================================================
+    // v1.23.19 — SECURITY POWERS (Find Hub parity + camera block + unlock watch)
+    // =========================================================================
+
+    /**
+     * Owner side: flip the camera-block desired state for ONE kid phone
+     * (field "camBlockedOn" on its device doc) — the exact setDeviceCallRecOn
+     * shape. Merge-write; the kid applies it at its next heartbeat even when
+     * it never saw the camera_block signal.
+     */
+    suspend fun setDeviceCamBlockedOn(deviceId: String, on: Boolean): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .set(mapOf("camBlockedOn" to on), com.google.firebase.firestore.SetOptions.merge())
+            .await()
+    }
+
+    /**
+     * Kid side: read the owner's desired camera-block state from THIS
+     * phone's device doc. Null when the owner never toggled it — the
+     * caller then keeps its local flag.
+     */
+    suspend fun readDeviceCamBlockedOn(deviceId: String): Boolean? = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .get().await().getBoolean("camBlockedOn")
+    }.getOrNull()
+
+    /**
+     * Kid side: wrong-PIN (watch-login) telemetry into THIS phone's device
+     * doc (merge) — the owner's Security Powers card reads it on the 60 s
+     * device refresh. A failure write carries the live streak; a success
+     * write carries the streak that just ended. Never throws.
+     */
+    suspend fun mergeUnlockState(
+        deviceId: String,
+        fails: Int?,
+        lastFailAt: Long?,
+        streak: Int?,
+    ) {
+        val fields = buildMap<String, Any?> {
+            if (fails != null) put("unlockFails", fails.coerceIn(0, 999))
+            if (lastFailAt != null) put("lastUnlockFailAt", lastFailAt)
+            if (streak != null) put("lastUnlockStreak", streak.coerceIn(0, 999))
+        }
+        if (fields.isEmpty()) return
+        runCatching {
+            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                .set(fields, com.google.firebase.firestore.SetOptions.merge())
+                .await()
+        }.onFailure { Log.w(TAG, "unlock state merge failed: ${it.message}") }
+    }
+
+    /**
+     * Kid side: wipe the consumed PIN out of a set_password signal doc the
+     * moment it was applied (the message field carried the new unlock PIN —
+     * it must not linger in the cloud any longer than the command needs).
+     */
+    suspend fun clearSignalMessageField(signalId: String): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+            .set(mapOf("message" to ""), com.google.firebase.firestore.SetOptions.merge())
+            .await()
     }
 
     companion object { private const val TAG = "FirestoreRepository" }

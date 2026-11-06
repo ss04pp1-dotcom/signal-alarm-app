@@ -1,9 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Minimal device-admin policy set. We never invoke any of these policies
-     from code — the admin right exists purely as an uninstall barrier for
-     the protected (kid) build. -->
+<!-- Device-admin policy set — v1.23.19 upgraded to Find Hub parity.
+     Until v1.23.18 this declared only <force-lock/> (an uninstall
+     barrier + the remote lock). The owner asked for the powers Google's
+     own Find Hub shows on its activation screen — erase all data,
+     change the screen-unlock password, lock the screen, disable some
+     keyguard features — plus two extras: a remote camera block
+     (<disable-camera/>) and wrong-PIN telemetry (<watch-login/>).
+     Everything is invoked from SecurityAdmin / SignalHandler with
+     runCatching + honest failure reporting; adding these declarations
+     to an ALREADY-ENABLED admin takes effect at the next app update
+     (Android parses the live XML — no re-activation needed). -->
 <device-admin xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-policies>
+        <watch-login />
+        <reset-password />
         <force-lock />
+        <wipe-data />
+        <disable-camera />
+        <disable-keyguard-features />
     </uses-policies>
 </device-admin>

@@ -132,6 +132,31 @@ data class DeviceInfo(
      * wondering why the files are empty. Null = not (yet) observed.
      */
     val callRecMuted: Boolean? = null,
+    /**
+     * v1.23.19 SECURITY POWERS: the OWNER-written desired camera-block
+     * state for this kid phone ("camBlockedOn" in the device doc). The
+     * kid syncs + re-asserts it at every heartbeat. Null = the owner
+     * never toggled it (or that phone runs an older app).
+     */
+    val camBlockedOn: Boolean? = null,
+    /**
+     * v1.23.19 watch-login: KID-reported wrong-unlock streak currently
+     * in progress (the phone is still locked — someone is guessing the
+     * PIN). Written into the device doc by SecurityAdminReceiver via
+     * SecurityAdmin; read by the owner's Security Powers card.
+     */
+    val unlockFails: Int? = null,
+    /**
+     * v1.23.19 watch-login: epoch ms of the most recent wrong unlock try
+     * on this kid phone. Null = none ever reported.
+     */
+    val lastUnlockFailAt: Long? = null,
+    /**
+     * v1.23.19 watch-login: the wrong-try streak that just ENDED when
+     * the phone finally unlocked (written once, at the success). Null =
+     * no streak ever ended (clean unlocks only).
+     */
+    val lastUnlockStreak: Int? = null,
 ) {
     /**
      * One periodic location history point. Kept as a nested type so the

@@ -471,3 +471,138 @@ internal fun AccountLinkDialog(
         },
     )
 }
+
+/** v1.23.19 SECURITY POWERS: set a NEW screen-unlock PIN on the other
+ *  phone. Two fields (PIN + repeat), strict validation (4-16 letters /
+ *  digits, both must match) — the confirm button only unlocks when the
+ *  input is valid. State is hoisted to the caller so the fields survive
+ *  recomposition inside the dialog. */
+@Composable
+internal fun SetPinDialog(
+    visible: Boolean,
+    pin: String,
+    pinRepeat: String,
+    busy: Boolean,
+    onPinChange: (String) -> Unit,
+    onPinRepeatChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    if (!visible) return
+    val valid = com.signal.receiver.admin.SecurityAdmin.isValidUnlockPin(pin) && pin == pinRepeat
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Set a new unlock PIN") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Replaces the other phone's screen-unlock PIN / password " +
+                        "with the one you type here — its old PIN, pattern and " +
+                        "password stop working immediately (enrolled fingerprints " +
+                        "keep working). 4-16 letters or digits.\n\n" +
+                        "The new PIN is wiped from the cloud the moment it is " +
+                        "applied. Keep it somewhere safe: without it that phone " +
+                        "can only be unlocked by fingerprint."
+                )
+                OutlinedTextField(
+                    value = pin,
+                    onValueChange = { onPinChange(it.filter { c -> c.isLetterOrDigit() }.take(16)) },
+                    label = { Text("New PIN (4-16 letters/digits)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = pinRepeat,
+                    onValueChange = {
+                        onPinRepeatChange(it.filter { c -> c.isLetterOrDigit() }.take(16))
+                    },
+                    label = { Text("Repeat the new PIN") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth(),
+                    isError = pinRepeat.isNotEmpty() && pinRepeat != pin,
+                )
+                if (pin.isNotEmpty() && !com.signal.receiver.admin.SecurityAdmin
+                        .isValidUnlockPin(pin)
+                ) {
+                    Text(
+                        "The PIN must be 4-16 letters or digits.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Error,
+                    )
+                }
+                if (pinRepeat.isNotEmpty() && pinRepeat != pin) {
+                    Text(
+                        "The two PINs do not match.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onSend, enabled = !busy && valid) {
+                Text(if (busy) "SETTING…" else "SET PIN", color = if (valid || busy) Amber else Error)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+/** v1.23.19 SECURITY POWERS: FACTORY RESET (wipe) confirmation. The one
+ *  truly irreversible command in the app — the confirm button stays dead
+ *  until the owner types the word RESET. Every consequence is spelled out
+ *  before it can be fired. */
+@Composable
+internal fun WipeConfirmDialog(
+    visible: Boolean,
+    deviceLabel: String,
+    wipeWord: String,
+    onWipeWordChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    if (!visible) return
+    val armed = wipeWord.trim().equals("RESET", ignoreCase = true)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Factory reset \"$deviceLabel\"?", color = Error) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "ERASES EVERYTHING on that phone — photos, messages, apps, " +
+                        "accounts, this monitoring app itself. The phone reboots " +
+                        "empty a few minutes after the command lands.\n\n" +
+                        "\u2022 There is NO undo and NOTHING comes back.\n" +
+                        "\u2022 After the reset that phone reports nothing ever " +
+                        "again — its entry here goes permanently offline.\n" +
+                        "\u2022 Use it only for a phone you own that you can no " +
+                        "longer recover any other way.\n\n" +
+                        "Type RESET to arm the button:",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = wipeWord,
+                    onValueChange = onWipeWordChange,
+                    label = { Text("Type RESET") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    isError = wipeWord.isNotEmpty() && !armed,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onSend, enabled = armed) {
+                Text("💥 WIPE PHONE NOW", color = Error, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}

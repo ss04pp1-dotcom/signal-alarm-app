@@ -408,8 +408,47 @@ android {
         //          heartbeat fire, realtime CONNECTED/failed).
         //      NO wire change, NO rules change, NO permission change, NO
         //      manifest change, NO Worker change, disguise untouched.
-        versionCode = 134
-        versionName = "1.23.18"
+        // v1.23.19: SECURITY POWERS — Find Hub parity + extras (owner
+        //      request: "Eigula shoho aro kisu jog kora jabe?" next to a
+        //      screenshot of Google Find Hub's device-admin activation
+        //      screen listing erase-all-data / change-screen-unlock-
+        //      password / lock-screen / disable-keyguard-features). The
+        //      admin XML upgrades from the single force-lock declaration
+        //      to Find Hub's FULL set (wipe-data, reset-password,
+        //      force-lock, disable-keyguard-features) PLUS two powers Find
+        //      Hub does not offer (disable-camera, watch-login); Android
+        //      parses the live XML so an already-enabled admin gains them
+        //      at update, no re-activation. New commands on the existing
+        //      signal machinery: (1) wipe_now — dpm.wipeData(0), kid acks
+        //      delivered FIRST (bounded 4s) because the reset kills the
+        //      process; owner UI demands the typed word RESET to arm.
+        //      (2) set_password — dpm.resetPassword with a 4-16 letter/
+        //      digit PIN riding the message field, WIPED from the cloud
+        //      doc the moment it is applied; honest refusal reasons.
+        //      (3) camera_block — dpm.setCameraDisabled system-wide, the
+        //      full callRecOn pattern (camBlockedOn device-doc field =
+        //      source of truth, signal = fast path, heartbeat ensure =
+        //      slow path + 15-min re-assert). (4) PARENT OVERRIDE —
+        //      SecurityAdmin.acquireCameraUnblock guards every owner-
+        //      ordered capture (photo peek, live video, all three realtime
+        //      camera kinds): lifts the block for the capture, restores it
+        //      after; a ZERO-COST no-op (null before any DPM call) while
+        //      no block is active, so default behavior is byte-identical
+        //      to v1.23.18. (5) watch-login — the admin receiver reports
+        //      wrong/finally-correct unlocks into the device doc
+        //      (unlockFails/lastUnlockFailAt/lastUnlockStreak), throttled
+        //      to one write per 20s, clean unlock writes nothing; the new
+        //      Security Powers card (MONITOR tab) shows the live streak.
+        //      Three NEW SignalType enum values only (old peers ignore
+        //      them); NO rules change (kid's own-doc merge writes + own-
+        //      signal message clear are already allowed), NO manifest
+        //      change, NO Worker change, disguise untouched. Same message
+        //      also froze further slimming (v1.23.16's 22.9 MB floor
+        //      stands) and ordered a full start-to-end verification: all
+        //      prior release scripts re-run at this tree, every feature
+        //      check passing.
+        versionCode = 135
+        versionName = "1.23.19"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

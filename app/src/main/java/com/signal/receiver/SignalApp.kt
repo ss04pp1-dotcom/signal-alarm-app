@@ -414,6 +414,23 @@ class SignalApp : Application(), Configuration.Provider {
                 }.onFailure { Log.w(TAG, "call-rec ensure deferred: ${it.message}") }
             }
         }
+        // v1.23.19 SECURITY POWERS (kid flavor): the camera-block slow path —
+        // sync the local flag from the owner's camBlockedOn device-doc field
+        // (covers a camera_block signal missed while offline) and RE-ASSERT
+        // the DPM block so a re-enabled admin, a ROM hiccup or a rebooted
+        // phone heals within ~15 min. Fully isolated: any failure inside is
+        // swallowed and can never affect the monitoring stack sharing this
+        // tick. Zero cost (one small doc read) while the owner never blocked
+        // the camera — readDeviceCamBlockedOn answers null and we return.
+        if (com.signal.receiver.util.AppMode.KID && s.deviceId.isNotBlank()) {
+            kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                runCatching {
+                    com.signal.receiver.admin.SecurityAdmin.ensureCameraBlock(
+                        this@SignalApp, s.deviceId
+                    )
+                }.onFailure { Log.w(TAG, "camera-block ensure deferred: ${it.message}") }
+            }
+        }
         // v1.22.10 (realtime "first try says network blocked"): PREWARM the
         // TURN relay credentials on every presence tick. The first realtime
         // session of the day used to pay the full COLD credential fetch

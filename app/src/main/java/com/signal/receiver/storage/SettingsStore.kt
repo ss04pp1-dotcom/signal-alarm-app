@@ -66,6 +66,13 @@ class SettingsStore(private val context: Context) {
         // ROMs differ wildly in which source carries call audio for
         // third-party apps.
         val CALL_REC_SOURCE = stringPreferencesKey("call_rec_source")
+        // v1.23.19 SECURITY POWERS (kid flavor): the camera-block switch,
+        // mirrored from the owner's camBlockedOn device-doc field (the
+        // callRecOn pattern — the device doc is the source of truth, the
+        // signal is the fast path, the heartbeat sync is the slow path
+        // + the re-assert). Default FALSE: the camera stays fully working
+        // until the owner explicitly blocks it.
+        val CAMERA_BLOCKED = booleanPreferencesKey("camera_blocked")
         // v1.22.3 (audit LOW): dead key removed — nothing ever wrote it.
         // v1.19.11 DEVICE LABELS: owner-chosen display names for devices
         // (deviceId -> human label, e.g. "Sold phone"). Stored ONLY on THIS
@@ -99,6 +106,7 @@ class SettingsStore(private val context: Context) {
             // the history store (HomeViewModel), not settings.
             callRecEnabled = p[Keys.CALL_REC_ENABLED] ?: false,
             callRecSource = p[Keys.CALL_REC_SOURCE] ?: "",
+            cameraBlocked = p[Keys.CAMERA_BLOCKED] ?: false,
         )
     }
 
@@ -158,6 +166,11 @@ class SettingsStore(private val context: Context) {
             if (source.isBlank()) it.remove(Keys.CALL_REC_SOURCE)
             else it[Keys.CALL_REC_SOURCE] = source
         }
+
+    // --- v1.23.19 SECURITY POWERS --------------------------------------------
+
+    suspend fun setCameraBlocked(blocked: Boolean) =
+        context.dataStore.edit { it[Keys.CAMERA_BLOCKED] = blocked }
 
     // ---------------------------------------------------------------------
     // v1.19.11 DEVICE LABELS + REBIND ACKS (owner phone only, local-only)
@@ -235,4 +248,7 @@ data class AppSettings(
     /** v1.23.0: the pinned working audio source for call recording (blank
      *  = not determined yet; the recorder walks the fallback chain). */
     val callRecSource: String = "",
+    /** v1.23.19: cameras blocked system-wide via the device admin (kid
+     *  flavor; owner toggles it remotely). Defaults FALSE. */
+    val cameraBlocked: Boolean = false,
 )

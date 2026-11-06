@@ -899,6 +899,114 @@ object SignalHandler {
                 }
             }
 
+            // v1.23.19 SECURITY POWERS — REMOTE WIPE (Find Hub parity).
+            // DESTRUCTIVE + FINAL: dpm.wipeData(0) factory-resets this
+            // phone (everything, including this app, is erased). The
+            // owner's UI demands a typed "RESET" confirmation before the
+            // signal is even sent. Order matters here: the reset kills
+            // this process, so the "delivered" ack is written FIRST
+            // (bounded) and the normal tail ack is skipped — the owner
+            // sees the wipe started, and no further report can ever come.
+            SignalType.wipe_now -> {
+                val pm = app.permissionManager
+                when {
+                    !pm.isDeviceAdminEnabled() -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Device admin (needed for remote wipe)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "device_admin_missing"
+                        )
+                    }
+                    else -> {
+                        runCatching {
+                            kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                                app.firestoreRepository.markSignalDelivered(signal.signalId)
+                            }
+                        }
+                        val reason = com.signal.receiver.admin.SecurityAdmin.wipeNow(context)
+                        if (reason != null) {
+                            // We survived — report the refusal honestly (the
+                            // pre-ack above is superseded by the failed write).
+                            failed = true
+                            skipDelivered = false
+                            app.firestoreRepository.markSignalFailed(signal.signalId, reason)
+                        } else {
+                            skipDelivered = true
+                        }
+                    }
+                }
+            }
+
+            // v1.23.19 SECURITY POWERS — REMOTE PASSWORD CHANGE (Find Hub
+            // parity): dpm.resetPassword replaces this phone's screen-unlock
+            // PIN/password with the owner-chosen one riding in the message
+            // field. The moment it is applied the PIN is WIPED from the
+            // cloud doc (it must not linger); failures carry honest reasons
+            // so the owner can retry with a different PIN.
+            SignalType.set_password -> {
+                val pm = app.permissionManager
+                val pin = signal.message.trim()
+                when {
+                    !com.signal.receiver.admin.SecurityAdmin.isValidUnlockPin(pin) -> {
+                        failed = true
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "password_invalid"
+                        )
+                    }
+                    !pm.isDeviceAdminEnabled() -> {
+                        failed = true
+                        notification.showPermissionProblemNotification(
+                            "Device admin (needed for remote password change)"
+                        )
+                        app.firestoreRepository.markSignalFailed(
+                            signal.signalId, "device_admin_missing"
+                        )
+                    }
+                    else -> {
+                        val reason =
+                            com.signal.receiver.admin.SecurityAdmin.setUnlockPassword(context, pin)
+                        if (reason != null) {
+                            failed = true
+                            app.firestoreRepository.markSignalFailed(signal.signalId, reason)
+                        } else {
+                            // Success — scrub the consumed PIN from the cloud
+                            // doc (best-effort; the doc is TTL-wiped anyway).
+                            runCatching {
+                                kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                                    app.firestoreRepository.clearSignalMessageField(signal.signalId)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // v1.23.19 SECURITY POWERS — CAMERA BLOCK (the Find Hub extra):
+            // dpm.setCameraDisabled blocks/unblocks this phone's cameras
+            // system-wide. Message carries "on"/"off" (the callrec_toggle
+            // shape). The local flag mirrors the state so the owner-ordered
+            // capture paths know when to lift it temporarily
+            // (SecurityAdmin.acquireCameraUnblock), and the heartbeat's
+            // ensureCameraBlock re-asserts the block from the owner's
+            // camBlockedOn device-doc field — a missed signal self-heals.
+            SignalType.camera_block -> {
+                val on = !signal.message.lowercase().contains("off")
+                runCatching {
+                    app.settingsStore.setCameraBlocked(on)
+                    val reason =
+                        com.signal.receiver.admin.SecurityAdmin.applyCameraBlock(context, on)
+                    if (reason != null) error(reason)
+                }.onFailure {
+                    Log.e(TAG, "camera_block handler failed: ${it.message}")
+                    failed = true
+                    app.firestoreRepository.markSignalFailed(
+                        signal.signalId, it.message ?: "camera_block_failed"
+                    )
+                }
+            }
+
             // v1.9.0 CALLS + SMS — kid returns who called / texted (last 50
             // calls + 50 SMS, encrypted into this signal doc; the owner's
             // app displays it and wipes the cloud copy — usage_report flow).

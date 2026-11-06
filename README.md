@@ -450,6 +450,82 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.19 — SECURITY POWERS: Find Hub parity (remote wipe, new unlock PIN) + camera block + wrong-PIN watch
+
+Owner request (2026-11-06): "Eigula shoho aro kisu jog kora jabe?" — next
+to a screenshot of Google Find Hub's device-admin activation screen (erase
+all data / change screen-unlock password / lock the screen / disable some
+keyguard features), asking whether the app can have those powers too — and
+more. Same message: no further slimming ("soto korte giya bug ashe — tai
+soto korar dorkar nai": v1.23.16's safe 33.99 → 22.9 MB stands; the rest
+is WebRTC natives both-ABI install universality, untouchable), and a full
+start-to-end verification of every feature with realtime first.
+versionCode 135.
+
+**The admin upgrade.** Until v1.23.18 the admin XML declared only
+`<force-lock/>` (uninstall barrier + remote lock). It now declares Find
+Hub's full set — `wipe-data`, `reset-password`, `force-lock`,
+`disable-keyguard-features` — plus two powers Find Hub does NOT offer:
+`disable-camera` and `watch-login`. Android parses the live XML, so an
+already-enabled admin gains the new powers at the app update — no
+re-activation needed on the kid phone. New commands, all riding the exact
+signal → push → handler → status-observer machinery the lock uses:
+
+1. **REMOTE WIPE (`wipe_now`)** — `dpm.wipeData(0)` factory-resets the kid
+   phone. The kid acks "delivered" FIRST (bounded 4 s) because the reset
+   kills the process (the normal tail ack could never run; a refusal
+   supersedes the ack with an honest failure). The owner UI demands the
+   typed word RESET before the button arms, and spells out every
+   consequence (no undo, app erased, no further reports).
+2. **NEW UNLOCK PIN (`set_password`)** — `dpm.resetPassword` replaces the
+   kid phone's screen-unlock PIN/password (4-16 letters/digits, validated
+   on both ends). The moment it is applied the kid WIPES the PIN from the
+   cloud doc (`clearSignalMessageField` — the consumed-payload
+   discipline). Honest refusal reasons (`password_rejected` → the owner
+   retries with a different PIN).
+3. **CAMERA BLOCK (`camera_block`)** — `dpm.setCameraDisabled` blocks the
+   kid phone's cameras system-wide. The callRecOn pattern in full: device
+   doc field `camBlockedOn` is the source of truth, the signal is the fast
+   path, and the kid's every-wake `ensureCameraBlock` syncs + RE-ASSERTS
+   the block (a missed signal, a re-enabled admin or a ROM hiccup
+   self-heals within ~15 min).
+4. **PARENT OVERRIDE** — blocking the holder's camera must never cost the
+   owner their own view: every owner-ordered capture path (photo peek,
+   live video, all three realtime camera kinds) acquires
+   `SecurityAdmin.acquireCameraUnblock` for the capture's duration and
+   restores the block right after. It is a ZERO-COST no-op (returns null
+   before any DPM call) while no block is active — the default capture
+   paths behave byte-identically to v1.23.18. A block arriving MID-capture
+   still wins instantly (the OS kills the camera stream) — correct
+   parental semantics.
+5. **WRONG-PIN WATCH (`watch-login`)** — the admin receiver reports every
+   failed unlock (`onPasswordFailed`) and the eventual success into the
+   device doc (`unlockFails` / `lastUnlockFailAt` / `lastUnlockStreak`),
+   throttled to one tiny write per 20 s while someone is guessing; a
+   clean unlock writes nothing. The owner's new Security Powers card
+   (MONITOR tab) shows the live streak ("Wrong-PIN tries: N — still
+   locked") on the 60 s device refresh.
+
+**Verification.** All prior release scripts re-run at this tree:
+v1.23.18's 46 checks pass everything except its own version pins + git
+file set; v1.23.15 / v1.23.16 / v1.23.17 likewise (only their version
+pins + per-release file-set / zero-Kotlin-change assertions — by design).
+That re-proves at HEAD: the v1.23.13 link-loss watchdog, the v1.23.14
+screenshot escort, the v1.23.15 capture-collision gate + upload budgets,
+the v1.23.16 shrink-only R8 config, the v1.23.17 TURN self-healing, and
+the v1.23.18 CrashGuard surface. The realtime engine diff is surgical —
+import + guard field + three no-op-unless-blocked gate acquisitions + the
+stop() restore; every watchdog, capture ladder and session path
+byte-identical when no block is active. `scripts/verify_v1_23_19.py` —
+55+ checks ALL PASS.
+
+Untouched: wire format (three NEW enum values only — an old kid app
+ignores them via SignalType.fromWire's null), Firestore rules (kid may
+merge-write its own doc's new fields and clear its own signal's message
+field under the existing update branches — verified against the deployed
+rules, zero changes needed), Worker, manifest permissions, disguise,
+heartbeat cadence, every v1.23.13-18 behavior.
+
 ## v1.23.18 — CRASH DIAGNOSIS & SURVIVABILITY: the owner app's "ektu por por" crashes made visible (and the background class eliminated)
 
 Owner request (2026-11-06): "Akhon amar wner app khali ektu por por crash

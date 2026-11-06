@@ -129,6 +129,41 @@ internal fun lockFailureText(reason: String?): String = when (reason) {
         "Lock command failed on the other phone."
 }
 
+/** v1.23.19 SECURITY POWERS: failure text for the remote PIN change. */
+internal fun pinFailureText(reason: String?): String = when (reason) {
+    "device_admin_missing" ->
+        "Password change failed — the device admin is not active on the other " +
+            "phone (its Settings → Security → Device admin apps). Locking still works."
+    "password_rejected" ->
+        "The other phone refused that PIN (its current password policy is " +
+            "stricter). Try a different one — 4-16 letters/digits."
+    "password_invalid" ->
+        "That PIN did not arrive intact (invalid format). Try sending it again."
+    else ->
+        "Password change failed on the other phone."
+}
+
+/** v1.23.19 SECURITY POWERS: failure text for the remote wipe. */
+internal fun wipeFailureText(reason: String?): String = when (reason) {
+    "device_admin_missing" ->
+        "Wipe failed — the device admin is not active on the other phone " +
+            "(its Settings → Security → Device admin apps)."
+    "wipe_failed" ->
+        "The other phone refused the wipe command. Try again."
+    else ->
+        "Wipe command failed on the other phone."
+}
+
+/** v1.23.19: watch-login timestamp for the Security Powers card
+ *  (epoch ms → "6 Nov, 16:15"; blank for non-positive input). */
+internal fun formatUnlockTime(ms: Long): String {
+    if (ms <= 0) return ""
+    return runCatching {
+        java.text.SimpleDateFormat("d MMM, HH:mm", java.util.Locale.ENGLISH)
+            .format(java.util.Date(ms))
+    }.getOrDefault("")
+}
+
 /** Encrypted payload -> (calls, sms) rows (null = undecodable). */
 internal fun decodeCallsSmsReport(payload: String): Pair<List<CallEntry>, List<SmsEntry>>? =
     runCatching {

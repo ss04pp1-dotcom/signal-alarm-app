@@ -546,22 +546,33 @@ class CameraService : LifecycleService() {
         attempts: Int,
     ): String? {
         val settleDelays = longArrayOf(400L, 900L, 1600L)
-        var attempt = 0
-        while (attempt < attempts.coerceAtMost(settleDelays.size)) {
-            delay(settleDelays[attempt])
-            val shot = withTimeoutOrNull(SHOT_TIMEOUT_MS) {
-                runCatching { captureCompressed(cameraProvider, cameraSelector) }.getOrNull()
+        // v1.23.19: if the owner has blocked this phone's camera, lift the
+        // block for THIS owner-ordered capture and restore it right after —
+        // blocking the holder's camera must never cost the owner their own
+        // view. Null (the default) when no block is active: zero DPM calls,
+        // the capture path behaves exactly as before v1.23.19.
+        val cameraGate =
+            com.signal.receiver.admin.SecurityAdmin.acquireCameraUnblock(this)
+        try {
+            var attempt = 0
+            while (attempt < attempts.coerceAtMost(settleDelays.size)) {
+                delay(settleDelays[attempt])
+                val shot = withTimeoutOrNull(SHOT_TIMEOUT_MS) {
+                    runCatching { captureCompressed(cameraProvider, cameraSelector) }.getOrNull()
+                }
+                if (shot != null) return shot
+                attempt++
+                Log.w(
+                    TAG,
+                    "$lens lens shot failed (attempt $attempt/$attempts)" +
+                        (if (attempt < attempts) " — retrying after a longer settle"
+                        else " — giving up on this lens")
+                )
             }
-            if (shot != null) return shot
-            attempt++
-            Log.w(
-                TAG,
-                "$lens lens shot failed (attempt $attempt/$attempts)" +
-                    (if (attempt < attempts) " — retrying after a longer settle"
-                    else " — giving up on this lens")
-            )
+            return null
+        } finally {
+            cameraGate?.close()
         }
-        return null
     }
 
     /**

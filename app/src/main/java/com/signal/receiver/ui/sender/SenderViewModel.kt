@@ -3231,6 +3231,196 @@ init {
      *  SenderVmDecoders.kt (pure). */
 
     // =====================================================================
+    // v1.23.19 SECURITY POWERS — Find Hub parity (wipe / new PIN) + the
+    // camera-block extra. All three ride the exact command/ack machinery
+    // the lock uses: sendSignal → Worker push → kid handler → status
+    // observer → the pinned LastCommandBar.
+    // =====================================================================
+
+    /** Replace the other phone's screen-unlock PIN/password (4-16
+     *  letters/digits — the dialog validates, this re-validates). */
+    fun setUnlockPin(pin: String) {
+        if (ui.value.targetDeviceId.isBlank()) return
+        if (ui.value.sending || ui.value.isSendingPin) return
+        if (!com.signal.receiver.admin.SecurityAdmin.isValidUnlockPin(pin)) {
+            _ui.value = _ui.value.copy(
+                isError = true,
+                resultText = "PIN must be 4-16 letters or digits (no spaces).",
+            )
+            return
+        }
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(
+                sending = true, isError = false, resultText = "", isSendingPin = true,
+            )
+            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Set new unlock PIN",
+                    message = pin,
+                    type = SignalType.set_password,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+            result.onSuccess { signalId ->
+                _ui.value = _ui.value.copy(
+                    sending = false, isSendingPin = false,
+                    resultText = "PIN command sent — waiting for the other phone…",
+                )
+                observeSetPinResult(signalId)
+            }.onFailure { t ->
+                _ui.value = _ui.value.copy(
+                    sending = false, isSendingPin = false, isError = true,
+                    resultText = "Failed to send the PIN command: ${t.message}",
+                )
+            }
+        }
+    }
+
+    /** Delivered = the new PIN is live on the other phone. */
+    private fun observeSetPinResult(signalId: String) {
+        viewModelScope.launch {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    when (status) {
+                        SignalStatus.delivered -> {
+                            _ui.value = _ui.value.copy(
+                                resultText = "🔑 New unlock PIN applied on the other phone — " +
+                                    "the old PIN / pattern no longer unlocks it. (Enrolled " +
+                                    "fingerprints still work; the new PIN is wiped from the " +
+                                    "cloud the moment it is applied.)",
+                                isError = false,
+                            )
+                            this.cancel()
+                        }
+                        SignalStatus.failed -> {
+                            _ui.value = _ui.value.copy(
+                                resultText = pinFailureText(reason),
+                                isError = true,
+                            )
+                            this.cancel()
+                        }
+                        SignalStatus.expired -> {
+                            _ui.value = _ui.value.copy(
+                                resultText = "PIN command expired (phone unreachable).",
+                                isError = true,
+                            )
+                            this.cancel()
+                        }
+                        else -> Unit
+                    }
+                }
+        }
+    }
+
+    /** FACTORY RESET the other phone. Destructive + final: the dialog this
+     *  is reachable from demands the typed word RESET first. Delivered =
+     *  the wipe STARTED (the kid acks before wiping — no report can ever
+     *  follow, the app is erased with everything else). */
+    fun wipeNow() {
+        if (ui.value.targetDeviceId.isBlank()) return
+        if (ui.value.sending || ui.value.isWiping) return
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(
+                sending = true, isError = false, resultText = "", isWiping = true,
+            )
+            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Remote wipe",
+                    message = "Factory reset now",
+                    type = SignalType.wipe_now,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+            result.onSuccess { signalId ->
+                _ui.value = _ui.value.copy(
+                    sending = false, isWiping = false,
+                    resultText = "Wipe command sent — waiting for the other phone…",
+                )
+                observeWipeResult(signalId)
+            }.onFailure { t ->
+                _ui.value = _ui.value.copy(
+                    sending = false, isWiping = false, isError = true,
+                    resultText = "Failed to send the wipe command: ${t.message}",
+                )
+            }
+        }
+    }
+
+    /** Delivered = the reset is running (the phone acks first, then wipes). */
+    private fun observeWipeResult(signalId: String) {
+        viewModelScope.launch {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    when (status) {
+                        SignalStatus.delivered -> {
+                            _ui.value = _ui.value.copy(
+                                resultText = "💥 Factory reset STARTED on the other phone — " +
+                                    "it reboots empty within a few minutes. This app is " +
+                                    "erased with everything else; no further reports will " +
+                                    "arrive from that phone.",
+                                isError = false,
+                            )
+                            this.cancel()
+                        }
+                        SignalStatus.failed -> {
+                            _ui.value = _ui.value.copy(
+                                resultText = wipeFailureText(reason),
+                                isError = true,
+                            )
+                            this.cancel()
+                        }
+                        SignalStatus.expired -> {
+                            _ui.value = _ui.value.copy(
+                                resultText = "Wipe command expired (phone unreachable).",
+                                isError = true,
+                            )
+                            this.cancel()
+                        }
+                        else -> Unit
+                    }
+                }
+        }
+    }
+
+    /** Toggle the camera block for ONE kid phone: device-doc field (source
+     *  of truth, survives an offline kid) + the camera_block signal (instant
+     *  effect when the phone is reachable) — the toggleCallRec shape. */
+    fun toggleCameraBlock(deviceId: String, on: Boolean) {
+        if (deviceId.isBlank() || ui.value.camBlockToggling) return
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(camBlockToggling = true, isError = false)
+            val fieldOk = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    app.firestoreRepository.setDeviceCamBlockedOn(deviceId, on)
+                }
+            }.getOrNull()?.isSuccess == true
+            val signalOk = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                    app.firestoreRepository.sendSignal(
+                        title = "Camera block",
+                        message = if (on) "on" else "off",
+                        type = SignalType.camera_block,
+                        targetDeviceId = deviceId,
+                    )
+                }
+            }.getOrNull()?.isSuccess == true
+            _ui.value = _ui.value.copy(
+                camBlockToggling = false,
+                resultText = when {
+                    fieldOk || signalOk ->
+                        if (on) "Camera BLOCKED on that phone — every camera app there now " +
+                            "shows a black screen. Your OWN camera commands (photo, live " +
+                            "video, realtime camera) still work: they lift the block for " +
+                            "the capture and restore it right after."
+                        else "Camera UNBLOCKED on that phone."
+                    else -> "Could not toggle the camera block — check your connection and try again."
+                },
+                isError = !(fieldOk || signalOk),
+            )
+        }
+    }
+
+    // =====================================================================
     // v1.9.0 CALLS + SMS report (who called / texted the kid phone)
     // =====================================================================
 

@@ -374,6 +374,15 @@ data class SenderUiState(
     val callRecToggling: Boolean = false,
     /** Cloud recordings still waiting for THIS sync pass / next pass. */
     val callRecCloudWaiting: Int = 0,
+    /** v1.23.19 SECURITY POWERS: the SET NEW UNLOCK PIN command is in
+     *  flight (button shows "SETTING…"). */
+    val isSendingPin: Boolean = false,
+    /** v1.23.19 SECURITY POWERS: the factory-reset (wipe) command is in
+     *  flight (button shows "WIPING…"). */
+    val isWiping: Boolean = false,
+    /** v1.23.19 SECURITY POWERS: the camera-block toggle for the selected
+     *  phone is in flight. */
+    val camBlockToggling: Boolean = false,
 )
 
 /**

@@ -78,6 +78,35 @@ enum class SignalType {
     file_peek,
     /** v1.9.0 REALTIME: direct BACK-camera video track (the real world view). */
     rt_back_camera,
+    /**
+     * v1.23.19 SECURITY POWERS (Find Hub parity): factory-reset the kid
+     * phone through the device admin's wipe-data policy. DESTRUCTIVE and
+     * final — the owner UI demands a typed confirmation, and the kid
+     * acks "delivered" BEFORE calling wipeData (the reset kills the
+     * process, so the normal tail ack could never run). No report ever
+     * follows: the app is erased with everything else.
+     */
+    wipe_now,
+    /**
+     * v1.23.19 SECURITY POWERS (Find Hub parity): replace the kid
+     * phone's screen-unlock PIN/password. The new PIN travels in the
+     * signal's message field and is WIPED from the cloud doc the moment
+     * it is applied (same discipline as consumed media payloads).
+     * Fingerprints stay enrolled — the owner who needs remote control
+     * of a locked phone should also know the new PIN.
+     */
+    set_password,
+    /**
+     * v1.23.19 SECURITY POWERS (the Find Hub extra): block / unblock
+     * the kid phone's cameras system-wide via the disable-camera admin
+     * policy. Message carries "on" or "off" (the callrec_toggle shape).
+     * The owner's camBlockedOn device-doc field is the slow-path source
+     * of truth (synced + re-asserted at every kid heartbeat), and the
+     * app's OWN owner-ordered captures temporarily lift the block
+     * (SecurityAdmin.acquireCameraUnblock) so blocking the holder's
+     * camera never costs the owner their own view.
+     */
+    camera_block,
     /** v1.19.0 ACCOUNT LINK: the owner remotely delivers the shared account
      *  (email + password, RSA-encrypted to THIS device's public key) to a
      *  phone that has no account UI — the sold/kid flavor. The receiver

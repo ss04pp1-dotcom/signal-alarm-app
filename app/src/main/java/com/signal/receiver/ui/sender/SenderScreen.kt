@@ -32,6 +32,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.DropdownMenuItem
@@ -206,6 +208,15 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
     var linkPasswordVisible by remember { mutableStateOf(false) }
     // v1.9.0 remote LOCK confirmation (destructive-ish command — confirm first).
     var showLockConfirm by remember { mutableStateOf(false) }
+    // v1.23.19 SECURITY POWERS: the SET PIN dialog fields, the WIPE dialog's
+    // typed arming word, and both dialogs' visibility. The PIN fields live
+    // here (not inside the dialog) so they survive recomposition while the
+    // user types; they are cleared the moment a command leaves.
+    var showSetPin by remember { mutableStateOf(false) }
+    var setPinText by remember { mutableStateOf("") }
+    var setPinRepeat by remember { mutableStateOf("") }
+    var showWipe by remember { mutableStateOf(false) }
+    var wipeWord by remember { mutableStateOf("") }
     // v1.19.11 DEVICE NAMES + INFO: the device being renamed / inspected.
     // Names are local-only (this phone's DataStore) — the picker shows the
     // name instead of the raw deviceId, and the full id lives in the info
@@ -1724,6 +1735,144 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
 
         Spacer(modifier = Modifier.height(16.dp))
 
+        // --- v1.23.19 SECURITY POWERS: the same Find Hub powers the owner
+        //     saw on Google's device-admin screen (wipe / new PIN / lock)
+        //     plus two extras Find Hub does not offer: a system-wide camera
+        //     block and wrong-PIN (watch-login) telemetry. Everything rides
+        //     the device admin already active on that phone. ---
+        Text("Security Powers", style = MaterialTheme.typography.titleMedium, color = Amber)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = DarkCard),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+
+                // ---- wrong-PIN watch (read from the device doc; the kid
+                //      phone reports every failed unlock) ----
+                selectedDevice?.let { d ->
+                    val fails = d.unlockFails ?: 0
+                    val streak = d.lastUnlockStreak ?: 0
+                    val lastAtText = formatUnlockTime(d.lastUnlockFailAt ?: 0L)
+                    when {
+                        fails > 0 -> Text(
+                            "⚠ Wrong-PIN tries on that phone: $fails" +
+                                (if (lastAtText.isNotEmpty()) " — still locked (latest $lastAtText)" else " — still locked") +
+                                ". Someone is guessing the PIN.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Amber,
+                        )
+                        streak > 0 -> Text(
+                            "Last unlock on that phone took $streak wrong trie(s) first" +
+                                (if (lastAtText.isNotEmpty()) " ($lastAtText)." else "."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        else -> Text(
+                            "No wrong-PIN attempts reported by that phone.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+
+                // ---- camera block toggle (the Find Hub extra) ----
+                val camOn = selectedDevice?.camBlockedOn
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Camera on this phone:",
+                            color = Color.White, fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            when {
+                                state.camBlockToggling -> "Sending the command…"
+                                camOn == null -> "Working (never blocked)"
+                                camOn -> "BLOCKED — every camera app there shows black"
+                                else -> "Working normally"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (camOn == true) Error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = camOn == true,
+                        onCheckedChange = { viewModel.toggleCameraBlock(state.targetDeviceId, it) },
+                        enabled = !state.camBlockToggling && state.targetDeviceId.isNotBlank(),
+                        colors = SwitchDefaults.colors(checkedTrackColor = Error),
+                    )
+                }
+                Text(
+                    "Blocks that phone's cameras system-wide (its camera apps stop " +
+                        "working until you turn this off). Your OWN commands — photo, " +
+                        "live video, realtime camera — still work: they quietly lift " +
+                        "the block for the capture and restore it right after.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // ---- new unlock PIN (Find Hub parity) ----
+                Button(
+                    onClick = {
+                        setPinText = ""
+                        setPinRepeat = ""
+                        showSetPin = true
+                    },
+                    enabled = !state.sending && !state.isSendingPin,
+                    colors = ButtonDefaults.buttonColors(containerColor = Amber),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                ) {
+                    Text(
+                        if (state.isSendingPin) "SETTING…" else "🔑 SET NEW UNLOCK PIN",
+                        color = Color.Black, fontWeight = FontWeight.Bold,
+                    )
+                }
+                Text(
+                    "Replaces that phone's screen-unlock PIN / password with one you " +
+                        "choose (4-16 letters/digits). Its old PIN and pattern stop " +
+                        "working; enrolled fingerprints keep working.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // ---- factory reset (Find Hub parity, the irreversible one) ----
+                Button(
+                    onClick = {
+                        wipeWord = ""
+                        showWipe = true
+                    },
+                    enabled = !state.sending && !state.isWiping,
+                    colors = ButtonDefaults.buttonColors(containerColor = Error),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                ) {
+                    Text(
+                        if (state.isWiping) "WIPING…" else "💥 FACTORY RESET (WIPE)",
+                        color = Color.White, fontWeight = FontWeight.Bold,
+                    )
+                }
+                Text(
+                    "Erases EVERYTHING on that phone — including this app. No undo, " +
+                        "no further reports. The confirmation asks you to type RESET.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
         // --- v1.7.4 APP USAGE: which apps were used in the last 24 h ---
         Text(
             "Anti-theft: App Usage",
@@ -2579,6 +2728,38 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 viewModel.lockNow()
             },
             onDismiss = { showLockConfirm = false },
+        )
+
+        // --- v1.23.19 SECURITY POWERS dialogs (same global pattern as the
+        //     LOCK one: state lives here, the dialogs are pure). ---
+        SetPinDialog(
+            visible = showSetPin,
+            pin = setPinText,
+            pinRepeat = setPinRepeat,
+            busy = state.isSendingPin,
+            onPinChange = { setPinText = it },
+            onPinRepeatChange = { setPinRepeat = it },
+            onSend = {
+                val pinToSend = setPinText
+                setPinText = ""
+                setPinRepeat = ""
+                showSetPin = false
+                viewModel.setUnlockPin(pinToSend)
+            },
+            onDismiss = { showSetPin = false },
+        )
+        WipeConfirmDialog(
+            visible = showWipe,
+            deviceLabel = selectedDevice
+                ?.let { deviceDisplayName(it, state.deviceLabels) } ?: "that phone",
+            wipeWord = wipeWord,
+            onWipeWordChange = { wipeWord = it },
+            onSend = {
+                wipeWord = ""
+                showWipe = false
+                viewModel.wipeNow()
+            },
+            onDismiss = { showWipe = false },
         )
 
         // --- v1.10.0 PINNED STATUS BAR: what the last command is doing RIGHT NOW ---
