@@ -8,7 +8,7 @@ import time
 import urllib.request
 
 REPO = "ss04pp1-dotcom/signal-alarm-app"
-RUN = "42242645600"
+RUN = "42244059925"
 
 
 def token():

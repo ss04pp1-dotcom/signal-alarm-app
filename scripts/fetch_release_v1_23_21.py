@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Fetch the v1.23.21 release assets from GitHub (both flavors)."""
+import json
+import subprocess
+import sys
+import urllib.request
+
+REMOTE = subprocess.run(
+    ["git", "-C", "/home/z/my-project/signal-alarm-app", "remote", "get-url", "origin"],
+    capture_output=True, text=True).stdout.strip()
+TOKEN = REMOTE.split("https://")[1].split("@")[0]
+REPO = "ss04pp1-dotcom/signal-alarm-app"
+
+def api(url, accept="application/vnd.github+json"):
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"token {TOKEN}",
+        "Accept": accept,
+        "User-Agent": "verify-script",
+    })
+    with urllib.request.urlopen(req, timeout=60) as r:
+        if accept == "application/octet-stream":
+            return r.read()
+        return json.load(r)
+
+rel = api(f"https://api.github.com/repos/{REPO}/releases")
+v = [r for r in rel if r.get("tag_name", "").startswith("v1.23.21")]
+if not v:
+    print("NO v1.23.21 RELEASE FOUND"); sys.exit(1)
+v = v[0]
+print(f"release: {v['tag_name']} — {v['name']}")
+for a in v["assets"]:
+    print(f"  asset: {a['name']}  {a['size']/1048576:.2f} MB  downloads={a['download_count']}")
+    data = api(a["url"], accept="application/octet-stream")
+    path = f"/home/z/my-project/signal-alarm-app/scripts/_apk_{a['name']}"
+    with open(path, "wb") as f:
+        f.write(data)
+    print(f"    saved -> {path} ({len(data)} bytes)")
