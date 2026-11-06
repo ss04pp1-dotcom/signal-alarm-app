@@ -269,6 +269,18 @@ object Constants {
     const val RT_SCREEN_FRAME_INTERVAL_MS = 550L
     const val RT_SCREEN_MAX_DIM_PX = 720
     const val RT_SCREEN_MAX_RAW_BYTES = 38_000
+
+    /**
+     * v1.23.15: after a completed control gesture kicks the screen pump, the
+     * result frame may come as soon as this far after the PREVIOUS capture.
+     * This is the RATE-SAFE floor — it clears Android's takeScreenshot
+     * interval window (~333 ms on AOSP) with margin, exactly like
+     * ScreenshotService's MIN_SHOT_SPACING_MS gate. The old code waited the
+     * full [RT_SCREEN_FRAME_INTERVAL_MS] cadence after a kick, which landed
+     * the "early" frame at the same instant the plain cadence wait would
+     * have fired — the v1.22.1 control-feedback kick was a timing no-op.
+     */
+    const val RT_SCREEN_KICK_MIN_GAP_MS = 400L
     /**
      * v1.11.0: how long the realtime service stays foreground AFTER a session
      * ends — the exact same "grace warm-hold" fix LIVE streams got in

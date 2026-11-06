@@ -291,8 +291,25 @@ android {
         // v1.23.14: screenshot escort service — the one-shot screenshot was
         //      the only capture path with no foreground service of its own
         //      (see ScreenshotHoldService + ScreenshotService.captureNow).
-        versionCode = 130
-        versionName = "1.23.14"
+        // v1.23.15: capture-collision hardening (the full line-by-line
+        //      realtime+snapshot re-audit): (1) rate-safe capture gate —
+        //      all three takeScreenshot callers (one-shot command, live
+        //      screen pump, realtime screen/control pump) now share a
+        //      400 ms minimum spacing in ScreenshotService, so a Snapshot
+        //      tapped WHILE a realtime screen/control session streams no
+        //      longer burns its whole retry ladder against Android's
+        //      interval limit (the in-session twin of v1.23.14's post-
+        //      session fix); (2) the control-feedback kick finally delivers
+        //      its v1.22.1 promise — a kicked frame now waits only the
+        //      rate-safe floor (RT_SCREEN_KICK_MIN_GAP_MS 400 ms) instead of
+        //      the full 550 ms cadence it used to delay back out to (the
+        //      kick was verifiably a timing no-op); (3) screenshot upload
+        //      budget 2x30 s -> 25 s + 10 s so every honest outcome lands
+        //      inside the owner's 45 s wait ceiling (the old 60 s could
+        //      succeed AFTER the owner's gate closed — picture never shown,
+        //      cloud copy left behind).
+        versionCode = 131
+        versionName = "1.23.15"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

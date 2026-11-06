@@ -1195,19 +1195,32 @@ class RealtimeService : LifecycleService() {
                             // v1.22.1: the idle wait is INTERRUPTIBLE — a
                             // completed control gesture kicks the pump so
                             // the next frame shows the result of the owner's
-                            // action as soon as the cadence allows. The
-                            // floor below keeps the inter-capture gap never
-                            // SHORTER than the regular cadence, so the kick
-                            // cannot trip Android's takeScreenshot rate
-                            // limit — it only re-aligns the schedule to the
-                            // owner's hand.
+                            // action sooner.
+                            //
+                            // v1.23.15 (line-by-line re-audit): the kick used
+                            // to be a TIMING NO-OP. The old code delayed the
+                            // kicked capture back out to the FULL 550 ms
+                            // cadence (`if (sincePrev < INTERVAL) delay(
+                            // INTERVAL - sincePrev)`) — the exact moment the
+                            // plain wait would have fired anyway — so the
+                            // v1.22.1 promise ("the result of their tap on
+                            // the very next frame instead of up to a full
+                            // cadence later") was never actually delivered.
+                            // Now the kicked capture waits only the RATE-SAFE
+                            // floor ([Constants.RT_SCREEN_KICK_MIN_GAP_MS],
+                            // 400 ms — matching ScreenshotService's capture
+                            // gate): a kick arriving early in the wait
+                            // advances the next frame by up to ~150 ms, and
+                            // the floor keeps the gap clear of Android's
+                            // takeScreenshot interval limit, so the early
+                            // frame never costs the pump a code-3 failure.
                             val kicked = withTimeoutOrNull(waitMs) {
                                 controlFrameKick.receive()
                             } != null
                             if (kicked) {
                                 val sincePrev = SystemClock.elapsedRealtime() - started
-                                if (sincePrev < Constants.RT_SCREEN_FRAME_INTERVAL_MS) {
-                                    delay(Constants.RT_SCREEN_FRAME_INTERVAL_MS - sincePrev)
+                                if (sincePrev < Constants.RT_SCREEN_KICK_MIN_GAP_MS) {
+                                    delay(Constants.RT_SCREEN_KICK_MIN_GAP_MS - sincePrev)
                                 }
                             }
                         } else if (errCode == 3) {

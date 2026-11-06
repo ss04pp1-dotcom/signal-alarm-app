@@ -450,6 +450,78 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.15 — CAPTURE-COLLISION HARDENING: the full line-by-line realtime+snapshot re-audit
+
+Owner request (2026-11-06): "রিয়াল টাইম এর সব ফিচার এরপর স্ন্যাপশট সহ
+সবকিছু নিয়ে গবেষনা করো লাইন বাই লাইন প্রতিটা ফাইল।দেখ কি কি করলে আারো
+শক্তিশালী করা যাবে আরো স্মুথ করা যাবে" — a from-scratch line-by-line
+re-read of the ENTIRE realtime + snapshot subsystem (RealtimeEngine
+1917 lines, RealtimeService 1659, RealtimeClient 2093, RealtimeSignaling,
+ScreenshotService, ScreenshotHoldService, the SignalHandler dispatch, the
+owner's SenderViewModel realtime/screenshot cards, LiveStreamService's
+screen pump, ScreenControlViewModel, Constants, manifest + accessibility
+configs). The verdict: everything v1.23.12/13/14 shipped is sound; THREE
+new verified weaknesses found, all closed here. versionCode 131.
+
+**Finding A — Snapshot DURING a realtime screen session fights the frame
+pump for Android's single screenshot-rate budget.** The app has three
+capture callers into `AccessibilityService.takeScreenshot`: the one-shot
+screenshot command, the Firestore live-screen pump (~1.5 s cadence), and
+the realtime screen/control pump (~550 ms cadence). Android rate-limits
+that API — a call landing inside the interval window since the previous
+one fails outright with `ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT`
+(code 3; ~333 ms on AOSP). All three callers already run on the
+accessibility main thread, so calls never overlapped — but nothing
+SPACED them. A one-shot Snapshot tapped while a realtime screen/control
+session was streaming landed between the pump's frames: attempt 0 hit
+the rate limit, the 800 ms retry landed near the NEXT pump frame, the
+1600 ms retry likewise — the whole 3-attempt ladder burned against the
+same budget and the owner read `screenshot_failed_code_3` (the in-session
+twin of v1.23.14's post-session window). **Fix — `rateSafeTakeScreenshot`
+(ScreenshotService): a shared gate stamps every `takeScreenshot`
+invocation and delays any call that would land within
+`MIN_SHOT_SPACING_MS = 400 ms` of the previous one.** The 550 ms pump
+never notices (its cadence already exceeds the spacing); a one-shot
+arriving mid-stream waits out the rest of the window — sub-second, well
+inside the owner's 45 s ceiling — and then succeeds on its FIRST
+attempt. Main-thread only by construction.
+
+**Finding B — the v1.22.1 control-feedback kick was a timing no-op.** The
+comment promised "the owner sees the RESULT of their tap on the very next
+frame instead of up to a full 550 ms cadence later" — but the code
+delayed the kicked capture back out to the FULL cadence
+(`if (sincePrev < INTERVAL) delay(INTERVAL - sincePrev)`), i.e. the
+exact moment the plain cadence wait would have fired. Provably identical
+frame timing with and without the kick. **Fix — a kicked frame now waits
+only the rate-safe floor** (`Constants.RT_SCREEN_KICK_MIN_GAP_MS` =
+400 ms, matching the new capture gate): a kick arriving early in the wait
+advances the next frame by up to ~150 ms, and the floor keeps the gap
+clear of the interval limit, so the early frame never costs the pump a
+code-3 failure. The plain (unkicked) rhythm is untouched at 550 ms.
+
+**Finding C — the screenshot upload budget could outlast the owner's
+wait ceiling.** The kid's ladder allowed 2 × 30 s upload attempts (60 s)
+while the owner's `SCREENSHOT_WAIT_TIMEOUT_MS` gate closes at 45 s: a
+first attempt that stalled the full 30 s pushed the second past the
+moment the owner's listener retired — a capture that ultimately SUCCEEDED
+arrived to a closed gate, the picture was never shown, and its cloud copy
+stayed behind (wiped only by the NEXT screenshot tap). **Fix — the budget
+is split 25 s + 10 s (35 s total), so every honest outcome — success OR
+the `screenshot_upload_timeout` verdict — lands inside the owner's
+window** with capture-ladder margin to spare; `UPLOAD_WAKE_CAP_MS`
+follows (70 s → 45 s).
+
+Untouched: the capture ladder (3 attempts, code 1/3 retries, two-layer
+display wake, v1.21.8 lock-back), the v1.23.14 escort
+(`ScreenshotHoldService`, 90 s + 4-min taper), frame sizes (720 px /
+38 KB), the 550 ms pump cadence, every realtime kind's session logic,
+watchdogs, wire format, rules, permissions, manifest, disguise. No new
+permission, no new service, no strings change. Both flavors.
+`scripts/verify_v1_23_15.py` — 44 checks ALL PASS (v1.23.14's script
+still passes everything except its own version pins + the two checks that
+assert this release's intentional deltas: the 2 × 30 s upload ladder and
+the git file set).
+
 ## v1.23.14 — SCREENSHOT ESCORT: snapshots reliable right after realtime
 
 Owner request (2026-11-06): "onek shomoy realtime tarpor Snapshot abar

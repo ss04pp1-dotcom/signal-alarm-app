@@ -144,11 +144,16 @@ class ScreenshotService : AccessibilityService() {
         attempt: Int,
         wokeIt: Boolean,
     ) {
-        try {
-            takeScreenshot(
-                Display.DEFAULT_DISPLAY,
-                ContextCompat.getMainExecutor(this),
-                object : TakeScreenshotCallback {
+        // v1.23.15: every takeScreenshot call goes through the rate-safe
+        // gate — see [rateSafeTakeScreenshot] (the one-shot command shares
+        // Android's single screenshot-rate budget with the live/realtime
+        // frame pumps).
+        rateSafeTakeScreenshot {
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    ContextCompat.getMainExecutor(this),
+                    object : TakeScreenshotCallback {
                     override fun onSuccess(result: ScreenshotResult) {
                         // v1.21.6: frame grabbed — the layer-2 dim wake can
                         // release the display right away.
@@ -192,9 +197,23 @@ class ScreenshotService : AccessibilityService() {
                                 // write could exceed the whole 20 s window,
                                 // which read as "failed" on the owner's
                                 // card even though the capture was fine.
+                                // v1.23.15: the budget is now split 25 s +
+                                // 10 s. The old 2 x 30 s totaled 60 s —
+                                // LONGER than the owner's whole 45 s wait
+                                // ceiling (SCREENSHOT_WAIT_TIMEOUT_MS), so a
+                                // first attempt that stalled the full 30 s
+                                // pushed the second past the moment the
+                                // owner's gate closed: a capture that
+                                // ultimately SUCCEEDED arrived to a retired
+                                // listener — never shown, and its cloud copy
+                                // stayed behind. 25 + 10 keeps every honest
+                                // outcome (success OR the upload-timeout
+                                // verdict) inside the owner's window.
                                 var uploaded = false
                                 for (uploadAttempt in 1..2) {
-                                    val res = withTimeoutOrNull(30_000L) {
+                                    val budgetMs =
+                                        if (uploadAttempt == 1) 25_000L else 10_000L
+                                    val res = withTimeoutOrNull(budgetMs) {
                                         app.firestoreRepository.updateSignalScreenshot(signalId, base64)
                                     }
                                     if (res != null && res.isSuccess) {
@@ -237,14 +256,15 @@ class ScreenshotService : AccessibilityService() {
                     }
                 },
             )
-        } catch (t: Throwable) {
-            Log.e(TAG, "takeScreenshot threw", t)
-            // v1.21.8: this path previously left dimWakeActive latched (the
-            // DimWakeActivity then ran to its 12 s cap) and never darkened
-            // a display this cycle had lit.
-            dimWakeActive.value = false
-            lockDisplayAfterCapture(wokeIt)
-            reportFailure(appContext, signalId, "screenshot_launch_failed")
+            } catch (t: Throwable) {
+                Log.e(TAG, "takeScreenshot threw", t)
+                // v1.21.8: this path previously left dimWakeActive latched (the
+                // DimWakeActivity then ran to its 12 s cap) and never darkened
+                // a display this cycle had lit.
+                dimWakeActive.value = false
+                lockDisplayAfterCapture(wokeIt)
+                reportFailure(appContext, signalId, "screenshot_launch_failed")
+            }
         }
     }
 
@@ -481,8 +501,13 @@ class ScreenshotService : AccessibilityService() {
         maxRawBytes: Int,
         onReady: (ByteArray?, Int) -> Unit,
     ) {
-        try {
-            takeScreenshot(
+        // v1.23.15: the rate-safe gate applies to the frame pumps too —
+        // a one-shot command landing between two pump frames must wait
+        // out the interval window instead of both sides burning attempts
+        // against Android's single screenshot-rate budget.
+        rateSafeTakeScreenshot {
+            try {
+                takeScreenshot(
                 Display.DEFAULT_DISPLAY,
                 ContextCompat.getMainExecutor(this),
                 object : TakeScreenshotCallback {
@@ -511,9 +536,10 @@ class ScreenshotService : AccessibilityService() {
                     }
                 },
             )
-        } catch (t: Throwable) {
-            Log.e(TAG, "live-screen takeScreenshot threw", t)
-            deliverLiveFrame(null, -1, onReady)
+            } catch (t: Throwable) {
+                Log.e(TAG, "live-screen takeScreenshot threw", t)
+                deliverLiveFrame(null, -1, onReady)
+            }
         }
     }
 
@@ -524,6 +550,44 @@ class ScreenshotService : AccessibilityService() {
         onReady: (ByteArray?, Int) -> Unit,
     ) {
         SignalApp.get(this).appScope.launch(Dispatchers.Default) { onReady(bytes, errorCode) }
+    }
+
+    /**
+     * v1.23.15 RATE-SAFE CAPTURE GATE. Android rate-limits
+     * AccessibilityService.takeScreenshot: a call landing inside the
+     * interval window since the previous one fails outright with
+     * ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT (code 3; ~333 ms on AOSP,
+     * some ROMs longer). This app has THREE capture callers sharing that
+     * ONE system budget — the one-shot screenshot command, the Firestore
+     * live-screen pump (~1.5 s cadence) and the realtime screen/control
+     * pump (~550 ms cadence). They all already run on this service's main
+     * thread, so calls never overlap — but nothing SPACED them: a one-shot
+     * Snapshot tapped while a realtime screen session was streaming landed
+     * between the pump's frames and burned its whole 3-attempt ladder
+     * against the rate limit (the remaining "realtime er shomoy snapshot
+     * kaj kore na" window after v1.23.14 fixed the post-session one).
+     *
+     * The gate stamps every takeScreenshot invocation and delays any call
+     * that would land within [MIN_SHOT_SPACING_MS] of the previous one.
+     * The 550 ms pump never notices (its cadence already exceeds the
+     * spacing); a one-shot arriving mid-stream simply waits out the rest
+     * of the window — sub-second, inside the owner's wait ceiling — and
+     * then succeeds on its FIRST attempt. Main-thread only by
+     * construction: every capture path hops to the main executor before
+     * reaching here.
+     */
+    private fun rateSafeTakeScreenshot(block: () -> Unit) {
+        val since = SystemClock.elapsedRealtime() - lastShotCallAt
+        val waitMs = (MIN_SHOT_SPACING_MS - since).coerceAtLeast(0L)
+        if (waitMs == 0L) {
+            lastShotCallAt = SystemClock.elapsedRealtime()
+            block()
+        } else {
+            mainHandler.postDelayed({
+                lastShotCallAt = SystemClock.elapsedRealtime()
+                block()
+            }, waitMs)
+        }
     }
 
     /**
@@ -751,9 +815,27 @@ class ScreenshotService : AccessibilityService() {
         /** v1.21.6: settle time for the layer-2 DimWakeActivity wake. */
         private const val DIM_WAKE_SETTLE_MS = 1_200L
 
+        /** v1.23.15: minimum spacing between successive takeScreenshot
+         *  invocations — see [rateSafeTakeScreenshot]. 400 ms clears
+         *  AOSP's ~333 ms interval window with margin for stricter ROMs,
+         *  while staying UNDER the 550 ms realtime pump cadence so the
+         *  pump's rhythm is never stretched by the gate. */
+        private const val MIN_SHOT_SPACING_MS = 400L
+
+        /** v1.23.15: when the last takeScreenshot call was made
+         *  (elapsedRealtime). Main-thread only — every capture path hops
+         *  to the main executor before calling the gate. */
+        private var lastShotCallAt = 0L
+
         /** v1.21.8: hard cap for the post-capture upload CPU wake lock
-         *  (v1.22.10: 2 upload attempts x 30 s + compress + slack). */
-        private const val UPLOAD_WAKE_CAP_MS = 70_000L
+         *  (v1.22.10: 2 upload attempts x 30 s + compress + slack;
+         *  v1.23.15: the attempts are now 25 s + 10 s — the old 2 x 30 s
+         *  could outlast the owner's 45 s screenshot wait ceiling, so a
+         *  late-succeeding second attempt landed after the owner had
+         *  already given up: the picture never showed AND its cloud copy
+         *  was left behind. 25 + 10 + compress + capture-ladder slack
+         *  fits inside the owner's window with margin). */
+        private const val UPLOAD_WAKE_CAP_MS = 45_000L
 
         /** v1.22.1: injected tap duration (ms) — fast, but with a little
          *  more down-time than the original 48 ms so slower apps still
