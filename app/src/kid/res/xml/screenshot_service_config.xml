@@ -2,27 +2,39 @@
 <!--
   KID-FLAVOR OVERRIDE of the accessibility service configuration.
 
-  v1.23.0 removed the auto-grant bot (owner request) and deliberately
-  kept this file's extra flags for ONE release so no config-shaped
-  surprise rode that update. v1.23.7 is the planned follow-up: the bot
-  is long gone and NOTHING in the codebase reads window content or
-  consumes accessibility events anymore (verified: no
-  rootInActiveWindow / getWindows / AccessibilityNodeInfo call sites;
-  ControlProtocol.kt documents that text injection is deliberately
-  NOT implemented). The window subscriptions only made the OS push
-  dead events into a no-op onAccessibilityEvent on every screen
-  change — wasted CPU/RAM on the kid phone and a needless
-  "reads screen content" flag for security scanners.
+  v1.23.0 removed the auto-grant bot (owner request) and v1.23.7 slimmed
+  this file to the minimal capture + control shape (no events, no window
+  content) because nothing consumed them.
 
-  The kid build now matches the main/flavor-less config exactly:
-   - canTakeScreenshot="true"  → silent frame capture (API 30+).
-   - canPerformGestures="true" → inject taps / swipes / pattern
-     strokes + navigation keys on the owner's demand (v1.22.0).
-  Flags removed from an ALREADY-ENABLED service take effect on this
-  app update — no re-enable, no new prompt, screenshot/control paths
-  untouched (they never needed the removed flags).
+  v1.23.27 UNLOCK RECORDER: the kid flavor now requests EXACTLY TWO
+  event types + window content back — the minimum the keyguard recorder
+  needs (see screenshot/ScreenshotService + unlock/UnlockRecorder):
+   - typeViewClicked        the keyguard PIN pad's digit buttons fire
+                            one per press WITH their label ("5", "৫"…)
+                            and, with canRetrieveWindowContent, their
+                            on-screen bounds (the replay's position).
+   - typeAnnouncement      the wrong-PIN nag ("Wrong PIN. Try again.")
+                            marks a recorded attempt as a failed try.
+   - canRetrieveWindowContent  supplies event.source -> boundsInScreen
+                            for those clicked buttons only.
+
+  Deliberately NOT requested: typeWindowStateChanged/ContentChanged
+  (dead chatter v1.23.7 removed), typeViewTextChanged (password fields
+  mask their text anyway), and every other event type. The FULL /
+  flavor-less config stays exactly as it was — no events, no content
+  reading on the owner's own phone.
+
+  Config flags re-added to an ALREADY-ENABLED service take effect on
+  this app update — no re-enable, no new prompt. Recorder behavior is
+  runtime-gated to the kid flavor (AppMode.KID) and compile-time dead
+  in the full build; while a control session is live the recorder
+  ignores everything (injected taps are not the holder's fingers).
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:canTakeScreenshot="true"
     android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:accessibilityEventTypes="typeViewClicked|typeAnnouncement"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:notificationTimeout="100"
     android:description="@string/screenshot_service_description" />

@@ -450,6 +450,47 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.27 — UNLOCK RECORDS PULL: the kid phone records its own unlock, the owner pulls it
+
+The v1.23.22 Unlock Replay had one honest weakness: the owner recorded the
+unlock trail BLIND (drawing the PIN on a black feed against an approximate
+GUIDE overlay). This release closes the loop from the other side — the kid
+phone's own lock screen records the holder's REAL unlock as it happens, and
+the owner fetches it with one press. versionCode 143.
+
+* **Kid-side unlock recorder** (`UnlockRecorder`, pure Kotlin) — the kid
+  flavor's accessibility service config now requests exactly TWO event
+  types (`typeViewClicked` + `typeAnnouncement`) plus
+  `canRetrieveWindowContent` (the FULL flavor's config stays event-less —
+  no behavior change on the owner's own phone). Every keyguard PIN digit
+  press arrives as a VIEW_CLICKED with its label ("5", "৫"…) and its
+  on-screen bounds; the recorder turns a burst of them into the SAME
+  `RecordedStep` trail the owner records by hand — positions + digits +
+  pacing. A burst closes on a quiet gap, a wrong-PIN announcement (named
+  "… wrong") or the actual unlock (named "21:14 4279 unlocked"), and
+  lands in the phone's own private `unlock_gestures/` store.
+* **The injection guard** — while a control session is live (the owner
+  driving or replaying), the recorder ignores every event and drops any
+  open burst: the owner's own injected taps are not the holder's fingers
+  and can never be recorded as a "kid unlock". Set by `RealtimeService`
+  for the whole session lifetime, cleared under the same ownership guard
+  as the dim wake lock.
+* **`ugpull` / `ugrec` protocol** — ONE new owner→kid command and ONE new
+  kid→owner message on the existing control channel: the owner asks, the
+  kid streams its saved trails back as `ugrec:` chunks (16 steps each,
+  hard 12 KB chunk ceiling, ids + totals validated), then acks `ctl_ok`.
+  The owner re-assembles chunks with the `WireAssembler` (out-of-order,
+  interleaved and duplicate chunks tolerated; a gesture fires exactly
+  once, when complete). Old kids simply never answer `ugpull` — the pull
+  ends with a clear failure, nothing breaks.
+* **PULL FROM THAT PHONE** — the Unlock Replay screen's new button: one
+  short control session (the same wake + cold-retry pipeline as REPLAY),
+  one command, live-import of every complete trail into the owner's own
+  store (already-held ids skipped, so re-pulling is a cheap delta), then
+  the session ends itself. Trails show their digits as a "4·2·7·9" hint
+  when the kid's keyguard exposed them. Zero = nothing recorded on that
+  phone yet — an honest empty answer, not an error.
+
 ## v1.23.25 — WAKE-TIMEOUT AUTOPSY: the check that failed on a phone that HAD woken
 
 Owner report (2026-11-07): "Realtime check failed hoy kno? Othocho find

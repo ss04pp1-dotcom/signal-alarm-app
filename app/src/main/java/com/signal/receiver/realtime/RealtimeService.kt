@@ -20,6 +20,8 @@ import com.signal.receiver.R
 import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.SignalApp
+import com.signal.receiver.ui.control.UnlockGestureStore
+import com.signal.receiver.unlock.UnlockRecorder
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.CrashGuard
 import com.signal.receiver.util.ForegroundGate
@@ -977,6 +979,40 @@ class RealtimeService : LifecycleService() {
                      */
                     override fun onControlCommand(cmd: ControlProtocol.Command) {
                         val eng = currentEngine.get() ?: return
+                        // v1.23.27 UNLOCK RECORDS PULL — not a gesture:
+                        // stream this phone's saved unlock trails (the
+                        // keyguard recorder's files) back to the owner,
+                        // chunked, then ack. Runs off the WebRTC thread —
+                        // the store reads disk.
+                        if (cmd is ControlProtocol.Command.PullRecords) {
+                            val appCtx = applicationContext
+                            SignalApp.get(appCtx).appScope.launch(Dispatchers.IO) {
+                                runCatching {
+                                    val saved = UnlockGestureStore.list(appCtx)
+                                    for (g in saved) {
+                                        for (line in UnlockGestureStore.wireChunks(g)) {
+                                            eng.sendControlText(line)
+                                        }
+                                    }
+                                    eng.sendControlText(
+                                        ControlProtocol.encodeAck(ControlProtocol.Ack.Ok, cmd.seq)
+                                    )
+                                    Log.i(
+                                        TAG,
+                                        "unlock records pull answered: ${saved.size} trail(s), " +
+                                            "${saved.sumOf { it.steps.size }} steps"
+                                    )
+                                }.onFailure {
+                                    Log.w(TAG, "unlock records pull failed: ${it.message}")
+                                    eng.sendControlText(
+                                        ControlProtocol.encodeAck(
+                                            ControlProtocol.Ack.Failed("pull_failed"), cmd.seq
+                                        )
+                                    )
+                                }
+                            }
+                            return
+                        }
                         val queued = ScreenshotService.requestControlGesture(cmd) { ack ->
                             // Captured eng: the engine that must answer,
                             // even if a retry-swap replaced it as current
@@ -1042,6 +1078,14 @@ class RealtimeService : LifecycleService() {
             if (kind == KIND_CONTROL) {
                 controlWokeIt = !(pm?.isInteractive ?: true)
                 controlDimAwake.value = true
+                // v1.23.27: a control session means the OWNER's hand is on
+                // this phone (live control OR a replay) — the keyguard
+                // recorder must ignore every event from now on and drop
+                // any burst it had open (injected taps are not the
+                // holder's fingers; recording them would feed a replay
+                // loop back into the store). Cleared by this session's
+                // teardown when no newer control session took over.
+                UnlockRecorder.controlSessionActive = true
                 @Suppress("DEPRECATION") // SCREEN_DIM: deprecated but still
                 // the one service-side way to hold the display at its
                 // dimmest level for the session.
@@ -1557,6 +1601,9 @@ class RealtimeService : LifecycleService() {
                     controlDimAwake.value = false
                     runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
                     controlDimWakeLock = null
+                    // v1.23.27: no control session owns the phone anymore —
+                    // the keyguard recorder may listen to real fingers again.
+                    UnlockRecorder.controlSessionActive = false
                     if (controlWokeIt) {
                         // Only when THIS session lit the display — never when
                         // the kid was actively using the phone.
@@ -1698,6 +1745,9 @@ class RealtimeService : LifecycleService() {
             "the receiver phone's app was killed mid-session " +
                 "(ROM battery manager / removed from recents / process recycled)"
         )
+        // v1.23.27: the service dying means no control session can be
+        // live anymore — never leave the recorder paused on a dead flag.
+        UnlockRecorder.controlSessionActive = false
         graceJob?.cancel()
         graceJob = null
         engine?.stop()

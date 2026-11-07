@@ -139,6 +139,7 @@ object UnlockGestureStore {
         val o = JSONObject()
             .put("t", s.kind)
             .put("dt", s.dtMs)
+        if (s.digit.length == 1) o.put("dg", s.digit)
         when (s.kind) {
             "tap" -> o.put("x", s.nx).put("y", s.ny)
             "swipe" -> o.put("x1", s.nx).put("y1", s.ny)
@@ -159,6 +160,9 @@ object UnlockGestureStore {
     internal fun stepFromJson(o: JSONObject): RecordedStep? {
         val kind = o.optString("t")
         val dt = o.optLong("dt", MIN_DT_MS).coerceIn(MIN_DT_MS, MAX_DT_MS)
+        // v1.23.27: the digit annotation — exactly one char 0-9 or absent.
+        val dg = o.optString("dg")
+        val digit = if (dg.length == 1 && dg[0] in '0'..'9') dg else ""
         fun d(name: String): Double {
             val v = o.optDouble(name, -1.0)
             return if (v.isFinite() && v in 0.0..1.0) v else -1.0
@@ -167,7 +171,7 @@ object UnlockGestureStore {
             "tap" -> {
                 val x = d("x"); val y = d("y")
                 if (x < 0 || y < 0) null
-                else RecordedStep("tap", nx = x, ny = y, dtMs = dt)
+                else RecordedStep("tap", nx = x, ny = y, dtMs = dt, digit = digit)
             }
             "swipe" -> {
                 val x1 = d("x1"); val y1 = d("y1"); val x2 = d("x2"); val y2 = d("y2")
@@ -224,6 +228,86 @@ object UnlockGestureStore {
     /** Sanitize a user-typed name: trimmed, length-capped, never blank. */
     fun cleanName(raw: String): String =
         raw.trim().replace('\n', ' ').take(MAX_NAME_LEN).ifBlank { "Unlock" }
+
+    /**
+     * v1.23.27: the digit sequence a trail carries, for display only —
+     * e.g. "4·2·7·9". Empty when no step carries a digit annotation
+     * (an owner-recorded trail, or a keyguard that hides its labels).
+     */
+    fun digitsHint(steps: List<RecordedStep>): String =
+        steps.filter { it.digit.length == 1 }
+            .joinToString("·") { it.digit }
+            .take(48)
+
+    // ------------------------------------------------------------ v1.23.27 wire
+
+    /**
+     * Split one gesture into its ugrec wire lines (chunked — see
+     * ControlProtocol.UGREC_CHUNK_STEPS). The kid sends these in order
+     * when the owner pulls; small messages survive lossy links better
+     * than one big blob.
+     */
+    fun wireChunks(gesture: UnlockGesture): List<String> {
+        if (gesture.steps.isEmpty()) return emptyList()
+        val n = com.signal.receiver.realtime.ControlProtocol.chunkCount(gesture)
+        return (0 until n).map { com.signal.receiver.realtime.ControlProtocol.encodeUgrec(gesture, it) }
+    }
+
+    /**
+     * v1.23.27: re-assemble ugrec chunks (any arrival order, any number of
+     * gestures interleaved) back into complete [UnlockGesture]s. feed()
+     * returns a gesture exactly once — when its LAST chunk lands — and
+     * null otherwise (partial / duplicate / unknown lines are absorbed
+     * silently; the pull's ack-count comparison is the honest verdict on
+     * anything lost).
+     */
+    class WireAssembler {
+        private class Part(val total: Int) {
+            var name: String = "Unlock"
+            var atMs: Long = 0L
+            /** Slot idx -> that chunk's steps (null until it lands). */
+            val chunks = arrayOfNulls<List<RecordedStep>>(total)
+            var have = 0
+        }
+
+        private val parts = HashMap<String, Part>()
+        private val done = HashSet<String>()
+
+        /**
+         * Synchronized: the owner's two channel observers (the lossy "rt"
+         * lane + the reliable "rtc" lane) run on different WebRTC threads
+         * and both route their ugrec lines here — a lane fallback
+         * mid-stream must never interleave inside the part maps.
+         */
+        @Synchronized
+        fun feed(line: String): UnlockGesture? {
+            val c = com.signal.receiver.realtime.ControlProtocol.parseUgrec(line) ?: return null
+            if (c.gid in done) return null // already delivered — never twice
+            val p = parts.getOrPut(c.gid) { Part(c.total) }
+            if (c.total != p.total || c.idx >= p.total) return null
+            if (p.chunks[c.idx] == null) {
+                p.chunks[c.idx] = c.steps
+                p.have++
+                p.name = c.name
+                p.atMs = c.atMs
+            } else {
+                return null // duplicate chunk for a slot we already hold
+            }
+            if (p.have < p.total) return null
+            // Complete: freeze it, stop tracking the gid.
+            parts.remove(c.gid)
+            done.add(c.gid)
+            val steps = p.chunks.filterNotNull().flatten()
+            if (steps.isEmpty()) return null
+            return UnlockGesture(
+                id = c.gid,
+                name = p.name,
+                createdAtMs = p.atMs,
+                targetDeviceId = "",
+                steps = steps,
+            )
+        }
+    }
 }
 
 /** One recorded control command + the pause that preceded it. */
@@ -244,6 +328,12 @@ data class RecordedStep(
     val action: String = "",
     /** Recorded pause BEFORE this step (ms) — the replay's pacing. */
     val dtMs: Long = 0L,
+    /**
+     * v1.23.27: when this tap was observed on the kid's keyguard PIN pad,
+     * the DIGIT its label carried ("0".."9") — display-only annotation
+     * (digitsHint); the replay itself is still the recorded position.
+     */
+    val digit: String = "",
 )
 
 /** One saved unlock recording. */

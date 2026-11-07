@@ -1,5 +1,7 @@
 package com.signal.receiver.realtime
 
+import com.signal.receiver.ui.control.RecordedStep
+import com.signal.receiver.ui.control.UnlockGestureStore
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -29,6 +31,20 @@ import org.json.JSONObject
  * Kid -> owner session-level instant error (not tied to a command):
  *   ctrlerr:{reason}      e.g. the display refused to light for the session
  *
+ * v1.23.27 UNLOCK RECORDS PULL (kid->owner data, over the same lanes):
+ *   ctl:{"t":"ugpull","n":5}   the owner asks for the unlock trails the
+ *                              kid phone's lock screen recorded
+ *                              (see UnlockRecorder — every keyguard tap
+ *                              the accessibility service observed, with
+ *                              positions + pacing)
+ *   ugrec:{json}              zero or more chunk messages, each carrying a
+ *                              slice of one saved recording
+ *   ctl_ok:{n}                after the last chunk — the pull is complete
+ *                              (the owner counts the ugrec-delivered
+ *                              gestures it assembled; 0 = nothing
+ *                              recorded on that phone yet, which is an
+ *                              honest empty answer, not an error)
+ *
  * DELIBERATELY NO TEXT-INJECTION COMMAND: AccessibilityNodeInfo text
  * actions would need canRetrieveWindowContent (reading the screen's text
  * content), which this app's accessibility service has never requested and
@@ -48,6 +64,25 @@ object ControlProtocol {
     /** Path strokes: enough points for a complex pattern, never a flood. */
     const val MIN_PATH_POINTS = 2
     const val MAX_PATH_POINTS = 64
+
+    // ------------------------------------------------------------ v1.23.27
+
+    /** Owner->kid: ask the kid phone for its recorded unlock trails. */
+    const val PULL_TYPE = "ugpull"
+
+    /** Kid->owner: one chunk of one recorded unlock trail. */
+    const val REC_PREFIX = "ugrec:"
+
+    /**
+     * Hard char ceiling for ONE ugrec message. A full 64-step trail is
+     * ~6 KB of JSON worst case; chunks carry [UGREC_CHUNK_STEPS] steps
+     * (~1.5 KB), so 12 KB can never be hit by a legal chunk — it exists
+     * so a malformed/hostile peer can never balloon the channel parse.
+     */
+    const val MAX_UGREC_JSON = 12_000
+
+    /** Steps per ugrec chunk — small messages survive lossy links. */
+    const val UGREC_CHUNK_STEPS = 16
 
     /** Stroke duration bounds (ms) for swipes and path draws. */
     const val MIN_DURATION_MS = 40L
@@ -84,6 +119,14 @@ object ControlProtocol {
             override val seq: Long,
             val action: String,
         ) : Command()
+
+        /**
+         * v1.23.27: the owner wants the kid phone's recorded unlock
+         * trails. Not a gesture — handled by the service, not the
+         * injector: the kid streams its saved recordings back as ugrec
+         * chunks and acks ctl_ok when the last one is on the wire.
+         */
+        data class PullRecords(override val seq: Long) : Command()
     }
 
     /** One normalized point of a path stroke. */
@@ -141,6 +184,7 @@ object ControlProtocol {
                     if (k !in KEYS) return null
                     Command.Key(seq, k)
                 }
+                PULL_TYPE -> Command.PullRecords(seq)
                 else -> null
             }
         }.getOrNull()
@@ -212,4 +256,84 @@ object ControlProtocol {
 
     fun keyJson(seq: Long, action: String): String =
         JSONObject().put("t", "key").put("n", seq).put("k", action).toString()
+
+    /** v1.23.27: the owner's pull request. */
+    fun ugpullJson(seq: Long): String =
+        JSONObject().put("t", PULL_TYPE).put("n", seq).toString()
+
+    // ------------------------------------------------------- ugrec chunks
+
+    /** One parsed ugrec chunk (kid->owner). */
+    data class UgrecChunk(
+        /** The gesture's id — identical across all its chunks. */
+        val gid: String,
+        /** 0-based chunk index; the gesture is complete at total-1. */
+        val idx: Int,
+        /** Total chunk count for this gesture (1..MAX_STEPS). */
+        val total: Int,
+        val name: String,
+        val atMs: Long,
+        val steps: List<RecordedStep>,
+    )
+
+    /**
+     * Encode chunk [idx] (0-based) of [gesture] as one wire line
+     * "ugrec:{json}". The caller iterates 0 until chunkCount().
+     */
+    fun encodeUgrec(gesture: com.signal.receiver.ui.control.UnlockGesture, idx: Int): String {
+        val from = idx * UGREC_CHUNK_STEPS
+        require(idx >= 0 && from < gesture.steps.size) { "bad chunk idx $idx" }
+        val to = minOf(from + UGREC_CHUNK_STEPS, gesture.steps.size)
+        val arr = JSONArray()
+        for (i in from until to) arr.put(UnlockGestureStore.stepToJson(gesture.steps[i]))
+        return REC_PREFIX + JSONObject()
+            .put("g", gesture.id)
+            .put("i", idx)
+            .put("n", chunkCount(gesture))
+            .put("name", gesture.name)
+            .put("at", gesture.createdAtMs)
+            .put("steps", arr)
+            .toString()
+    }
+
+    /** How many ugrec chunks [gesture] needs. */
+    fun chunkCount(gesture: com.signal.receiver.ui.control.UnlockGesture): Int =
+        (gesture.steps.size + UGREC_CHUNK_STEPS - 1) / UGREC_CHUNK_STEPS
+
+    /**
+     * Parse one wire line "ugrec:{json}". Null on anything malformed —
+     * wrong shapes, out-of-range indexes, oversize input, or ANY bad step
+     * inside (the store's own step validator runs per step). A null chunk
+     * is skipped; the owner's count check surfaces an honest "some trails
+     * did not arrive" verdict if a whole gesture went missing.
+     */
+    fun parseUgrec(line: String): UgrecChunk? {
+        if (!line.startsWith(REC_PREFIX)) return null
+        val json = line.removePrefix(REC_PREFIX)
+        if (json.length > MAX_UGREC_JSON) return null
+        return runCatching {
+            val o = JSONObject(json)
+            val gid = o.optString("g")
+            if (gid.isBlank() || gid.length > 64) return null
+            val idx = o.getInt("i")
+            val total = o.getInt("n")
+            if (idx < 0 || total < 1 || total > UnlockGestureStore.MAX_STEPS || idx >= total) {
+                return null
+            }
+            val arr = o.optJSONArray("steps") ?: return null
+            if (arr.length() < 1 || arr.length() > UGREC_CHUNK_STEPS) return null
+            val steps = ArrayList<RecordedStep>(arr.length())
+            for (i in 0 until arr.length()) {
+                steps.add(UnlockGestureStore.stepFromJson(arr.optJSONObject(i) ?: return null) ?: return null)
+            }
+            UgrecChunk(
+                gid = gid,
+                idx = idx,
+                total = total,
+                name = UnlockGestureStore.cleanName(o.optString("name")),
+                atMs = if (o.optLong("at", 0L) > 0L) o.optLong("at") else 0L,
+                steps = steps,
+            )
+        }.getOrNull()
+    }
 }

@@ -165,4 +165,116 @@ class ControlProtocolTest {
                 .startsWith(ControlProtocol.ERR_PREFIX)
         )
     }
+
+    // ------------------------------------------- v1.23.27 unlock records pull
+
+    @Test
+    fun parsesUgpull() {
+        val cmd = ControlProtocol.parseCommand("""{"t":"ugpull","n":5}""")
+        assertTrue(cmd is ControlProtocol.Command.PullRecords)
+        assertEquals(5L, (cmd as ControlProtocol.Command.PullRecords).seq)
+    }
+
+    @Test
+    fun ugpullBuilderRoundTrips() {
+        val json = ControlProtocol.ugpullJson(21)
+        val cmd = ControlProtocol.parseCommand(json)
+        assertTrue(cmd is ControlProtocol.Command.PullRecords)
+        assertEquals(21L, (cmd as ControlProtocol.Command.PullRecords).seq)
+    }
+
+    private fun pullGesture(
+        steps: Int,
+        id: String = "trail1",
+    ): com.signal.receiver.ui.control.UnlockGesture {
+        val list = (1..steps).map {
+            com.signal.receiver.ui.control.RecordedStep(
+                kind = "tap",
+                nx = (it % 10) / 10.0,
+                ny = 0.8,
+                dtMs = 200,
+                digit = (it % 10).toString(),
+            )
+        }
+        return com.signal.receiver.ui.control.UnlockGesture(
+            id = id, name = "21:14 4279 unlocked", createdAtMs = 1_700_000_000_000L,
+            targetDeviceId = "", steps = list,
+        )
+    }
+
+    @Test
+    fun ugrecEncodesParsesAndChunks() {
+        val g = pullGesture(steps = 40)
+        assertEquals(3, ControlProtocol.chunkCount(g))
+        val lines = (0 until 3).map { ControlProtocol.encodeUgrec(g, it) }
+        // Every line parses back into its slice, digits intact.
+        val c0 = ControlProtocol.parseUgrec(lines[0])!!
+        assertEquals("trail1", c0.gid)
+        assertEquals(0, c0.idx)
+        assertEquals(3, c0.total)
+        assertEquals(16, c0.steps.size)
+        assertEquals("2", c0.steps[1].digit) // step 2 of the trail
+        val c2 = ControlProtocol.parseUgrec(lines[2])!!
+        assertEquals(8, c2.steps.size) // 40 - 2*16
+        // All steps reassemble to the original trail.
+        assertEquals(g.steps, (0 until 3).flatMap { ControlProtocol.parseUgrec(lines[it])!!.steps })
+        // Chunk bounds are enforced.
+        assertNull(ControlProtocol.parseUgrec(lines[0].replace("\"i\":0", "\"i\":3")))
+    }
+
+    @Test
+    fun chunkCountMath() {
+        assertEquals(1, ControlProtocol.chunkCount(pullGesture(1)))
+        assertEquals(1, ControlProtocol.chunkCount(pullGesture(16)))
+        assertEquals(2, ControlProtocol.chunkCount(pullGesture(17)))
+        assertEquals(4, ControlProtocol.chunkCount(pullGesture(64)))
+    }
+
+    @Test
+    fun ugrecRejectsHostileShapes() {
+        val g = pullGesture(steps = 4)
+        val good = ControlProtocol.encodeUgrec(g, 0)
+        // Not a ugrec line at all.
+        assertNull(ControlProtocol.parseUgrec(good.removePrefix("ugrec:")))
+        assertNull(ControlProtocol.parseUgrec("hello"))
+        // Oversize payload — the length gate fires before parsing.
+        assertNull(
+            ControlProtocol.parseUgrec(
+                ControlProtocol.REC_PREFIX + "x".repeat(ControlProtocol.MAX_UGREC_JSON + 10)
+            )
+        )
+        // Bad index / totals.
+        assertNull(ControlProtocol.parseUgrec(good.replace("\"i\":0", "\"i\":5")))
+        assertNull(ControlProtocol.parseUgrec(good.replace("\"i\":0", "\"i\":-1")))
+        assertNull(ControlProtocol.parseUgrec(good.replace("\"n\":1", "\"n\":0")))
+        assertNull(
+            ControlProtocol.parseUgrec(
+                good.replace("\"n\":1", "\"n\":${ControlProtocol.MAX_UGREC_JSON}")
+            )
+        )
+        // Blank / oversized gid.
+        assertNull(ControlProtocol.parseUgrec(good.replace("\"trail1\"", "\"\"")))
+        assertNull(
+            ControlProtocol.parseUgrec(good.replace("\"trail1\"", "\"" + "x".repeat(65) + "\""))
+        )
+        // A malformed step inside poisons the whole chunk.
+        assertNull(
+            ControlProtocol.parseUgrec(
+                good.replace("\"t\":\"tap\"", "\"t\":\"tap\",\"x\":9.9")
+            )
+        )
+        // The ack parser stays blind to ugrec lines (different lanes).
+        assertNull(ControlProtocol.parseAck(good))
+    }
+
+    @Test
+    fun ugrecKeepsHonestDefaults() {
+        val g = pullGesture(steps = 2)
+        val stripped = ControlProtocol.encodeUgrec(g, 0)
+            .replace("\"name\":\"21:14 4279 unlocked\"", "\"name\":\"\"")
+            .replace("\"at\":1700000000000", "\"at\":0")
+        val c = ControlProtocol.parseUgrec(stripped)!!
+        assertEquals("Unlock", c.name) // blank name -> the honest default
+        assertEquals(0L, c.atMs)
+    }
 }

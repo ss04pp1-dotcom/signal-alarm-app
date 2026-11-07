@@ -161,6 +161,15 @@ class RealtimeClient(private val context: Context) {
          * no-op for compat.
          */
         fun onControlAck(seq: Long, outcome: String, detail: String) {}
+
+        /**
+         * v1.23.27 UNLOCK RECORDS PULL: one COMPLETE unlock trail the kid
+         * phone recorded on its lock screen (assembled from the ugrec:
+         * chunks this client re-orders). Fires once per trail during a
+         * pull; the Unlock Replay screen imports it into the owner's own
+         * store. Default no-op for compat (an old owner ignores them).
+         */
+        fun onUnlockRecords(gesture: com.signal.receiver.ui.control.UnlockGesture) {}
     }
 
     companion object {
@@ -171,6 +180,9 @@ class RealtimeClient(private val context: Context) {
     private val eglBase = EglBase.create()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CrashGuard.handler)
     private val appliedCandidates = ConcurrentHashMap.newKeySet<String>()
+
+    /** v1.23.27: re-assembles the kid's ugrec: chunks into complete trails. */
+    private val ugrecAssembler = com.signal.receiver.ui.control.UnlockGestureStore.WireAssembler()
 
     /** v1.21.5 (audit N1): submit a task to the client executor WITHOUT the
      *  RejectedExecutionException risk. The doc collector runs on
@@ -1260,6 +1272,9 @@ class RealtimeClient(private val context: Context) {
                     // (v1.22.1: shared with the reliable "rtc" lane — an
                     // ack riding either lane lands the same way).
                     if (handleControlAckMessage(message)) return
+                    // v1.23.27 UNLOCK RECORDS: the kid's ugrec chunks (both
+                    // lanes — same choke-point rule as the acks).
+                    if (handleUnlockRecordsMessage(message)) return
                     // v1.22.0: session-level instant error from the kid
                     // (e.g. its display refused to light). Fail the phase
                     // the moment it arrives instead of waiting for the doc.
@@ -1290,6 +1305,22 @@ class RealtimeClient(private val context: Context) {
                 }
             }.onFailure { Log.w(TAG, "owner DC message failed", it) }
         }
+    }
+
+    /**
+     * v1.23.27 UNLOCK RECORDS: one choke point for the kid's ugrec: chunk
+     * lines (both lanes route here). Assembles multi-chunk trails; a
+     * COMPLETE trail fires [Listener.onUnlockRecords] exactly once.
+     * Returns true when the message was consumed (even a malformed ugrec
+     * line — it is ours, nobody else's business).
+     */
+    private fun handleUnlockRecordsMessage(message: String): Boolean {
+        if (!message.startsWith(ControlProtocol.REC_PREFIX)) return false
+        val gesture = runCatching { ugrecAssembler.feed(message) }.getOrNull()
+        if (gesture != null) {
+            listener?.onUnlockRecords(gesture)
+        }
+        return true
     }
 
     /**
@@ -1359,6 +1390,7 @@ class RealtimeClient(private val context: Context) {
                 buffer.data.get(bytes)
                 val message = String(bytes, Charsets.UTF_8)
                 if (handleControlAckMessage(message)) return
+                if (handleUnlockRecordsMessage(message)) return
                 handleControlSessionError(message)
             }.onFailure { Log.w(TAG, "owner control-lane message failed", it) }
         }

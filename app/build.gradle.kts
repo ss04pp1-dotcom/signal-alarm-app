@@ -644,8 +644,33 @@ android {
         //      sequence (tests/rt-answer-path.test.js, permanent). Zero
         //      wire change, zero rules change, zero manifest change, zero
         //      Worker change.
-        versionCode = 142
-        versionName = "1.23.26"
+        // v1.23.27 UNLOCK RECORDS PULL (the kid-side half of Unlock
+        //      Replay — follows the v1.23.22 owner-recorded trails): the
+        //      KID flavor's accessibility service now observes exactly
+        //      TWO event types (typeViewClicked + typeAnnouncement, plus
+        //      canRetrieveWindowContent for the clicked button's bounds
+        //      ONLY — the FULL flavor's config stays event-less). The new
+        //      UnlockRecorder (pure Kotlin burst state machine) turns the
+        //      keyguard's digit clicks into the SAME RecordedStep trail
+        //      shape the owner records by hand: positions + digits +
+        //      pacing, burst-open on first click, closed by gap /
+        //      wrong-PIN announcement / actual unlock, saved into the
+        //      phone's own unlock_gestures store (named "21:14 4279
+        //      unlocked"). THE INJECTION GUARD: while a control session
+        //      is live the recorder ignores every event and drops any
+        //      open burst — the owner's own replay can never be recorded
+        //      as a "kid unlock". The owner's Unlock Replay screen gains
+        //      PULL FROM THAT PHONE: one short control session, ONE new
+        //      ugpull command, the kid streams its saved trails back as
+        //      ugrec: chunks (16 steps each, hard 12 KB chunk ceiling),
+        //      the owner re-assembles them (WireAssembler — out-of-order /
+        //      interleaved / duplicate tolerant) and imports complete
+        //      trails into its own store, ready to REPLAY; digits show as
+        //      "4·2·7·9" hints. Compat: old kids never answer ugpull
+        //      (parse falls through to the unknown-type null), the pull
+        //      ends with a clear failure and nothing breaks.
+        versionCode = 143
+        versionName = "1.23.27"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

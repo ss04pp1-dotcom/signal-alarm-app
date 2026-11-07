@@ -46,6 +46,14 @@ import java.util.Locale
  * screen replays that exact trail any time with one press — same taps,
  * same order, same pacing — while the live feed below shows the verdict
  * (black = still locked, home screen = unlocked).
+ *
+ * v1.23.27 PULL: the other phone's own lock screen now records its
+ * holder's REAL unlock trails by itself (every PIN digit's press, order
+ * and pacing — see UnlockRecorder). PULL FROM THAT PHONE fetches them
+ * into the list below: the one recorded trail that is guaranteed to be
+ * the holder's true unlock, no guessing at PIN-pad geometry. A pulled
+ * trail shows its digits ("4·2·7·9") next to its name when the other
+ * phone's keyguard exposed them.
  */
 @Composable
 fun UnlockReplayScreen(
@@ -69,7 +77,10 @@ fun UnlockReplayScreen(
                 "Replay a recorded unlock with one press. The other phone's lock " +
                     "screen shows black on any feed (Android rule) — but the recorded " +
                     "taps still land on it. The feed below turns visible the moment " +
-                    "the phone unlocks: that is your confirmation.",
+                    "the phone unlocks: that is your confirmation. Two ways to get a " +
+                    "recording: PULL the ones that phone recorded off its own lock " +
+                    "screen (the holder's real unlock), or record one yourself in the " +
+                    "Control tab.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -139,17 +150,40 @@ fun UnlockReplayScreen(
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp)) {
-                    Text("Saved unlock recordings", style = MaterialTheme.typography.titleMedium)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Saved unlock recordings", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.weight(1f))
+                        Button(
+                            onClick = { vm.pullFromPhone() },
+                            enabled = !ui.active &&
+                                ui.targetDeviceId.isNotBlank() &&
+                                ui.targetDeviceId != ui.ownDeviceId,
+                        ) { Text("⬇ PULL FROM THAT PHONE") }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "PULL connects to the other phone once and fetches the unlock " +
+                            "trails its own lock screen recorded — the holder's real " +
+                            "presses, digits named (4·2·7·9), pacing kept. Already-held " +
+                            "trails are skipped, so pulling again only fetches new ones.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     if (ui.gestures.isEmpty()) {
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "None yet. To record one:\n" +
+                            "None yet. Two ways to get one:\n" +
+                                "A. PULL FROM THAT PHONE above — it records its own " +
+                                "holder's unlock automatically (a lock screen unlocked " +
+                                "with a PIN leaves a trail; the one that worked is " +
+                                "named 'unlocked').\n" +
+                                "B. Record one yourself:\n" +
                                 "1. Go to the Control tab and START CONTROL.\n" +
                                 "2. Press ● REC UNLOCK, then draw the phone's PIN / pattern " +
                                 "unlock (GUIDE overlays an approximate PIN pad to aim at).\n" +
                                 "3. The feed turning visible = it unlocked — press ■ STOP REC, " +
                                 "name it, SAVE.\n" +
-                                "It appears here, ready to replay any time.",
+                                "Either way it appears here, ready to replay any time.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -168,9 +202,11 @@ fun UnlockReplayScreen(
                             ) {
                                 Column(Modifier.weight(1f)) {
                                     Text(g.name, style = MaterialTheme.typography.bodyMedium)
+                                    val digits = UnlockGestureStore.digitsHint(g.steps)
                                     Text(
                                         formatWhen(g.createdAtMs) + " · " +
-                                            g.steps.size + " step(s)",
+                                            g.steps.size + " step(s)" +
+                                            if (digits.isNotBlank()) " · digits $digits" else "",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -201,7 +237,7 @@ fun UnlockReplayScreen(
                 colors = CardDefaults.cardColors(
                     containerColor = when {
                         ui.error -> MaterialTheme.colorScheme.errorContainer
-                        ui.phase == "live" || ui.phase == "replaying" ->
+                        ui.phase == "live" || ui.phase == "replaying" || ui.phase == "pulling" ->
                             MaterialTheme.colorScheme.primaryContainer
                         else -> MaterialTheme.colorScheme.surfaceVariant
                     },
@@ -209,7 +245,7 @@ fun UnlockReplayScreen(
             ) {
                 Column(Modifier.padding(12.dp)) {
                     when (ui.phase) {
-                        "connecting", "replaying" -> Row {
+                        "connecting", "replaying", "pulling" -> Row {
                             CircularProgressIndicator(
                                 modifier = Modifier.width(24.dp).height(24.dp),
                                 strokeWidth = 2.dp,
@@ -232,7 +268,9 @@ fun UnlockReplayScreen(
                         else -> Text(
                             "Pick a recording above and press REPLAY — the phone is " +
                                 "woken, connected, and the saved trail is sent step by " +
-                                "step, each tap confirmed before the next.",
+                                "step, each tap confirmed before the next. Or PULL FROM " +
+                                "THAT PHONE to fetch the trails its own lock screen " +
+                                "recorded.",
                         )
                     }
                     if (ui.phase == "replaying") {
@@ -240,6 +278,14 @@ fun UnlockReplayScreen(
                         Text(
                             "\"${ui.replayingGestureName}\" — step ${ui.replayStep} of ${ui.replayTotal}" +
                                 if (ui.replayLog.isNotBlank()) "\n${ui.replayLog}" else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    if (ui.phase == "pulling" && ui.pullCount > 0) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "${ui.pullCount} trail(s) arrived so far…",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Medium,
                         )
@@ -298,7 +344,14 @@ fun UnlockReplayScreen(
                             "and keep the wipe limit sensible.\n" +
                             "• Replays work best when the phone is LOCKED. If it is " +
                             "already unlocked, the taps land wherever they land.\n" +
-                            "• Recordings are stored ONLY on this phone (never uploaded).",
+                            "• PULL works on phones running this app's v1.23.27 or newer " +
+                            "(older versions simply never answer the ask — the pull ends " +
+                            "with a clear failure, nothing breaks). A pulled trail only " +
+                            "exists when that phone's holder unlocked with a PIN at least " +
+                            "once — pattern unlocks leave no recordable trail.\n" +
+                            "• Recordings are stored ONLY on this phone (never uploaded); " +
+                            "a PULL copies them phone-to-phone over the same direct " +
+                            "encrypted session, never through any server.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }

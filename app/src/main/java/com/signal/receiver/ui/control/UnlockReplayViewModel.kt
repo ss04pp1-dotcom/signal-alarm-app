@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
@@ -49,6 +50,13 @@ import java.util.concurrent.ConcurrentHashMap
  *      own tail.
  *   4. Keep the session LIVE afterwards so the owner WATCHES the verdict:
  *      the feed turning from black to the home screen = unlocked.
+ *
+ * v1.23.27 PULL: the kid phone now records its OWN holder's unlock trails
+ * (UnlockRecorder on its keyguard), and this screen can FETCH them: a pull
+ * is a short control session that sends ONE ugpull command, collects the
+ * ugrec chunks the kid streams back, imports every complete trail into
+ * this phone's own store, and ends itself. A pulled trail replays exactly
+ * like an owner-recorded one.
  */
 data class ReplayUiState(
     val loading: Boolean = true,
@@ -66,6 +74,8 @@ data class ReplayUiState(
     val replayStep: Int = 0,
     val replayTotal: Int = 0,
     val replayLog: String = "",
+    /** v1.23.27 PULL: how many trails arrived complete so far this pull. */
+    val pullCount: Int = 0,
 )
 
 class UnlockReplayViewModel(
@@ -93,6 +103,13 @@ class UnlockReplayViewModel(
 
     /** Grace after LIVE before the first step (channel + keyguard settle). */
     private val settleMs = 800L
+
+    /**
+     * v1.23.27: how long the kid may take to stream every saved trail +
+     * the final ack. The kid-side cap is 20 gestures x 4 chunks of < 1.5 KB
+     * — seconds on any usable link; 45 s tolerates a very cold one.
+     */
+    private val pullAckTimeoutMs = 45_000L
 
     init {
         viewModelScope.launch {
@@ -167,7 +184,7 @@ class UnlockReplayViewModel(
                 active = true, phase = "connecting", error = false,
                 statusText = "Waking the other phone (push 1/${Constants.WAKE_RETRY_MAX_PUSHES}) " +
                     "and connecting directly…",
-                frame = null, replayLog = "",
+                frame = null, replayLog = "", pullCount = 0,
                 replayingGestureName = gesture.name,
                 replayStep = 0, replayTotal = gesture.steps.size,
             )
@@ -312,6 +329,202 @@ class UnlockReplayViewModel(
                         "unlocked; still black = it did not unlock (wrong trail or the " +
                         "PIN / pattern changed).",
                 )
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- pull (v1.23.27)
+
+    /**
+     * v1.23.27 PULL — fetch the unlock trails the OTHER phone recorded on
+     * its own lock screen (the holder's real fingers — see UnlockRecorder)
+     * into this phone's store. One short control session: wake, connect,
+     * send ONE ugpull, collect the kid's ugrec chunks as they reassemble
+     * into complete trails (imported the moment each completes — ids we
+     * already hold are skipped, so a re-pull is a cheap no-op), then end
+     * the session. The final status is the honest verdict: 0 trails =
+     * nothing recorded on that phone yet (an empty answer, not an error).
+     */
+    fun pullFromPhone() {
+        if (_ui.value.active) return
+        if (_ui.value.targetDeviceId.isBlank() ||
+            _ui.value.targetDeviceId == _ui.value.ownDeviceId
+        ) return
+        _ui.update {
+            it.copy(
+                active = true, phase = "connecting", error = false,
+                pullCount = 0,
+                statusText = "Waking the other phone (push 1/${Constants.WAKE_RETRY_MAX_PUSHES}) " +
+                    "to fetch its recorded unlocks…",
+            )
+        }
+        viewModelScope.launch {
+            val sid = newRtSessionId()
+            if (!rtSetupOk(sid)) {
+                _ui.update {
+                    it.copy(
+                        active = false, phase = "failed", error = true,
+                        statusText = "Could not start the pull session — network problem. Try again.",
+                    )
+                }
+                return@launch
+            }
+            if (!_ui.value.active) {
+                runCatching { RealtimeSignaling.deleteSession(sid) }
+                return@launch
+            }
+            // Ids this phone already holds — computed once, before the kid
+            // can start streaming (the import path stays a pure lookup).
+            // Concurrent set: the client's two channel lanes may deliver
+            // assembled trails on different WebRTC threads.
+            val knownIds = withContext(Dispatchers.IO) {
+                java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply {
+                    addAll(UnlockGestureStore.list(app).map { it.id })
+                }
+            }
+            val phoneAnswered = java.util.concurrent.atomic.AtomicBoolean(false)
+            val liveSignal = CompletableDeferred<Boolean>()
+            val imported = java.util.concurrent.atomic.AtomicInteger(0)
+            // The pull's own verdict is final — the session teardown that
+            // follows must not overwrite it with "Session ended."
+            val pullDone = java.util.concurrent.atomic.AtomicBoolean(false)
+            val client = RealtimeClient(app)
+            rtClient = client
+            client.start(
+                sid, RealtimeService.KIND_CONTROL,
+                wakeTimeoutMs = rtWakeBudgetMs(),
+                listener = object : RealtimeClient.Listener {
+                    override fun onPhase(phase: String, message: String) {
+                        if (phase != "connecting") phoneAnswered.set(true)
+                        if (phase == "live") liveSignal.complete(true)
+                        if (phase == "failed" || phase == "stopped") liveSignal.complete(false)
+                        _ui.update { cur ->
+                            when (phase) {
+                                "live" -> cur.copy(
+                                    phase = if (cur.phase == "pulling") "pulling" else "live",
+                                    active = true, error = false,
+                                    statusText = message.ifBlank { cur.statusText },
+                                )
+                                "stopped" -> if (pullDone.get()) {
+                                    // Our verdict stands; just go quiet.
+                                    cur.copy(active = false, phase = "stopped")
+                                } else {
+                                    cur.copy(
+                                        active = false, phase = "stopped",
+                                        statusText = message.ifBlank { "Session ended." },
+                                    )
+                                }
+                                "failed" -> if (pullDone.get()) {
+                                    cur.copy(active = false, phase = "stopped")
+                                } else {
+                                    cur.copy(
+                                        active = false, phase = "failed", error = true,
+                                        statusText = message.ifBlank { "The pull session failed." },
+                                    )
+                                }
+                                else -> cur.copy(
+                                    phase = "connecting",
+                                    statusText = message.ifBlank { cur.statusText },
+                                )
+                            }
+                        }
+                    }
+
+                    override fun onControlAck(seq: Long, outcome: String, detail: String) {
+                        pendingAcks.remove(seq)?.complete(outcome)
+                    }
+
+                    override fun onUnlockRecords(gesture: UnlockGesture) {
+                        // One COMPLETE trail. Skip ids we already hold (a
+                        // re-pull after new recordings is a cheap delta);
+                        // first writer wins on a duplicate gid.
+                        if (!knownIds.add(gesture.id)) return
+                        runCatching { UnlockGestureStore.save(app, gesture) }
+                            .onFailure {
+                                knownIds.remove(gesture.id)
+                                return // onFailure is inline — leaves onUnlockRecords
+                            }
+                        imported.incrementAndGet()
+                        _ui.update { it.copy(pullCount = imported.get()) }
+                    }
+                },
+            )
+            rtWakeRetryLoop(sid) { phoneAnswered.get() }
+
+            // ---- wait for LIVE within the wake budget
+            val live = withTimeoutOrNull(rtWakeBudgetMs() + 10_000L) { liveSignal.await() }
+            if (live != true) {
+                _ui.update {
+                    it.copy(
+                        active = false, phase = "failed", error = true,
+                        statusText = "The other phone did not connect — it may be offline " +
+                            "or deeply asleep. Try again.",
+                    )
+                }
+                client.stop(byOwner = true)
+                if (rtClient === client) rtClient = null
+                return@launch
+            }
+
+            // ---- the pull itself: ONE command, then wait for the kid to
+            // stream everything and ack. Trails import as they complete.
+            delay(settleMs)
+            _ui.update {
+                it.copy(
+                    phase = "pulling",
+                    statusText = "Asking that phone for its recorded unlock trails…",
+                )
+            }
+            val seq = nextSeq()
+            val ack = CompletableDeferred<String>()
+            pendingAcks[seq] = ack
+            val sent = client.sendControl(ControlProtocol.ugpullJson(seq))
+            val outcome = if (sent) withTimeoutOrNull(pullAckTimeoutMs) { ack.await() } else null
+            pendingAcks.remove(seq)
+            val got = imported.get()
+            refreshGestures()
+
+            // ---- verdict + self-ending session (this phone's display has
+            // no reason to stay lit; the kid tears down the moment we stop).
+            pullDone.set(true)
+            client.stop(byOwner = true)
+            if (rtClient === client) rtClient = null
+            when {
+                !sent -> _ui.update {
+                    it.copy(
+                        active = false, phase = "failed", error = true,
+                        statusText = "The pull could not be sent — the channel closed. " +
+                            "Try again.",
+                    )
+                }
+                outcome == null -> _ui.update {
+                    it.copy(
+                        active = false, phase = "failed", error = true,
+                        statusText = "That phone never finished answering (very slow link). " +
+                            (if (got > 0) "$got trail(s) still arrived and were saved." else "Nothing arrived — try again."),
+                    )
+                }
+                outcome != "ok" -> _ui.update {
+                    it.copy(
+                        active = false, phase = "failed", error = true,
+                        statusText = "That phone refused the pull ($outcome). Try again.",
+                    )
+                }
+                got == 0 -> _ui.update {
+                    it.copy(
+                        active = false, phase = "stopped",
+                        statusText = "That phone has no recorded unlock trails yet. It records " +
+                            "them automatically whenever its holder unlocks with a PIN — " +
+                            "nothing to fetch until then.",
+                    )
+                }
+                else -> _ui.update {
+                    it.copy(
+                        active = false, phase = "stopped",
+                        statusText = "Pulled $got trail(s) from that phone — they are in the " +
+                            "list above, ready to REPLAY.",
+                    )
+                }
             }
         }
     }
