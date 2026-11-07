@@ -734,7 +734,36 @@ class RealtimeService : LifecycleService() {
                         // v1.21.10 (audit C): the generational answer watchdog
                         // counts THIS engine's 40 s budget from here.
                         offerPublishedAt.set(SystemClock.elapsedRealtime())
-                        eScope.launch { RealtimeSignaling.publishOffer(sessionId, sdp) }
+                        // v1.23.26: the offer write's failure was SILENT — a
+                        // denied/failed publishOffer (transient Firestore
+                        // write loss, offline blip) left the owner waiting
+                        // for an offer that would never come while our 40 s
+                        // answer watchdog burned to a fake "could not start
+                        // the connection" verdict. One retry, then the honest
+                        // end: the diag names the real cause on the owner's
+                        // failure report (it shows kidDiag verbatim).
+                        eScope.launch {
+                            val res = RealtimeSignaling.publishOffer(sessionId, sdp)
+                            if (res.isFailure) {
+                                Log.w(
+                                    TAG,
+                                    "offer publish failed " +
+                                        "(${res.exceptionOrNull()?.message}) — one retry"
+                                )
+                                delay(1_500L)
+                                if (RealtimeSignaling.publishOffer(sessionId, sdp).isFailure) {
+                                    diag(
+                                        "offer publish FAILED — this phone could not " +
+                                            "write the session doc (network problem on " +
+                                            "the kid phone)"
+                                    )
+                                    runCatching {
+                                        RealtimeSignaling.setStatus(sessionId, "failed")
+                                    }
+                                    sessionScope.cancel("offer publish failed")
+                                }
+                            }
+                        }
                     }
 
                     override fun onLocalCandidate(candidate: String) {
@@ -1060,6 +1089,59 @@ class RealtimeService : LifecycleService() {
             }
 
             // A) Signaling: owner's answer + ICE candidates + remote stop.
+            //
+            // v1.23.26: the consume logic lives in [consumeSessionSnapshot]
+            // so the POLLING SAFETY NET (A3 below) feeds the exact same
+            // idempotent path as the live listener.
+            fun consumeSessionSnapshot(session: RtSession) {
+                // v1.15.1: keep the freshest owner-shared credentials —
+                // used by the retry re-resolve if attempt 1 dies.
+                session.ownerIce?.let { ownerIceJson.compareAndSet(null, it) }
+                if (session.status == "stop" || session.status == "failed") {
+                    sessionScope.cancel("session ended by status")
+                    return
+                }
+                // v1.14.0: apply every NEW answer (the owner re-answers our
+                // relay-retry offer) to the engine that is live right now.
+                // v1.23.26: synchronized — the listener collector and the A3
+                // poller are separate coroutines on Dispatchers.IO; the old
+                // check-then-set on lastAppliedAnswer was single-caller and
+                // is no longer.
+                val answer = session.answerSdp
+                if (answer != null) {
+                    synchronized(lastAppliedAnswer) {
+                        val engNow = currentEngine.get()
+                        if (engNow != null && lastAppliedAnswer.get() != answer) {
+                            lastAppliedAnswer.set(answer)
+                            // v1.21.10 (audit C): remember WHICH engine took this
+                            // answer — the watchdog needs per-engine truth, not
+                            // just “some answer was applied”.
+                            answeredEngine.set(engNow)
+                            // v1.17.2: timestamp the FIRST applied answer — the
+                            // proactive relay watchdog (E below) counts its 15 s
+                            // direct-path budget from this moment.
+                            answerAppliedAt.compareAndSet(0L, SystemClock.elapsedRealtime())
+                            // v1.23.26 (ANSWER RECEIPT): one diag line the
+                            // moment the answer lands — the owner's failure
+                            // report shows kidDiag verbatim, so the next field
+                            // failure distinguishes "answer never arrived"
+                            // (stays at "turn: available…") from "answer
+                            // arrived, ICE died past this point".
+                            diag("answer received — negotiating ICE")
+                            engNow.onRemoteAnswer(answer)
+                        }
+                    }
+                }
+                session.ownerCandidates.forEach { c ->
+                    // v1.22.5 (audit R3): cap the diagnostic set.
+                    if (ownerCandidatesSeen.size < maxOwnerCandidatesSeen) {
+                        ownerCandidatesSeen.add(c)
+                    }
+                    val eng2 = currentEngine.get()
+                    if (eng2 != null && applied.add(c)) eng2.onRemoteCandidate(c)
+                }
+            }
+
             launch {
                 // v1.23.12 (audit 14): RE-ATTACH LOOP around the session observer.
                 // RealtimeSignaling closes its flow on a HARD Firestore listener
@@ -1077,39 +1159,7 @@ class RealtimeService : LifecycleService() {
                 while (true) {
                     RealtimeSignaling.observe(sessionId).collect { session ->
                         if (session == null) return@collect
-                        // v1.15.1: keep the freshest owner-shared credentials —
-                        // used by the retry re-resolve if attempt 1 dies.
-                        session.ownerIce?.let { ownerIceJson.compareAndSet(null, it) }
-                        if (session.status == "stop" || session.status == "failed") {
-                            this@coroutineScope.cancel("session ended by status")
-                            return@collect
-                        }
-                        // v1.14.0: apply every NEW answer (the owner re-answers our
-                        // relay-retry offer) to the engine that is live right now.
-                        val answer = session.answerSdp
-                        val engNow = currentEngine.get()
-                        if (answer != null && engNow != null &&
-                            lastAppliedAnswer.get() != answer
-                        ) {
-                            lastAppliedAnswer.set(answer)
-                            // v1.21.10 (audit C): remember WHICH engine took this
-                            // answer — the watchdog needs per-engine truth, not
-                            // just “some answer was applied”.
-                            answeredEngine.set(engNow)
-                            // v1.17.2: timestamp the FIRST applied answer — the
-                            // proactive relay watchdog (E below) counts its 15 s
-                            // direct-path budget from this moment.
-                            answerAppliedAt.compareAndSet(0L, SystemClock.elapsedRealtime())
-                            engNow.onRemoteAnswer(answer)
-                        }
-                        session.ownerCandidates.forEach { c ->
-                            // v1.22.5 (audit R3): cap the diagnostic set.
-                            if (ownerCandidatesSeen.size < maxOwnerCandidatesSeen) {
-                                ownerCandidatesSeen.add(c)
-                            }
-                            val eng2 = currentEngine.get()
-                            if (eng2 != null && applied.add(c)) eng2.onRemoteCandidate(c)
-                        }
+                        consumeSessionSnapshot(session)
                     }
                     observerLosses++
                     Log.w(
@@ -1118,6 +1168,33 @@ class RealtimeService : LifecycleService() {
                             ") — re-attaching in " + (if (observerLosses < 3) 5 else 30) + " s"
                     )
                     delay(if (observerLosses < 3) 5_000L else 30_000L)
+                }
+            }
+
+            // A3) v1.23.26 — ANSWER POLLING SAFETY NET. The snapshot listener
+            //     is still the fast path, but a Firestore listen stream can
+            //     stall SILENTLY (aggressive carrier/Wi-Fi NAT: the stream
+            //     stays "established", no error fires, writes keep flowing,
+            //     snapshots never arrive) — the 2026-11-07 CLK-LX2 field
+            //     failures died exactly this way: kid gathered 18 TURN relay
+            //     candidates, published offer + diag, then kidDiag FROZE at
+            //     its first line while the owner's answer sat on the doc
+            //     unheard; the 40 s answer watchdog ended the session as a
+            //     fake "network is blocking the connection". This loop polls
+            //     the doc through the same idempotent consume path: 5 s
+            //     while the answer is outstanding, 15 s after (terminal-
+            //     status watch — a stalled listener also starves the owner's
+            //     STOP, which previously lingered to the 10-min cap).
+            //     Cost: ~8 small reads during negotiation, then ~40 over a
+            //     full 10-min session on a doc of a few tens of KB.
+            launch {
+                while (true) {
+                    delay(if (lastAppliedAnswer.get() == null) 5_000L else 15_000L)
+                    if (!isActive) return@launch
+                    val snap = runCatching {
+                        RealtimeSignaling.readSession(sessionId)
+                    }.getOrNull() ?: continue
+                    consumeSessionSnapshot(snap)
                 }
             }
 

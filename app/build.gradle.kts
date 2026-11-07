@@ -616,8 +616,36 @@ android {
         //      engine the kid already built tears down when its status
         //      observer sees "failed". One block in RealtimeClient.kt,
         //      zero wire change, zero manifest change, zero rules change.
-        versionCode = 141
-        versionName = "1.23.25"
+        // v1.23.26 REALTIME ANSWER-DELIVERY HARDENING (owner report:
+        //      "Real time er shob kisu line by line dekho.... Akhon kaj
+        //      korse na" — the 2026-11-07 CLK-LX2 field failures): the full
+        //      realtime stack re-read line by line; the failure signature
+        //      (kidDiag FROZEN at "turn: available (relay possible)" while
+        //      the kid held 18 relay candidates and the owner 6) proves the
+        //      kid NEVER APPLIED THE OWNER'S ANSWER — both phones then died
+        //      on their own watchdogs with misleading "network is blocking
+        //      the connection" / "could not start the connection" texts.
+        //      The two silent gaps, both closed: (1) the Firestore listen
+        //      stream was the answer's ONLY delivery path and can stall
+        //      SILENTLY on aggressive NATs (stream stays "established",
+        //      writes keep flowing, snapshots never arrive) — both sides now
+        //      POLL the session doc through the same idempotent consume
+        //      path as the listener (5 s while the answer/offer is
+        //      outstanding, 15 s after; heals answer, retry-offer,
+        //      candidates AND the owner's STOP delivery); (2) the SDP
+        //      publish writes (offer + answer) discarded their Result — a
+        //      denied/failed write was invisible — both now retry once and
+        //      fail the session HONESTLY (the answer names THIS phone's
+        //      write; the offer writes the cause into kidDiag). Plus the
+        //      ANSWER RECEIPT diag line ("answer received — negotiating
+        //      ICE") so the next field failure separates "answer never
+        //      arrived" from "ICE died past this point" at one glance.
+        //      Rules proven innocent by a live emulator run of the exact
+        //      sequence (tests/rt-answer-path.test.js, permanent). Zero
+        //      wire change, zero rules change, zero manifest change, zero
+        //      Worker change.
+        versionCode = 142
+        versionName = "1.23.26"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

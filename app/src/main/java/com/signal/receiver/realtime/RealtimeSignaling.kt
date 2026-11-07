@@ -267,24 +267,53 @@ object RealtimeSignaling {
                 return@addSnapshotListener
             }
             if (snapshot != null && snapshot.exists()) {
-                trySend(
-                    RtSession(
-                        kind = snapshot.getString("kind") ?: "",
-                        offerSdp = snapshot.getString("offerSdp"),
-                        answerSdp = snapshot.getString("answerSdp"),
-                        kidCandidates = (snapshot.get("kidCandidates") as? List<*>)
-                            ?.filterIsInstance<String>() ?: emptyList(),
-                        ownerCandidates = (snapshot.get("ownerCandidates") as? List<*>)
-                            ?.filterIsInstance<String>() ?: emptyList(),
-                        status = snapshot.getString("status") ?: "pending",
-                        kidDiag = snapshot.getString("kidDiag"),
-                        ownerIce = snapshot.getString("ownerIce"),
-                        kidIce = snapshot.getString("kidIce"),
-                        stopReason = snapshot.getString("stopReason"),
-                    )
-                )
+                trySend(snapshot.toRtSession())
             }
         }
         awaitClose { listener.remove() }
     }
+
+    /**
+     * v1.23.26: the DocumentSnapshot -> RtSession mapping, shared by the
+     * live observer and the new one-shot [readSession].
+     */
+    private fun com.google.firebase.firestore.DocumentSnapshot.toRtSession(): RtSession =
+        RtSession(
+            kind = getString("kind") ?: "",
+            offerSdp = getString("offerSdp"),
+            answerSdp = getString("answerSdp"),
+            kidCandidates = (get("kidCandidates") as? List<*>)
+                ?.filterIsInstance<String>() ?: emptyList(),
+            ownerCandidates = (get("ownerCandidates") as? List<*>)
+                ?.filterIsInstance<String>() ?: emptyList(),
+            status = getString("status") ?: "pending",
+            kidDiag = getString("kidDiag"),
+            ownerIce = getString("ownerIce"),
+            kidIce = getString("kidIce"),
+            stopReason = getString("stopReason"),
+        )
+
+    /**
+     * v1.23.26 — one-shot read of the WHOLE session doc: the polling
+     * safety net behind the snapshot listener. WHY THIS EXISTS: a Firestore
+     * listen stream can stall SILENTLY on aggressive carrier/Wi-Fi NATs —
+     * the stream stays "established" locally, no error ever fires, WRITES
+     * keep flowing, but snapshots stop arriving. Realtime's answer used to
+     * have the listener as its ONLY delivery path, so one stalled stream
+     * killed every session on that network with a misleading "network is
+     * blocking the connection" verdict while both phones held perfectly
+     * healthy TURN relays (the 2026-11-07 CLK-LX2 failures: kid relay=18,
+     * owner relay=6, kidDiag frozen at its first line — the answer never
+     * arrived). Both sides now ALSO poll this on a slow cadence and feed
+     * the result through the exact same idempotent consume path as the
+     * listener, so a dead stream delays the answer by one poll interval
+     * instead of starving it for the whole 40 s watchdog.
+     *
+     * Null = unreadable right now (offline, transient) OR the doc is gone
+     * (session ended + deleted) — callers treat both as "nothing new".
+     */
+    suspend fun readSession(sessionId: String): RtSession? = runCatching {
+        val snap = doc(sessionId).get().await()
+        if (snap.exists()) snap.toRtSession() else null
+    }.getOrNull()
 }

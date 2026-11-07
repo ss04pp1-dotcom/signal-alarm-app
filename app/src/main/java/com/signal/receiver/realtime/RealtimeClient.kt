@@ -17,6 +17,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
@@ -435,6 +437,182 @@ class RealtimeClient(private val context: Context) {
                     }
                 }
             }
+            // v1.23.26: single-flight offer apply. The observer collector and
+            // the OFFER POLLING SAFETY NET below are two coroutines on
+            // Dispatchers.IO — the old check-then-set on answeredOffer was
+            // single-caller; a Mutex (not synchronized: credsJob.join()
+            // inside suspends) makes the apply exactly-once across both.
+            val offerMutex = Mutex()
+
+            /**
+             * v1.23.26: consume one session snapshot — the body of the old
+             * inline collector, extracted so the polling safety net feeds
+             * the EXACT same idempotent path as the live listener
+             * (terminal status, kidIce capture, offer apply, kid
+             * candidates). Every field is guarded (stopped / answeredOffer /
+             * appliedCandidates / sharedKidIce emptiness), so a duplicate
+             * delivery is a no-op.
+             */
+            suspend fun consumeSnapshot(session: RtSession) {
+                lastSession = session
+                // v1.21.11 (connection audit): capture the kid's shared
+                // credentials the moment they appear — same pattern as the
+                // kid's ownerIceJson. The kid publishes kidIce BEFORE its
+                // engine builds, so the snapshot carrying the offer already
+                // carries them; createPcAndAnswer falls back to this list
+                // when our own fetch came up empty.
+                if (sharedKidIce.isEmpty()) {
+                    session.kidIce?.let { json ->
+                        RealtimeEngine.parseIceServersJson(json)?.let { sharedKidIce = it }
+                    }
+                }
+                if (session.status == "stop" || session.status == "failed") {
+                    if (!stopped) {
+                        stopped = true
+                        listener.onPhase(
+                            if (session.status == "failed") "failed" else "stopped",
+                            if (session.status == "failed")
+                                "The other phone could not start the connection." +
+                                    failureDiag()
+                            // v1.23.6 (SESSION AUTOPSY): a "stop" used to show
+                            // the causeless "The other phone ended the
+                            // session." — every teardown (the 10-minute cap, a
+                            // ROM-killed service, a replacement command, a
+                            // mid-stream link death) looked identical and the
+                            // actual reason died with the deleted doc. New
+                            // kids write a stopReason next to the status
+                            // (RealtimeService.friendlyEndReason); show it,
+                            // plus the same kidDiag the "failed" path has
+                            // always carried.
+                            else buildString {
+                                append("The other phone ended the session.")
+                                val why = session.stopReason
+                                if (!why.isNullOrBlank()) {
+                                    append(" Reason: ").append(why)
+                                } else {
+                                    append(
+                                        " No reason was recorded — the receiver " +
+                                            "phone's app is an older version, or it " +
+                                            "was killed without a chance to report."
+                                    )
+                                }
+                                append(failureDiag())
+                            }
+                        )
+                        teardown()
+                    }
+                    return
+                }
+                // First offer -> build PC + answer exactly once (see the
+                // v1.7.5/v1.14.0 note above — the answeredOffer check makes
+                // double-builds impossible while still allowing a genuinely
+                // NEW offer from the kid's relay-only retry).
+                val offer = session.offerSdp
+                if (offer != null && !stopped && answeredOffer != offer) {
+                    offerMutex.withLock {
+                        if (!stopped && answeredOffer != offer) {
+                            val isRetry = answeredOffer != null
+                            answeredOffer = offer
+                            // v1.13.0: the phone is UP and offering — tell the owner
+                            // (also stops the cold-wake retry loop; further pushes
+                            // are pointless once the session exists).
+                            listener.onPhase(
+                                "negotiating",
+                                if (isRetry)
+                                    "Direct link blocked — retrying through the TURN relay…"
+                                else "The phone is up — setting up the direct link…"
+                            )
+                            // v1.21.11: the answer must still wait for the credential
+                            // fetch (answering STUN-only would regress the relay retry
+                            // on every cold-miss network) — but ONLY now, with the
+                            // offer in hand, instead of before the observer attached.
+                            // Bounded by the fetch's own 3x4 s + backoff timeouts.
+                            credsJob.join()
+                            // v1.15.0: the kid's relay-only retry only has TURN
+                            // candidates; answer it in kind — a host/srflx gathering
+                            // on this side would only add pairs that the isolated
+                            // router kills anyway.
+                            createPcAndAnswer(sessionId, offer, forceRelay = isRetry)
+                        }
+                    }
+                }
+                // Trickled kid candidates (applied whenever they arrive).
+                // v1.17.4 (audit): only CONSUME a candidate when a pc
+                // exists to take it — during the rebuild window (old pc
+                // disposed, new one still building on the executor) the
+                // old code marked it applied and dropped it forever; the
+                // appliedCandidates.clear() above plus this guard lets the
+                // next snapshot re-deliver it to the new pc.
+                session.kidCandidates.forEach { c ->
+                    val p = pc
+                    if (p != null && remoteDescriptionSet && appliedCandidates.add(c)) {
+                        submitToExecutor {
+                            // v1.21.11 (connection audit): re-validate INSIDE
+                            // the task. `p` was captured on the collector
+                            // thread; a relay-retry offer landing in between
+                            // queued createPcAndAnswer — which DISPOSES the
+                            // old pc — ahead of this task, so the captured p
+                            // can be a dead native peer by the time this runs.
+                            // addIceCandidate on a disposed peer is a
+                            // use-after-free crash no runCatching can catch
+                            // (the audit-D class, in the one candidate path it
+                            // missed). Identity-check against the CURRENT pc;
+                            // a dropped candidate is re-delivered by the next
+                            // snapshot after the rebuild's
+                            // appliedCandidates.clear() (v1.17.4 semantics).
+                            val cur = pc
+                            if (cur != null && cur === p) {
+                                runCatching {
+                                    RealtimeEngine.stringToCandidate(c)
+                                        ?.let { cur.addIceCandidate(it) }
+                                }
+                            }
+                        }
+                    } else if (p != null && !remoteDescriptionSet) {
+                        // v1.20.4 RACE FIX: the remoteDescriptionSet check
+                        // above runs on the COLLECTOR thread, but the
+                        // onSetSuccess flush runs on the executor — a candidate
+                        // spotted pre-answer could be queued to pending AFTER
+                        // the flush already drained it (stranded until the next
+                        // doc snapshot, possibly forever). Re-check INSIDE the
+                        // task, serialized with the flush: by the time this
+                        // runs, either apply it directly or genuinely queue it.
+                        submitToExecutor {
+                            val cur = pc
+                            if (cur == null) return@submitToExecutor
+                            if (remoteDescriptionSet) {
+                                if (appliedCandidates.add(c)) {
+                                    RealtimeEngine.stringToCandidate(c)?.let { cand ->
+                                        runCatching { cur.addIceCandidate(cand) }
+                                    }
+                                }
+                            } else if (!pendingRemoteCandidates.contains(c)) {
+                                pendingRemoteCandidates.add(c)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // v1.23.26 — OFFER POLLING SAFETY NET (the owner-side mirror of
+            // the kid's A3). The snapshot listener is the fast path, but a
+            // Firestore listen stream can stall SILENTLY (aggressive NAT:
+            // stream stays "established", no error, writes flow, snapshots
+            // never arrive) — then the kid's offer sat on the doc unseen and
+            // the wake budget burned out as "did not respond". Poll the doc
+            // through the same idempotent consume path: 5 s until the first
+            // offer is answered, then 15 s for the rest of the session (the
+            // kid's relay-retry OFFER and terminal statuses also ride this
+            // if the listener is dead). Dies with the client scope.
+            launch {
+                while (!stopped) {
+                    delay(if (answeredOffer == null) 5_000L else 15_000L)
+                    if (stopped) break
+                    runCatching { RealtimeSignaling.readSession(sessionId) }
+                        .getOrNull()?.let { consumeSnapshot(it) }
+                }
+            }
+
             // v1.23.12 (audit 14): RE-ATTACH LOOP — same rationale as the kid
             // side: a normal completion of observe() is a HARD listener failure,
             // and the old code just fell out of this coroutine leaving the
@@ -446,140 +624,7 @@ class RealtimeClient(private val context: Context) {
             while (!stopped) {
                 RealtimeSignaling.observe(sessionId).collect { session ->
                     if (session == null) return@collect
-                    lastSession = session
-                    // v1.21.11 (connection audit): capture the kid's shared
-                    // credentials the moment they appear — same pattern as the
-                    // kid's ownerIceJson. The kid publishes kidIce BEFORE its
-                    // engine builds, so the snapshot carrying the offer already
-                    // carries them; createPcAndAnswer falls back to this list
-                    // when our own fetch came up empty.
-                    if (sharedKidIce.isEmpty()) {
-                        session.kidIce?.let { json ->
-                            RealtimeEngine.parseIceServersJson(json)?.let { sharedKidIce = it }
-                        }
-                    }
-                    if (session.status == "stop" || session.status == "failed") {
-                        if (!stopped) {
-                            stopped = true
-                            listener.onPhase(
-                                if (session.status == "failed") "failed" else "stopped",
-                                if (session.status == "failed")
-                                    "The other phone could not start the connection." +
-                                        failureDiag()
-                                // v1.23.6 (SESSION AUTOPSY): a "stop" used to show
-                                // the causeless "The other phone ended the
-                                // session." — every teardown (the 10-minute cap, a
-                                // ROM-killed service, a replacement command, a
-                                // mid-stream link death) looked identical and the
-                                // actual reason died with the deleted doc. New
-                                // kids write a stopReason next to the status
-                                // (RealtimeService.friendlyEndReason); show it,
-                                // plus the same kidDiag the "failed" path has
-                                // always carried.
-                                else buildString {
-                                    append("The other phone ended the session.")
-                                    val why = session.stopReason
-                                    if (!why.isNullOrBlank()) {
-                                        append(" Reason: ").append(why)
-                                    } else {
-                                        append(
-                                            " No reason was recorded — the receiver " +
-                                                "phone's app is an older version, or it " +
-                                                "was killed without a chance to report."
-                                        )
-                                    }
-                                    append(failureDiag())
-                                }
-                            )
-                            teardown()
-                        }
-                        return@collect
-                    }
-                    // First offer -> build PC + answer exactly once (see the
-                    // v1.7.5/v1.14.0 note above — the answeredOffer check makes
-                    // double-builds impossible while still allowing a genuinely
-                    // NEW offer from the kid's relay-only retry).
-                    val offer = session.offerSdp
-                    if (offer != null && !stopped && answeredOffer != offer) {
-                        val isRetry = answeredOffer != null
-                        answeredOffer = offer
-                        // v1.13.0: the phone is UP and offering — tell the owner
-                        // (also stops the cold-wake retry loop; further pushes
-                        // are pointless once the session exists).
-                        listener.onPhase(
-                            "negotiating",
-                            if (isRetry)
-                                "Direct link blocked — retrying through the TURN relay…"
-                            else "The phone is up — setting up the direct link…"
-                        )
-                        // v1.21.11: the answer must still wait for the credential
-                        // fetch (answering STUN-only would regress the relay retry
-                        // on every cold-miss network) — but ONLY now, with the
-                        // offer in hand, instead of before the observer attached.
-                        // Bounded by the fetch's own 3x4 s + backoff timeouts.
-                        credsJob.join()
-                        // v1.15.0: the kid's relay-only retry only has TURN
-                        // candidates; answer it in kind — a host/srflx gathering
-                        // on this side would only add pairs that the isolated
-                        // router kills anyway.
-                        createPcAndAnswer(sessionId, offer, forceRelay = isRetry)
-                    }
-                    // Trickled kid candidates (applied whenever they arrive).
-                    // v1.17.4 (audit): only CONSUME a candidate when a pc
-                    // exists to take it — during the rebuild window (old pc
-                    // disposed, new one still building on the executor) the
-                    // old code marked it applied and dropped it forever; the
-                    // appliedCandidates.clear() above plus this guard lets the
-                    // next snapshot re-deliver it to the new pc.
-                    session.kidCandidates.forEach { c ->
-                        val p = pc
-                        if (p != null && remoteDescriptionSet && appliedCandidates.add(c)) {
-                            submitToExecutor {
-                                // v1.21.11 (connection audit): re-validate INSIDE
-                                // the task. `p` was captured on the collector
-                                // thread; a relay-retry offer landing in between
-                                // queued createPcAndAnswer — which DISPOSES the
-                                // old pc — ahead of this task, so the captured p
-                                // can be a dead native peer by the time this runs.
-                                // addIceCandidate on a disposed peer is a
-                                // use-after-free crash no runCatching can catch
-                                // (the audit-D class, in the one candidate path it
-                                // missed). Identity-check against the CURRENT pc;
-                                // a dropped candidate is re-delivered by the next
-                                // snapshot after the rebuild's
-                                // appliedCandidates.clear() (v1.17.4 semantics).
-                                val cur = pc
-                                if (cur != null && cur === p) {
-                                    runCatching {
-                                        RealtimeEngine.stringToCandidate(c)
-                                            ?.let { cur.addIceCandidate(it) }
-                                    }
-                                }
-                            }
-                        } else if (p != null && !remoteDescriptionSet) {
-                            // v1.20.4 RACE FIX: the remoteDescriptionSet check
-                            // above runs on the COLLECTOR thread, but the
-                            // onSetSuccess flush runs on the executor — a candidate
-                            // spotted pre-answer could be queued to pending AFTER
-                            // the flush already drained it (stranded until the next
-                            // doc snapshot, possibly forever). Re-check INSIDE the
-                            // task, serialized with the flush: by the time this
-                            // runs, either apply it directly or genuinely queue it.
-                            submitToExecutor {
-                                val cur = pc
-                                if (cur == null) return@submitToExecutor
-                                if (remoteDescriptionSet) {
-                                    if (appliedCandidates.add(c)) {
-                                        RealtimeEngine.stringToCandidate(c)?.let { cand ->
-                                            runCatching { cur.addIceCandidate(cand) }
-                                        }
-                                    }
-                                } else if (!pendingRemoteCandidates.contains(c)) {
-                                    pendingRemoteCandidates.add(c)
-                                }
-                            }
-                        }
-                    }
+                    consumeSnapshot(session)
                 }
                 // Flow closed on its own — hard listener failure (see header).
                 if (stopped) break
@@ -825,9 +870,39 @@ class RealtimeClient(private val context: Context) {
                                                     object : SdpObserver {
                                                         override fun onSetSuccess() {
                                                             scope.launch {
-                                                                RealtimeSignaling.publishAnswer(
+                                                                // v1.23.26: the answer write's
+                                                                // failure was SILENT — the Result
+                                                                // was discarded, so a denied/failed
+                                                                // publish left the kid waiting for
+                                                                // an answer that would never come
+                                                                // while our 35 s connect deadline
+                                                                // burned to the misleading "network
+                                                                // is blocking the connection"
+                                                                // verdict. One retry (the established
+                                                                // candidate-flush shape), then the
+                                                                // honest failure naming THIS phone's
+                                                                // write as the broken link.
+                                                                val res = RealtimeSignaling.publishAnswer(
                                                                     sessionId, desc.description
                                                                 )
+                                                                if (res.isFailure) {
+                                                                    Log.w(
+                                                                        TAG,
+                                                                        "answer publish failed " +
+                                                                            "(${res.exceptionOrNull()?.message}) — one retry"
+                                                                    )
+                                                                    delay(1_500L)
+                                                                    if (RealtimeSignaling.publishAnswer(
+                                                                            sessionId, desc.description
+                                                                        ).isFailure && !stopped
+                                                                    ) {
+                                                                        fail(
+                                                                            "Could not deliver the connection " +
+                                                                                "answer to the other phone — a network " +
+                                                                                "problem on THIS phone. Try again."
+                                                                        )
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                         override fun onCreateSuccess(p0: SessionDescription?) {}
