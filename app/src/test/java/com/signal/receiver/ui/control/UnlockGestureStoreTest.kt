@@ -213,4 +213,89 @@ class UnlockGestureStoreTest {
         val done = asm.feed(lines[1])
         assertEquals(g.steps, done!!.steps)
     }
+
+    // ---------------------------------------------- v1.23.28 real-position guide
+
+    @Test
+    fun digitPositionsNewestTrailOwnsItsDigits() {
+        val old = gesture(
+            id = "old", atMs = 1_000L,
+            steps = listOf(tapStep("1", 0.10, 0.50), tapStep("2", 0.20, 0.60)),
+        )
+        val new = gesture(
+            id = "new", atMs = 2_000L,
+            steps = listOf(tapStep("1", 0.31, 0.52), tapStep("9", 0.69, 0.76)),
+        )
+        val map = UnlockGestureStore.digitPositions(listOf(old, new))
+        // "1" appears in both — the NEWER trail wins.
+        assertEquals(0.31 to 0.52, map["1"])
+        // "2" only exists in the older trail — it fills the gap.
+        assertEquals(0.20 to 0.60, map["2"])
+        // "9" only exists in the newer trail.
+        assertEquals(0.69 to 0.76, map["9"])
+    }
+
+    @Test
+    fun digitPositionsIgnoresNonTapNonDigitAndOutOfRange() {
+        val swipe = RecordedStep(kind = "swipe", nx = 0.1, ny = 0.1, nx2 = 0.2, ny2 = 0.2,
+            durMs = 300, dtMs = 200, digit = "7")
+        val path = RecordedStep(kind = "path", points = listOf(0.1 to 0.1, 0.2 to 0.2),
+            durMs = 300, dtMs = 200)
+        val noPos = tapStep("3").copy(nx = -1.0, ny = 0.5)
+        val key = RecordedStep(kind = "key", action = "home", dtMs = 200)
+        val g = gesture(id = "mixed", steps = listOf(swipe, path, noPos, key))
+        val map = UnlockGestureStore.digitPositions(listOf(g))
+        assertTrue("nothing usable must be learned", map.isEmpty())
+    }
+
+    @Test
+    fun digitPositionsEmptyIsSafe() {
+        assertTrue(UnlockGestureStore.digitPositions(emptyList()).isEmpty())
+    }
+
+    // ---------------------------------------------- v1.23.28 best-trail pick
+
+    @Test
+    fun bestUnlockTrailPrefersNewestUnlocked() {
+        val wrong = gesture(
+            id = "w", name = "21:14 1111 wrong", atMs = 3_000L,
+            steps = listOf(tapStep("1"), tapStep("1")),
+        )
+        val older = gesture(
+            id = "o", name = "20:00 4279 unlocked", atMs = 2_000L,
+            steps = listOf(tapStep("4"), tapStep("2")),
+        )
+        val newer = gesture(
+            id = "n", name = "21:02 9999 unlocked", atMs = 4_000L,
+            steps = listOf(tapStep("9"), tapStep("9")),
+        )
+        val best = UnlockGestureStore.bestUnlockTrail(listOf(wrong, older, newer))!!
+        assertEquals("n", best.id)
+    }
+
+    @Test
+    fun bestUnlockTrailFallsBackToAnyDigitTrail() {
+        // No "unlocked" name anywhere — newest digit trail wins over the
+        // older unnamed one, and over a newer but digit-less trail.
+        val unnamed = gesture(id = "u", name = "21:00 55", atMs = 2_000L,
+            steps = listOf(tapStep("5")))
+        val pattern = gesture(
+            id = "p", name = "kid pattern", atMs = 5_000L,
+            steps = listOf(RecordedStep(kind = "path", points = listOf(0.1 to 0.1, 0.9 to 0.9),
+                durMs = 700, dtMs = 200)),
+        )
+        val best = UnlockGestureStore.bestUnlockTrail(listOf(unnamed, pattern))!!
+        assertEquals("u", best.id)
+    }
+
+    @Test
+    fun bestUnlockTrailFallsBackToNewestOverall() {
+        // Only owner-recorded (digit-less) trails — newest one is the pick.
+        val a = gesture(id = "a", atMs = 1_000L, steps = listOf(
+            RecordedStep(kind = "key", action = "home", dtMs = 200)))
+        val b = gesture(id = "b", atMs = 9_000L, steps = listOf(
+            RecordedStep(kind = "tap", nx = 0.5, ny = 0.5, dtMs = 200)))
+        assertEquals("b", UnlockGestureStore.bestUnlockTrail(listOf(a, b))!!.id)
+        assertNull(UnlockGestureStore.bestUnlockTrail(emptyList()))
+    }
 }

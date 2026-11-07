@@ -261,6 +261,25 @@ object ControlProtocol {
     fun ugpullJson(seq: Long): String =
         JSONObject().put("t", PULL_TYPE).put("n", seq).toString()
 
+    /**
+     * v1.23.28: rebuild one recorded step as a LIVE control command —
+     * the single shared choke point both replay paths use (the Unlock
+     * Replay screen's own session and the control screen's in-session
+     * PULL UNLOCK). A trail is replayed by sending exactly these, in
+     * order, each gated on its ack.
+     */
+    fun commandForStep(seq: Long, step: com.signal.receiver.ui.control.RecordedStep): String =
+        when (step.kind) {
+            "tap" -> tapJson(seq, step.nx, step.ny)
+            "swipe" -> swipeJson(seq, step.nx, step.ny, step.nx2, step.ny2, step.durMs)
+            "path" -> pathJson(
+                seq,
+                step.points.take(MAX_PATH_POINTS).map { Pt(it.first, it.second) },
+                step.durMs,
+            )
+            else -> keyJson(seq, step.action)
+        }
+
     // ------------------------------------------------------- ugrec chunks
 
     /** One parsed ugrec chunk (kid->owner). */

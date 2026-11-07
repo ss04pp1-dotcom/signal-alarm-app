@@ -445,7 +445,11 @@ class UnlockReplayViewModel(
                         // re-pull after new recordings is a cheap delta);
                         // first writer wins on a duplicate gid.
                         if (!knownIds.add(gesture.id)) return
-                        runCatching { UnlockGestureStore.save(app, gesture) }
+                        // v1.23.28: tag it with the phone it came from —
+                        // the control screen's GUIDE overlay and its
+                        // one-press PULL UNLOCK pick trails PER PHONE.
+                        val tagged = gesture.copy(targetDeviceId = _ui.value.targetDeviceId)
+                        runCatching { UnlockGestureStore.save(app, tagged) }
                             .onFailure {
                                 knownIds.remove(gesture.id)
                                 return // onFailure is inline — leaves onUnlockRecords
@@ -557,18 +561,12 @@ class UnlockReplayViewModel(
 
     // ------------------------------------------------------------- plumbing
 
-    /** Rebuild one recorded step as a live control command JSON. */
-    private fun buildStepJson(seq: Long, step: RecordedStep): String = when (step.kind) {
-        "tap" -> ControlProtocol.tapJson(seq, step.nx, step.ny)
-        "swipe" -> ControlProtocol.swipeJson(seq, step.nx, step.ny, step.nx2, step.ny2, step.durMs)
-        "path" -> ControlProtocol.pathJson(
-            seq,
-            step.points.take(ControlProtocol.MAX_PATH_POINTS)
-                .map { ControlProtocol.Pt(it.first, it.second) },
-            step.durMs,
-        )
-        else -> ControlProtocol.keyJson(seq, step.action)
-    }
+    /** Rebuild one recorded step as a live control command JSON
+     *  (v1.23.28: delegated to the protocol's shared builder — the
+     *  control screen's in-session PULL UNLOCK replays with the exact
+     *  same choke point). */
+    private fun buildStepJson(seq: Long, step: RecordedStep): String =
+        ControlProtocol.commandForStep(seq, step)
 
     /** Fresh short session id (no dashes — friendly to Firestore doc ids). */
     private fun newRtSessionId(): String =

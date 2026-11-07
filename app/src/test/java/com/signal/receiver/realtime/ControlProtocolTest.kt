@@ -277,4 +277,47 @@ class ControlProtocolTest {
         assertEquals("Unlock", c.name) // blank name -> the honest default
         assertEquals(0L, c.atMs)
     }
+
+    // --------------------------------------------- v1.23.28 replay step builder
+
+    /**
+     * commandForStep is the shared choke point both replay paths use —
+     * whatever it builds MUST parse back as the command the kid expects.
+     */
+    @Test
+    fun commandForStepBuildsParseableCommands() {
+        val tap = com.signal.receiver.ui.control.RecordedStep(
+            kind = "tap", nx = 0.31, ny = 0.52, dtMs = 200, digit = "4")
+        val cmdT = ControlProtocol.parseCommand(ControlProtocol.commandForStep(11, tap))
+        assertTrue(cmdT is ControlProtocol.Command.Tap)
+        cmdT as ControlProtocol.Command.Tap
+        assertEquals(11L, cmdT.seq)
+        assertEquals(0.31, cmdT.nx, 1e-9)
+        assertEquals(0.52, cmdT.ny, 1e-9)
+
+        val swipe = com.signal.receiver.ui.control.RecordedStep(
+            kind = "swipe", nx = 0.1, ny = 0.9, nx2 = 0.9, ny2 = 0.1,
+            durMs = 350, dtMs = 200)
+        val cmdS = ControlProtocol.parseCommand(ControlProtocol.commandForStep(12, swipe))
+        assertTrue(cmdS is ControlProtocol.Command.Swipe)
+        cmdS as ControlProtocol.Command.Swipe
+        assertEquals(350L, cmdS.durationMs)
+
+        val path = com.signal.receiver.ui.control.RecordedStep(
+            kind = "path",
+            points = (0..70).map { it / 70.0 to (it % 7) / 10.0 }, // 71 -> truncated to 64
+            durMs = 900, dtMs = 200)
+        val cmdP = ControlProtocol.parseCommand(ControlProtocol.commandForStep(13, path))
+        assertTrue(cmdP is ControlProtocol.Command.Path)
+        cmdP as ControlProtocol.Command.Path
+        assertEquals(ControlProtocol.MAX_PATH_POINTS, cmdP.points.size)
+        assertEquals(900L, cmdP.durationMs)
+
+        val key = com.signal.receiver.ui.control.RecordedStep(
+            kind = "key", action = "home", dtMs = 200)
+        val cmdK = ControlProtocol.parseCommand(ControlProtocol.commandForStep(14, key))
+        assertTrue(cmdK is ControlProtocol.Command.Key)
+        cmdK as ControlProtocol.Command.Key
+        assertEquals("home", cmdK.action)
+    }
 }

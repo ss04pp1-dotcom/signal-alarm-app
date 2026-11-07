@@ -669,8 +669,31 @@ android {
         //      "4·2·7·9" hints. Compat: old kids never answer ugpull
         //      (parse falls through to the unknown-type null), the pull
         //      ends with a clear failure and nothing breaks.
-        versionCode = 143
-        versionName = "1.23.27"
+        //
+        // v1.23.28 IN-SESSION PULL UNLOCK + REAL-POSITION GUIDE (owner
+        //      request, red circle on the live control screen: "lal goler
+        //      vitor pull kora shothik pin ta ano… oi button e chap dile
+        //      unlock hoye jabe… guide er button thik shei position e
+        //      update hobe"): a ⬇ PULL UNLOCK button sits BESIDE END
+        //      SESSION while live — one press, over the SAME session (no
+        //      second connection): send ugpull, import every trail the
+        //      kid streams (now TAGGED with that phone's id), pick the
+        //      best one (newest proven "unlocked" trail — see
+        //      UnlockGestureStore.bestUnlockTrail) and replay it step by
+        //      step, ack-gated, straight onto the keyguard — with the
+        //      phone on its lock screen this one press unlocks it. The
+        //      GUIDE overlay now draws REAL digit positions learned from
+        //      that phone's pulled trails (GREEN, exact keyguard spots —
+        //      UnlockGestureStore.digitPositions, newest trail wins per
+        //      digit) instead of the old approximate-only grid; white
+        //      digits stay approximate until a PULL teaches them. The
+        //      standalone Unlock Replay pull also tags trails with the
+        //      phone they came from. ZERO wire change (ugpull/ugrec as
+        //      shipped in v1.23.27), ZERO kid change, zero manifest /
+        //      rules / backend change — owner-side only, so only the
+        //      owner's phone needs this update (kid stays on v1.23.27).
+        versionCode = 144
+        versionName = "1.23.28"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

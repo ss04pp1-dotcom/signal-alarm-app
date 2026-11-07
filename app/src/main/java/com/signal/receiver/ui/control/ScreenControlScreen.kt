@@ -315,8 +315,20 @@ fun ScreenControlScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 when {
-                    ui.phase == "live" -> Button(onClick = { vm.stopControl() }) {
-                        Text("END SESSION")
+                    ui.phase == "live" -> {
+                        Button(
+                            onClick = { vm.stopControl() },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("END SESSION") }
+                        // v1.23.28 PULL UNLOCK — the owner's one-press ask
+                        // ("lal goler vitor pull"): with the other phone on
+                        // its lock screen, this pulls its recorded unlock
+                        // trails and replays the best one, unlocking it.
+                        Button(
+                            onClick = { vm.pullAndUnlock() },
+                            enabled = !ui.pulling,
+                            modifier = Modifier.weight(1f),
+                        ) { Text(if (ui.pulling) "⏳ PULLING…" else "⬇ PULL UNLOCK") }
                     }
                     !ui.active -> Button(
                         onClick = { vm.startControl() },
@@ -325,6 +337,16 @@ fun ScreenControlScreen(
                     ) { Text("START CONTROL") }
                     else -> {}
                 }
+            }
+            // v1.23.28: the pull+unlock flow's own honest progress line.
+            if (ui.phase == "live" && ui.pullStatus.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    ui.pullStatus,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
 
@@ -358,9 +380,17 @@ fun ScreenControlScreen(
                                 "• v1.23.22: press ● REC UNLOCK first and the whole " +
                                 "unlock trail is SAVED — later, Unlock Replay sends the " +
                                 "exact same trail again with one press.\n" +
-                                "• GUIDE draws an approximate PIN pad over the black " +
-                                "lock screen — positions are estimates; verify once " +
-                                "while recording.\n" +
+                                "• v1.23.28 PULL UNLOCK (live, beside END SESSION): one " +
+                                "press asks that phone for the unlock trails its OWN " +
+                                "lock screen recorded and replays the newest proven one — " +
+                                "with the phone sitting on its lock screen, this unlocks " +
+                                "it. Works when that phone runs v1.23.27+ and its holder " +
+                                "unlocked with a PIN at least once.\n" +
+                                "• GUIDE draws a PIN pad over the black lock screen: GREEN " +
+                                "digits are that phone's REAL keyguard positions (learned " +
+                                "from its pulled recordings — the pad updates to exactly " +
+                                "where its digits live); white digits are still approximate " +
+                                "guesses until a PULL teaches them.\n" +
                                 "• Banking apps and other FLAG_SECURE screens show as " +
                                 "black — the feed cannot see them (Android rule).\n" +
                                 "• Sessions cap at 10 minutes; ending locks the other " +
@@ -580,44 +610,49 @@ private fun ControlFeed(vm: ScreenControlViewModel, ui: ControlUiState) {
         }
         // v1.23.22 PIN-PAD GUIDE: on the LOCK screen the feed is black — the
         // keyguard can never be captured — yet injected taps DO land there.
-        // This faint, approximate 1-9 + 0 grid gives blind PIN taps something
-        // to aim at. Positions are estimates for a standard phone PIN pad;
-        // the owner verifies once while recording (feed turning visible =
-        // the digits were right).
+        // v1.23.28 REAL POSITIONS: every digit that phone's own recordings
+        // taught us (pulled trails carry each pressed key's REAL keyguard
+        // position) is drawn GREEN at exactly that spot; the rest stay on
+        // the old faint approximate grid. One pull and the pad fits that
+        // phone — the owner asked for exactly this ("guide er button thik
+        // shei position e update hobe").
         if (ui.pinGuide) {
             Canvas(Modifier.fillMaxSize()) {
                 val cols = floatArrayOf(0.315f, 0.5f, 0.685f)
                 val rows = floatArrayOf(0.52f, 0.64f, 0.76f)
-                val ring = Color.White.copy(alpha = 0.28f)
+                val ringApprox = Color.White.copy(alpha = 0.28f)
+                val ringReal = Color(0xFF3DFF88).copy(alpha = 0.60f)
                 val label = android.graphics.Paint().apply {
                     isAntiAlias = true
                     textAlign = android.graphics.Paint.Align.CENTER
                     textSize = 14.dp.toPx()
                     color = 0xB3FFFFFF.toInt() // 70% white
                 }
+                fun drawDigit(d: String, approxX: Float, approxY: Float) {
+                    val real = ui.guideDigits[d]
+                    val isReal = real != null
+                    val x = (real?.first?.toFloat() ?: approxX) * size.width
+                    val y = (real?.second?.toFloat() ?: approxY) * size.height
+                    drawCircle(
+                        if (isReal) ringReal else ringApprox,
+                        radius = if (isReal) 18.dp.toPx() else 16.dp.toPx(),
+                        center = Offset(x, y),
+                        style = Stroke(width = if (isReal) 2f.dp.toPx() else 1.5f.dp.toPx()),
+                    )
+                    label.color = if (isReal) 0xFF7CFFB2.toInt() else 0xB3FFFFFF.toInt()
+                    drawIntoCanvas { c ->
+                        c.nativeCanvas.drawText(d, x, y + label.textSize / 3f, label)
+                    }
+                }
                 var digit = 1
                 rows.forEach { ry ->
                     cols.forEach { cx ->
-                        val x = cx * size.width
-                        val y = ry * size.height
-                        drawCircle(ring, radius = 16.dp.toPx(), center = Offset(x, y),
-                            style = Stroke(width = 1.5.dp.toPx()))
-                        drawIntoCanvas { c ->
-                            c.nativeCanvas.drawText(
-                                digit.toString(), x, y + label.textSize / 3f, label,
-                            )
-                        }
+                        drawDigit(digit.toString(), cx, ry)
                         digit++
                     }
                 }
-                // The 0, centered under the 8.
-                val zx = 0.5f * size.width
-                val zy = 0.88f * size.height
-                drawCircle(ring, radius = 16.dp.toPx(), center = Offset(zx, zy),
-                    style = Stroke(width = 1.5.dp.toPx()))
-                drawIntoCanvas { c ->
-                    c.nativeCanvas.drawText("0", zx, zy + label.textSize / 3f, label)
-                }
+                // The 0, centered under the 8 (unless that phone taught us better).
+                drawDigit("0", 0.5f, 0.88f)
             }
         }
     }

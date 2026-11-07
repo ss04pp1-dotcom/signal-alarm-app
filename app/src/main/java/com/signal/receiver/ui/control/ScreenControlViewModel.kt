@@ -12,6 +12,7 @@ import com.signal.receiver.realtime.RealtimeClient
 import com.signal.receiver.realtime.RealtimeService
 import com.signal.receiver.realtime.RealtimeSignaling
 import com.signal.receiver.util.Constants
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -63,6 +65,15 @@ data class ControlUiState(
     /** v1.23.22: faint PIN-pad guide over the (black) keyguard feed —
      *  approximate digit positions to aim blind taps at. */
     val pinGuide: Boolean = false,
+    /** v1.23.28: a PULL UNLOCK is running over the live session (the
+     *  button is disabled while true). */
+    val pulling: Boolean = false,
+    /** v1.23.28: the pull+unlock flow's own progress line ("step 3/6…"). */
+    val pullStatus: String = "",
+    /** v1.23.28: REAL keyguard digit positions learned from that phone's
+     *  recorded trails — the GUIDE overlay draws these instead of the
+     *  approximate grid for every digit it knows. */
+    val guideDigits: Map<String, Pair<Double, Double>> = emptyMap(),
 )
 
 class ScreenControlViewModel(
@@ -78,6 +89,22 @@ class ScreenControlViewModel(
     /** Monotonic command sequence — every control message carries one. */
     private val seqCounter = java.util.concurrent.atomic.AtomicLong(0)
     private fun nextSeq(): Long = seqCounter.incrementAndGet()
+
+    /**
+     * v1.23.28: ack futures for the commands this ViewModel awaits itself
+     * (the ugpull ask and every replayed step of a PULL UNLOCK). The
+     * listener completes them; anything not in here keeps the plain
+     * lastAction treatment.
+     */
+    private val pendingAcks = java.util.concurrent.ConcurrentHashMap<Long, CompletableDeferred<String>>()
+
+    /** v1.23.28: ids this phone already holds — the in-session pull skips
+     * them (a re-pull is a cheap delta). Rebuilt at every pull start. */
+    private val pullKnownIds =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** v1.23.28: trails imported by the pull currently in flight. */
+    private val pullImported = java.util.concurrent.atomic.AtomicInteger(0)
 
     // ------------------------------------------------- v1.23.22 recording
 
@@ -210,7 +237,7 @@ class ScreenControlViewModel(
             it.copy(
                 active = true, phase = "connecting", error = false,
                 statusText = "Waking the other phone (push 1/${Constants.WAKE_RETRY_MAX_PUSHES}) and connecting directly…",
-                frame = null, lastAction = "",
+                frame = null, lastAction = "", pullStatus = "", guideDigits = emptyMap(),
             )
         }
         viewModelScope.launch {
@@ -253,7 +280,12 @@ class ScreenControlViewModel(
                                         // plays on THIS phone's loud speaker automatically.
                                         "You also HEAR the phone's surroundings (kid app v1.22.16+; " +
                                         "if silent, update that phone).",
-                                )
+                                ).also {
+                                    // v1.23.28: the moment the session is live, the
+                                    // GUIDE can already know that phone's real digit
+                                    // positions from previously pulled trails.
+                                    refreshGuideDigits()
+                                }
                                 "stopped" -> cur.copy(
                                     active = false, phase = "stopped",
                                     statusText = message.ifBlank { "Session ended." },
@@ -287,6 +319,9 @@ class ScreenControlViewModel(
                     override fun onRtt(roundTripMs: Long) { /* measured on the check, not here */ }
 
                     override fun onControlAck(seq: Long, outcome: String, detail: String) {
+                        // v1.23.28: complete an awaited command first (the
+                        // pull ask / a replayed step), then the usual feed.
+                        pendingAcks.remove(seq)?.complete(outcome)
                         _ui.update { cur ->
                             cur.copy(
                                 lastAction = when (outcome) {
@@ -294,6 +329,30 @@ class ScreenControlViewModel(
                                     "cancelled" -> "~ #${seq}: interrupted (superseded)"
                                     else -> "✗ #${seq}: $detail"
                                 }
+                            )
+                        }
+                    }
+
+                    override fun onUnlockRecords(gesture: UnlockGesture) {
+                        // v1.23.28 IN-SESSION PULL: one COMPLETE trail the
+                        // other phone just streamed. Import it tagged with
+                        // the phone it came from (the GUIDE overlay and the
+                        // best-trail pick are per-phone), skipping ids we
+                        // already hold.
+                        if (!pullKnownIds.add(gesture.id)) return
+                        val target = _ui.value.targetDeviceId
+                        runCatching {
+                            UnlockGestureStore.save(app, gesture.copy(targetDeviceId = target))
+                        }.onFailure {
+                            pullKnownIds.remove(gesture.id)
+                            return
+                        }
+                        pullImported.incrementAndGet()
+                        refreshGuideDigits()
+                        _ui.update {
+                            it.copy(
+                                pullStatus = "${pullImported.get()} trail(s) arrived — " +
+                                    "digits ${UnlockGestureStore.digitsHint(gesture.steps)}",
                             )
                         }
                     }
@@ -307,9 +366,16 @@ class ScreenControlViewModel(
         // v1.23.22: ending the session kills any unsaved recording —
         // the save dialog cannot be reached after this.
         discardRecording()
+        pendingAcks.values.forEach { it.cancel() }
+        pendingAcks.clear()
         rtClient?.stop(byOwner = true)
         rtClient = null
-        _ui.update { it.copy(active = false, phase = "stopped", statusText = "Session ended.") }
+        _ui.update {
+            it.copy(
+                active = false, phase = "stopped", statusText = "Session ended.",
+                pulling = false,
+            )
+        }
     }
 
     override fun onCleared() {
@@ -379,6 +445,154 @@ class ScreenControlViewModel(
     private fun noteNotLive() {
         _ui.update {
             it.copy(lastAction = "Not connected yet — the tap was NOT sent.")
+        }
+    }
+
+    // ------------------------------------------------- v1.23.28 pull & unlock
+
+    /** The kid may stream up to 20 trails x several chunks — be patient. */
+    private val pullAckTimeoutMs = 45_000L
+
+    /** One replayed step must ack within this or it counts as slow. */
+    private val stepAckTimeoutMs = 3_000L
+
+    /** A beat after LIVE before the first command (the kid settles). */
+    private val settleMs = 800L
+
+    /**
+     * v1.23.28 PULL UNLOCK — the red-circle button the owner asked for:
+     * one press, over the LIVE session (no second connection), that
+     *   1. asks the other phone for the unlock trails its own lock
+     *      screen recorded (ugpull — the holder's REAL presses, digits
+     *      named, positions and pacing exact),
+     *   2. imports every trail that arrives (tagged with that phone, so
+     *      GUIDE learns its real digit positions),
+     *   3. picks the best trail (newest proven "unlocked" one) and
+     *      replays it step by step, each ack-gated — so with the phone
+     *      sitting on its lock screen this one press unlocks it.
+     * The live feed stays the judge: home screen appearing = unlocked.
+     */
+    fun pullAndUnlock() {
+        val c = rtClient ?: return
+        if (_ui.value.phase != "live" || _ui.value.pulling) return
+        _ui.update {
+            it.copy(
+                pulling = true,
+                pullStatus = "Asking that phone for its recorded unlock trails…",
+            )
+        }
+        viewModelScope.launch {
+            try {
+                // Ids already held, BEFORE the kid can start streaming.
+                pullKnownIds.clear()
+                pullImported.set(0)
+                withContext(Dispatchers.IO) {
+                    pullKnownIds.addAll(UnlockGestureStore.list(app).map { it.id })
+                }
+
+                // ---- 1. the ask
+                delay(settleMs)
+                val seq = nextSeq()
+                val ack = CompletableDeferred<String>()
+                pendingAcks[seq] = ack
+                val sent = c.sendControl(ControlProtocol.ugpullJson(seq))
+                val outcome = if (sent) withTimeoutOrNull(pullAckTimeoutMs) { ack.await() } else null
+                pendingAcks.remove(seq)
+                val got = pullImported.get()
+
+                if (!sent) {
+                    _ui.update {
+                        it.copy(pullStatus = "The pull could not be sent — the channel closed. Try again.")
+                    }
+                    return@launch
+                }
+                if (outcome != "ok" && got == 0) {
+                    _ui.update {
+                        it.copy(
+                            pullStatus = if (outcome == null) {
+                                "That phone never finished answering (very slow link) — nothing arrived. Try again."
+                            } else {
+                                "That phone refused the pull ($outcome). If it runs an app older than v1.23.27, update it first."
+                            },
+                        )
+                    }
+                    return@launch
+                }
+
+                // ---- 2. pick the best trail THIS phone holds for THAT phone
+                val target = _ui.value.targetDeviceId
+                val trails = withContext(Dispatchers.IO) {
+                    UnlockGestureStore.list(app).filter { it.targetDeviceId == target }
+                }
+                refreshGuideDigits()
+                val best = UnlockGestureStore.bestUnlockTrail(trails)
+                if (best == null || best.steps.isEmpty()) {
+                    _ui.update {
+                        it.copy(
+                            pullStatus = "That phone has no recorded unlock trails yet — nothing " +
+                                "to replay. It records them automatically whenever its holder " +
+                                "unlocks with a PIN; a pattern unlock leaves no trail.",
+                        )
+                    }
+                    return@launch
+                }
+
+                // ---- 3. replay it over this live session, ack-gated
+                val digits = UnlockGestureStore.digitsHint(best.steps)
+                val label = "\"${best.name}\"" + if (digits.isNotBlank()) " (digits $digits)" else ""
+                _ui.update {
+                    it.copy(pullStatus = "Replaying $label — step 0/${best.steps.size}…")
+                }
+                var okCount = 0
+                var failCount = 0
+                var slowCount = 0
+                for ((i, step) in best.steps.withIndex()) {
+                    if (!_ui.value.active) break
+                    delay(step.dtMs.coerceIn(UnlockGestureStore.MIN_DT_MS, UnlockGestureStore.MAX_DT_MS))
+                    if (!_ui.value.active) break
+                    val s2 = nextSeq()
+                    val a2 = CompletableDeferred<String>()
+                    pendingAcks[s2] = a2
+                    val sentOk = c.sendControl(ControlProtocol.commandForStep(s2, step))
+                    val out2 = if (sentOk) withTimeoutOrNull(stepAckTimeoutMs) { a2.await() } else null
+                    pendingAcks.remove(s2)
+                    when {
+                        !sentOk -> failCount++ // channel closed — later steps fail fast
+                        out2 == null -> slowCount++
+                        out2 == "ok" || out2 == "cancelled" -> okCount++ // superseded still landed
+                        else -> failCount++
+                    }
+                    _ui.update {
+                        it.copy(pullStatus = "Replaying $label — step ${i + 1}/${best.steps.size}…")
+                    }
+                }
+                val done = minOf(best.steps.size, runCatching { okCount + failCount + slowCount }.getOrDefault(0))
+                _ui.update {
+                    it.copy(
+                        pullStatus = "Pulled ${if (got > 0) "$got new trail(s); " else ""}" +
+                            "replayed $label — $done/${best.steps.size} steps sent " +
+                            "($okCount ok, $failCount failed, $slowCount slow). " +
+                            "WATCH THE FEED: home screen = unlocked; still black = it did not " +
+                            "unlock (wrong trail or the PIN changed).",
+                    )
+                }
+            } finally {
+                _ui.update { it.copy(pulling = false) }
+            }
+        }
+    }
+
+    /**
+     * v1.23.28: rebuild the GUIDE's real digit map from everything this
+     * phone holds for the CURRENT target (pulled just now or earlier).
+     */
+    private fun refreshGuideDigits() {
+        val target = _ui.value.targetDeviceId
+        if (target.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val trails = UnlockGestureStore.list(app).filter { it.targetDeviceId == target }
+            val map = UnlockGestureStore.digitPositions(trails)
+            _ui.update { it.copy(guideDigits = map) }
         }
     }
 

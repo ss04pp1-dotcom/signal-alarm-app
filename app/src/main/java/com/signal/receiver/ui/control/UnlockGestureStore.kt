@@ -239,6 +239,51 @@ object UnlockGestureStore {
             .joinToString("·") { it.digit }
             .take(48)
 
+    /**
+     * v1.23.28: the REAL keyguard digit positions for one phone, learned
+     * from its kid-recorded trails. Newest trail first — the first trail
+     * to show a digit owns that digit's position (a later re-record of a
+     * changed PIN layout supersedes, an older one only fills gaps). Only
+     * positioned tap steps with a clean single-digit annotation count.
+     * Feeds the control screen's GUIDE overlay, which until now could
+     * only guess an approximate pad (the owner asked for exactly this:
+     * "guide er button thik shei position e update hobe").
+     */
+    fun digitPositions(gestures: List<UnlockGesture>): Map<String, Pair<Double, Double>> {
+        val out = LinkedHashMap<String, Pair<Double, Double>>()
+        for (g in gestures.sortedByDescending { it.createdAtMs }) {
+            for (s in g.steps) {
+                if (s.kind != "tap") continue
+                if (s.digit.length != 1 || s.digit[0] !in '0'..'9') continue
+                if (s.nx !in 0.0..1.0 || s.ny !in 0.0..1.0) continue
+                if (s.digit !in out) out[s.digit] = s.nx to s.ny
+            }
+        }
+        return out
+    }
+
+    /**
+     * v1.23.28: the trail a one-press PULL UNLOCK should replay for one
+     * phone. Preference order (the kid names its trails "HH:MM 4279
+     * unlocked" / "… wrong"):
+     *   1. digit-annotated trails whose name says they UNLOCKED — newest
+     *      first (that is the holder's proven working PIN);
+     *   2. any digit-annotated trail, newest first;
+     *   3. newest trail of any shape (an owner-recorded pattern / PIN).
+     * Null when the phone has nothing saved at all.
+     */
+    fun bestUnlockTrail(gestures: List<UnlockGesture>): UnlockGesture? {
+        if (gestures.isEmpty()) return null
+        val withDigits = gestures.filter { g -> g.steps.any { it.digit.length == 1 } }
+        if (withDigits.isEmpty()) {
+            return gestures.maxByOrNull { it.createdAtMs }
+        }
+        val unlocked = withDigits
+            .filter { it.name.contains("unlocked", ignoreCase = true) }
+        val pool = if (unlocked.isNotEmpty()) unlocked else withDigits
+        return pool.maxByOrNull { it.createdAtMs }
+    }
+
     // ------------------------------------------------------------ v1.23.27 wire
 
     /**
