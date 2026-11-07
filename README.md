@@ -450,6 +450,66 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.24 — FULL RESTORE: the slim-down is retired, packaging back to the proven shape
+
+Owner request (2026-11-07): "Tumi je app choto korechhile. Oi chotortar
+dorkar nai. Tai shob kichhu phiriye ano. Karon dekha jacche kono jaygate
+pare na abar nano rokom somossa. Age tumi post shonge shonge ektat-e-i
+phone jeger uthto kintu ekhon jacche na ba connect hocche na" — the
+smaller APK is not needed, bring everything back; the kid phone used to
+wake within one beat of a posted signal and now it does not wake or
+connect. versionCode 140.
+
+**What this release does:** the v1.23.16 R8 shrink-only experiment is
+OVER. `isMinifyEnabled` goes back to `false` in the release buildType —
+the packaging returns to the exact v1.23.15 shape that was live when the
+owner says everything worked: no R8 at all, no mapping file, Crashlytics
+stacks readable as-is, and every one of the ~47k library class
+descriptors ships (nothing for a keep rule to miss, nothing for the
+shrinker to amputate). The APK returns to ~34 MB (from 23.0/23.1 MB).
+
+**Why this is the right call, not just the ordered one:** every problem
+wave since the shrink turned ON —
+
+* realtime dying (v1.23.17 TURN post-mortem),
+* the owner app's periodic crashes (v1.23.18 CrashGuard; the root cause
+  was never reproduced off the phone),
+* device-admin powers not executing on the kid phone (v1.23.22/23
+  honest-feedback work),
+
+— started AFTER v1.23.16, exactly as the v1.22.7 warning predicted ("a
+mis-stripped path there is a RUNTIME failure on a phone we cannot debug
+remotely. Reliability beats 13 MB"). A shrink-only R8 with
+`-dontobfuscate`, the optimizer off and our whole package blanket-kept
+was the most conservative minified build possible — and it still cannot
+be proven safe from a CI log; only real phones can prove it, and the
+owner's phones are the only test fleet that matters. ~11 MB of dead
+library code is not worth one phone that will not wake.
+
+**What does NOT change:** zero Kotlin source, zero manifest, zero
+dependency, zero rules changes — every feature shipped by
+v1.23.16..v1.23.23 rides along byte-identical (TURN self-healing,
+CrashGuard + App Health, Security Powers + wrong-PIN watch + remote
+wipe + SET NEW UNLOCK PIN, Power & Keep-Alive wake/Wi-Fi locks + data
+saver + OEM battery pages, the Power Console, Unlock Replay, honest
+power feedback with the admin-health card). The keep-rule set in
+`proguard-rules.pro` stays in the tree as the documented contract should
+minify ever be re-proven on real phones — but only the owner can order
+that flip again.
+
+**Install:** same signing key, plain update-over — no uninstall needed
+(version 140 over 139). After updating BOTH phones, the owner should
+re-test the wake path (post a signal and watch the kid phone); if it
+still does not wake, the remaining suspect is on-phone power management
+(Settings → Power & Keep-Alive → the OEM battery pages: Protected Apps
+/ autostart / battery optimization on the Huawei kid phone), which
+v1.23.20 already surfaces as one-tap buttons.
+
+Compatibility: identical install over v1.23.23 (same pinned signing
+key); no wire/rules/manifest changes. `scripts/verify_v1_23_24.py` —
+version pins, the minify-off restore, rules intact, and every
+v1.23.16..23 feature marker still present, ALL PASS.
+
 ## v1.23.23 — HONEST POWER FEEDBACK: green now means the other phone confirmed
 
 Owner request (2026-11-07): "Device admin permission er shob feature kaj

@@ -569,8 +569,33 @@ android {
         //      change-throttled) and the health card shows them. Zero
         //      wire change, zero manifest change, zero rules change (the
         //      kid already owns those doc fields' collection shape).
-        versionCode = 139
-        versionName = "1.23.23"
+        // v1.23.24 FULL RESTORE (owner request, 2026-11-07: "Tumi je app
+        //      choto korechhile. Oi chotortar dorkar nai. Tai shob kichhu
+        //      phiriye ano... age tumi post shonge shonge ektat-e-i phone
+        //      jeger uthto kintu ekhon jacche na ba connect hocche na"):
+        //      the R8 shrink-only experiment of v1.23.16 is OVER and the
+        //      release packaging returns to the exact v1.23.15 shape
+        //      (minify OFF, unminified ~34 MB APK) that was live when the
+        //      owner says everything worked — the kid phone woke within
+        //      one beat of a posted signal. Every problem wave since the
+        //      shrink turned ON — realtime dying (v1.23.17 TURN
+        //      post-mortem), the owner app's periodic crashes (v1.23.18
+        //      CrashGuard; root cause never reproduced off-phone),
+        //      device-admin powers not executing on the kid phone
+        //      (v1.23.23 honest-feedback work) — started AFTER v1.23.16,
+        //      exactly the v1.22.7 warning come true ("a mis-stripped
+        //      path there is a RUNTIME failure on a phone we cannot debug
+        //      remotely. Reliability beats 13 MB"). Owner's verdict: the
+        //      smaller APK is not needed — bring everything back.
+        //      ZERO Kotlin source, ZERO manifest, ZERO rules, ZERO
+        //      dependency changes: every feature shipped by
+        //      v1.23.16..v1.23.23 (TURN self-healing, CrashGuard,
+        //      Security Powers, wrong-PIN watch, Power & Keep-Alive,
+        //      Power Console, Unlock Replay, honest power feedback)
+        //      rides along byte-identical; ONLY the packaging reverts —
+        //      isMinifyEnabled = false, APK back to ~34 MB.
+        versionCode = 140
+        versionName = "1.23.24"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -682,54 +707,38 @@ android {
 
     buildTypes {
         release {
-            // v1.23.16 (owner request "kete soto kora"): R8 SHRINK-ONLY -
-            // the most conservative possible first minified release,
-            // answering the v1.22.7 worry ("a mis-stripped path there is
-            // a RUNTIME failure on a phone we cannot debug remotely") by
-            // leaving nothing TO mis-strip:
-            //   * -dontobfuscate (proguard-rules.pro): NO renaming - every
-            //     class/method/field name survives, so Crashlytics stacks
-            //     stay readable AND every name-based reflection
-            //     (WorkManager worker class-name strings, kotlinx.
-            //     serialization serializer lookups) keeps matching even if
-            //     a keep rule were ever incomplete.
-            //   * -dontoptimize (proguard-rules.pro): the optimizer is
-            //     OFF - R8 never inlines or rewrites code bodies; it
-            //     only REMOVES code no kept entry point can reach. (AGP
-            //     9.4 rejects the old non-optimizing default file, so
-            //     the optimize default is used + -dontoptimize pinned -
-            //     the officially suggested workaround.)
-            //   * -keep class com.signal.receiver.** { *; }: every class
-            //     of ours survives whole (measured 1,818 of 47,095 dex
-            //     descriptors = 3.9%; the shrink prize is all library
-            //     fat - ~11,500 unused icons-extended classes, unused
-            //     Play Services / Guava / gRPC / protobuf, ...).
-            //   * The v1.22.7 R8-sensitive list each has a
-            //     belt-and-braces rule (in proguard-rules.pro since
-            //     v1.22.5): WebRTC JNI (blanket org.webrtc.**),
-            //     reflective WorkManager workers, kotlinx.serialization,
-            //     Firestore model classes, osmdroid.
-            //   * isShrinkResources stays false: res/ is 0.64 MB +
-            //     0.81 MB arsc - nothing to win, and the tree has zero
-            //     getIdentifier() dynamic lookups to risk.
-            // What ships is the SAME feature code as v1.23.15 with the
-            // dead library code amputated. CI's aapt2 badging + apksigner
-            // v2 verification cover the minified artifacts, and
-            // scripts/check_apk_v1_23_16.py proves class survival + the
-            // shrink in the shipped APKs. (v1.22.7 history: v1.22.5 had
-            // flipped full optimize+obfuscate on and measured 33.7 ->
-            // 20.8 MB, but shipped without real-device verification;
-            // that unproven shape is what v1.22.7 rolled back. This
-            // release is a deliberately weaker, safer subset of it.)
-            isMinifyEnabled = true
+            // v1.23.24 FULL RESTORE (owner request "shob kichhu phiriye
+            // ano"): minify is OFF AGAIN - permanently this time. The
+            // v1.23.16 shrink-only experiment (R8 removing unreachable
+            // library code, -dontobfuscate, optimizer off, our package
+            // blanket-kept) was the most conservative minified build
+            // possible, and it STILL correlates with every problem wave
+            // since: realtime dying (v1.23.17), owner-app crashes
+            // (v1.23.18), device-admin powers not executing on the kid
+            // phone (v1.23.22/23), and the owner's headline regression -
+            // "age post shonge shonge ektat-e-i phone jeger uthto kintu
+            // ekhon jacche na ba connect hocche na" (the kid phone used
+            // to wake on a posted signal within one beat; now it does not
+            // wake or connect). The v1.22.7 call stands forever:
+            // "a mis-stripped path there is a RUNTIME failure on a phone
+            // we cannot debug remotely. Reliability beats 13 MB" - ~11 MB
+            // of dead library code is not worth one phone we cannot
+            // debug. The release packaging is EXACTLY v1.23.15's: no R8
+            // at all, no mapping file, Crashlytics stacks readable
+            // as-is, every one of the ~47k library class descriptors
+            // ships (nothing for a keep rule to miss). The keep-rule set
+            // in proguard-rules.pro stays in the tree as the documented
+            // contract should minify ever be re-proven on real phones -
+            // but only the owner can order that flip again.
+            isMinifyEnabled = false
             isShrinkResources = false
             proguardFiles(
-                // AGP 9.4: the classic non-optimizing default
-                // (proguard-android.txt) is REJECTED outright ("no longer
-                // supported since it includes -dontoptimize"). The same
-                // no-optimizer behavior comes from the officially
-                // suggested workaround: the optimize default + an explicit
-                // -dontoptimize pinned in proguard-rules.pro.
+                // Inert while isMinifyEnabled = false (no R8 run at
+                // all); kept as the documented contract for any future
+                // re-flip. The optimize default is fine either way -
+                // proguard-rules.pro pins -dontoptimize/-dontobfuscate
+                // for the minified case, and with minify off AGP never
+                // reads these files.
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
@@ -880,12 +889,12 @@ dependencies {
     implementation("io.getstream:stream-webrtc-android:1.1.3")
 }
 
-// v1.22.5 (audit D4), refreshed v1.23.16: minify is ON (shrink-only),
-// so the Crashlytics mapping-upload tasks inside assembleRelease would
-// want a FIREBASE_TOKEN this repo does not have - they are turned into
-// a no-op: the release build stays network-free. With -dontobfuscate
-// the mapping R8 writes contains no renames, so Crashlytics stacks
-// remain readable as-is and this block is pure belt-and-braces.
+// v1.22.5 (audit D4), refreshed v1.23.24: minify is OFF AGAIN (the
+// v1.23.24 FULL RESTORE - see the release buildType note). With minify
+// off, the Crashlytics mapping-upload tasks have no input and are
+// skipped as NO-SOURCE by themselves; the onlyIf { false } block below
+// stays as belt-and-braces so a future minify flip cannot break CI.
+// Crash reports keep flowing with fully readable stacks.
 tasks.matching { it.name.startsWith("uploadCrashlyticsMappingFile") }.configureEach {
     onlyIf { false }
 }
