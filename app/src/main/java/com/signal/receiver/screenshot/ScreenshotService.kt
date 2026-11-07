@@ -125,7 +125,7 @@ class ScreenshotService : AccessibilityService() {
     // v1.23.27 KID-SIDE UNLOCK RECORDER — see UnlockRecorder. Every digit
     // press on the keyguard arrives here as TYPE_VIEW_CLICKED from the
     // system UI (label + bounds); a wrong-PIN nag arrives as
-    // TYPE_VIEW_ANNOUNCEMENT. Bursts become saved recordings in the
+    // TYPE_ANNOUNCEMENT. Bursts become saved recordings in the
     // phone's private store, and the owner PULLs them from the Unlock
     // Replay screen. While a control session is live (owner driving /
     // replaying) everything is ignored — injected taps are not the
@@ -181,7 +181,7 @@ class ScreenshotService : AccessibilityService() {
                 if (burst != null) persistUnlockBurst(burst)
                 scheduleKeyguardPoll()
             }
-            AccessibilityEvent.TYPE_VIEW_ANNOUNCEMENT -> {
+            AccessibilityEvent.TYPE_ANNOUNCEMENT -> {
                 val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                 if (km?.isKeyguardLocked != true) return
                 val text = buildString {

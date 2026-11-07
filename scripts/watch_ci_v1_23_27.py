@@ -8,7 +8,7 @@ import time
 import urllib.request
 
 REPO = "ss04pp1-dotcom/signal-alarm-app"
-SHA = "8f757f8"
+SHA = "b96a03c"
 
 
 def token():

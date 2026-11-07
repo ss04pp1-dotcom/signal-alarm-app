@@ -430,6 +430,12 @@ class UnlockReplayViewModel(
                         }
                     }
 
+                    override fun onFrame(jpeg: ByteArray) { /* the pull needs no feed */ }
+
+                    override fun onVideoTrack(track: org.webrtc.VideoTrack) { /* control has no video track */ }
+
+                    override fun onRtt(roundTripMs: Long) { /* measured on the check, not here */ }
+
                     override fun onControlAck(seq: Long, outcome: String, detail: String) {
                         pendingAcks.remove(seq)?.complete(outcome)
                     }

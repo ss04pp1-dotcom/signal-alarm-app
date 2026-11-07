@@ -166,7 +166,7 @@ class UnlockRecorder(
     }
 
     /**
-     * One keyguard announcement (TYPE_VIEW_ANNOUNCEMENT). A wrong-PIN
+     * One keyguard announcement (TYPE_ANNOUNCEMENT). A wrong-PIN
      * nag closes the open burst as a "try"; anything else is ignored
      * (keyguards chatter — clock, hints…). Returns a burst when the
      * nag closed one.
