@@ -594,8 +594,30 @@ android {
         //      Power Console, Unlock Replay, honest power feedback)
         //      rides along byte-identical; ONLY the packaging reverts —
         //      isMinifyEnabled = false, APK back to ~34 MB.
-        versionCode = 140
-        versionName = "1.23.24"
+        // v1.23.25 WAKE-TIMEOUT AUTOPSY (owner report, 2026-11-07: "Realtime
+        //      check failed hoy kno? Othocho find hub theke dile thik
+        //      vabei dekhay... amar app erokom shathe shaathe kaj korche
+        //      na"): the owner's CHECK REALTIME showed "The other phone
+        //      ended the session — replaced by a newer realtime command"
+        //      even though the kid phone HAD woken. Full-flow audit found
+        //      the ONE give-up path that never told the kid: when the wake
+        //      budget expired with no offer, RealtimeClient fired the
+        //      owner-side "did not respond" but left the rt_sessions doc
+        //      "pending" — every OTHER abandonment (fail(), stop(byOwner),
+        //      camfail/capfail, connect deadline, DC + frame watchdogs)
+        //      writes a terminal status. A frozen kid phone that finally
+        //      delivers its QUEUED wake pushes minutes later then read a
+        //      non-terminal doc and STARTED a session nobody watched — and
+        //      with two attempts' pushes queued it REPLACED the newer,
+        //      still-watched CHECK session: the exact screenshot error. The
+        //      fix is the same terminal write every other path already
+        //      makes (appScope so it survives teardown): the kid's
+        //      staleness guard then skips the late wakes, and any zombie
+        //      engine the kid already built tears down when its status
+        //      observer sees "failed". One block in RealtimeClient.kt,
+        //      zero wire change, zero manifest change, zero rules change.
+        versionCode = 141
+        versionName = "1.23.25"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

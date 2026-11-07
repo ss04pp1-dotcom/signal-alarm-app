@@ -617,6 +617,31 @@ class RealtimeClient(private val context: Context) {
                         "blocked by its battery manager, or still on an old " +
                         "app version (needs v1.7.0+)."
                 )
+                // v1.23.25 (audit W1): the ONE give-up path that never told
+                // the kid. Every other abandonment (fail(), stop(byOwner),
+                // camfail/capfail, the connect deadline, the DC + frame
+                // watchdogs) writes a terminal status to the rt_sessions doc
+                // — the wake timeout did not, so the doc stayed "pending"
+                // forever after the owner's "did not respond". A LATE
+                // delivery of this session's queued wake pushes (FCM
+                // redelivery on a frozen ROM, or the kid's catch-up sweep)
+                // then read a non-terminal doc and STARTED a session nobody
+                // was watching anymore; with two attempts' pushes queued on
+                // the kid it even REPLACED the newer, still-watched CHECK
+                // session — the owner saw "ended the session — replaced by
+                // a newer realtime command" on a phone that HAD woken.
+                // Marking the doc failed makes the kid's staleness guard
+                // (SignalHandler rt_ tri-state read) skip those late wakes
+                // and also ends any kid-side zombie engine burn the moment
+                // its status observer sees it. appScope: the write must
+                // survive this client's teardown + scope.cancel below.
+                val sid = sessionId
+                if (sid != null) {
+                    SignalApp.get(context).appScope.launch {
+                        runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                            .onFailure { Log.w(TAG, "wake-timeout status write failed: ${it.message}") }
+                    }
+                }
                 teardown()
             }
         }

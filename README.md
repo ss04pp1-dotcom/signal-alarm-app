@@ -450,6 +450,49 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.25 — WAKE-TIMEOUT AUTOPSY: the check that failed on a phone that HAD woken
+
+Owner report (2026-11-07): "Realtime check failed hoy kno? Othocho find
+hub theke dile thik vabei dekhay… amar app erokom shathe shaathe kaj
+korche na" — CHECK REALTIME failed with "The other phone ended the
+session — Reason: replaced by a newer realtime command" while Find Hub
+saw the phone fine and WhatsApp calls rang instantly. versionCode 141.
+
+**What the full-flow audit found:** that error message is an autopsy
+WRITTEN BY THE KID PHONE — it only appears when the kid received a NEWER
+realtime command while a session was already running. So the kid phone
+HAD woken and WAS executing — the check failed on session bookkeeping,
+not on reachability. The one real bug: when the owner's wake budget
+expired with no offer ("The other phone did not respond"), RealtimeClient
+fired the failure but left the `rt_sessions` doc at `pending` — it was
+the ONE give-up path with no terminal write (fail(), stop(byOwner),
+camfail/capfail, the connect deadline and the DC/frame watchdogs all
+write one). On a frozen ROM the queued wake pushes deliver MINUTES late;
+the kid's staleness guard reads that still-pending doc, decides the
+session is wanted, and STARTS it — nobody is watching anymore. With two
+attempts' pushes queued the late start of the OLD session then REPLACED
+the NEWER check the owner was still watching: the exact screenshot
+error, plus a zombie engine burning radio on the kid.
+
+**Fix:** the same terminal write every other path already makes —
+`setStatus(sid, "failed")` on `appScope` (survives the client's own
+teardown) right before `teardown()` in the wake watchdog. Late wake
+pushes now get skipped by the kid's tri-state staleness guard, the
+session doc dies honestly, and any zombie engine tears down the moment
+its status observer sees `failed`.
+
+**Also audited this pass (all verified in code, unchanged):** FCM
+priority HIGH on both push backends (Worker + Vercel, parallel fire with
+3 s timeouts); all 33 signal types dispatched in SignalHandler with
+delivered/failed acks; dual delivery channels (FCM + Firestore fallback
+listener + catch-up sweep, 3×50 docs); keep-alive ladder (15-min exact
+heartbeat alarm + WorkManager backup + presenceTick on every wake path);
+AdminPowers all 14 keys with honest failure reasons + powerErr/powerErrAt
+health reporting; SecurityAdmin wipe/PIN/camera-block; control protocol
+`ctl:`/`ctl_ok:`/`ctl_fail:` unchanged; CrashGuard SURVIVED shield; TURN
+self-healing with owner/kid credential mirroring. One block changed in
+`RealtimeClient.kt`, zero wire/manifest/rules changes.
+
 ## v1.23.24 — FULL RESTORE: the slim-down is retired, packaging back to the proven shape
 
 Owner request (2026-11-07): "Tumi je app choto korechhile. Oi chotortar
