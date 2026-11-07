@@ -179,7 +179,7 @@ class PowerViewModel(
                     resultText = when {
                         fieldOk -> "Saved, but the phone is unreachable right now — it " +
                             "applies this at its next check-in (within ~15 min of " +
-                            "reconnecting).",
+                            "reconnecting)."
                         else -> "Could not send — check your connection and try again."
                     },
                     isError = !fieldOk,
