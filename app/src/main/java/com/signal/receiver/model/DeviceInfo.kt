@@ -165,6 +165,18 @@ data class DeviceInfo(
      * owner never set any power (or that phone runs an older app).
      */
     val powerCfg: String? = null,
+    /**
+     * v1.23.23 HONEST POWER FEEDBACK: KID-reported machine reason of the
+     * LAST refusal its ~15-min power re-assert hit ("device_admin_missing",
+     * "auto_time_refused", "<power>_refused"…; empty/absent = the last
+     * re-assert applied cleanly, or that phone runs an older app). Written
+     * by AdminPowers.ensure through mergePowerErr — the mergeUnlockState
+     * shape; read by the owner's AdminHealthCard so a ROM-level refusal is
+     * visible from a distance.
+     */
+    val powerErr: String? = null,
+    /** Epoch ms of that last reported power refusal (null = none). */
+    val powerErrAt: Long? = null,
 ) {
     /**
      * One periodic location history point. Kept as a nested type so the

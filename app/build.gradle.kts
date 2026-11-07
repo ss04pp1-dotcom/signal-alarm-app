@@ -545,8 +545,32 @@ android {
         //      protocol. No wire change, no kid-side change, no manifest
         //      change, no rules change. Plus the approximate PIN-pad GUIDE
         //      overlay for blind keyguard taps.
-        versionCode = 138
-        versionName = "1.23.22"
+        // v1.23.23 HONEST POWER FEEDBACK (owner report: "command pathale
+        //      shobuj feedback day kintu kaj hoy na"): the Power toggles
+        //      and the camera block showed their success text the moment
+        //      the doc field was written OR the signal was QUEUED — they
+        //      never waited for the kid phone's answer, so a refused power
+        //      (device admin turned off on that phone, WRITE_SETTINGS
+        //      missing, a ROM-level refusal like EMUI reserving
+        //      force-network-time for device owners) still read as DONE.
+        //      Fixes: (1) EVERY power command now follows its signal to
+        //      the terminal state — green only on that phone's own
+        //      delivered ack, red with the machine reason TRANSLATED into
+        //      the exact fix (PowerViewModel.powerReasonText), and AMBER
+        //      (new isWarning state) for an unreachable phone whose doc
+        //      field still applies at the next ~15-min check-in; (2) a
+        //      persistent ADMIN HEALTH card on the Power hub and every
+        //      admin feature screen built from the kid-reported
+        //      perm.deviceAdmin flag — "DEVICE ADMIN IS OFF on that phone"
+        //      with the one-tap physical fix, visible BEFORE sending;
+        //      (3) kid side: AdminPowers.ensure now PUBLISHES its re-assert
+        //      refusals into the device doc (powerErr/powerErrAt via the
+        //      new mergePowerErr, the mergeUnlockState shape,
+        //      change-throttled) and the health card shows them. Zero
+        //      wire change, zero manifest change, zero rules change (the
+        //      kid already owns those doc fields' collection shape).
+        versionCode = 139
+        versionName = "1.23.23"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

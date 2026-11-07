@@ -450,6 +450,54 @@ URL-literal-count checks, ALL PASS. The Worker URL literal appears
 exactly once (Constants) and everywhere else goes through
 `Constants.PUSH_PRIMARY_URL`.
 
+## v1.23.23 — HONEST POWER FEEDBACK: green now means the other phone confirmed
+
+Owner request (2026-11-07): "Device admin permission er shob feature kaj
+korse na kno dekho...command payhale amake shobuj feedback day kintu kaj
+hoy na...kid phone e" — every device-admin power showed green feedback
+while nothing happened on the kid phone. Root cause found in the code:
+the Power Console toggles (and the camera block) printed their success
+text the moment the doc field was written OR the signal was QUEUED —
+they never waited for the kid phone's answer. The kid marks a refused
+power signal FAILED with an honest reason (`device_admin_missing`,
+`write_settings_missing`, `auto_time_refused`, `*_refused`…), but
+nothing on the owner side ever read it. A phone whose Device admin was
+turned off (holder deactivated it, or an OEM update reset it) therefore
+kept showing green while doing nothing. versionCode 139.
+
+* **Ack-follow for every power command** — sendPower and the camera
+  block now follow their signal to its terminal state: **green only on
+  that phone's own delivered ack**, red with the machine reason
+  TRANSLATED into the exact fix (`PowerViewModel.powerReasonText`:
+  "Device admin is OFF on that phone… turn it back on: that phone → this
+  app → setup → Device admin → Activate"), and a new **AMBER** state
+  (`isWarning`) for an unreachable phone — not red, because the doc
+  field is the source of truth and that phone's ~15-min presence tick
+  applies it the moment it reconnects. LOCK / SET PIN / WIPE kept their
+  existing ack-follow; their refusal reasons are now translated too.
+* **Admin health card** — a persistent banner on the Power hub and on
+  every admin feature screen, built from the kid-reported
+  `perm.deviceAdmin` heartbeat flag: when it is explicitly false the card
+  says "DEVICE ADMIN IS OFF on that phone — every power here shows green
+  but does NOTHING until it is turned back on", with the one-tap physical
+  fix (activation cannot be remote; Android requires the tap on that
+  phone). Present-false only — an absent key (old build) shows nothing,
+  the `permHealthLabel` discipline.
+* **Kid-reported `powerErr`** — `AdminPowers.ensure` (the ~15-min
+  re-assert) now PUBLISHES its first refusal into the device doc
+  (`powerErr` / `powerErrAt` via the new `mergePowerErr` — the
+  `mergeUnlockState` shape, change-throttled to one write per reason
+  change), and the health card shows it: a ROM-level refusal (e.g. EMUI
+  reserving force-network-time for device owners) is now visible from a
+  distance without sending anything. A clean re-assert clears it.
+
+ZERO wire change, ZERO manifest change, ZERO rules change (the kid
+already owns its device-doc merge shape), zero Worker change, disguise
+untouched. The diagnosis path for the owner stays the same as every
+release: the device picker's perm-health line has said "Needs on that
+phone: Device admin" since v1.8.0 — this release makes the Power Console
+itself say it too, loudly, before a command is ever sent.
+
 ## v1.23.22 — UNLOCK REPLAY: record the blind unlock once, replay it with one press
 
 Owner request (2026-11-07): "Ami dekhlam screen control diye lock screen e

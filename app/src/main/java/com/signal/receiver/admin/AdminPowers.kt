@@ -356,6 +356,16 @@ object AdminPowers {
      * offline applies the moment it reconnects; a phone where the owner
      * never set anything pays one doc read and nothing else (blank cfg ->
      * return before a single DPM call).
+     *
+     * v1.23.23 HONEST POWER FEEDBACK: the FIRST refusal (if any) is now
+     * PUBLISHED into this phone's device doc (powerErr / powerErrAt, the
+     * mergeUnlockState shape) so the owner's AdminHealthCard shows it —
+     * until this release the slow path only logged, and "the ROM refuses
+     * this power / the admin is off" was invisible from the owner's side
+     * (the fast-path signal carries its own refusal, but the ~15-min
+     * re-assert never did). Change-throttled: the tiny doc write fires
+     * only when the reported reason actually CHANGES (a dead admin that
+     * stays dead re-logs, it does not re-write every 15 minutes).
      */
     suspend fun ensure(app: SignalApp, deviceId: String) {
         val raw = app.firestoreRepository.readDevicePowerCfg(deviceId) ?: return
@@ -366,11 +376,26 @@ object AdminPowers {
         if (reason != null) {
             // applyAll already tried every key individually and surfaced
             // the first honest refusal (a partial apply DID happen); log
-            // it — the owner sees the same reason through the failed
-            // signal / the next manual toggle.
+            // it AND publish it to the owner (v1.23.23, see class doc).
             Log.w(TAG, "power ensure partial refusal: $reason")
+            reportErr(app, deviceId, reason)
         } else {
             Log.i(TAG, "power cfg asserted (${cfg.size} keys)")
+            reportErr(app, deviceId, null)
         }
+    }
+
+    /** The last refusal this process published ("" = last was success) —
+     *  the throttle that keeps a persistently-refusing phone at ONE doc
+     *  write per reason change instead of one per ~15-min tick. */
+    private var lastReportedErr: String? = null
+
+    private suspend fun reportErr(app: SignalApp, deviceId: String, err: String?) {
+        val clean = err?.trim().orEmpty()
+        if (clean == lastReportedErr) return
+        lastReportedErr = clean
+        runCatching {
+            app.firestoreRepository.mergePowerErr(deviceId, clean.ifEmpty { null })
+        }.onFailure { Log.w(TAG, "power err report skipped: ${it.message}") }
     }
 }

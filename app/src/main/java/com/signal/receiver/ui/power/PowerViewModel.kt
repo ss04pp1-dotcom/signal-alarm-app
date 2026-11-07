@@ -16,23 +16,26 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * v1.23.21 POWER CONSOLE — the ViewModel behind the owner's new POWER tab.
+ * v1.23.23 HONEST POWER FEEDBACK — the owner's report: "command
+ * pathale shobuj feedback day kintu kaj hoy na" (green feedback, nothing
+ * happens on the kid phone). The cause was structural: the Power toggles
+ * (and the camera block) showed their success text the moment the doc
+ * field was written OR the signal was QUEUED — they never waited for the
+ * kid phone's answer. The kid marks a refused power signal FAILED with an
+ * honest reason (device_admin_missing, write_settings_missing,
+ * auto_time_refused, *_refused…) but nothing on this side ever read it —
+ * so a phone whose Device admin was off (holder deactivated it, or an
+ * OEM update reset it) kept showing green while doing nothing.
  *
- * Deliberately small: it keeps its OWN device list + selection (the same
- * 60 s quiet refresh as the Sender), reads the selected phone's live
- * powerCfg from the device doc, and offers exactly three command shapes:
- *
- *  - [sendPower]  — one AdminPowers key (the TOGGLE / PICKER screens)
- *  - [lockNow] / [setPin] / [wipeNow] — the three v1.23.19 action powers
- *    re-homed on their own screens (same signal types, same wire)
- *  - [toggleCameraBlock] — the camera block, the fourth v1.23.19 power
- *
- * The toggle discipline is the proven camBlockedOn shape: write the FULL
- * powerCfg device-doc field FIRST (source of truth, survives an offline
- * kid), then fire the one-key admin_power signal (instant effect when the
- * phone is reachable), then refresh the doc so the screens re-read live
- * state. The kid's presence tick re-asserts everything (~15 min worst
- * case), so nothing depends on the signal alone.
+ * Now EVERY power command follows the signal to its terminal state:
+ *  - delivered -> green (the other phone itself confirmed the apply)
+ *  - failed    -> red, with [powerReasonText] turning the machine reason
+ *                 into the exact fix ("re-enable Device admin on that
+ *                 phone…", "grant Modify system settings there…")
+ *  - expired   -> AMBER, not red: the doc field is the source of truth
+ *                 and that phone's presence tick applies it within ~15
+ *                 min of reconnecting — a toggle that lands late is still
+ *                 a toggle that lands.
  */
 class PowerViewModel(
     private val app: SignalApp = SignalApp.get(),
@@ -132,7 +135,12 @@ class PowerViewModel(
 
     /**
      * One AdminPowers key, TOGGLE or PICKER — full cfg doc write + one-key
-     * signal + doc refresh (the camBlockedOn discipline, see class doc).
+     * signal + ACK-FOLLOW (v1.23.23): the old code showed the success text
+     * the moment the doc write OR the signal queue succeeded, which read as
+     * "done" while the other phone had refused it — now green means the
+     * other phone itself confirmed the apply, a refusal shows the honest
+     * reason in red, and an expired (unreachable) toggle is AMBER because
+     * the doc field still applies at that phone's next check-in.
      */
     fun sendPower(key: String, value: Long, successText: String) {
         val dev = selectedDevice() ?: run {
@@ -144,14 +152,14 @@ class PowerViewModel(
         }
         if (_ui.value.busy) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(busy = true, isError = false, resultText = "")
+            _ui.value = _ui.value.copy(busy = true, isError = false, isWarning = false, resultText = "")
             val newCfg = AdminPowers.merge(dev.powerCfg, key, value)
             val fieldOk = runCatching {
                 withTimeoutOrNull(10_000L) {
                     app.firestoreRepository.setDevicePowerCfg(dev.deviceId, newCfg)
                 }
             }.getOrNull()?.isSuccess == true
-            val signalOk = runCatching {
+            val signalId = runCatching {
                 withTimeoutOrNull(15_000L) {
                     app.firestoreRepository.sendSignal(
                         title = "Power setting",
@@ -160,14 +168,37 @@ class PowerViewModel(
                         targetDeviceId = dev.deviceId,
                     )
                 }
-            }.getOrNull()?.isSuccess == true
+            }.getOrNull()?.getOrNull()
+            if (signalId == null) {
+                // Signal could not even be queued. The doc field is the
+                // durable source of truth — if THAT went through, the power
+                // still applies at the phone's next check-in (amber, never a
+                // lying green; red only when both writes failed).
+                _ui.value = _ui.value.copy(
+                    busy = false,
+                    resultText = when {
+                        fieldOk -> "Saved, but the phone is unreachable right now — it " +
+                            "applies this at its next check-in (within ~15 min of " +
+                            "reconnecting).",
+                        else -> "Could not send — check your connection and try again."
+                    },
+                    isError = !fieldOk,
+                    isWarning = fieldOk,
+                )
+                loadDevices(quiet = true)
+                return@launch
+            }
             _ui.value = _ui.value.copy(
                 busy = false,
-                resultText = when {
-                    fieldOk || signalOk -> successText
-                    else -> "Could not send — check your connection and try again."
-                },
-                isError = !(fieldOk || signalOk),
+                resultText = "Sent — waiting for that phone to confirm…",
+                isWarning = false,
+            )
+            observeSignal(
+                signalId,
+                successText,
+                "That phone refused this power: ",
+                "That phone is unreachable right now — the setting is saved and " +
+                    "applies at its next check-in (within ~15 min of reconnecting).",
             )
             loadDevices(quiet = true)
         }
@@ -175,12 +206,14 @@ class PowerViewModel(
 
     // ------------------------------------------------------ action powers
 
-    /** LOCK SCREEN NOW (the v1.23.19 power, its own screen). */
+    /** LOCK SCREEN NOW (the v1.23.19 power, its own screen). Delivered =
+     *  locked; v1.23.23: the refusal reason is translated by
+     *  [powerReasonText] so "device_admin_missing" says what to DO. */
     fun lockNow() {
         val dev = selectedDevice() ?: return tellPickTarget()
         if (_ui.value.busy) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(busy = true, isError = false, resultText = "")
+            _ui.value = _ui.value.copy(busy = true, isError = false, isWarning = false, resultText = "")
             val result = withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Remote lock",
@@ -204,7 +237,8 @@ class PowerViewModel(
         }
     }
 
-    /** SET NEW UNLOCK PIN (the v1.23.19 power, its own screen). */
+    /** SET NEW UNLOCK PIN (the v1.23.19 power, its own screen).
+     *  v1.23.23: refusal reasons are translated ([powerReasonText]). */
     fun setPin(pin: String) {
         if (!com.signal.receiver.admin.SecurityAdmin.isValidUnlockPin(pin)) {
             _ui.value = _ui.value.copy(
@@ -216,7 +250,7 @@ class PowerViewModel(
         val dev = selectedDevice() ?: return tellPickTarget()
         if (_ui.value.busy) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(busy = true, isError = false, resultText = "")
+            _ui.value = _ui.value.copy(busy = true, isError = false, isWarning = false, resultText = "")
             val result = withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Remote password change",
@@ -246,12 +280,13 @@ class PowerViewModel(
     }
 
     /** FACTORY RESET (the v1.23.19 power, its own screen). [external] adds
-     *  the SD-card / shared-storage erase (v1.23.21). */
+     *  the SD-card / shared-storage erase (v1.23.21). v1.23.23: refusal
+     *  reasons are translated ([powerReasonText]). */
     fun wipeNow(external: Boolean) {
         val dev = selectedDevice() ?: return tellPickTarget()
         if (_ui.value.busy) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(busy = true, isError = false, resultText = "")
+            _ui.value = _ui.value.copy(busy = true, isError = false, isWarning = false, resultText = "")
             val result = withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Remote wipe",
@@ -282,18 +317,21 @@ class PowerViewModel(
     }
 
     /** CAMERA BLOCK (the v1.23.19 power, its own screen) — the exact
-     *  Sender's toggleCameraBlock shape (doc field + signal). */
+     *  Sender's toggleCameraBlock shape (doc field + signal), now with the
+     *  v1.23.23 ACK-FOLLOW: green only when that phone confirmed, refusal
+     *  reasons translated, an unreachable phone is AMBER (the camBlockedOn
+     *  doc field still applies at its next check-in). */
     fun toggleCameraBlock(on: Boolean) {
         val dev = selectedDevice() ?: return tellPickTarget()
         if (_ui.value.busy) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(busy = true, isError = false, resultText = "")
+            _ui.value = _ui.value.copy(busy = true, isError = false, isWarning = false, resultText = "")
             val fieldOk = runCatching {
                 withTimeoutOrNull(10_000L) {
                     app.firestoreRepository.setDeviceCamBlockedOn(dev.deviceId, on)
                 }
             }.getOrNull()?.isSuccess == true
-            val signalOk = runCatching {
+            val signalId = runCatching {
                 withTimeoutOrNull(15_000L) {
                     app.firestoreRepository.sendSignal(
                         title = "Camera block",
@@ -302,18 +340,36 @@ class PowerViewModel(
                         targetDeviceId = dev.deviceId,
                     )
                 }
-            }.getOrNull()?.isSuccess == true
+            }.getOrNull()?.getOrNull()
+            if (signalId == null) {
+                _ui.value = _ui.value.copy(
+                    busy = false,
+                    resultText = when {
+                        fieldOk -> "Saved, but the phone is unreachable right now — the camera " +
+                            "block applies at its next check-in (within ~15 min of " +
+                            "reconnecting)."
+                        else -> "Could not toggle the camera block — check your connection and try again."
+                    },
+                    isError = !fieldOk,
+                    isWarning = fieldOk,
+                )
+                loadDevices(quiet = true)
+                return@launch
+            }
             _ui.value = _ui.value.copy(
                 busy = false,
-                resultText = when {
-                    fieldOk || signalOk ->
-                        if (on) "Camera BLOCKED on that phone — every camera app there now shows " +
-                            "black. Your OWN camera commands still work (they lift the block " +
-                            "for the capture and restore it right after)."
-                        else "Camera UNBLOCKED on that phone."
-                    else -> "Could not toggle the camera block — check your connection and try again."
-                },
-                isError = !(fieldOk || signalOk),
+                resultText = "Sent — waiting for that phone to confirm…",
+                isWarning = false,
+            )
+            observeSignal(
+                signalId,
+                if (on) "Camera BLOCKED on that phone — every camera app there now shows " +
+                    "black. Your OWN camera commands still work (they lift the block " +
+                    "for the capture and restore it right after)."
+                else "Camera UNBLOCKED on that phone.",
+                "That phone refused the camera block: ",
+                "That phone is unreachable right now — the block is saved and applies " +
+                    "at its next check-in (within ~15 min of reconnecting).",
             )
             loadDevices(quiet = true)
         }
@@ -328,8 +384,12 @@ class PowerViewModel(
         )
     }
 
-    /** Light ack-follow for the three action powers (delivered / failed /
-     *  expired with reason) — the Sender's observe*Result shape, compact. */
+    /** Light ack-follow for every power command (delivered / failed /
+     *  expired with reason) — the Sender's observe*Result shape, compact.
+     *  v1.23.23: `failed` reasons pass through [powerReasonText] (the
+     *  machine string becomes the exact fix), and `expired` sets the new
+     * AMBER warning state instead of red — for a doc-backed power an
+     * unreachable phone is a DELAY, not a failure. */
     private fun observeSignal(
         signalId: String,
         deliveredText: String,
@@ -343,21 +403,21 @@ class PowerViewModel(
                         when (status) {
                             SignalStatus.delivered -> {
                                 _ui.value = _ui.value.copy(
-                                    resultText = deliveredText, isError = false,
+                                    resultText = deliveredText, isError = false, isWarning = false,
                                 )
                                 this@withTimeoutOrNull.cancel()
                             }
                             SignalStatus.failed -> {
                                 _ui.value = _ui.value.copy(
-                                    resultText = failedPrefix +
-                                        (reason?.take(120) ?: "refused"),
+                                    resultText = failedPrefix + powerReasonText(reason),
                                     isError = true,
+                                    isWarning = false,
                                 )
                                 this@withTimeoutOrNull.cancel()
                             }
                             SignalStatus.expired -> {
                                 _ui.value = _ui.value.copy(
-                                    resultText = expiredText, isError = true,
+                                    resultText = expiredText, isError = false, isWarning = true,
                                 )
                                 this@withTimeoutOrNull.cancel()
                             }
@@ -367,9 +427,47 @@ class PowerViewModel(
             }
         }
     }
+
+    /**
+     * v1.23.23 — the machine refusal string a kid phone writes into a
+     * failed power signal ("device_admin_missing", "write_settings_missing",
+     * "auto_time_refused", "<power>_refused"…), turned into the sentence
+     * that says what to DO. Unknown/null reasons degrade to the raw string
+     * (still honest — the old UI showed it bare anyway).
+     */
+    internal fun powerReasonText(reason: String?): String {
+        val r = reason?.trim().orEmpty()
+        return when {
+            r.isEmpty() -> "refused"
+            r == "device_admin_missing" ->
+                "Device admin is OFF on that phone (it was deactivated there, or " +
+                    "a system update reset it). Turn it back ON: on that phone open " +
+                    "this app → run its setup (the shield) → Device admin → Activate. " +
+                    "Every admin power stays dead until then."
+            r == "write_settings_missing" ->
+                "that phone has not granted \"Modify system settings\". On that phone: " +
+                    "this app → Power tab → Power & Keep-Alive group → open and allow " +
+                    "the system setting."
+            r == "auto_time_refused" ->
+                "this ROM reserves the force-network-time power for device-owner " +
+                    "apps — a plain device admin cannot set it on that phone."
+            r == "camera_block_failed" || r == "camera_unblock_failed" ->
+                "that phone's system refused the camera block."
+            r == "lock_failed" ->
+                "that phone's system refused the lock."
+            r == "password_rejected" ->
+                "that phone rejected the PIN (its password policy refused it) — try " +
+                    "a different one."
+            r == "password_invalid" -> "the PIN is invalid (4-16 letters/digits, no spaces)."
+            r == "wipe_failed" -> "that phone's system refused the wipe."
+            r.startsWith("power_") || r.endsWith("_refused") ->
+                "that phone's system refused this power (" + r + ")."
+            else -> r
+        }
+    }
 }
 
-/** v1.23.21 POWER CONSOLE UI state. */
+/** v1.23.21 POWER CONSOLE UI state (+ v1.23.23 AMBER warning state). */
 data class PowerUiState(
     val devices: List<DeviceInfo> = emptyList(),
     val activeDevices: List<DeviceInfo> = emptyList(),
@@ -380,6 +478,9 @@ data class PowerUiState(
     val busy: Boolean = false,
     val resultText: String = "",
     val isError: Boolean = false,
+    /** v1.23.23: the not-red outcome — a doc-backed power sent while the
+     *  phone is unreachable (applies at its next check-in). */
+    val isWarning: Boolean = false,
     // --- this phone's keep-alive grants (the local Power group) ---
     val permBattery: Boolean = true,
     val permExactAlarms: Boolean = true,

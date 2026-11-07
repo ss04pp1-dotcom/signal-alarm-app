@@ -198,6 +198,10 @@ class FirestoreRepository(
                 // v1.23.21 POWER CONSOLE: the owner-written desired admin-power
                 // state (one compact cfg string — see AdminPowers).
                 powerCfg = doc.getString("powerCfg")?.take(400),
+                // v1.23.23 HONEST POWER FEEDBACK: kid-reported last power
+                // re-assert refusal (see AdminPowers.ensure / mergePowerErr).
+                powerErr = doc.getString("powerErr")?.take(120)?.takeIf { it.isNotBlank() },
+                powerErrAt = (doc.get("powerErrAt") as? Long),
             )
         }
     }
@@ -1643,6 +1647,35 @@ class FirestoreRepository(
                 .set(fields, com.google.firebase.firestore.SetOptions.merge())
                 .await()
         }.onFailure { Log.w(TAG, "unlock state merge failed: ${it.message}") }
+    }
+
+    /**
+     * v1.23.23 HONEST POWER FEEDBACK (kid side): publish the LAST refusal
+     * this phone's ~15-min power re-assert hit into THIS phone's device doc
+     * (merge) — the owner's AdminHealthCard reads it on the 60 s device
+     * refresh, so a ROM-level refusal (or a dead device admin) is visible
+     * from a distance without sending anything. The mergeUnlockState shape:
+     * never throws, best-effort. [err] = null / blank CLEARS the fields (a
+     * re-assert that finally applied cleanly wipes the old refusal away).
+     */
+    suspend fun mergePowerErr(deviceId: String, err: String?) {
+        val clean = err?.trim().orEmpty()
+        val fields: Map<String, Any?> = if (clean.isEmpty()) {
+            mapOf(
+                "powerErr" to "",
+                "powerErrAt" to com.google.firebase.firestore.FieldValue.delete(),
+            )
+        } else {
+            mapOf(
+                "powerErr" to clean.take(120),
+                "powerErrAt" to System.currentTimeMillis(),
+            )
+        }
+        runCatching {
+            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                .set(fields, com.google.firebase.firestore.SetOptions.merge())
+                .await()
+        }.onFailure { Log.w(TAG, "power err merge failed: ${it.message}") }
     }
 
     /**

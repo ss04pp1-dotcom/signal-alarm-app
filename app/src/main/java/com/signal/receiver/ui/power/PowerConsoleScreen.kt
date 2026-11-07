@@ -85,6 +85,19 @@ import com.signal.receiver.ui.theme.Success
  * toggle / picker / action, honest refusal texts.
  */
 
+/**
+ * v1.23.23 HONEST POWER FEEDBACK — the owner's report: "command
+ * pathale shobuj feedback day kintu kaj hoy na". Two UI halves of the
+ * fix: (1) the result line now has THREE states (red refusal / AMBER
+ * unreachable-but-saved / green confirmed-by-that-phone — before this,
+ * every queued toggle showed green instantly); (2) a persistent
+ * DEVICE-ADMIN HEALTH banner on the hub and on every admin feature
+ * screen, built from the kid-reported perm.deviceAdmin flag and the new
+ * kid-reported powerErr field — so "that phone's Device admin is OFF"
+ * (the root cause of every power silently doing nothing) is visible
+ * BEFORE a command is sent, not discovered through green lies.
+ */
+
 // ============================================================================
 // Catalog
 // ============================================================================
@@ -512,7 +525,7 @@ fun PowerConsoleScreen(navController: NavHostController) {
             Text(
                 it,
                 style = MaterialTheme.typography.bodySmall,
-                color = if (state.isError) Error else Success,
+                color = resultColor(state),
             )
         }
 
@@ -554,6 +567,9 @@ fun PowerConsoleScreen(navController: NavHostController) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(8.dp))
+        // v1.23.23: the admin health of the picked phone — a kid whose
+        // Device admin is off does NOTHING with any command below.
+        AdminHealthCard(picked)
         val cfg = AdminPowers.parse(picked?.powerCfg)
         val targetIsOther = picked != null && picked.deviceId != state.ownDeviceId
         PowerCatalog.ADMIN.forEach { feature ->
@@ -624,6 +640,69 @@ private fun featureIsGood(feature: PowerFeature, cfg: Map<String, Long>, picked:
         else -> true
     }
 
+/** v1.23.23: the three-way result color (red refusal / amber deferred /
+ *  green confirmed). */
+private fun resultColor(state: PowerUiState): Color =
+    when {
+        state.isError -> Error
+        state.isWarning -> Amber
+        else -> Success
+    }
+
+/**
+ * v1.23.23 ADMIN HEALTH CARD — the root-cause banner the owner was
+ * missing. The kid phone reports `perm.deviceAdmin` with every heartbeat
+ * (v1.8.0 permission health); when it is explicitly FALSE, every admin
+ * power sent to that phone is refused with "device_admin_missing" — the
+ * old UI still showed green, which is exactly the "shobuj feedback kintu
+ * kaj hoy na" report. The card says WHAT is off and the ONE physical fix
+ * (activation cannot be remote — Android requires the tap on that phone).
+ * Below it, the kid-reported `powerErr` (v1.23.23) surfaces the LAST
+ * refusal its own ~15-min re-assert hit, so a ROM-level refusal (e.g.
+ * EMUI reserving force-network-time for device owners) is visible without
+ * sending anything. Absent perm key (old build) / absent powerErr show
+ * nothing — a present-false only, exactly like permHealthLabel.
+ */
+@Composable
+private fun AdminHealthCard(picked: DeviceInfo?) {
+    if (picked == null) return
+    val adminOff = picked.perm?.get("deviceAdmin") == false
+    val powerErr = picked.powerErr?.takeIf { it.isNotBlank() }
+    if (!adminOff && powerErr == null) return
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color(0x33FF5252)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            if (adminOff) {
+                Row(verticalAlignment = Alignment.Top) {
+                    Icon(Icons.Filled.Warning, contentDescription = null, tint = Error)
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        "DEVICE ADMIN IS OFF on that phone — every power here shows " +
+                            "green but does NOTHING until it is turned back on. Fix (needs " +
+                            "that phone in hand, one tap): on that phone open this app → " +
+                            "run its setup → Device admin → Activate.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+            if (powerErr != null) {
+                if (adminOff) Spacer(Modifier.height(8.dp))
+                Text(
+                    "Last check-in on that phone refused: $powerErr. The setting stays " +
+                        "saved and keeps retrying every ~15 min.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+}
+
 // ============================================================================
 // Feature screens — each power completely owns its screen
 // ============================================================================
@@ -679,6 +758,10 @@ fun PowerFeatureScreen(key: String?) {
                 )
             }
             Spacer(Modifier.height(12.dp))
+            // v1.23.23: the same admin-health banner as the hub — the
+            // owner must see "that phone's Device admin is OFF" on the
+            // very screen they are about to send a power from.
+            AdminHealthCard(picked)
         }
 
         Text(
@@ -725,7 +808,7 @@ fun PowerFeatureScreen(key: String?) {
             Text(
                 it,
                 style = MaterialTheme.typography.bodySmall,
-                color = if (state.isError) Error else Success,
+                color = resultColor(state),
             )
         }
         Spacer(Modifier.height(24.dp))
