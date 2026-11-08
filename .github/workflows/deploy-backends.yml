@@ -153,6 +153,22 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: '22' }
 
+      # v1.23.32 (audit H-19): the Worker used to auto-deploy with ZERO
+      # tests executed anywhere — the mock-based suites existed
+      # (mint-smoke / ttl-cron / watchdog-cron / pair-report / pair-rebind)
+      # but nothing ran them before production. They now gate EVERY deploy.
+      # smoke.mjs is a LIVE smoke template needing a real SERVICE_ACCOUNT —
+      # skipped here by design (the post-deploy smoke test below covers the
+      # live service).
+      - name: Worker unit tests (audit H-19)
+        working-directory: cloudflare-backend
+        run: |
+          set -e
+          for t in mint-smoke ttl-cron watchdog-cron pair-report pair-rebind; do
+            echo "== test/$t.mjs =="
+            node "test/$t.mjs"
+          done
+
       - name: Ensure RATE_LIMIT_KV namespace (v1.23.7)
         working-directory: cloudflare-backend
         env:
@@ -274,7 +290,18 @@ jobs:
             fi
           fi
           if [ -n "$TURN_KEY_ID" ]; then
-            MINT_TOKEN="${DEDICATED_TURN_TOKEN:-$CLOUDFLARE_API_TOKEN}"
+            # v1.23.32 (audit H-03): the fallback to the deploy-level token
+            # is now LOUD. CLOUDFLARE_API_TOKEN is account-wide — when it
+            # becomes the Worker RUNTIME mint key (CF_API_TOKEN), a
+            # compromised Worker env holds account-wide Cloudflare control.
+            # A dedicated, scoped TURN token in the CF_TURN_TOKEN secret is
+            # the real fix; until it exists every deploy says so.
+            if [ -n "$DEDICATED_TURN_TOKEN" ]; then
+              MINT_TOKEN="$DEDICATED_TURN_TOKEN"
+            else
+              echo "::warning::CF_TURN_TOKEN secret not set — using the deploy-level CLOUDFLARE_API_TOKEN as the Worker runtime TURN mint key (account-wide privilege; audit H-03). Create a scoped token (Cloudflare dashboard -> My Profile -> API Tokens -> Create Token, limited to Account / Calls: Edit) and set it as the CF_TURN_TOKEN GitHub secret, then re-run this workflow."
+              MINT_TOKEN="$CLOUDFLARE_API_TOKEN"
+            fi
             MINT_TOKEN="$(printf '%s' "$MINT_TOKEN" | tr -d '[:space:]')"
             printf '%s' "$TURN_KEY_ID" | npx wrangler secret put TURN_KEY_ID
             printf '%s' "$MINT_TOKEN" | npx wrangler secret put CF_API_TOKEN
