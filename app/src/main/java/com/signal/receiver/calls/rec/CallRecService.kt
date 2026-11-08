@@ -76,6 +76,11 @@ class CallRecService : LifecycleService() {
     @Volatile private var maxAmplitude = 0
     @Volatile private var tempFile: File? = null
 
+    // v1.23.32 (audit H-13): the recId whose finalizeEntry already ran.
+    // The stop-vs-start race can drive BOTH paths into finalize for one
+    // call — exactly one meta entry may ever exist per recId.
+    @Volatile private var finalizedForRecId: String? = null
+
     // v1.23.11 IN-CALL RESCUE state: when the current attempt went live,
     // and how many source switches remain for THIS call (each chain entry
     // at most once). maxAmplitude is per-ATTEMPT since this release — it
@@ -247,6 +252,46 @@ class CallRecService : LifecycleService() {
             return
         }
 
+        // v1.23.32 (audit H-13): reconcile a STOP that landed while this
+        // coroutine was inside the NON-SUSPENDING MediaRecorder setup loop
+        // above. stopRecordingAndFinalize() ran on the main thread back
+        // then, saw recorder==null and finalized "nothing" — but a
+        // cancellation can never interrupt this loop (no suspension
+        // points), so the recorder that went live a moment later would
+        // hold the mic open FOREVER with nobody left to stop it. Close it
+        // here, honestly, and finalize the sliver that was captured.
+        if (!isRecording) {
+            val late = synchronized(recorderLock) {
+                val cur = recorder
+                recorder = null
+                cur
+            }
+            if (late != null) {
+                var clean = true
+                try {
+                    late.stop()
+                } catch (e: Exception) {
+                    clean = false
+                    Log.e(TAG, "late recorder stop failed: ${e.message}")
+                }
+                runCatching { late.release() }
+                Log.i(TAG, "STOP raced the recorder setup for $recId — late recorder closed")
+                finalizeEntry(
+                    recId, startedAt,
+                    elapsedMs = System.currentTimeMillis() - startedAt,
+                    silent = maxAmplitude < Constants.CALLREC_SILENT_AMPLITUDE,
+                    stoppedCleanly = clean,
+                )
+            }
+            // late == null: the stop path already took the recorder and
+            // finalized this call — the once-per-recId guard inside
+            // finalizeEntry makes any duplicate a no-op anyway.
+            tempFile = null
+            releaseWakeLock()
+            stopSelf()
+            return
+        }
+
         // Amplitude sampler + duration cap + IN-CALL RESCUE. Runs on IO;
         // every iteration is guarded — a sampler crash must never kill a
         // live recording.
@@ -403,6 +448,10 @@ class CallRecService : LifecycleService() {
         silent: Boolean,
         stoppedCleanly: Boolean = true,
     ) {
+        // v1.23.32 (audit H-13): exactly ONE finalize per call — the
+        // stop-vs-start race can drive both paths here for the same recId.
+        if (finalizedForRecId == recId) return
+        finalizedForRecId = recId
         val app = SignalApp.get(this)
         // v1.23.11: when the shipped file is a rescue attempt's scratch
         // file ({recId}.pN.amr), move it onto the final {recId}.amr name
