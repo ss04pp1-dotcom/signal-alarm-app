@@ -437,14 +437,19 @@ class CallRecService : LifecycleService() {
         val startedAt = currentStartedAt
         val elapsedMs = System.currentTimeMillis() - startedAt
         val silent = maxAmplitude < Constants.CALLREC_SILENT_AMPLITUDE
-        finalizeEntry(recId, startedAt, elapsedMs, silent, stoppedCleanly)
-        releaseWakeLock()
-        stopSelf()
+        // v1.23.33 (audit L-57): the finalize (CallLog provider query +
+        // Keystore-backed writes) moves OFF the main thread — the ACTION_STOP
+        // path used to run it right here on Main (StrictMode/ANR territory).
+        lifecycleScope.launch(Dispatchers.IO) {
+            finalizeEntry(recId, startedAt, elapsedMs, silent, stoppedCleanly)
+            releaseWakeLock()
+            stopSelf()
+        }
     }
 
     /** Persist the meta (CallLog-matched), pin/rotate the audio source and
      *  hand the file to the upload queue. */
-    private fun finalizeEntry(
+    private suspend fun finalizeEntry(
         recId: String,
         startedAt: Long,
         elapsedMs: Long,
@@ -473,36 +478,59 @@ class CallRecService : LifecycleService() {
         var dir = "unknown"
         var logDur = 0L
         if (app.permissionManager.hasCallSmsPermissions()) {
-            runCatching {
-                val since = startedAt - 3_000L
-                contentResolver.query(
-                    CallLog.Calls.CONTENT_URI,
-                    arrayOf(
-                        CallLog.Calls.NUMBER,
-                        CallLog.Calls.CACHED_NAME,
-                        CallLog.Calls.DATE,
-                        CallLog.Calls.DURATION,
-                        CallLog.Calls.TYPE,
-                    ),
-                    "${CallLog.Calls.DATE} >= ?",
-                    arrayOf(since.toString()),
-                    "${CallLog.Calls.DATE} DESC",
-                )?.use { c ->
-                    if (c.moveToFirst()) {
-                        number = c.getString(0) ?: ""
-                        name = c.getString(1) ?: ""
-                        logDur = c.getLong(3)
-                        dir = when (c.getInt(4)) {
-                            CallLog.Calls.INCOMING_TYPE -> "in"
-                            CallLog.Calls.OUTGOING_TYPE -> "out"
-                            else -> "unknown"
+            // v1.23.33 (audit L-55): the system CallLog write races our
+            // finalize by a second or two — an empty result used to be
+            // taken at face value (blank number, unknown direction). Three
+            // attempts 500 ms apart, and the winning row is the one whose
+            // DURATION is closest to the recording's elapsed time (a
+            // call-waiting entry in between used to win on date alone).
+            val since = startedAt - 3_000L
+            var bestScore = Long.MAX_VALUE
+            repeat(3) { attempt ->
+                if (number.isNotBlank()) return@repeat
+                runCatching {
+                    contentResolver.query(
+                        CallLog.Calls.CONTENT_URI,
+                        arrayOf(
+                            CallLog.Calls.NUMBER,
+                            CallLog.Calls.CACHED_NAME,
+                            CallLog.Calls.DATE,
+                            CallLog.Calls.DURATION,
+                            CallLog.Calls.TYPE,
+                        ),
+                        "${CallLog.Calls.DATE} >= ?",
+                        arrayOf(since.toString()),
+                        "${CallLog.Calls.DATE} DESC",
+                    )?.use { c ->
+                        while (c.moveToNext()) {
+                            val rowDur = c.getLong(3)
+                            val score = kotlin.math.abs(rowDur * 1000L - elapsedMs)
+                            if (score < bestScore) {
+                                bestScore = score
+                                number = c.getString(0) ?: ""
+                                name = c.getString(1) ?: ""
+                                logDur = rowDur
+                                dir = when (c.getInt(4)) {
+                                    CallLog.Calls.INCOMING_TYPE -> "in"
+                                    CallLog.Calls.OUTGOING_TYPE -> "out"
+                                    else -> "unknown"
+                                }
+                            }
                         }
                     }
                 }
+                if (number.isBlank() && attempt < 2) kotlinx.coroutines.delay(500L)
             }
         }
 
-        val durSec = if (logDur > 0) logDur else (elapsedMs / 1000L)
+        // v1.23.33 (audit L-55): trust the CallLog's duration only when it
+        // is PLAUSIBLE for this recording — a logDur longer than the
+        // elapsed time (+ slack) is another call's row.
+        val durSec = if (logDur > 0 && logDur * 1000L <= elapsedMs + 5_000L) {
+            logDur
+        } else {
+            elapsedMs / 1000L
+        }
 
         if (usable && audio != null && audio.length() > 0) {
             val entry = CallRecEntry(

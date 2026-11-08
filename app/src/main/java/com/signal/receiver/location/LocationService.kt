@@ -193,7 +193,19 @@ class LocationService : LifecycleService() {
             return START_NOT_STICKY
         }
 
-        val signalId = intent?.getStringExtra("signalId")
+        // v1.23.33 (audit L-56): a START_STICKY restart delivers a NULL
+        // intent — the old path then began a FRESH tracking session with a
+        // full 60-minute budget that nobody asked for (every process kill
+        // by a battery manager doubled the session). Go through the
+        // foreground gate once (clears any pending startForeground
+        // contract) and stop.
+        if (intent == null) {
+            ForegroundGate.enter(this, NOTIF_ID, buildNotification(), 0)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val signalId = intent.getStringExtra("signalId")
 
         // CRITICAL (Android 14+): starting a LOCATION-type foreground service
         // while location permission is revoked throws SecurityException and

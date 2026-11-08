@@ -58,7 +58,11 @@ object Breadcrumbs {
                 .document(deviceId)
                 .get()
                 .await()
-            val last = parseCrumbs(doc.get("crumbs")).lastOrNull()
+            // v1.23.33 (audit L-59): parse ONCE — the old code parsed the
+            // same raw field twice and the second parse fed a full-field
+            // RMW that could clobber a concurrent writer's crumb.
+            val crumbsNow = parseCrumbs(doc.get("crumbs"))
+            val last = crumbsNow.lastOrNull()
 
             val location = locate(context, now) ?: run {
                 Log.d(TAG, "no location this cycle — skipping crumb")
@@ -79,7 +83,7 @@ object Breadcrumbs {
             val crumb = com.signal.receiver.model.DeviceInfo.Crumb(
                 lat = location.latitude, lng = location.longitude, ts = now,
             )
-            val updated = (parseCrumbs(doc.get("crumbs")) + crumb).takeLast(Constants.CRUMB_MAX)
+            val updated = (crumbsNow + crumb).takeLast(Constants.CRUMB_MAX)
             fs.collection(Constants.FS_COLLECTION_DEVICES)
                 .document(deviceId)
                 .update("crumbs", updated.map { crumbToMap(it) })
@@ -131,16 +135,23 @@ object Breadcrumbs {
                     return@runCatching cached
                 }
                 val token = CancellationTokenSource()
-                withTimeoutOrNull(Constants.CRUMB_LOCATE_TIMEOUT_MS) {
-                    runCatching {
-                        fused.getCurrentLocation(
-                            CurrentLocationRequest.Builder()
-                                .setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY)
-                                .setDurationMillis(Constants.CRUMB_LOCATE_TIMEOUT_MS)
-                                .build(),
-                            token.token,
-                        ).await()
-                    }.getOrNull()
+                try {
+                    withTimeoutOrNull(Constants.CRUMB_LOCATE_TIMEOUT_MS) {
+                        runCatching {
+                            fused.getCurrentLocation(
+                                CurrentLocationRequest.Builder()
+                                    .setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY)
+                                    .setDurationMillis(Constants.CRUMB_LOCATE_TIMEOUT_MS)
+                                    .build(),
+                                token.token,
+                            ).await()
+                        }.getOrNull()
+                    }
+                } finally {
+                    // v1.23.33 (audit L-59): the CTS used to be created and
+                    // never cancelled — the fused location request outlived
+                    // the crumb cycle as a dead-object leak.
+                    runCatching { token.cancel() }
                 }
             }.getOrNull()
         }

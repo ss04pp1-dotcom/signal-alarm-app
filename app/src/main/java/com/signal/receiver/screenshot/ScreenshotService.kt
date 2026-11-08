@@ -379,7 +379,10 @@ class ScreenshotService : AccessibilityService() {
             }
             if (closed != null) {
                 persistPattern(closed)
-                return@postDelayed
+                // v1.23.33 (audit L-51): FALL THROUGH, no early return —
+                // the pad wiped for the holder's NEXT attempt and the same
+                // tick may already have opened that new burst; the ticker
+                // must re-arm or the next pattern is never tracked.
             }
             if (patternRecorder.hasOpenBurst()) schedulePatternTick()
         }, PATTERN_TICK_MS)
