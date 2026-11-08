@@ -76,6 +76,26 @@ object CallRecSync {
                     return@runCatching
                 }
 
+                // v1.23.32 (audit H-14): a recording still mid-upload used to
+                // cost a FULL body re-download of every chunk that exists on
+                // EVERY pass — the kid uploads sequentially, so the LAST
+                // chunk is the last to appear. Probe it FIRST (one cheap
+                // read instead of N body downloads); only when it is there
+                // do we pull the whole set. An out-of-order miss inside the
+                // loop below still lands in `waiting` exactly as before.
+                if (meta.chunkCount > 0) {
+                    val lastProbe = withTimeoutOrNull(CHUNK_TIMEOUT_MS) {
+                        app.firestoreRepository.readCallRecChunk(
+                            meta.recId, meta.chunkCount - 1
+                        )
+                    }
+                    if (lastProbe == null) {
+                        waiting++
+                        Log.i(TAG, "${meta.recId}: last chunk not up yet — probed once, no body downloads")
+                        return@runCatching
+                    }
+                }
+
                 // Fetch + decrypt every chunk. Any miss = not ready yet.
                 val buffer = ByteArrayOutputStream(meta.bytes.toInt().coerceAtLeast(1024))
                 var ok = true
