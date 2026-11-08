@@ -2230,14 +2230,35 @@ class RealtimeClient(private val context: Context) {
         dcWatchdog?.cancel()
         dcWatchdog = null
         executor.execute {
-            runCatching { controlChannel?.close() }
-            runCatching { dataChannel?.close() }
-            runCatching { pc?.close() }
-            runCatching { pc?.dispose() }
-            runCatching { videoSource?.dispose() }
-            runCatching { surfaceHelper?.dispose() }
-            runCatching { factory?.dispose() }
-            runCatching { audioModule?.release() }
+            // v1.23.32 (audit H-06): capture the CURRENT references, then
+            // null the FIELDS in the same executor turn that disposes them.
+            // tornDown blocks new sessions, but a reader that still consults
+            // pc / controlChannel / factory after teardown (a late stats
+            // poll, a UI state read) used to reach a DISPOSED native object
+            // -> native crash at session end. The fields now go null with
+            // the object instead of pointing at freed memory.
+            val pcLocal = pc
+            val ccLocal = controlChannel
+            val dcLocal = dataChannel
+            val vsLocal = videoSource
+            val shLocal = surfaceHelper
+            val facLocal = factory
+            val amLocal = audioModule
+            runCatching { ccLocal?.close() }
+            runCatching { dcLocal?.close() }
+            runCatching { pcLocal?.close() }
+            runCatching { pcLocal?.dispose() }
+            runCatching { vsLocal?.dispose() }
+            runCatching { shLocal?.dispose() }
+            runCatching { facLocal?.dispose() }
+            runCatching { amLocal?.release() }
+            controlChannel = null
+            dataChannel = null
+            pc = null
+            videoSource = null
+            surfaceHelper = null
+            factory = null
+            audioModule = null
             // v1.21.5 (audit N6): DELAY the shared EGL context release. The
             // UI's SurfaceViewRenderer was created with THIS eglContext and
             // is released at the NEXT recomposition — the old immediate
