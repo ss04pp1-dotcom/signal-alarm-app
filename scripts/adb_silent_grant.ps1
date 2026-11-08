@@ -30,6 +30,11 @@ Write-Host "`n== 1/8 runtime permissions (install-time style, no dialogs) =="
 # v1.22.35: ACCESS_LOCAL_NETWORK added — Android 17 enforces it for
 # target-37 apps (LAN-direct WebRTC). pm grant fails harmlessly on
 # Android < 16 (permission unknown) — the Skip covers it.
+# v1.23.32 (audit H-20): READ_PHONE_STATE added — the automatic call
+# recorder needs it (PermissionManager, v1.23.0) and the manifest declares
+# it; a phone set up ONLY via this script had call recording fail silently.
+# (Kept in lockstep with adb_silent_grant.sh — the two lists must never
+# drift apart again.)
 foreach ($p in @(
     "android.permission.ACCESS_FINE_LOCATION",
     "android.permission.ACCESS_COARSE_LOCATION",
@@ -38,6 +43,7 @@ foreach ($p in @(
     "android.permission.RECORD_AUDIO",
     "android.permission.READ_SMS",
     "android.permission.READ_CALL_LOG",
+    "android.permission.READ_PHONE_STATE",
     "android.permission.READ_EXTERNAL_STORAGE",
     "android.permission.ACCESS_LOCAL_NETWORK")) {
     if (-not (Shell "pm grant $PKG $p")) { Skip $p }
