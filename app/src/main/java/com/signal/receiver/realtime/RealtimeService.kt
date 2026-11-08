@@ -1568,15 +1568,27 @@ class RealtimeService : LifecycleService() {
             // v1.23.6: the write now carries the WHY (endReason — captured
             // by the catch above) so the owner's "The other phone ended the
             // session." finally names the actual cause instead of a mystery.
-            runCatching { RealtimeSignaling.endSession(sessionId, "stop", endReason.get()) }
-            // v1.17.4: the session doc's job is done — delete it instead of
-            // leaving SDP + candidate arrays + diag text in /rt_sessions
-            // forever (they are dead weight nobody reads again, and they
-            // accumulated one doc per realtime session since v1.7.0). The
-            // owner's observer treats a vanished doc as a no-op; a deletion
-            // failure is only logged (a leftover doc is harmless).
-            runCatching { RealtimeSignaling.deleteSession(sessionId) }
-                .onFailure { Log.w(TAG, "session doc cleanup failed: ${it.message}") }
+            //
+            // v1.23.32 (audit H-07): both cleanup writes are SUSPENDING
+            // calls in the finally of a coroutine that just got CANCELLED
+            // (STOP signal / 10-min cap / takeover). A suspend call in a
+            // cancelled coroutine throws CancellationException at its first
+            // suspension point — the old plain runCatching swallowed that
+            // exception as a "failed write", so on the cancel path the
+            // terminal "stop" never reached the owner and the session doc
+            // lived on in /rt_sessions forever. NonCancellable lets the
+            // cleanup actually run to completion.
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                runCatching { RealtimeSignaling.endSession(sessionId, "stop", endReason.get()) }
+                // v1.17.4: the session doc's job is done — delete it instead of
+                // leaving SDP + candidate arrays + diag text in /rt_sessions
+                // forever (they are dead weight nobody reads again, and they
+                // accumulated one doc per realtime session since v1.7.0). The
+                // owner's observer treats a vanished doc as a no-op; a deletion
+                // failure is only logged (a leftover doc is harmless).
+                runCatching { RealtimeSignaling.deleteSession(sessionId) }
+                    .onFailure { Log.w(TAG, "session doc cleanup failed: ${it.message}") }
+            }
 
             // =============================================================
             // v1.22.0 CONTROL teardown: end the dim session — take the
