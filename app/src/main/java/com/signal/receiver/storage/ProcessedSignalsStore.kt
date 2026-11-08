@@ -2,7 +2,11 @@ package com.signal.receiver.storage
 
 import android.content.Context
 import com.signal.receiver.util.Constants
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -40,7 +44,21 @@ class ProcessedSignalsStore(private val context: Context) {
 
     private val entries: ArrayDeque<Entry> = ArrayDeque()
 
-    init { load() }
+    /**
+     * v1.23.33 (audit M-55 + L-63): hydration moved OFF the constructor.
+     * The kid process cold-starts constantly (FCM / heartbeat / alarm) and
+     * Application.onCreate paid a synchronous read + JSON parse of this
+     * file ON THE MAIN THREAD every single time. The load runs on IO now;
+     * every reader awaits [hydrated] first (all entry points are suspend).
+     */
+    private val hydrated = CompletableDeferred<Unit>()
+
+    init {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            load()
+            hydrated.complete(Unit)
+        }
+    }
 
     private fun load() {
         runCatching {
@@ -58,6 +76,7 @@ class ProcessedSignalsStore(private val context: Context) {
      * the caller should proceed with processing), false if it was a duplicate.
      */
     suspend fun markProcessed(signalId: String): Boolean = mutex.withLock {
+        hydrated.await()
         val now = System.currentTimeMillis()
         // Drop expired entries (lightweight GC).
         entries.removeAll { now - it.ts > Constants.DEDUP_WINDOW_MS }

@@ -243,7 +243,11 @@ class NotificationHelper(
         // Int.MIN_VALUE (-Int.MIN_VALUE == Int.MIN_VALUE, still negative) —
         // mask instead, which is exact for every Int.
         val positive = seed and 0x7fffffff
-        return Constants.NID_MESSAGE_BASE + (positive % 0x0FFF) + counter.getAndIncrement()
+        // v1.23.33 (audit L-66): the COUNTER is bounded too — an unbounded
+        // increment could walk the id out of the message range into the
+        // alarm/notification ranges and CANCEL one of their live
+        // notifications on a busy day.
+        return Constants.NID_MESSAGE_BASE + (positive % 0x0FFF) + (counter.getAndIncrement() % 0x6000)
     }
 
     /** Quickly check the high-level intent permission (used by UI). */

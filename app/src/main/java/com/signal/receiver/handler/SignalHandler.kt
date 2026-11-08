@@ -34,7 +34,8 @@ import com.signal.receiver.usage.UsageReporter
  *  - (Future) Firestore listener when in foreground
  *
  * Responsibilities:
- *  1. De-duplicate by signalId (within 5 min window).
+ *  1. De-duplicate by signalId (within the 30-min window — v1.23.33,
+ *     audit L-65: the doc said 5).
  *  2. Persist the signal to local history.
  *  3. Route to NotificationHelper / AlarmEngine / capture commands according
  *     to type — with runtime-permission PRE-CHECKS so a revoked permission

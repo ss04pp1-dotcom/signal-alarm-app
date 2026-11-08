@@ -319,7 +319,8 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <!-- v1.23.33 (audit L-62): LOCKED_BOOT_COMPLETED removed — the
+                     receiver is not directBootAware, so it could never fire. -->
             </intent-filter>
         </receiver>
 

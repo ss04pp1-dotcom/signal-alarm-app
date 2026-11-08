@@ -3,7 +3,11 @@ package com.signal.receiver.storage
 import android.content.Context
 import com.signal.receiver.model.Signal
 import com.signal.receiver.util.Constants
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,7 +48,19 @@ class SignalHistoryStore(private val context: Context) {
     private val _history = MutableStateFlow<List<Signal>>(emptyList())
     val history: StateFlow<List<Signal>> = _history.asStateFlow()
 
-    init { load() }
+    /**
+     * v1.23.33 (audit M-55): hydration off the main thread (same rationale
+     * as ProcessedSignalsStore — Application.onCreate used to read + parse
+     * up to 200 entries of history JSON synchronously on every cold start).
+     */
+    private val hydrated = CompletableDeferred<Unit>()
+
+    init {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            load()
+            hydrated.complete(Unit)
+        }
+    }
 
     private fun load() {
         runCatching {
@@ -67,6 +83,7 @@ class SignalHistoryStore(private val context: Context) {
     }
 
     suspend fun append(signal: Signal) = ioMutex.withLock {
+        hydrated.await()
         withContext(Dispatchers.IO) {
             val list = _history.value.toMutableList()
             // v1.21.7 (History crash fix): a re-delivery of an
@@ -97,6 +114,7 @@ class SignalHistoryStore(private val context: Context) {
     }
 
     suspend fun clear() = ioMutex.withLock {
+        hydrated.await()
         withContext(Dispatchers.IO) {
             _history.value = emptyList()
             file.delete()

@@ -65,7 +65,19 @@ class HeartbeatAlarmReceiver : BroadcastReceiver() {
         // take the process down (the 15-min alarm is the definition of
         // "ektu por por" if it ever threw).
         CrashGuard.crumb("heartbeat alarm fired")
-        CoroutineScope(SupervisorJob() + Dispatchers.IO + CrashGuard.handler).launch {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CrashGuard.handler)
+        // v1.23.33 (audit L-61): the BROADCAST slot is released within
+        // goAsync's ~10 s contract (strict OEMs timeout-kill longer
+        // holders); the tick itself keeps running under its own wake lock
+        // in the app scope for up to its 55 s ceiling. ONE finisher, whichever
+        // comes first: the watchdog at 9 s, or the work's own completion.
+        val pendingFinished = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun finishPending() {
+            if (pendingFinished.compareAndSet(false, true)) {
+                runCatching { pending.finish() }
+            }
+        }
+        val work = scope.launch {
             try {
                 val app = SignalApp.get(context)
                 // presenceTick (not plain heartbeat): self-heals a failed
@@ -88,8 +100,16 @@ class HeartbeatAlarmReceiver : BroadcastReceiver() {
                 }
             } finally {
                 runCatching { tickLock?.takeIf { it.isHeld }?.release() }
-                pending.finish()
+                finishPending()
             }
+        }
+        work.invokeOnCompletion { finishPending() }
+        scope.launch {
+            kotlinx.coroutines.delay(9_000L)
+            if (work.isActive) {
+                Log.i(TAG, "tick exceeds the broadcast window — continuing under its wake lock")
+            }
+            finishPending()
         }
     }
 

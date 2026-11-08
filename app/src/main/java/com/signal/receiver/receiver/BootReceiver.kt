@@ -37,10 +37,14 @@ class BootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action
+        // v1.23.33 (audit L-62): LOCKED_BOOT_COMPLETED is GONE — the
+        // receiver is not directBootAware, so the locked-boot delivery
+        // never fired; after an unlock BOOT_COMPLETED arrives anyway and
+        // this dead filter only confused readers (and OEM manifest
+        // auditors).
         if (action !in setOf(
                 Intent.ACTION_BOOT_COMPLETED,
                 Intent.ACTION_MY_PACKAGE_REPLACED,
-                Intent.ACTION_LOCKED_BOOT_COMPLETED,
             )
         ) return
 
