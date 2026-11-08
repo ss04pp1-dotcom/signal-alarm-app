@@ -298,6 +298,14 @@ fun ScreenControlScreen(
                     OutlinedButton(onClick = { vm.sendKey("recents") }) { Text("Recents") }
                     OutlinedButton(onClick = { vm.sendKey("notifs") }) { Text("Notifs") }
                 }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    // v1.23.31: the manual un-dim — the same "bright" key
+                    // AUTO-UNLOCK sends at the end, as its own quick key.
+                    OutlinedButton(onClick = { vm.sendKey("bright") }) { Text("Light (un-dim)") }
+                }
                 Text(
                     "TOUCH: tap = tap, drag = swipe.   DRAW: drag = one full stroke " +
                         "(pattern / PIN trail). Wrong PIN attempts count on the other " +
@@ -310,25 +318,43 @@ fun ScreenControlScreen(
 
         // -------------------------------------------------- buttons
         item {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            Column(Modifier.fillMaxWidth()) {
                 when {
                     ui.phase == "live" -> {
+                        // v1.23.31 AUTO-UNLOCK — the owner's one-press flow:
+                        // the phone sits on its lock screen (near-black),
+                        // this types its own recorded PIN / pattern and
+                        // then brings the screen back to normal.
                         Button(
-                            onClick = { vm.stopControl() },
-                            modifier = Modifier.weight(1f),
-                        ) { Text("END SESSION") }
-                        // v1.23.28 PULL UNLOCK — the owner's one-press ask
-                        // ("lal goler vitor pull"): with the other phone on
-                        // its lock screen, this pulls its recorded unlock
-                        // trails and replays the best one, unlocking it.
-                        Button(
-                            onClick = { vm.pullAndUnlock() },
+                            onClick = { vm.autoUnlock() },
                             enabled = !ui.pulling,
-                            modifier = Modifier.weight(1f),
-                        ) { Text(if (ui.pulling) "⏳ PULLING…" else "⬇ PULL UNLOCK") }
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.tertiary,
+                                contentColor = MaterialTheme.colorScheme.onTertiary,
+                            ),
+                        ) {
+                            Text(if (ui.pulling) "⏳ WORKING…" else "🔓 AUTO-UNLOCK — it types the PIN itself")
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = { vm.stopControl() },
+                                modifier = Modifier.weight(1f),
+                            ) { Text("END SESSION") }
+                            // v1.23.28 PULL UNLOCK — the owner's one-press ask
+                            // ("lal goler vitor pull"): with the other phone on
+                            // its lock screen, this pulls its recorded unlock
+                            // trails and replays the best one, unlocking it.
+                            Button(
+                                onClick = { vm.pullAndUnlock() },
+                                enabled = !ui.pulling,
+                                modifier = Modifier.weight(1f),
+                            ) { Text(if (ui.pulling) "⏳ PULLING…" else "⬇ PULL UNLOCK") }
+                        }
                     }
                     !ui.active -> Button(
                         onClick = { vm.startControl() },
@@ -386,6 +412,12 @@ fun ScreenControlScreen(
                                 "with the phone sitting on its lock screen, this unlocks " +
                                 "it. Works when that phone runs v1.23.27+ and its holder " +
                                 "unlocked with a PIN at least once.\n" +
+                                "• v1.23.31 AUTO-UNLOCK (the big button, live): ONE press " +
+                                "types the phone's own recorded PIN / pattern itself (no " +
+                                "pull round-trip when a trail is already saved) and then " +
+                                "BRINGS THE SCREEN BACK from black to normal brightness — " +
+                                "the feed shows the unlocked phone. Light (un-dim) does " +
+                                "just the brightness half by hand.\n" +
                                 "• GUIDE draws a PIN pad over the black lock screen: GREEN " +
                                 "digits are that phone's REAL keyguard positions (learned " +
                                 "from its pulled recordings — the pad updates to exactly " +

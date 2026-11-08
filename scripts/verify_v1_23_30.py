@@ -241,6 +241,7 @@ allowed = {
     f"{TST}/permission/AutoGrantPolicyTest.kt",
     f"{TST}/admin/AdminPowerCfgTest.kt",
     "scripts/verify_v1_23_30.py",
+    "scripts/watch_ci_v1_23_30.py",
 }
 check("no unexpected files touched", changed.issubset(allowed),
       )

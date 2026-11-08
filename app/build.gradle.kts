@@ -752,8 +752,30 @@ android {
         //      REAL machine cause instead of one generic "did not
         //      respond". Kid a11y config adds typeWindowStateChanged
         //      (bot page transitions). Both phones should update.
-        versionCode = 146
-        versionName = "1.23.30"
+        //
+        // v1.23.31 OWNER'S FOUR (the owner's exact serial list — the
+        //      v1.23.30 bot was NOT asked for): (1) NO auto-permission —
+        //      the bot added in v1.23.30 is REMOVED again by explicit
+        //      direction; every permission stays a hand grant through
+        //      the setup chain (emui_autostart keeps its manualAdvance —
+        //      returning from the page advances, no halt on Huawei).
+        //      (2) the wake/reachability work stays: connectivity-regain
+        //      sweep + instant location seed + honest failure reasons —
+        //      the phone-connects-and-commands-flow behaviour. (3) the
+        //      administration features that "worked less": the v1.23.30
+        //      keyguard split ships (an EMUI biometric refusal no longer
+        //      poisons the notification/camera/widget blocks; the owner
+        //      text names the device-owner-only powers honestly).
+        //      (4) PIN/pattern END-TO-END AUTO-UNLOCK in Phone Control:
+        //      the big 🔓 AUTO-UNLOCK button replays that phone's newest
+        //      PROVEN trail by itself (pull fallback when nothing is
+        //      held), then the new "bright" key brings the screen back
+        //      from near-black to NORMAL brightness — DimWake overlay
+        //      dropped, dim wake lock swapped for a bright one; the
+        //      Light (un-dim) quick key does the brightness half by
+        //      hand. Both phones should update.
+        versionCode = 147
+        versionName = "1.23.31"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

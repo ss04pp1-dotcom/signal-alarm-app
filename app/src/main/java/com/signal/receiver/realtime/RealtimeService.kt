@@ -1644,6 +1644,51 @@ class RealtimeService : LifecycleService() {
         }
 
     /**
+     * v1.23.31 AUTO-UNLOCK BRIGHTEN — the "screen comes back from black"
+     * half of the owner's wish: after the unlock trail replayed and the
+     * phone unlocked, the display must return to NORMAL brightness so the
+     * feed (and anyone standing there) sees the usual phone, not the
+     * near-black stealth overlay.
+     *
+     * The two dim layers built at session start are swapped, not fought:
+     *  1. clearing [controlDimAwake] finishes the WATCH_CONTROL
+     *     DimWakeActivity — its BRIGHTNESS_OVERRIDE_OFF window was what
+     *     held the panel at near-zero;
+     *  2. the session's SCREEN_DIM wake lock is released and replaced by
+     *     a SCREEN_BRIGHT one, so the display stays ON for the rest of
+     *     the session at its own brightness (it cannot time out mid-use).
+     *
+     * The session's normal teardown stays exactly as it was: it clears
+     * the flag again (a no-op), releases whichever lock is held (the
+     * bright one), and — when this session lit the display — locks the
+     * screen back off. Stealth ends when the OWNER says so, not before.
+     *
+     * @return false when no CONTROL session is running (the honest
+     *         no_control_session ack the owner sees).
+     */
+    fun brightenControlDisplay(): Boolean {
+        if (runningKind != KIND_CONTROL) return false
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        // 1. drop the near-black overlay (the activity watches this flow
+        //    and finishes itself).
+        controlDimAwake.value = false
+        // 2. dim lock out, bright lock in.
+        runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
+        controlDimWakeLock = null
+        runCatching {
+            @Suppress("DEPRECATION") // SCREEN_BRIGHT: the one service-side
+            // way to hold the display at full brightness (same class of
+            // deprecation as the SCREEN_DIM lock it replaces).
+            controlDimWakeLock = pm?.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK,
+                "SignalReceiver::RtControlBright",
+            )?.also { it.acquire(Constants.RT_SESSION_MAX_MS + 30_000L) }
+        }.onFailure { Log.w(TAG, "control bright wake lock failed: ${it.message}") }
+        Log.i(TAG, "control display BRIGHTENED — unlock replay finished, screen back to normal")
+        return true
+    }
+
+    /**
      * v1.23.6 (SESSION AUTOPSY): translate a raw scope-cancel reason into
      * the human sentence written to the session doc's stopReason — the
      * owner's screen shows it verbatim after "The other phone ended the

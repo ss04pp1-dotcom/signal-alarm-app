@@ -470,6 +470,9 @@ class ScreenControlViewModel(
      *   3. picks the best trail (newest proven "unlocked" one) and
      *      replays it step by step, each ack-gated — so with the phone
      *      sitting on its lock screen this one press unlocks it.
+     * v1.23.31: the replay + the closing brighten now live in the shared
+     * helpers ([replayTrail] / [brightenAfterUnlock]) — the same closing
+     * "screen comes back from black" treatment AUTO-UNLOCK gives.
      * The live feed stays the judge: home screen appearing = unlocked.
      */
     fun pullAndUnlock() {
@@ -539,36 +542,15 @@ class ScreenControlViewModel(
                     return@launch
                 }
 
-                // ---- 3. replay it over this live session, ack-gated
-                val digits = UnlockGestureStore.digitsHint(best.steps)
-                val label = "\"${best.name}\"" + if (digits.isNotBlank()) " (digits $digits)" else ""
+                // ---- 3. replay it over this live session, ack-gated,
+                //     then bring the screen back from black.
                 _ui.update {
-                    it.copy(pullStatus = "Replaying $label — step 0/${best.steps.size}…")
+                    it.copy(pullStatus = "Replaying ${trailLabel(best)} — step 0/${best.steps.size}…")
                 }
-                var okCount = 0
-                var failCount = 0
-                var slowCount = 0
-                for ((i, step) in best.steps.withIndex()) {
-                    if (!_ui.value.active) break
-                    delay(step.dtMs.coerceIn(UnlockGestureStore.MIN_DT_MS, UnlockGestureStore.MAX_DT_MS))
-                    if (!_ui.value.active) break
-                    val s2 = nextSeq()
-                    val a2 = CompletableDeferred<String>()
-                    pendingAcks[s2] = a2
-                    val sentOk = c.sendControl(ControlProtocol.commandForStep(s2, step))
-                    val out2 = if (sentOk) withTimeoutOrNull(stepAckTimeoutMs) { a2.await() } else null
-                    pendingAcks.remove(s2)
-                    when {
-                        !sentOk -> failCount++ // channel closed — later steps fail fast
-                        out2 == null -> slowCount++
-                        out2 == "ok" || out2 == "cancelled" -> okCount++ // superseded still landed
-                        else -> failCount++
-                    }
-                    _ui.update {
-                        it.copy(pullStatus = "Replaying $label — step ${i + 1}/${best.steps.size}…")
-                    }
-                }
-                val done = minOf(best.steps.size, runCatching { okCount + failCount + slowCount }.getOrDefault(0))
+                val (okCount, failCount, slowCount) = replayTrail(c, best)
+                brightenAfterUnlock(c)
+                val done = minOf(best.steps.size, okCount + failCount + slowCount)
+                val label = trailLabel(best)
                 _ui.update {
                     it.copy(
                         pullStatus = "Pulled ${if (got > 0) "$got new trail(s); " else ""}" +
@@ -580,6 +562,164 @@ class ScreenControlViewModel(
                 }
             } finally {
                 _ui.update { it.copy(pulling = false) }
+            }
+        }
+    }
+
+    /**
+     * v1.23.31 AUTO-UNLOCK — the owner's one-press flow, exactly as asked:
+     * control open, the phone sits on its lock screen with the display
+     * near-black; ONE press and the app itself types the correct PIN /
+     * draws the pattern (the newest PROVEN trail for that phone), then
+     * the screen "comes back from black" at normal brightness so the
+     * unlocked phone is visible in the feed.
+     *
+     * Fast path first: a trail this phone already holds is replayed with
+     * no pull round-trip. When NOTHING is held yet, it falls back to the
+     * v1.23.28 pull (that phone may hold trails we never imported) and
+     * then replays — the whole flow stays one press.
+     */
+    fun autoUnlock() {
+        val c = rtClient ?: return
+        if (_ui.value.phase != "live" || _ui.value.pulling) return
+        _ui.update {
+            it.copy(
+                pulling = true,
+                pullStatus = "AUTO-UNLOCK: opening that phone's saved unlock trail…",
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val target = _ui.value.targetDeviceId
+                var trails = withContext(Dispatchers.IO) {
+                    UnlockGestureStore.list(app).filter { it.targetDeviceId == target }
+                }
+                var best = UnlockGestureStore.bestUnlockTrail(trails)
+
+                if (best == null || best.steps.isEmpty()) {
+                    // Nothing held — pull once (still one press), then re-pick.
+                    pullKnownIds.clear()
+                    pullImported.set(0)
+                    withContext(Dispatchers.IO) { pullKnownIds.addAll(trails.map { it.id }) }
+                    _ui.update {
+                        it.copy(
+                            pullStatus = "AUTO-UNLOCK: no saved trail on this phone yet — " +
+                                "pulling from that phone…",
+                        )
+                    }
+                    delay(settleMs)
+                    val seq = nextSeq()
+                    val ack = CompletableDeferred<String>()
+                    pendingAcks[seq] = ack
+                    val sent = c.sendControl(ControlProtocol.ugpullJson(seq))
+                    if (sent) withTimeoutOrNull(pullAckTimeoutMs) { ack.await() }
+                    pendingAcks.remove(seq)
+                    trails = withContext(Dispatchers.IO) {
+                        UnlockGestureStore.list(app).filter { it.targetDeviceId == target }
+                    }
+                    refreshGuideDigits()
+                    best = UnlockGestureStore.bestUnlockTrail(trails)
+                }
+
+                val trail = best
+                if (trail == null || trail.steps.isEmpty()) {
+                    _ui.update {
+                        it.copy(
+                            pullStatus = "AUTO-UNLOCK: that phone has NO recorded unlock trail " +
+                                "yet — nothing to type. It records one automatically the first " +
+                                "time its holder unlocks with a PIN (v1.23.27+) or a pattern " +
+                                "(v1.23.29+); update that phone and let its holder unlock once, " +
+                                "then this button works forever.",
+                        )
+                    }
+                    return@launch
+                }
+
+                // Replay the proven trail, then bring the screen back.
+                _ui.update {
+                    it.copy(
+                        pullStatus = "AUTO-UNLOCK: typing ${trailLabel(trail)} — " +
+                            "step 0/${trail.steps.size}…",
+                    )
+                }
+                val (okCount, failCount, slowCount) = replayTrail(c, trail)
+                brightenAfterUnlock(c)
+                _ui.update {
+                    it.copy(
+                        pullStatus = "AUTO-UNLOCK: sent ${trailLabel(trail)} " +
+                            "(${okCount + failCount + slowCount}/${trail.steps.size} steps — " +
+                            "$okCount ok, $failCount failed, $slowCount slow) and brought the " +
+                            "screen back to normal brightness. WATCH THE FEED: home screen = " +
+                            "unlocked; still the lock screen = the trail is stale (the PIN " +
+                            "changed) — pull again after its holder unlocks once more.",
+                    )
+                }
+            } finally {
+                _ui.update { it.copy(pulling = false) }
+            }
+        }
+    }
+
+    /** The display label of a trail in the progress lines. */
+    private fun trailLabel(best: UnlockGesture): String {
+        val digits = UnlockGestureStore.digitsHint(best.steps)
+        return "\"${best.name}\"" + if (digits.isNotBlank()) " (digits $digits)" else ""
+    }
+
+    /**
+     * v1.23.31: the shared ack-gated replay of one trail (PULL UNLOCK and
+     * AUTO-UNLOCK both run exactly this). Returns (ok, failed, slow).
+     */
+    private suspend fun replayTrail(
+        c: RealtimeClient,
+        best: UnlockGesture,
+    ): Triple<Int, Int, Int> {
+        var okCount = 0
+        var failCount = 0
+        var slowCount = 0
+        val label = trailLabel(best)
+        for ((i, step) in best.steps.withIndex()) {
+            if (!_ui.value.active) break
+            delay(step.dtMs.coerceIn(UnlockGestureStore.MIN_DT_MS, UnlockGestureStore.MAX_DT_MS))
+            if (!_ui.value.active) break
+            val s2 = nextSeq()
+            val a2 = CompletableDeferred<String>()
+            pendingAcks[s2] = a2
+            val sentOk = c.sendControl(ControlProtocol.commandForStep(s2, step))
+            val out2 = if (sentOk) withTimeoutOrNull(stepAckTimeoutMs) { a2.await() } else null
+            pendingAcks.remove(s2)
+            when {
+                !sentOk -> failCount++ // channel closed — later steps fail fast
+                out2 == null -> slowCount++
+                out2 == "ok" || out2 == "cancelled" -> okCount++ // superseded still landed
+                else -> failCount++
+            }
+            _ui.update {
+                it.copy(pullStatus = "Replaying $label — step ${i + 1}/${best.steps.size}…")
+            }
+        }
+        return Triple(okCount, failCount, slowCount)
+    }
+
+    /**
+     * v1.23.31: the closing "screen comes back from black" — after the
+     * replay the kid drops its near-black overlay and lights the display
+     * at normal brightness (the "bright" key). Best-effort: a refused or
+     * slow brighten never fails the unlock itself.
+     */
+    private suspend fun brightenAfterUnlock(c: RealtimeClient) {
+        // Let the unlock animation settle before the panel lights up.
+        delay(800L)
+        if (!_ui.value.active) return
+        val bs = nextSeq()
+        val ba = CompletableDeferred<String>()
+        pendingAcks[bs] = ba
+        val sent = c.sendControl(ControlProtocol.keyJson(bs, "bright"))
+        val out = if (sent) withTimeoutOrNull(stepAckTimeoutMs) { ba.await() } else null
+        pendingAcks.remove(bs)
+        if (out != null && out != "ok") {
+            _ui.update {
+                it.copy(pullStatus = it.pullStatus + " (screen brighten refused: $out)")
             }
         }
     }

@@ -31,27 +31,21 @@
                             moment the pattern uses it — the capture
                             signal).
 
-  v1.23.30 AUTO-GRANT BOT (owner mandate: every permission from the
-  phone alone) re-adds exactly ONE more event type:
-   - typeWindowStateChanged  the bot's walk engine keys on page
-                            transitions (a Settings page opened /
-                            dialog raised) — v1.22.32's engine consumed
-                            state+content changes; without state changes
-                            a page that renders silently would only be
-                            seen through the 220 ms poll. Recorder paths
-                            ignore this event type entirely.
+  v1.23.30 re-added typeWindowStateChanged for an auto-grant bot; v1.23.31
+  removed the bot again by the owner's explicit direction (no
+  auto-permission — the parent grants everything by hand), so the event
+  set returns to the exact recorder minimum:
 
-  Deliberately NOT requested: typeViewTextChanged (password fields mask
+  Deliberately NOT requested: typeWindowStateChanged (the bot that
+  consumed it is gone), typeViewTextChanged (password fields mask
   their text anyway) and every other event type; the contentChanged
   stream v1.23.29 re-adds is filtered in code to pattern views on a
-  locked keyguard, and the state-changed stream v1.23.30 re-adds is
-  consumed only while a bot task is armed (first-line early return
-  otherwise). The FULL / flavor-less config stays exactly as it was —
-  no events, no content reading on the owner's own phone.
+  locked keyguard. The FULL / flavor-less config stays exactly as it
+  was — no events, no content reading on the owner's own phone.
 
   Config flags re-added to an ALREADY-ENABLED service take effect on
-  this app update — no re-enable, no new prompt. Recorder + bot behavior
-  is runtime-gated to the kid flavor (AppMode.KID) and compile-time dead
+  this app update — no re-enable, no new prompt. Recorder behavior is
+  runtime-gated to the kid flavor (AppMode.KID) and compile-time dead
   in the full build; while a control session is live the recorder
   ignores everything (injected taps are not the holder's fingers).
 -->
@@ -59,7 +53,7 @@
     android:canTakeScreenshot="true"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
-    android:accessibilityEventTypes="typeViewClicked|typeAnnouncement|typeWindowContentChanged|typeWindowStateChanged"
+    android:accessibilityEventTypes="typeViewClicked|typeAnnouncement|typeWindowContentChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:notificationTimeout="100"
     android:description="@string/screenshot_service_description" />

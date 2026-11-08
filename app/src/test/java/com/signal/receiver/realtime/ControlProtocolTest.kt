@@ -58,6 +58,18 @@ class ControlProtocolTest {
         }
     }
 
+    // v1.23.31: the AUTO-UNLOCK brighten key is a first-class key — the
+    // kid's runKey special-cases it (RealtimeService owns the dim layers),
+    // and the owner's quick-key row + brightenAfterUnlock both send it.
+    @Test
+    fun brightKeyIsLegalAndPinned() {
+        assertTrue("bright must be in KEYS", "bright" in ControlProtocol.KEYS)
+        val cmd = ControlProtocol.parseCommand("""{"t":"key","n":9,"k":"bright"}""")
+        assertTrue(cmd is ControlProtocol.Command.Key)
+        cmd as ControlProtocol.Command.Key
+        assertEquals("bright", cmd.action)
+    }
+
     // --------------------------------------------------------- parse: reject
 
     @Test

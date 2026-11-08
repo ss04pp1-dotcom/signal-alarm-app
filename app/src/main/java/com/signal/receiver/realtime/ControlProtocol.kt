@@ -16,6 +16,13 @@ import org.json.JSONObject
  *   {"t":"path","n":3,"p":[[0.28,0.82],[0.5,0.86],[0.72,0.82]],"d":700}
  *   {"t":"key","n":4,"k":"home"}
  *
+ * v1.23.31: "bright" joins KEYS — not a navigation action but the
+ * AUTO-UNLOCK brighten (the owner replayed the unlock trail; the kid
+ * drops its near-black overlay and swaps the dim wake lock for a
+ * bright one, so the feed shows the unlocked phone at NORMAL
+ * brightness — “আবার ব্ল্যাক স্ক্রিন থেকে ভালোভাবে স্ক্রিন চলে আসবে”).
+ * It acks Ok/Failed(no_control_session) exactly like a key.
+ *
  * All coordinates are NORMALIZED (0.0-1.0) against the kid phone's real
  * display, so the owner's feed size / aspect ratio on their screen never
  * matters — the kid maps them onto its own real pixels at dispatch time.
@@ -88,8 +95,10 @@ object ControlProtocol {
     const val MIN_DURATION_MS = 40L
     const val MAX_DURATION_MS = 10_000L
 
-    /** The navigation keys the kid can run as global actions. */
-    val KEYS = setOf("home", "back", "recents", "lock", "notifs")
+    /** The navigation keys the kid can run as global actions. v1.23.31:
+     *  "bright" is the AUTO-UNLOCK un-dim (handled by RealtimeService,
+     *  not a global action — see ScreenshotService.runKey). */
+    val KEYS = setOf("home", "back", "recents", "lock", "notifs", "bright")
 
     sealed class Command {
         abstract val seq: Long
