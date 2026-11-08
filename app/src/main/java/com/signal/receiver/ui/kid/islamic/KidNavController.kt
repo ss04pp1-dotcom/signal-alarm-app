@@ -5,6 +5,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 
@@ -31,10 +34,55 @@ sealed interface KidDetail {
     data object More : KidDetail
 }
 
-class KidNavController {
-    var selectedTab by mutableStateOf(0)
+class KidNavController(initialTab: Int = 0) {
+    var selectedTab by mutableStateOf(initialTab)
         private set
     val detailStack = mutableStateListOf<KidDetail>()
+
+    /**
+     * v1.23.33 (audit M-31): process-death / rotation survival. The whole
+     * controller used to sit in a bare remember{} — rotating the phone or a
+     * low-memory process kill while reading a surah threw the holder back
+     * to the home tab and emptied the back stack. The Saver restores the
+     * tab + the detail stack (every detail is an object or carries only a
+     * surah number, so a name-based encoding is exact).
+     */
+    companion object {
+        fun fromName(name: String, arg: Int?): KidDetail? = when (name) {
+            "QuranList" -> QuranList
+            "QuranSurah" -> arg?.let { QuranSurah(it) }
+            "Namaz" -> Namaz
+            "HadithList" -> HadithList
+            "Dhikr" -> Dhikr
+            "HijriCalendar" -> HijriCalendar
+            "Qibla" -> Qibla
+            "DuaList" -> DuaList
+            "SearchAll" -> SearchAll
+            "More" -> More
+            else -> null
+        }
+
+        val Saver: Saver<KidNavController, *> = listSaver(
+            save = { c ->
+                listOf<Any>(c.selectedTab) + c.detailStack.map { d ->
+                    if (d is QuranSurah) listOf("QuranSurah", d.surahNumber)
+                    else listOf(d.javaClass.simpleName, -1)
+                }
+            },
+            restore = { saved ->
+                KidNavController((saved[0] as Int).coerceIn(0, 4)).apply {
+                    selectTab((saved[0] as Int).coerceIn(0, 4))
+                    saved.drop(1).forEach { entry ->
+                        @Suppress("UNCHECKED_CAST")
+                        val pair = entry as? List<Any> ?: return@forEach
+                        val name = pair.getOrNull(0) as? String ?: return@forEach
+                        val arg = (pair.getOrNull(1) as? Int)?.takeIf { it >= 0 }
+                        fromName(name, arg)?.let { detailStack.add(it) }
+                    }
+                }
+            },
+        )
+    }
 
     val currentDetail: KidDetail? get() = detailStack.lastOrNull()
 

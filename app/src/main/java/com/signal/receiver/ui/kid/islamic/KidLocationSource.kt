@@ -41,7 +41,17 @@ object KidLocationSource {
             val loc = LocationServices.getFusedLocationProviderClient(context)
                 .lastLocation.await()
             if (loc != null && (loc.latitude != 0.0 || loc.longitude != 0.0)) {
-                Coords(loc.latitude, loc.longitude)
+                // v1.23.33 (audit M-33): staleness guard — a DAYS-old cached
+                // fix used to drive prayer times and the region label
+                // ("ঢাকা, বাংলাদেশ" while the holder is long elsewhere).
+                // A fix at most 24 h old counts; anything older is the
+                // fallback (Dhaka times, honest "আপনার অবস্থান" label).
+                val ageMs = System.currentTimeMillis() - loc.time
+                if (ageMs in 0..(24 * 60 * 60 * 1000L)) {
+                    Coords(loc.latitude, loc.longitude)
+                } else {
+                    DHAKA
+                }
             } else {
                 DHAKA
             }

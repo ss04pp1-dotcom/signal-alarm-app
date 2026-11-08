@@ -120,6 +120,12 @@ class AlarmActivity : ComponentActivity() {
 
         applyAlarmIntent(intent)
 
+        // v1.23.33 (audit M-36): KEEP_SCREEN_ON on EVERY path — the API 27+
+        // branch relied on setTurnScreenOn alone, so the display could time
+        // out MID-SIREN (the legacy branch always kept it on). Reaching STOP
+        // then needed power + unlock with the siren still blaring.
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
         setContent {
             EmergencyTheme {
                 AlarmScreen(

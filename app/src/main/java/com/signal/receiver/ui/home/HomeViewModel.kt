@@ -69,6 +69,10 @@ class HomeViewModel(
     private val app: SignalApp = SignalApp.get(),
 ) : ViewModel() {
 
+    /** v1.23.33 (audit M-34): the permission snapshot the combine block
+     *  falls back to; refreshPermissions keeps it fresh. */
+    @Volatile private var permSnapshot: HomeUiState? = null
+
     private val _ui = MutableStateFlow(HomeUiState())
     val ui: StateFlow<HomeUiState> = _ui
 
@@ -84,7 +88,11 @@ class HomeViewModel(
             // from here on — the Setup screen's live poll, every ON_RESUME
             // path (Onboarding / KidStatus / HomeScreen) and the Grant-button
             // callbacks all re-read them on demand.
-            var permSnapshot: HomeUiState? = null
+            // v1.23.33 (audit M-34): promoted to a field so
+            // refreshPermissions can refresh it too — the first emission's
+            // snapshot used to be cached FOREVER, and every later
+            // settings/history emission re-asserted the STALE flags over a
+            // fresh refresh (OK rows flipping back to Pending).
             app.settingsStore.data.combine(app.historyStore.history) { settings, history ->
                 val p = permSnapshot ?: HomeUiState(
                     permNotifications = app.permissionManager.hasNotificationPermission(),
@@ -171,6 +179,10 @@ class HomeViewModel(
             loaded = true,
             online = Extensions.isOnline(app),
         ) }
+        // v1.23.33 (audit M-34): the refreshed flags become the snapshot —
+        // the next settings/history emission builds on them instead of
+        // clobbering them with the process-start values.
+        permSnapshot = _ui.value
     }
 
     fun refresh() {

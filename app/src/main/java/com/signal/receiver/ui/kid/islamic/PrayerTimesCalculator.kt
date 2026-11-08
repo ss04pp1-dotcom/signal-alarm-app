@@ -64,8 +64,18 @@ object PrayerTimesCalculator {
         var tMaghrib = 18.0 / 24.0
         var tIsha = 18.0 / 24.0
 
-        var fajr = 5.0; var sunrise = 6.0; var dhuhr = 12.0
-        var asr = 15.0; var maghrib = 18.0; var isha = 19.0
+        // v1.23.33 (audit M-29): the seeds are GONE. The old `?: seed`
+        // fallbacks kept the 5:00/6:00/12:00… initial guesses as "actual
+        // times" whenever sunAngleTime legitimately returned null (polar /
+        // high-latitude summer) — the docstring promised null, the code
+        // delivered made-up clock times. A null prayer stays null now and
+        // the UI shows the designed "—" (formatTime12).
+        var fajr: Double? = null
+        var sunrise: Double? = null
+        var dhuhr: Double? = null
+        var asr: Double? = null
+        var maghrib: Double? = null
+        var isha: Double? = null
 
         repeat(2) {
             fajr = sunAngleTime(jDate, lat, FAJR_ANGLE_DEG, tFajr, before = true) ?: fajr
@@ -75,12 +85,13 @@ object PrayerTimesCalculator {
             maghrib = sunAngleTime(jDate, lat, SUNRISE_SUNSET_ANGLE_DEG, tMaghrib, before = false) ?: maghrib
             isha = sunAngleTime(jDate, lat, ISHA_ANGLE_DEG, tIsha, before = false) ?: isha
 
-            tFajr = fajr / 24.0
-            tSunrise = sunrise / 24.0
-            tDhuhr = dhuhr / 24.0
-            tAsr = asr / 24.0
-            tMaghrib = maghrib / 24.0
-            tIsha = isha / 24.0
+            // A null result keeps its previous iteration guess.
+            tFajr = (fajr ?: tFajr * 24.0) / 24.0
+            tSunrise = (sunrise ?: tSunrise * 24.0) / 24.0
+            tDhuhr = (dhuhr ?: tDhuhr * 24.0) / 24.0
+            tAsr = (asr ?: tAsr * 24.0) / 24.0
+            tMaghrib = (maghrib ?: tMaghrib * 24.0) / 24.0
+            tIsha = (isha ?: tIsha * 24.0) / 24.0
         }
 
         // Apparent solar time -> civil clock time.

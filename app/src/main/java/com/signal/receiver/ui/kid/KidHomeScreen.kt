@@ -47,6 +47,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -137,7 +138,8 @@ fun KidHomeScreen(
         popupsOnly = true,
     )
 
-    val kidNav = remember { KidNavController() }
+    // v1.23.33 (audit M-31): saved across rotation / process death.
+    val kidNav = rememberSaveable(saver = KidNavController.Saver) { KidNavController() }
 
     // In-decoy back navigation: pop detail screens first; on tabs the
     // default (leave app) behavior is preserved.
@@ -504,15 +506,28 @@ private fun FloatingPrayerTimesCard(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val dateKey = remember { IslamicPrefs.todayKey() }
+    // v1.23.33 (audit M-32): a MINUTE ticker owns the day — the "আজ" key,
+    // the prayer computation and the next-prayer highlight used to freeze
+    // at the first composition and showed YESTERDAY's times all day after
+    // a midnight crossing. Recomputed on every day change (and the next
+    // highlight every minute).
+    var todayKey by remember { mutableStateOf(IslamicPrefs.todayKey()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(60_000L)
+            val k = IslamicPrefs.todayKey()
+            if (k != todayKey) todayKey = k
+        }
+    }
+    val dateKey = todayKey
     val checks by IslamicPrefs.prayerChecksFlow(context, dateKey)
         .collectAsState(initial = emptySet())
 
     var ui by remember { mutableStateOf<PrayerCardUi?>(null) }
 
-    // Compute today's times once per composition (passive location read;
+    // Compute today's times once per DAY key (passive location read;
     // Dhaka fallback makes this work even with no fix at all).
-    LaunchedEffect(Unit) {
+    LaunchedEffect(dateKey) {
         withContext(Dispatchers.IO) {
             val coords = KidLocationSource.resolve(context)
             val zone = ZoneId.systemDefault()
@@ -535,10 +550,29 @@ private fun FloatingPrayerTimesCard(
         }
     }
 
-    // Keep checkmarks live without recomputing the astronomy.
+    // Keep checkmarks + the next-prayer highlight live without recomputing
+    // the astronomy (v1.23.33, audit M-32): a minute counter keys the map.
+    val minuteTick by produceState(0L) {
+        while (true) {
+            kotlinx.coroutines.delay(60_000L)
+            value = System.currentTimeMillis()
+        }
+    }
     val current = ui
     if (current != null) {
-        val entries = current.entries.map { it.copy(checked = checks.contains(it.name)) }
+        @Suppress("UNUSED_EXPRESSION")
+        val tickGate = minuteTick >= 0L
+        val nowHourTick = java.util.Calendar.getInstance()
+            .get(java.util.Calendar.HOUR_OF_DAY) +
+            java.util.Calendar.getInstance().get(java.util.Calendar.MINUTE) / 60.0
+        val entries = current.entries.mapIndexed { i, e ->
+            val isNext = e.hour != null && e.hour > nowHourTick &&
+                current.entries.take(i).none { it.hour != null && it.hour > nowHourTick }
+            e.copy(
+                checked = checks.contains(e.name),
+                isNext = if (tickGate) isNext else e.isNext,
+            )
+        }
         PrayerTimesCardContent(
             locationLabel = current.locationLabel,
             entries = entries,

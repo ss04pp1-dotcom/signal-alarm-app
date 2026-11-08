@@ -85,7 +85,30 @@ fun QiblaScreen(onBack: (() -> Unit)? = null) {
                         val rv = if (event.values.size >= 5) event.values
                         else event.values.copyOf(5)
                         SensorManager.getRotationMatrixFromVector(rot, rv)
-                        SensorManager.getOrientation(rot, orientation)
+                        // v1.23.33 (audit M-30): remap for the display's
+                        // rotation — without it the qibla needle points
+                        // 90°/180° off in landscape or reverse portrait.
+                        @Suppress("DEPRECATION")
+                        val rotation = runCatching {
+                            if (android.os.Build.VERSION.SDK_INT >= 30) context.display?.rotation
+                            else (context.getSystemService(Context.WINDOW_SERVICE)
+                                as? android.view.WindowManager)?.defaultDisplay?.rotation
+                        }.getOrNull() ?: android.view.Surface.ROTATION_0
+                        val remapped = FloatArray(9)
+                        val ok = when (rotation) {
+                            android.view.Surface.ROTATION_90 -> SensorManager.remapCoordinateSystem(
+                                rot, SensorManager.AXIS_Y, SensorManager.AXIS_MINUS_X, remapped
+                            )
+                            android.view.Surface.ROTATION_180 -> SensorManager.remapCoordinateSystem(
+                                rot, SensorManager.AXIS_MINUS_X, SensorManager.AXIS_MINUS_Y, remapped
+                            )
+                            android.view.Surface.ROTATION_270 -> SensorManager.remapCoordinateSystem(
+                                rot, SensorManager.AXIS_MINUS_Y, SensorManager.AXIS_X, remapped
+                            )
+                            else -> { System.arraycopy(rot, 0, remapped, 0, 9); true }
+                        }
+                        if (!ok) return
+                        SensorManager.getOrientation(remapped, orientation)
                         val az = Math.toDegrees(orientation[0].toDouble()).toFloat()
                         azimuthDeg?.let { prev ->
                             // Low-pass over the shortest arc to avoid jitter.
@@ -96,7 +119,10 @@ fun QiblaScreen(onBack: (() -> Unit)? = null) {
                 }
                 override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
             }
-            runCatching { sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_GAME) }
+            // v1.23.33 (audit L-36): SENSOR_DELAY_UI (~16 Hz for rotation
+            // vector) instead of GAME (~50 Hz) — the old rate wrote Compose
+            // state 3x faster than the needle could ever visibly move.
+            runCatching { sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI) }
             onDispose { runCatching { sm.unregisterListener(listener) } }
         }
     }

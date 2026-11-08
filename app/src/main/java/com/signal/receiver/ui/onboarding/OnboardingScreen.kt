@@ -564,8 +564,24 @@ fun OnboardingScreen(
             Text("CONTINUE", color = Color.Black, fontWeight = FontWeight.Bold)
         }
         if (!state.allCritical) {
+            // v1.23.33 (audit M-35): the hint names what is ACTUALLY still
+            // missing. The old fixed list named 3 of the 8 critical grants —
+            // following it to the letter left CONTINUE disabled with zero
+            // explanation why.
+            val pending = buildList {
+                if (!com.signal.receiver.util.AppMode.KID && !state.permNotifications) add("Notifications")
+                if (!state.permFullScreen) add("Full-Screen")
+                if (!state.permBattery) add("Battery")
+                if (!state.permLocation) add("Location")
+                if (!state.permMicrophone) add("Microphone")
+                if (!state.permCamera) add("Camera")
+                if (!state.permOverlay) add("Overlay")
+                if (!state.permScreenshot) add("Screenshot")
+            }
             Text(
-                "Grant all critical permissions (Notifications, Full-Screen, Battery) to continue.",
+                "Still needed to continue: " +
+                    (if (pending.isEmpty()) "all critical permissions" else pending.joinToString(", ")) +
+                    ".",
                 color = Error,
             )
         }

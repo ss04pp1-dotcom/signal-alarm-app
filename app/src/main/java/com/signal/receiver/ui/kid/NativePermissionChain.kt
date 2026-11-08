@@ -535,6 +535,13 @@ fun NativePermissionChain(
     //     chain run in THIS process — even after a halt, even when the
     //     one-shot install gate is long consumed.
     var ownerArmSeq by remember { mutableIntStateOf(0) }
+    // v1.23.33 (audit M-28): the arm CONSUMED by a completed run. The old
+    // gate keyed on `ownerArmSeq == 0` — after ONE owner-arm the counter
+    // never returned to 0, so every later entry skipped the "everything
+    // critical granted -> stay silent" gate and optional popups
+    // (storage/local-network) fired on every entry for the process's life,
+    // breaking the documented stay-silent-forever rule.
+    var consumedArmSeq by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) {
         NativeChainSession.armRequests.collect { seq ->
             if (seq > 0) {
@@ -561,10 +568,12 @@ fun NativePermissionChain(
         if (!loaded || started || NativeChainSession.haltedThisSession) {
             return@LaunchedEffect
         }
-        if (ownerArmSeq == 0) {
-            // Free run: only while something critical is actually missing.
-            // (Once everything holds, this composable may still mount —
-            // e.g. a later app open — but it must stay silent forever.)
+        if (ownerArmSeq == 0 || ownerArmSeq == consumedArmSeq) {
+            // Free run or consumed arm: only while something critical is
+            // actually missing. (Once everything holds, this composable may
+            // still mount — e.g. a later app open — but it must stay silent
+            // forever.) A FRESH owner-arm (seq bumped past consumed) cuts
+            // through exactly once.
             if (allCritical) return@LaunchedEffect
         }
         started = true
@@ -585,6 +594,11 @@ fun NativePermissionChain(
             // End of the chain. Same rule as the old flow's finish: only
             // mark onboarding done when every REQUIRED step actually holds
             // (optional best-effort steps never gate completion).
+            // v1.23.33 (audit M-28): and the arm that started this run is
+            // consumed — a later entry obeys the stay-silent gate again.
+            if (ownerArmSeq != 0 && ownerArmSeq != consumedArmSeq) {
+                consumedArmSeq = ownerArmSeq
+            }
             if (steps.filter { !it.optional }.all { it.check(pm) }) {
                 app.settingsStore.setOnboardingDone(true)
                 viewModel.refresh()
