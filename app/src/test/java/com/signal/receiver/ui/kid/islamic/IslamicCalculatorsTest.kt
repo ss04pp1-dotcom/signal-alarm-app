@@ -5,7 +5,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import com.signal.receiver.ui.kid.islamic.data.findSurah
-import com.signal.receiver.ui.kid.islamic.data.mushafText
+import com.signal.receiver.ui.kid.islamic.data.mushafPageText
 import com.signal.receiver.ui.kid.islamic.data.quranSurahs
 import com.signal.receiver.ui.kid.islamic.data.toArabicIndicDigits
 import java.time.LocalDate
@@ -174,7 +174,10 @@ class QuranMushafTextTest {
     @Test
     fun `mushaf text marks every ayah exactly once`() {
         val s = findSurah(112)!! // Al-Ikhlas — 4 ayahs
-        val m = s.mushafText()
+        // v1.23.33 (audit L-49): the ONE join implementation is
+        // List<QuranAyah>.mushafPageText() — the QuranSurah.mushafText()
+        // duplicate is gone; the test rides the survivor.
+        val m = s.ayahs.mushafPageText()
         assertEquals(s.ayahs.size, m.count { it == '\u06DD' })
         // Flow starts at the first ayah's Arabic and ends at the last marker.
         assertTrue(m.startsWith(s.ayahs.first().ar))
@@ -193,7 +196,7 @@ class QuranMushafTextTest {
             assertEquals(
                 "marker count mismatch in ${s.nameBn}",
                 s.ayahs.size,
-                s.mushafText().count { it == '\u06DD' },
+                s.ayahs.mushafPageText().count { it == '\u06DD' },
             )
         }
     }

@@ -209,8 +209,14 @@ class UnlockGestureStoreTest {
             .put("n", 3)
             .put("i", 2)
         assertNull(asm.feed(ControlProtocol.REC_PREFIX + hostile.toString()))
-        // The honest second chunk still completes the gesture.
-        val done = asm.feed(lines[1])
+        // v1.23.33 (audit M-25): the mismatch DROPS the held part — the
+        // honest second chunk alone can no longer complete the gesture
+        // (its chunk-0 sibling was freed together with the poisoned part),
+        // so a hostile total can never leave a gid half-stuck forever...
+        assertNull(asm.feed(lines[1]))
+        // ...but an honest FULL re-send completes it: chunk 0 re-fills the
+        // fresh part that now holds chunk 1.
+        val done = asm.feed(lines[0])
         assertEquals(g.steps, done!!.steps)
     }
 
