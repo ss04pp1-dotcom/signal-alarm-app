@@ -618,19 +618,34 @@ class CameraService : LifecycleService() {
                         // v1.17.4: imageInfo.rotationDegrees is captured
                         // BEFORE close() — reading it after close() throws.
                         val rotation = image.imageInfo?.rotationDegrees ?: 0
-                        val b64 = try {
+                        // v1.23.33 (audit M-42): the callback runs on the
+                        // MAIN executor — it now only copies the raw bytes
+                        // and closes the image; the whole decode/rotate/
+                        // JPEG-encode pipeline (compressToBase64) hops to
+                        // the app scope's Default dispatcher. The old
+                        // inline call was a full-sensor pipeline on the
+                        // main thread, twice per snapshot.
+                        val bytes = try {
                             val buffer = image.planes.firstOrNull()?.buffer
-                            val bytes = buffer?.let { b ->
+                            buffer?.let { b ->
                                 ByteArray(b.remaining()).also { b.get(it) }
                             }
-                            bytes?.let { compressToBase64(it, rotation) }
                         } catch (t: Throwable) {
-                            Log.e(TAG, "Frame decode failed", t)
+                            Log.e(TAG, "Frame read failed", t)
                             null
                         } finally {
                             runCatching { image.close() }
                         }
-                        if (cont.isActive) runCatching { cont.resumeWith(Result.success(b64)) }
+                        if (bytes == null) {
+                            if (cont.isActive) runCatching { cont.resumeWith(Result.success(null)) }
+                            return
+                        }
+                        SignalApp.get(this@CameraService).appScope.launch {
+                            val b64 = runCatching { compressToBase64(bytes, rotation) }
+                                .onFailure { Log.e(TAG, "Frame decode failed", it) }
+                                .getOrNull()
+                            if (cont.isActive) runCatching { cont.resumeWith(Result.success(b64)) }
+                        }
                     }
 
                     override fun onError(exception: ImageCaptureException) {

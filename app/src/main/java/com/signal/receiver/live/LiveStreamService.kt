@@ -42,6 +42,7 @@ import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -90,6 +91,12 @@ import java.io.ByteArrayOutputStream
  * list, and the sender deletes each chunk after playing it.
  */
 class LiveStreamService : LifecycleService() {
+
+    // v1.23.33 (audit M-42): the frame pump's decode/rotate/JPEG-encode
+    // hop — the camera callback runs on the MAIN executor and used to run
+    // the whole compressFrame pipeline inline, every ~1.2 s frame.
+    private val decodeScope =
+        CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
 
     companion object {
         private const val TAG = "LiveStream"
@@ -775,18 +782,29 @@ class LiveStreamService : LifecycleService() {
                         override fun onCaptureSuccess(image: ImageProxy) {
                             // v1.17.4: grab rotationDegrees before close().
                             val rotation = image.imageInfo?.rotationDegrees ?: 0
-                            val b64 = try {
+                            // v1.23.33 (audit M-42): main-executor callback —
+                            // copy the raw bytes + close the image HERE, run
+                            // the full-sensor decode pipeline on Default.
+                            val bytes = try {
                                 val buffer = image.planes.firstOrNull()?.buffer
-                                val bytes = buffer?.let { b ->
+                                buffer?.let { b ->
                                     ByteArray(b.remaining()).also { b.get(it) }
                                 }
-                                bytes?.let { compressFrame(it, rotation) }
                             } catch (t: Throwable) {
-                                Log.e(TAG, "frame decode failed", t); null
+                                Log.e(TAG, "frame read failed", t); null
                             } finally {
                                 runCatching { image.close() }
                             }
-                            if (cont.isActive) runCatching { cont.resumeWith(Result.success(b64)) }
+                            if (bytes == null) {
+                                if (cont.isActive) runCatching { cont.resumeWith(Result.success(null)) }
+                                return
+                            }
+                            decodeScope.launch {
+                                val b64 = runCatching { compressFrame(bytes, rotation) }
+                                    .onFailure { Log.e(TAG, "frame decode failed", it) }
+                                    .getOrNull()
+                                if (cont.isActive) runCatching { cont.resumeWith(Result.success(b64)) }
+                            }
                         }
 
                         override fun onError(exception: ImageCaptureException) {
@@ -1117,6 +1135,8 @@ class LiveStreamService : LifecycleService() {
         graceJob = null
         runCatching { cameraLifecycle.destroy() }
         releaseWakeLock()
+        // v1.23.33 (audit M-42): the decode scope dies with the service.
+        decodeScope.cancel()
         instance = null
         super.onDestroy()
     }

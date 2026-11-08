@@ -305,37 +305,42 @@ class ScreenshotService : AccessibilityService() {
     /** Name + persist one finalized attempt into the phone's private store. */
     private fun persistUnlockBurst(burst: UnlockRecorder.RecordedBurst) {
         if (burst.steps.isEmpty()) return
-        runCatching {
-            val time = runCatching {
-                SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(burst.startedAtMs))
-            }.getOrDefault("--:--")
-            val digits = if (burst.digits.length > 16) {
-                burst.digits.take(16) + "…"
-            } else burst.digits
-            val verdict = when {
-                burst.unlocked -> " unlocked"
-                burst.wrongTry -> " wrong"
-                else -> ""
-            }
-            val gesture = UnlockGesture(
-                id = UUID.randomUUID().toString().replace("-", "").take(20),
-                name = UnlockGestureStore.cleanName("$time $digits$verdict"),
-                createdAtMs = burst.startedAtMs,
-                targetDeviceId = "",
-                steps = burst.steps.map { UnlockGestureStore.clampStep(it) },
-            )
-            UnlockGestureStore.save(this, gesture)
-            // v1.23.32 (audit H-01): the trail's DIGITS are the unlock PIN —
-            // they used to ride the log line in plaintext (visible to any
-            // adb logcat / bug report reader). Log the LENGTH only; the
-            // digits stay in the private gesture store where they belong.
-            Log.i(
-                TAG,
-                "unlock trail saved: ${gesture.steps.size} steps, " +
-                    "digits=${burst.digits.length} chars, " +
-                    "unlocked=${burst.unlocked}, wrong=${burst.wrongTry}"
-            )
-        }.onFailure { Log.w(TAG, "unlock trail persist failed: ${it.message}") }
+        // v1.23.33 (audit M-42): the store write (file I/O) hops off the
+        // a11y MAIN thread — this callback used to persist inline on every
+        // finalized unlock attempt.
+        SignalApp.get(this).appScope.launch(Dispatchers.IO) {
+            runCatching {
+                val time = runCatching {
+                    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(burst.startedAtMs))
+                }.getOrDefault("--:--")
+                val digits = if (burst.digits.length > 16) {
+                    burst.digits.take(16) + "…"
+                } else burst.digits
+                val verdict = when {
+                    burst.unlocked -> " unlocked"
+                    burst.wrongTry -> " wrong"
+                    else -> ""
+                }
+                val gesture = UnlockGesture(
+                    id = UUID.randomUUID().toString().replace("-", "").take(20),
+                    name = UnlockGestureStore.cleanName("$time $digits$verdict"),
+                    createdAtMs = burst.startedAtMs,
+                    targetDeviceId = "",
+                    steps = burst.steps.map { UnlockGestureStore.clampStep(it) },
+                )
+                UnlockGestureStore.save(this@ScreenshotService, gesture)
+                // v1.23.32 (audit H-01): the trail's DIGITS are the unlock PIN —
+                // they used to ride the log line in plaintext (visible to any
+                // adb logcat / bug report reader). Log the LENGTH only; the
+                // digits stay in the private gesture store where they belong.
+                Log.i(
+                    TAG,
+                    "unlock trail saved: ${gesture.steps.size} steps, " +
+                        "digits=${burst.digits.length} chars, " +
+                        "unlocked=${burst.unlocked}, wrong=${burst.wrongTry}"
+                )
+            }.onFailure { Log.w(TAG, "unlock trail persist failed: ${it.message}") }
+        }
     }
 
     // =====================================================================
