@@ -761,6 +761,14 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
         if (state.audioBase64 != null) {
             val context = androidx.compose.ui.platform.LocalContext.current
             var isPlaying by remember { mutableStateOf(false) }
+            // v1.23.32 (audit H-12): the prepareAsync window. A PAUSE tap
+            // landing between prepareAsync() and OnPreparedListener used to
+            // call pause() in the Preparing state -> IllegalStateException
+            // crash; the flags below make that window inert instead of
+            // fatal (pause is recorded, the listener obeys it and simply
+            // never starts).
+            var isPreparing by remember { mutableStateOf(false) }
+            var pauseDuringPrepare by remember { mutableStateOf(false) }
             val mediaPlayer = remember { MediaPlayer() }
             
             DisposableEffect(Unit) {
@@ -794,8 +802,16 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Button(
                         onClick = {
-                            if (isPlaying) {
-                                mediaPlayer.pause()
+                            if (isPlaying || isPreparing) {
+                                if (isPreparing) {
+                                    // pause() is ILLEGAL in the Preparing
+                                    // state — record the intent; the
+                                    // OnPreparedListener below obeys it and
+                                    // stays silent in Prepared state.
+                                    pauseDuringPrepare = true
+                                } else {
+                                    runCatching { mediaPlayer.pause() }
+                                }
                                 isPlaying = false
                             } else {
                                 try {
@@ -809,9 +825,22 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     // main thread janked/ANR'd on longer
                                     // recordings; the async prepare starts
                                     // playback from OnPreparedListener instead.
-                                    mediaPlayer.setOnPreparedListener { it.start() }
+                                    mediaPlayer.setOnPreparedListener { mp ->
+                                        isPreparing = false
+                                        if (pauseDuringPrepare) {
+                                            // The owner tapped PAUSE inside
+                                            // the prepare window — do not
+                                            // start. Stay in Prepared state;
+                                            // the next PLAY resets and
+                                            // re-prepares cleanly.
+                                            pauseDuringPrepare = false
+                                        } else {
+                                            mp.start()
+                                        }
+                                    }
                                     mediaPlayer.setOnErrorListener { mp, _, _ ->
                                         isPlaying = false
+                                        isPreparing = false
                                         // PRIVACY: a failed playback must not
                                         // leave the temp file behind either.
                                         runCatching { tempFile.delete() }
@@ -819,6 +848,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                         true
                                     }
                                     mediaPlayer.prepareAsync()
+                                    isPreparing = true
                                     isPlaying = true
 
                                     mediaPlayer.setOnCompletionListener {
@@ -831,6 +861,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 } catch(e: Exception) {
                                     e.printStackTrace()
                                     isPlaying = false
+                                    isPreparing = false
                                 }
                             }
                         },
