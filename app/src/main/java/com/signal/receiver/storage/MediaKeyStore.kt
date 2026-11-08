@@ -8,6 +8,8 @@ import com.signal.receiver.util.Constants
 import com.signal.receiver.util.PayloadCrypto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -96,6 +98,43 @@ class MediaKeyStore(
      */
     suspend fun ensureOwnKey(deviceId: String): Result<Boolean> = runCatching {
         if (deviceId.isBlank()) return@runCatching false
+
+        // v1.23.33 (audit M-53): DAILY revalidation. A cache hit used to
+        // short-circuit FOREVER — if the Worker rotated the keys, this kid
+        // kept encrypting to a stale keyId the owner could never decode.
+        // Once a day the live doc is re-read; a keyId mismatch re-registers.
+        val dueForRevalidation = System.currentTimeMillis() - lastKeyRevalidatedAtMs >
+            KEY_REVALIDATE_INTERVAL_MS
+
+        if (PayloadCrypto.hasV3Key() && !dueForRevalidation) return@runCatching true
+
+        if (dueForRevalidation) {
+            runCatching {
+                val fetched = fetchKeys(wantAll = false, did = deviceId)
+                fetched.keys[deviceId]?.let { fresh ->
+                    if (fresh.keyId != PayloadCrypto.primaryKeyId()) {
+                        Log.w(
+                            TAG,
+                            "media key rotated (had ${PayloadCrypto.primaryKeyId()}, " +
+                                "now ${fresh.keyId}) — re-registering"
+                        )
+                        PayloadCrypto.setPrimaryServerKey(fresh.keyId, fresh.raw)
+                        // v1.23.33 (audit L-67 follow-through): the load+merge
+                        // +persist runs under the same cache mutex as
+                        // ensureAllKeys, so a concurrent owner-side refresh
+                        // can't have its merge dropped by this write.
+                        cacheMutex.withLock {
+                            persistToCache((loadFromCache() ?: emptyMap()) + (deviceId to fresh))
+                        }
+                    }
+                    lastKeyRevalidatedAtMs = System.currentTimeMillis()
+                }
+            }.onFailure {
+                // Offline etc. — retry on the next tick.
+                Log.i(TAG, "key revalidation deferred: ${it.message}")
+            }
+        }
+
         if (PayloadCrypto.hasV3Key()) return@runCatching true
 
         loadFromCache()?.let { keys ->
@@ -121,17 +160,36 @@ class MediaKeyStore(
      * Safe to call repeatedly; a no-op while offline (next tick retries).
      */
     suspend fun ensureAllKeys(): Result<Boolean> = runCatching {
+        // v1.23.33 (audit L-67): load + merge + persist now run INSIDE the
+        // cache mutex — parallel calls (presence tick + owner app open)
+        // used to race their merges and DROP each other's freshly fetched
+        // keys. The network fetch stays OUTSIDE the lock (nothing shared
+        // about it); only the read-modify-write of the cache is critical.
         val fresh = fetchKeys(wantAll = true, did = null)
-        val cached = loadFromCache() ?: emptyMap()
-        val merged = cached + fresh.keys
-        // Also keep THIS phone's own primary from the merged set.
-        merged[ownDeviceId()]?.let { PayloadCrypto.setPrimaryServerKey(it.keyId, it.raw) }
-        registerAll(merged)
-        if (fresh.keys.isNotEmpty()) persistToCache(merged)
-        true
+        cacheMutex.withLock {
+            val cached = loadFromCache() ?: emptyMap()
+            val merged = cached + fresh.keys
+            // Also keep THIS phone's own primary from the merged set.
+            merged[ownDeviceId()]?.let { PayloadCrypto.setPrimaryServerKey(it.keyId, it.raw) }
+            registerAll(merged)
+            if (fresh.keys.isNotEmpty()) persistToCache(merged)
+            true
+        }
     }
 
     // --- cache -------------------------------------------------------------
+
+    // v1.23.33 (audit L-67): one lock for the whole cache read-modify-write
+    // (load -> merge -> persist). persistMutex below only serializes the
+    // physical write; THIS one keeps concurrent callers' merges from
+    // clobbering each other.
+    private val cacheMutex = Mutex()
+
+    // v1.23.33 (audit M-53): last successful daily revalidation of this
+    // device's keyId against the live Worker doc (0 = never; first call
+    // after a cold start revalidates once).
+    @Volatile
+    private var lastKeyRevalidatedAtMs = 0L
 
     private data class DevKey(val keyId: String, val raw: ByteArray)
 
@@ -301,6 +359,10 @@ class MediaKeyStore(
         private const val TAG = "MediaKeyStore"
         private const val CACHE_NAME = "media_keys.bin"
         private const val KEY_ALIAS = "media_key_wrap_v1"
+        // v1.23.33 (audit M-53): re-read the live key doc at most once a day
+        // (and on the first call after process start) instead of trusting
+        // the disk cache forever.
+        private const val KEY_REVALIDATE_INTERVAL_MS = 24L * 60 * 60 * 1000
         // Int (not Byte): the when-subject in loadFromCache is Int.
         private const val WRAP_KEYSTORE = 1
         private const val WRAP_PLAIN = 2

@@ -97,6 +97,13 @@ object PayloadCrypto {
     /** True when this phone can ENCRYPT with the v1.21.0 generation. */
     fun hasV3Key(): Boolean = primaryServerKey != null
 
+    /**
+     * v1.23.33 (audit M-53): the active enc3 keyId ("" while none is
+     * registered) — lets MediaKeyStore's daily revalidation compare the
+     * cached keyId against the live Worker doc and detect rotation.
+     */
+    fun primaryKeyId(): String = primaryServerKey?.keyId.orEmpty()
+
     // ------------------------------------------------------------------
     // v1.18.0: PBKDF2-derived key (enc2). LEGACY WRITE FALLBACK ONLY —
     // FIX 4 removal block #1 (see header).
