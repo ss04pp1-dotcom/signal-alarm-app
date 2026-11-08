@@ -99,14 +99,8 @@ class ProcessedSignalsStore(private val context: Context) {
         // the dedupe history (the next catch-up could then re-execute a
         // whole batch of non-terminal signals at once).
         val payload = json.encodeToString(Envelope(entries.toList()))
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(payload)
-        if (!tmp.renameTo(file)) {
-            // Some ROMs refuse rename-over-existing — delete + retry once,
-            // and if even that fails, write directly (old behavior) rather
-            // than losing the dedupe state entirely.
-            file.delete()
-            if (!tmp.renameTo(file)) file.writeText(payload)
-        }
+        // v1.23.33 (audit M-62): the shared atomic write — this was one of
+        // eight drifting tmp+rename copies.
+        AtomicWrite.write(file, payload)
     }
 }

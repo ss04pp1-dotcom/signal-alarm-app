@@ -174,12 +174,8 @@ object CrashGuard {
                 for (c in ring) sb.append(c).append('\n')
             }
             val target = File(ctx.filesDir, FRESH)
-            val tmp = File(ctx.filesDir, "$FRESH.tmp")
-            tmp.writeText(sb.toString())
-            if (!tmp.renameTo(target)) {
-                target.delete()
-                if (!tmp.renameTo(target)) tmp.delete()
-            }
+            // v1.23.33 (audit M-62): the shared atomic write.
+            com.signal.receiver.storage.AtomicWrite.write(target, sb.toString())
         }
     }
 

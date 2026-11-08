@@ -79,6 +79,22 @@ class SignalHistoryStore(private val context: Context) {
             _history.value = env.items
                 .sortedByDescending { it.receivedAt }
                 .distinctBy { it.signalId }
+        }.onFailure {
+            // v1.23.33 (audit M-57): a corrupt history file used to be
+            // silently treated as EMPTY — the next append then persisted
+            // that empty list over the bad file and up to 200 entries were
+            // permanently wiped with zero trace. The bad file is now
+            // QUARANTINED (renamed, never overwritten) so its content
+            // survives for inspection, and the failure is loud.
+            android.util.Log.w(
+                "SignalHistoryStore",
+                "history file unreadable — quarantined for inspection: ${it.message}"
+            )
+            runCatching {
+                file.renameTo(
+                    File(file.parentFile, file.name + ".corrupt-" + System.currentTimeMillis())
+                )
+            }
         }
     }
 
@@ -100,15 +116,11 @@ class SignalHistoryStore(private val context: Context) {
             // applied here): atomic tmp+rename. A crash mid-writeText used to
             // leave a truncated JSON that load() silently swallowed — wiping
             // the ENTIRE local history (the file became unreadable junk).
+            // v1.23.33 (audit M-62): the shared AtomicWrite helper now owns
+            // the dance (one of eight drifting copies before).
             val payload = json.encodeToString(Envelope(list))
-            val tmp = File(file.parentFile, file.name + ".tmp")
-            tmp.writeText(payload)
-            if (!tmp.renameTo(file)) {
-                // Some ROMs refuse rename-over-existing — delete + retry
-                // once, then fall back to a direct write rather than losing
-                // the history entirely.
-                file.delete()
-                if (!tmp.renameTo(file)) file.writeText(payload)
+            if (!AtomicWrite.write(file, payload)) {
+                android.util.Log.w("SignalHistoryStore", "history persist failed")
             }
         }
     }

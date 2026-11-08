@@ -97,13 +97,10 @@ object UnlockGestureStore {
         // v1.23.33 (audit M-22): a rejected id is a REJECTED save — never a
         // fallback path outside the store dir.
         val f = fileFor(context, gesture.id) ?: return
-        val tmp = File(f.parentFile, f.name + ".tmp")
-        tmp.writeText(encode(gesture))
-        if (!tmp.renameTo(f)) {
-            // Cross-filesystem rename edge: fall back to copy + delete.
-            tmp.copyTo(f, overwrite = true)
-            tmp.delete()
-        }
+        // v1.23.33 (audit M-62): the shared atomic write (this copy's old
+        // fallback was copy+delete — the direct-write last resort covers
+        // the same cross-filesystem edge).
+        com.signal.receiver.storage.AtomicWrite.write(f, encode(gesture))
         prune(context)
     }
 

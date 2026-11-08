@@ -343,21 +343,10 @@ class PermissionManager(private val context: Context) {
      * report. Granted once by hand on the phone itself, never via any prompt
      * we control (that is the point of the special-permission design).
      */
-    fun isUsageAccessGranted(): Boolean = try {
-        val appOps = context.getSystemService(Context.APP_OPS_SERVICE)
-            as? android.app.AppOpsManager ?: return false
-        // checkOpNoThrow (API 19+) instead of unsafeCheckOpNoThrow (API 29+) —
-        // this app also runs on Android 8/9 phones.
-        @Suppress("DEPRECATION")
-        val mode = appOps.checkOpNoThrow(
-            android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
-            android.os.Process.myUid(),
-            context.packageName,
-        )
-        mode == android.app.AppOpsManager.MODE_ALLOWED
-    } catch (t: Throwable) {
-        false
-    }
+    fun isUsageAccessGranted(): Boolean =
+        // v1.23.33 (audit L-71): the shared UsageAccess helper — this and
+        // UsageReporter's copy had drifted onto different AppOps APIs.
+        com.signal.receiver.util.UsageAccess.isGranted(context)
 
     /** Opens the system "Usage access" special-access screen. */
     fun openUsageAccessSettings() {

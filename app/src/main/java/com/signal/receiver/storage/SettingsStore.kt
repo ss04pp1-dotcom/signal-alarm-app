@@ -87,7 +87,10 @@ class SettingsStore(private val context: Context) {
     val data: Flow<AppSettings> = context.dataStore.data.map { p ->
         AppSettings(
             deviceId = p[Keys.DEVICE_ID] ?: "",
-            deviceName = p[Keys.DEVICE_NAME] ?: android.os.Build.MODEL ?: "Android",
+            // v1.23.33 (audit L-72): Build.MODEL is non-null — the old
+            // `?: "Android"` elvis was dead code. ifBlank covers the only
+            // real edge (blank MODEL on exotic ROMs).
+            deviceName = p[Keys.DEVICE_NAME] ?: android.os.Build.MODEL.ifBlank { "Android" },
             fcmToken = p[Keys.FCM_TOKEN] ?: "",
             fcmRegistered = p[Keys.FCM_REGISTERED] ?: false,
             fcmError = p[Keys.FCM_ERROR] ?: "",
@@ -124,8 +127,26 @@ class SettingsStore(private val context: Context) {
 
     // v1.18.0 (audit S4): the derived media key, persisted app-privately.
     suspend fun setMediaKeyB64(b64: String) = context.dataStore.edit {
-        if (b64.isBlank()) it.remove(Keys.MEDIA_KEY) else it[Keys.MEDIA_KEY] = b64
+        if (b64.isBlank()) it.remove(Keys.MEDIA_KEY) else {
+            it[Keys.MEDIA_KEY] = b64
+            // v1.23.33 (audit M-58): one loud WARN per process — this key
+            // is stored UNWRAPPED in the private DataStore (the Keystore
+            // wrap covers only the v1.21.0 per-device key cache, not this
+            // legacy enc2 key). Known at-rest limitation; wrapping it too
+            // is the planned follow-up migration. Nobody used to know the
+            // encryption was in a downgraded state.
+            if (!warnedPlaintextKey) {
+                warnedPlaintextKey = true
+                android.util.Log.w(
+                    "SettingsStore",
+                    "media_key_b64 stored UNWRAPPED in the private DataStore " +
+                        "(enc2 at-rest limitation — audit M-58)"
+                )
+            }
+        }
     }
+
+    private var warnedPlaintextKey = false
 
     suspend fun setAccountEmail(email: String) = context.dataStore.edit {
         if (email.isBlank()) it.remove(Keys.ACCOUNT_EMAIL) else it[Keys.ACCOUNT_EMAIL] = email

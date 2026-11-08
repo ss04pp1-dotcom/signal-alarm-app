@@ -10,21 +10,19 @@ import java.util.UUID
 object Extensions {
 
     /** True if the device currently has any usable network. */
-    @Suppress("DEPRECATION")
     fun isOnline(context: Context): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return false
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val nw = cm.activeNetwork ?: return false
-            val cap = cm.getNetworkCapabilities(nw) ?: return false
-            cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                (cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                    cap.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
-                    cap.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
-        } else {
-            val info = cm.activeNetworkInfo
-            info != null && info.isConnected
-        }
+        // v1.23.33 (audit L-70 + L-72): the pre-M (API 23) fallback is dead
+        // code on this app's minSdk 26 and is gone; VPN now counts as a
+        // usable transport too.
+        val nw = cm.activeNetwork ?: return false
+        val cap = cm.getNetworkCapabilities(nw) ?: return false
+        return cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            (cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                cap.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                cap.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                cap.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
     }
 
     /** Generate a stable device id (UUID v4) — call once, persist forever. */

@@ -63,16 +63,12 @@ object OwnerMediaStore {
 
     private fun write(ctx: Context, name: String, bytes: ByteArray): Boolean = runCatching {
         val target = file(ctx, name)
-        val tmp = File(target.parentFile, "$name.tmp")
-        tmp.writeBytes(bytes)
-        if (!tmp.renameTo(target)) {
-            // rename over an existing file can fail on some filesystems
-            target.delete()
-            if (!tmp.renameTo(target)) tmp.delete()
-        }
+        // v1.23.33 (audit M-62): the shared atomic write (one of eight
+        // drifting copies before).
+        AtomicWrite.writeBytes(target, bytes)
         // v1.21.5: success is verified by the file's PRESENCE and SIZE —
-        // a failed rename chain (both attempts refused) must report false
-        // so the caller keeps the cloud copy.
+        // a failed write chain must report false so the caller keeps the
+        // cloud copy.
         target.exists() && target.length() == bytes.size.toLong()
     }.getOrDefault(false)
 

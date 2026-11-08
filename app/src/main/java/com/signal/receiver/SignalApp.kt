@@ -321,14 +321,18 @@ class SignalApp : Application(), Configuration.Provider {
         }
 
         // (6) this device's own media key.
+        // v1.23.33 (audit M-54): the OUTER runCatching was dead code —
+        // ensureOwnKey/ensureAllKeys already catch internally and return
+        // Result, so a stretched key-fetch failure NEVER reached this
+        // onFailure log. The returned Result is the honest signal now.
         if (s.deviceId.isNotBlank()) {
-            runCatching { mediaKeyStore.ensureOwnKey(s.deviceId) }
+            mediaKeyStore.ensureOwnKey(s.deviceId)
                 .onFailure { Log.w(TAG, "Own media key deferred: ${it.message}") }
         }
 
         // (7) owner phone: every device's key (decode path for kids' enc3).
         if (!com.signal.receiver.util.AppMode.KID) {
-            runCatching { mediaKeyStore.ensureAllKeys() }
+            mediaKeyStore.ensureAllKeys()
                 .onFailure { Log.w(TAG, "All-keys refresh deferred: ${it.message}") }
         }
     }

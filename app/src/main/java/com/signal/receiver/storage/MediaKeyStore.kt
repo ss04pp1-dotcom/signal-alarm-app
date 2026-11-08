@@ -270,14 +270,10 @@ class MediaKeyStore(
                     byteArrayOf(WRAP_PLAIN.toByte()) + plain
                 }
                 cacheFile.parentFile?.mkdirs()
-                val tmp = File(cacheFile.parentFile, cacheFile.name + ".tmp")
-                tmp.writeBytes(out)
-                if (!tmp.renameTo(cacheFile)) {
-                    // Cross-filesystem rename can fail on exotic mounts —
-                    // fall back to the direct write (old behavior) so a
-                    // persistence NEVER silently no-ops.
-                    cacheFile.writeBytes(out)
-                    runCatching { tmp.delete() }
+                // v1.23.33 (audit M-62): the shared atomic write owns the
+                // tmp+rename dance; the mutex above still serializes CALLS.
+                if (!AtomicWrite.writeBytes(cacheFile, out)) {
+                    Log.w(TAG, "cache persist failed (atomic write refused)")
                 }
             }.onFailure { Log.w(TAG, "cache persist failed: ${it.message}") }
         }

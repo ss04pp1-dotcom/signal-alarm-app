@@ -94,16 +94,10 @@ object OwnerCallRecStore {
      *  write failed — the caller must then KEEP the cloud copy. */
     fun save(ctx: Context, meta: FirestoreRepository.CallRecMeta, audio: ByteArray): Boolean {
         val target = File(dir(ctx), meta.recId + AUDIO_EXT)
-        val tmp = File(dir(ctx), meta.recId + AUDIO_EXT + ".tmp")
         return runCatching {
-            tmp.writeBytes(audio)
-            if (!tmp.renameTo(target)) {
-                target.delete()
-                if (!tmp.renameTo(target)) {
-                    tmp.delete()
-                    return false
-                }
-            }
+            // v1.23.33 (audit M-62): the shared atomic write — this was one
+            // of eight drifting tmp+rename copies.
+            com.signal.receiver.storage.AtomicWrite.writeBytes(target, audio)
             if (!(target.exists() && target.length() == audio.size.toLong())) return false
 
             val current = list(ctx).toMutableList()

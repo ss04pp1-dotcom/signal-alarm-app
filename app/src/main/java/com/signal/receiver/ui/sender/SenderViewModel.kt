@@ -1452,7 +1452,13 @@ init {
 
     private suspend fun decodePayloadWithKeyRetry(payload: String): ByteArray? {
         PayloadCrypto.decodePayload(payload)?.let { return it }
-        runCatching { app.mediaKeyStore.ensureAllKeys() }
+        // v1.23.33 (audit M-54): the outer runCatching could never fire —
+        // the store catches internally and returns Result; the honest
+        // failure path rides the Result itself.
+        app.mediaKeyStore.ensureAllKeys()
+            .onFailure {
+                android.util.Log.w("SenderViewModel", "all-keys refresh deferred: ${it.message}")
+            }
         return PayloadCrypto.decodePayload(payload)
     }
 

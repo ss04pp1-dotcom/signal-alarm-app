@@ -151,17 +151,10 @@ object UsageReporter {
      * v1.22.3 (audit LOW): the REAL usage-access state (AppOps), checked at
      * report time — the handler's gate can pass and the special access can
      * be revoked a moment later (or queryEvents can silently return nothing
-     * on some ROMs with access off). Mirrors PermissionManager's check.
+     * on some ROMs with access off).
+     * v1.23.33 (audit L-71): the shared UsageAccess helper — the drifted
+     * local copy is gone.
      */
     private fun hasUsageAccess(context: Context): Boolean =
-        runCatching {
-            val appOps = context.getSystemService(Context.APP_OPS_SERVICE)
-                as? android.app.AppOpsManager ?: return false
-            val mode = appOps.unsafeCheckOpNoThrow(
-                android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
-                android.os.Process.myUid(),
-                context.packageName,
-            )
-            mode == android.app.AppOpsManager.MODE_ALLOWED
-        }.getOrDefault(false)
+        com.signal.receiver.util.UsageAccess.isGranted(context)
 }

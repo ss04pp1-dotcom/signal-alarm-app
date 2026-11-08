@@ -98,11 +98,9 @@ object QuranCloudSource {
     private fun writeCache(file: File, surah: QuranSurah) {
         runCatching {
             file.parentFile?.mkdirs()
-            val tmp = File(file.parentFile, file.name + ".tmp")
-            tmp.writeText(cacheJson(surah))
-            if (!tmp.renameTo(file)) {
-                tmp.delete()
-            }
+            // v1.23.33 (audit M-62): the shared atomic write (one of eight
+            // drifting copies).
+            com.signal.receiver.storage.AtomicWrite.write(file, cacheJson(surah))
         }
     }
 

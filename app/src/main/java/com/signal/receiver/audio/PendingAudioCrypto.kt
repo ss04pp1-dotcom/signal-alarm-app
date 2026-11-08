@@ -96,16 +96,9 @@ object PendingAudioCrypto {
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, k)
         val blob = MARKER + c.iv + c.doFinal(plain)
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeBytes(blob)
-        if (!tmp.renameTo(file)) {
-            file.delete()
-            if (!tmp.renameTo(file)) {
-                tmp.delete()
-                return false
-            }
-        }
-        true
+        // v1.23.33 (audit M-62): the shared atomic write (one of eight
+        // drifting copies).
+        com.signal.receiver.storage.AtomicWrite.writeBytes(file, blob)
     }.getOrDefault(false)
 
     /** v1.22.13: the unambiguous read. See [ReadResult] for the contract. */
