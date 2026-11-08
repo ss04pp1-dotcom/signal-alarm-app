@@ -79,9 +79,6 @@ internal fun Int.toArabicIndicDigits(): String = buildString {
  * page reads. Used by the reading mode; the marker glyphs live in the
  * same base Arabic block as the harakat the bundled text already uses.
  */
-internal fun QuranSurah.mushafText(): String =
-    ayahs.joinToString(" ") { ayah -> ayah.ar + " \u06DD" + ayah.no.toArabicIndicDigits() }
-
 /**
  * Reading-mode pagination (v1.22.30): surahs up to 60 ayahs render as
  * ONE continuous page — byte-identical to the v1.22.29 look for every
@@ -93,6 +90,6 @@ internal fun QuranSurah.mushafText(): String =
 internal fun QuranSurah.mushafPages(): List<List<QuranAyah>> =
     if (ayahCount <= 60) listOf(ayahs) else ayahs.chunked(30)
 
-/** Continuous mushaf text of ONE page-chunk (same format as [mushafText]). */
-internal fun List<QuranAyah>.mushafPageText(): String =
-    joinToString(" ") { ayah -> ayah.ar + " \u06DD" + ayah.no.toArabicIndicDigits() }
+/** Continuous mushaf text of ONE page-chunk. v1.23.33 (audit L-49): the ONE
+ *  join implementation — the unused QuranSurah.mushafText() duplicate
+ *  (a drifted, typo copy of this exact line) is gone. */

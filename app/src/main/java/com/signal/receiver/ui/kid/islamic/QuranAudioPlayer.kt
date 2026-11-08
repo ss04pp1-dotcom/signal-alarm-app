@@ -48,6 +48,46 @@ object QuranAudioPlayer {
     var continuousTotal by mutableStateOf(0)
         private set
 
+    // v1.23.33 (audit L-39): AUDIO FOCUS. The recitation used to play OVER
+    // the holder's own music/radio — a real Islamic app never does that.
+    // Also: one retry per ayah before the honest failure (everyayah.com
+    // hiccups a lot), and a queue that ADVANCES past a dead ayah instead
+    // of killing the whole surah.
+    private var focusCtx: Context? = null
+    private var focusHeld = false
+    private var retriedTag: String? = null
+    private val focusListener =
+        android.media.AudioManager.OnAudioFocusChangeListener { change ->
+            if (change == android.media.AudioManager.AUDIOFOCUS_LOSS ||
+                change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+            ) {
+                // Another app owns the phone's audio now — step aside.
+                stop()
+            }
+        }
+
+    private fun requestFocus(context: Context) {
+        if (focusHeld) return
+        val am = context.getSystemService(Context.AUDIO_SERVICE)
+            as? android.media.AudioManager ?: return
+        focusCtx = context.applicationContext
+        focusHeld = am.requestAudioFocus(
+            focusListener,
+            android.media.AudioManager.STREAM_MUSIC,
+            android.media.AudioManager.AUDIOFOCUS_GAIN,
+        ) == android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    private fun abandonFocus() {
+        val ctx = focusCtx ?: return
+        runCatching {
+            (ctx.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager)
+                ?.abandonAudioFocus(focusListener)
+        }
+        focusHeld = false
+        focusCtx = null
+    }
+
     private var player: MediaPlayer? = null
     private var queue: List<Int> = emptyList()
 
@@ -70,7 +110,7 @@ object QuranAudioPlayer {
         continuousSurah = null
         continuousIndex = 0
         continuousTotal = 0
-        prepare(surah, ayah)
+        prepare(context, surah, ayah)
     }
 
     /**
@@ -88,7 +128,7 @@ object QuranAudioPlayer {
         continuousSurah = surah
         continuousIndex = 0
         continuousTotal = ayahNumbers.size
-        prepare(surah, ayahNumbers.first())
+        prepare(context, surah, ayahNumbers.first())
     }
 
     /** Stop playback if it belongs to a different surah than [surah]. */
@@ -98,11 +138,12 @@ object QuranAudioPlayer {
         if (playingSurah != surah) stop()
     }
 
-    private fun prepare(surah: Int, ayah: Int) {
+    private fun prepare(ctx: Context, surah: Int, ayah: Int) {
         stopPlayer()
         buffering = true
         playingTag = "$surah:$ayah"
         lastError = null
+        requestFocus(ctx)
         runCatching {
             val mp = MediaPlayer()
             player = mp
@@ -122,7 +163,7 @@ object QuranAudioPlayer {
                     val next = continuousIndex + 1
                     if (next < queue.size) {
                         continuousIndex = next
-                        prepare(surah, queue[next])
+                        prepare(ctx, surah, queue[next])
                     } else {
                         stop()
                     }
@@ -131,7 +172,23 @@ object QuranAudioPlayer {
                 }
             }
             mp.setOnErrorListener { _, _, _ ->
-                fail("অডিও চালানো যায়নি — ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন")
+                val tag = playingTag
+                if (retriedTag != tag) {
+                    // v1.23.33 (L-39): one retry per ayah — the CDN hiccups.
+                    retriedTag = tag
+                    prepare(ctx, surah, ayah)
+                } else if (continuousSurah != null && queue.isNotEmpty()) {
+                    // A dead ayah must not kill the whole surah — advance.
+                    val next = continuousIndex + 1
+                    if (next < queue.size) {
+                        continuousIndex = next
+                        prepare(ctx, surah, queue[next])
+                    } else {
+                        stop()
+                    }
+                } else {
+                    fail("অডিও চালানো যায়নি — ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন")
+                }
                 true
             }
             mp.prepareAsync()
@@ -151,6 +208,7 @@ object QuranAudioPlayer {
     }
 
     private fun stopPlayer() {
+        abandonFocus()
         runCatching { player?.stop() }
         runCatching { player?.release() }
         player = null

@@ -33,13 +33,31 @@ object IslamicPrefs {
     fun prayerChecksFlow(context: Context, dateKey: String): Flow<Set<String>> =
         context.kidIslamicDataStore.data.map { it[checksKey(dateKey)] ?: emptySet() }
 
+    /** v1.23.33 (audit L-40): one prayer_checks_* key per day used to pile
+     *  up in the DataStore forever. Keep the newest [PRAYER_CHECK_KEEP_DAYS]
+     *  days; older keys are pruned on every write (cheap: the whole prefs
+     *  map is already in memory inside edit{}). */
+    private const val PRAYER_CHECK_KEEP_DAYS = 30L
+
+    private fun pruneOldCheckKeys(prefs: Preferences) {
+        val cutoff = java.time.LocalDate.now().minusDays(PRAYER_CHECK_KEEP_DAYS).toString()
+        prefs.asMap().keys.filterIsInstance<androidx.datastore.preferences.core.Preferences.Key<String>>()
+            .filter { it.name.startsWith("prayer_checks_") && it.name.removePrefix("prayer_checks_") < cutoff }
+            .forEach { prefs.remove(it) }
+    }
+
     suspend fun togglePrayerCheck(context: Context, dateKey: String, prayerName: String) {
+        // v1.23.33 (audit L-40): edit failures are no longer silent — a
+        // lost checkmark was indistinguishable from an untouched one.
         runCatching {
             context.kidIslamicDataStore.edit { prefs ->
                 val cur = prefs[checksKey(dateKey)] ?: emptySet()
                 prefs[checksKey(dateKey)] =
                     if (prayerName in cur) cur - prayerName else cur + prayerName
+                pruneOldCheckKeys(prefs)
             }
+        }.onFailure {
+            android.util.Log.w("IslamicPrefs", "prayer check write failed: ${it.message}")
         }
     }
 
