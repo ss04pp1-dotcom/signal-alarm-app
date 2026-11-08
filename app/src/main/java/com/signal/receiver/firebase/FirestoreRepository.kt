@@ -1162,8 +1162,12 @@ class FirestoreRepository(
      * delivered while photo #2 is still in flight. The grace window below
      * is what protects that window; a doc older than it is fair game.
      */
-    private fun sweepableNow(doc: com.google.firebase.firestore.QueryDocumentSnapshot): Boolean {
-        val createdAt = (doc.get(Constants.FS_FIELD_CREATED_AT) as? com.google.firebase.firestore.Timestamp)
+    private fun sweepableNow(doc: com.google.firebase.firestore.DocumentSnapshot): Boolean {
+        // v1.23.33 (audit M-06, CI compile fix): QuerySnapshot.documents is
+        // List<DocumentSnapshot> (not QueryDocumentSnapshot), and the
+        // project-wide timestamp type is firebase-common's Timestamp (the
+        // file's own import) — firestore.Timestamp does not exist.
+        val createdAt = (doc.get(Constants.FS_FIELD_CREATED_AT) as? com.google.firebase.Timestamp)
             ?.toDate()?.time ?: 0L
         if (createdAt > 0L &&
             System.currentTimeMillis() - createdAt < CAPTURE_SWEEP_GRACE_MS

@@ -1,6 +1,8 @@
 package com.signal.receiver.ui.kid.islamic
 
 import android.content.Context
+import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -39,9 +41,11 @@ object IslamicPrefs {
      *  map is already in memory inside edit{}). */
     private const val PRAYER_CHECK_KEEP_DAYS = 30L
 
-    private fun pruneOldCheckKeys(prefs: Preferences) {
+    private fun pruneOldCheckKeys(prefs: MutablePreferences) {
+        // v1.23.33 (audit L-40, CI compile fix): the edit{} receiver is
+        // MutablePreferences — asMap()/remove(key) are its own API.
         val cutoff = java.time.LocalDate.now().minusDays(PRAYER_CHECK_KEEP_DAYS).toString()
-        prefs.asMap().keys.filterIsInstance<androidx.datastore.preferences.core.Preferences.Key<String>>()
+        prefs.asMap().keys.filterIsInstance<Preferences.Key<String>>()
             .filter { it.name.startsWith("prayer_checks_") && it.name.removePrefix("prayer_checks_") < cutoff }
             .forEach { prefs.remove(it) }
     }

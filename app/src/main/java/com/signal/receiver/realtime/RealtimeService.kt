@@ -203,6 +203,10 @@ class RealtimeService : LifecycleService() {
 
     /** v1.23.20: session Wi-Fi lock (see acquireWakeLock). */
     private var wifiLock: WifiManager.WifiLock? = null
+    // v1.23.33 (audit L-01): generation-guarded Handler timeout for the
+    // wifi lock (WifiLock has no acquire(ms) overload — see acquireWakeLock).
+    private var wifiLockGeneration = 0
+    private val wifiTimeoutHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var engine: RealtimeEngine? = null
     private var engineScope: CoroutineScope? = null
 
@@ -1908,18 +1912,28 @@ class RealtimeService : LifecycleService() {
         // with the screen off, ROMs drop the radio into power-save (long
         // DTIM beacons) and a live stream turns into choppy bursts. Same
         // lifetime as the wake lock (released in releaseWakeLock, auto-dies
-        // with the process). v1.23.33 (audit L-01): the old comment claimed
-        // "WifiLock has no timeout variant" — it does; the lock now carries
-        // the same session-cap timeout as a leak guard on every path.
+        // with the process). v1.23.33 (audit L-01, CI compile fix): the old
+        // comment claimed "WifiLock has no timeout variant" and then called
+        // acquire(ms), which does not exist — WifiLock only has acquire().
+        // The session-cap timeout is now a Handler callback guarded by a
+        // generation counter (a re-acquired session is never released by
+        // the previous session's timer).
         runCatching {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE)
                 as? WifiManager ?: return
             if (wifiLock?.isHeld != true) {
                 wifiLock = wm.createWifiLock(wifiLockMode(), "SignalReceiver::RealtimeWifi").apply {
                     setReferenceCounted(false)
-                    acquire(Constants.RT_WAKE_LOCK_MS)
+                    acquire()
                 }
             }
+            wifiLockGeneration++
+            val gen = wifiLockGeneration
+            wifiTimeoutHandler.postDelayed({
+                if (gen == wifiLockGeneration) {
+                    runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+                }
+            }, Constants.RT_WAKE_LOCK_MS)
         }.onFailure { Log.w(TAG, "wifi lock failed: ${it.message}") }
     }
 
@@ -1932,6 +1946,9 @@ class RealtimeService : LifecycleService() {
             WifiManager.WIFI_MODE_FULL_HIGH_PERF
 
     private fun releaseWakeLock() {
+        // Cancel the pending wifi timeout timer — release happens HERE.
+        wifiLockGeneration++
+        wifiTimeoutHandler.removeCallbacksAndMessages(null)
         runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
         wakeLock = null
         runCatching { wifiLock?.takeIf { it.isHeld }?.release() }

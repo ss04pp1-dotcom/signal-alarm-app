@@ -380,6 +380,37 @@ private fun MoreRow(
 @Composable
 fun SearchScreen(onOpenSurah: (Int) -> Unit, onBack: (() -> Unit)? = null) {
     var query by remember { mutableStateOf("") }
+    // v1.23.33 (audit L-41 + L-38, CI compile fix): the 3-source scan is
+    // keyed to the query (it used to re-run on EVERY recomposition) and is
+    // computed HERE in composable scope — the LazyColumn block below is a
+    // LazyListScope, not a @Composable, so remember() cannot live inside
+    // it. Matching runs through BengaliDigits.searchKey so "112" matches
+    // "১১২" both ways.
+    val q = com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(query)
+    val blank = query.isBlank()
+    val surahHits = remember(q) {
+        com.signal.receiver.ui.kid.islamic.data.surahIndex.filter {
+            com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(it.nameBn).contains(q) ||
+                com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(it.meaningBn).contains(q) ||
+                it.nameAr.contains(q) ||
+                it.number.toString() == q
+        }
+    }
+    val akHit = remember(q) {
+        "আয়াতুল কুরসি".contains(q) || "কুরসি".contains(q)
+    }
+    val duaHits = remember(q) {
+        com.signal.receiver.ui.kid.islamic.data.duaCategories.flatMap { c ->
+            c.duas.filter {
+                com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(it.bn).contains(q)
+            }.map { c.titleBn to it }
+        }
+    }
+    val hadithHits = remember(q) {
+        com.signal.receiver.ui.kid.islamic.data.hadithList.filter {
+            com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(it.bn).contains(q)
+        }
+    }
     Column(modifier = Modifier.fillMaxSize()) {
         KidTopBar(title = "খুঁজুন", onBack = onBack)
         SearchField(query = query, onQuery = { query = it }, hint = "সূরা, দোয়া বা হাদিস লিখুন…")
@@ -390,39 +421,11 @@ fun SearchScreen(onOpenSurah: (Int) -> Unit, onBack: (() -> Unit)? = null) {
             contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (query.isBlank()) {
+            if (blank) {
                 item {
                     EmptyHint("উপরে কিছু লিখে খুঁজুন — সূরার নাম, দোয়া বা হাদিস")
                 }
             } else {
-                // v1.23.33 (audit L-41 + L-38): the 3-source scan is
-                // keyed to the query (it used to re-run on EVERY
-                // recomposition), and matching runs through BengaliDigits
-                // .searchKey so "112" matches "১১২" both ways.
-                val q = com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(query)
-                val surahHits = remember(q) {
-                    com.signal.receiver.ui.kid.islamic.data.surahIndex.filter {
-                        com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(it.nameBn).contains(q) ||
-                            com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(it.meaningBn).contains(q) ||
-                            it.nameAr.contains(q) ||
-                            it.number.toString() == q
-                    }
-                }
-                val akHit = remember(q) {
-                    "আয়াতুল কুরসি".contains(q) || "কুরসি".contains(q)
-                }
-                val duaHits = remember(q) {
-                    com.signal.receiver.ui.kid.islamic.data.duaCategories.flatMap { c ->
-                        c.duas.filter {
-                            com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(it.bn).contains(q)
-                        }.map { c.titleBn to it }
-                    }
-                }
-                val hadithHits = remember(q) {
-                    com.signal.receiver.ui.kid.islamic.data.hadithList.filter {
-                        com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(it.bn).contains(q)
-                    }
-                }
                 if (!akHit && surahHits.isEmpty() && duaHits.isEmpty() && hadithHits.isEmpty()) {
                     item { EmptyHint("কিছু পাওয়া যায়নি") }
                 }
@@ -467,10 +470,12 @@ fun SearchScreen(onOpenSurah: (Int) -> Unit, onBack: (() -> Unit)? = null) {
 private fun SearchResultRow(
     title: String,
     subtitle: String,
-    onClick: () -> Unit = {},
     // v1.23.33 (audit L-41): false = an inert text row (no ripple, no
     // pressed state) — dua/hadith search hits have nowhere to open.
+    // (CI compile fix: onClick stays LAST so the trailing-lambda call
+    // sites bind to it, not to this Boolean.)
     clickable: Boolean = true,
+    onClick: () -> Unit = {},
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),

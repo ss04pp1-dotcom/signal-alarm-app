@@ -201,13 +201,15 @@ object FileBrowser {
 
         val payload = JSONObject()
             .put("root", root)
-            .put("path", canonical)
+            // v1.23.33 (audit M-46, CI compile fix): jailedFile() already
+            // canonicalized; the root branch's File(root) is the root itself.
+            .put("path", dir.absolutePath)
             .put("total", total)
             .put("truncated", truncated)
             .put("entries", entries)
 
         return Listing(
-            path = canonical,
+            path = dir.absolutePath,
             root = root,
             total = total,
             truncated = truncated,

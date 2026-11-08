@@ -2778,18 +2778,21 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     // as if they were the phone's REAL position — to a
                     // Bangladesh user that default is indistinguishable from
                     // a genuine fix. The map renders only with a real fix;
-                    // otherwise an honest placeholder.
-                    if (state.targetLat != null && state.targetLng != null) {
+                    // otherwise an honest placeholder. (CI compile fix:
+                    // delegated properties can't smart-cast — locals first.)
+                    val fixLat = state.targetLat
+                    val fixLng = state.targetLng
+                    if (fixLat != null && fixLng != null) {
                         LiveSatelliteMap(
-                            lat = state.targetLat,
-                            lng = state.targetLng,
+                            lat = fixLat,
+                            lng = fixLng,
                             modifier = Modifier.fillMaxWidth().height(250.dp)
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         val context = androidx.compose.ui.platform.LocalContext.current
                         Button(
                             onClick = {
-                                val uri = android.net.Uri.parse("https://maps.google.com/?q=${state.targetLat},${state.targetLng}")
+                                val uri = android.net.Uri.parse("https://maps.google.com/?q=$fixLat,$fixLng")
                                 val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri)
                                 context.startActivity(intent)
                             },

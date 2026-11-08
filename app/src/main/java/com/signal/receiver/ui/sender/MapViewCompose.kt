@@ -94,16 +94,20 @@ fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
             }
         },
         update = { view ->
-            val marker = view.tag as? Marker ?: return@update
-            runCatching {
-                marker.position = GeoPoint(lat, lng)
-                marker.isEnabled = true
-                if (lastPoint[0] != lat || lastPoint[1] != lng) {
-                    lastPoint[0] = lat
-                    lastPoint[1] = lng
-                    view.controller.animateTo(GeoPoint(lat, lng))
+            // v1.23.33 (audit L-23, CI compile fix): no labeled return —
+            // the implicit label is @AndroidView here, not @update.
+            val marker = view.tag as? Marker
+            if (marker != null) {
+                runCatching {
+                    marker.position = GeoPoint(lat, lng)
+                    marker.isEnabled = true
+                    if (lastPoint[0] != lat || lastPoint[1] != lng) {
+                        lastPoint[0] = lat
+                        lastPoint[1] = lng
+                        view.controller.animateTo(GeoPoint(lat, lng))
+                    }
+                    view.invalidate()
                 }
-                view.invalidate()
             }
         },
         // CRITICAL: release the osmdroid view (tile threads, caches) when the

@@ -2275,6 +2275,13 @@ class RealtimeClient(private val context: Context) {
     //
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    // v1.23.33 (audit L-01, CI compile fix): WifiLock has NO timeout
+    // overload (unlike WakeLock.acquire(ms)) — the delayed release is a
+    // Handler callback guarded by a generation counter so a session that
+    // was released and re-acquired inside the window never has its NEW
+    // lock stolen by the OLD timer.
+    private var wifiLockGeneration = 0
+    private val wifiTimeoutHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     private fun acquireSessionPower() {
         runCatching {
@@ -2293,12 +2300,18 @@ class RealtimeClient(private val context: Context) {
             if (wifiLock?.isHeld != true) {
                 wifiLock = wm.createWifiLock(wifiLockMode(), "SignalReceiver::RtOwnerWifi").apply {
                     setReferenceCounted(false)
-                    // v1.23.33 (audit L-01): the doc comment above claimed
-                    // "both time out at the session cap" — only the wake lock
-                    // did. WifiLock.acquire(timeout) exists; now both do.
-                    acquire(Constants.RT_WAKE_LOCK_MS)
+                    acquire()
                 }
             }
+            // v1.23.33 (audit L-01): both locks now actually time out at the
+            // session cap like the doc comment always claimed.
+            wifiLockGeneration++
+            val gen = wifiLockGeneration
+            wifiTimeoutHandler.postDelayed({
+                if (gen == wifiLockGeneration) {
+                    runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+                }
+            }, Constants.RT_WAKE_LOCK_MS)
         }.onFailure { Log.w(TAG, "owner wifi lock failed: ${it.message}") }
     }
 
@@ -2311,6 +2324,10 @@ class RealtimeClient(private val context: Context) {
             WifiManager.WIFI_MODE_FULL_HIGH_PERF
 
     private fun releaseSessionPower() {
+        // Cancel any pending wifi timeout callback — the session is ending
+        // NOW; the lock below is released here, not by a stale timer.
+        wifiLockGeneration++
+        wifiTimeoutHandler.removeCallbacksAndMessages(null)
         runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
         wakeLock = null
         runCatching { wifiLock?.takeIf { it.isHeld }?.release() }

@@ -79,7 +79,10 @@ class PendingAudioWorker(
             // recording itself). A timeout counts as remaining++.
             val result = kotlinx.coroutines.withTimeoutOrNull(60_000L) {
                 app.firestoreRepository.updateSignalAudio(signalId, base64)
-            } ?: Result.failure(Exception("pending audio upload timed out"))
+                // kotlin.Result — CoroutineWorker's inherited
+                // ListenableWorker.Result shadowed the bare name here and
+                // turned the fallback into failure(Data) [CI compile fix].
+            } ?: kotlin.Result.failure<Unit>(Exception("pending audio upload timed out"))
             if (result.isSuccess) {
                 runCatching { f.delete() }
                 Log.i(TAG, "Pending audio uploaded for $signalId")

@@ -51,14 +51,16 @@ fun HistoryScreen(viewModel: HistoryViewModel = viewModel()) {
             )
         }
 
+        // v1.21.7: defensive second layer — the history store now
+        // dedupes on load AND append, but a crash here costs the whole
+        // app, so never hand LazyColumn a duplicate key even if a
+        // poisoned file somehow slips through.
+        // v1.23.33 (audit L-46, CI compile fix): keyed to items — the dedup
+        // used to re-run on EVERY recomposition of this list. Computed in
+        // composable scope (the LazyColumn block itself is a LazyListScope,
+        // not composable — remember() cannot live inside it).
+        val unique = remember(items) { items.distinctBy { it.signalId } }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            // v1.21.7: defensive second layer — the history store now
-            // dedupes on load AND append, but a crash here costs the whole
-            // app, so never hand LazyColumn a duplicate key even if a
-            // poisoned file somehow slips through.
-            // v1.23.33 (audit L-46): keyed to items — the dedup used to
-            // re-run on EVERY recomposition of this list.
-            val unique = remember(items) { items.distinctBy { it.signalId } }
             items(unique, key = { it.signalId }) { signal -> SignalItem(signal) }
         }
     }

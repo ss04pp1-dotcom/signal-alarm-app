@@ -49,23 +49,23 @@ class KidNavController(initialTab: Int = 0) {
      */
     companion object {
         fun fromName(name: String, arg: Int?): KidDetail? = when (name) {
-            "QuranList" -> QuranList
-            "QuranSurah" -> arg?.let { QuranSurah(it) }
-            "Namaz" -> Namaz
-            "HadithList" -> HadithList
-            "Dhikr" -> Dhikr
-            "HijriCalendar" -> HijriCalendar
-            "Qibla" -> Qibla
-            "DuaList" -> DuaList
-            "SearchAll" -> SearchAll
-            "More" -> More
+            "QuranList" -> KidDetail.QuranList
+            "QuranSurah" -> arg?.let { KidDetail.QuranSurah(it) }
+            "Namaz" -> KidDetail.Namaz
+            "HadithList" -> KidDetail.HadithList
+            "Dhikr" -> KidDetail.Dhikr
+            "HijriCalendar" -> KidDetail.HijriCalendar
+            "Qibla" -> KidDetail.Qibla
+            "DuaList" -> KidDetail.DuaList
+            "SearchAll" -> KidDetail.SearchAll
+            "More" -> KidDetail.More
             else -> null
         }
 
         val Saver: Saver<KidNavController, *> = listSaver(
             save = { c ->
                 listOf<Any>(c.selectedTab) + c.detailStack.map { d ->
-                    if (d is QuranSurah) listOf("QuranSurah", d.surahNumber)
+                    if (d is KidDetail.QuranSurah) listOf("QuranSurah", d.surahNumber)
                     else listOf(d.javaClass.simpleName, -1)
                 }
             },

@@ -92,4 +92,8 @@ internal fun QuranSurah.mushafPages(): List<List<QuranAyah>> =
 
 /** Continuous mushaf text of ONE page-chunk. v1.23.33 (audit L-49): the ONE
  *  join implementation — the unused QuranSurah.mushafText() duplicate
- *  (a drifted, typo copy of this exact line) is gone. */
+ *  (a drifted, typo copy of this exact line) is gone. [CI compile fix: the
+ *  body was lost with the deletion and is restored verbatim from the
+ *  original.] */
+internal fun List<QuranAyah>.mushafPageText(): String =
+    joinToString(" ") { ayah -> ayah.ar + " \u06DD" + ayah.no.toArabicIndicDigits() }

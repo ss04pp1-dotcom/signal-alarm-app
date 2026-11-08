@@ -258,6 +258,10 @@ class CameraService : LifecycleService() {
     }
 
     private suspend fun captureAndUpload(signalId: String, settleMs: Long = 0L) {
+        // v1.23.33 (audit M-39, CI compile fix): hoisted out of the try so
+        // the CancellationException catch below can reach it and unbind the
+        // HAL client on a cancelled capture (stopForReplacement/onDestroy).
+        var provider: ProcessCameraProvider? = null
         try {
             if (settleMs > 0L) {
                 // v1.21.4 (audit F3): let the just-replaced live/RT camera
@@ -286,7 +290,7 @@ class CameraService : LifecycleService() {
             // attempts, and the SECOND bind — the rebind victim, whichever
             // lens it is — keeps the 3-attempt / 400-900-1600 ms protection
             // (that duty simply moved from the front lens to the back).
-            var provider = acquireProvider()
+            provider = acquireProvider()
             var front = provider?.let {
                 captureLensWithRetries(it, CameraSelector.DEFAULT_FRONT_CAMERA, "front", attempts = 2)
             }
