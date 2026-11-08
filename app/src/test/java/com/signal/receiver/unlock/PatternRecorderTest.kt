@@ -318,12 +318,22 @@ class PatternRecorderTest {
 
     @Test
     fun prefixIntermediateIsCrossedNotDetoured() {
-        // Sequence 2,1,3: segment 1->3 crosses 2 — but 2 is already drawn
-        // (prefix), so AOSP ignores its hit rect: no detour needed.
+        // Sequence 2,1,3,7: segment 1->3 crosses 2 — but 2 is already drawn
+        // (prefix), so AOSP ignores its hit band: crossed, no detour. The
+        // 3->7 segment, though, passes over 5 (undrawn in the prefix): a
+        // straight line would auto-add 5 mid-stroke, so THAT crossing
+        // still gets its via-point.
         val cells = listOf(2, 1, 3, 7)
         val positions = (1..9).associateWith { center(it) }
         val step = PatternRecorder.buildPathStep(cells, positions, 900L, 200L)!!
-        assertEquals(listOf(center(2), center(1), center(3), center(7)), step.points)
+        assertEquals(5, step.points.size)
+        assertEquals(
+            listOf(center(2), center(1), center(3), center(7)),
+            step.points.filterIndexed { i, _ -> i != 3 },
+        )
+        val via = step.points[3]
+        val d = hypot(via.first - center(5).first, via.second - center(5).second)
+        assertTrue(d > 0.7 * cellSize())
     }
 
     @Test
@@ -334,6 +344,44 @@ class PatternRecorderTest {
         val positions = (1..9).associateWith { center(it) }
         val step = PatternRecorder.buildPathStep(cells, positions, 900L, 200L)!!
         assertEquals(listOf(center(1), center(5), center(9), center(6)), step.points)
+    }
+
+    @Test
+    fun everyViaPointClearsEveryDotsBand() {
+        // The bug CI caught in the first cut: the detour around a skipped
+        // dot went blindly +0.85 cells perpendicular and could land inside
+        // the NEXT dot's AOSP hit band (a detour around 2 dropping onto 5)
+        // — the replay would have auto-added the neighbor and typed a
+        // different pattern. AOSP's band is ±0.3 cells per axis around
+        // each center, boundaries inclusive (android-10.0.0_r41
+        // getRowHit/getColumnHit); every via must sit outside it for every
+        // dot on at least one axis — including the mid-pad detours.
+        val positions = (1..9).associateWith { center(it) }
+        val cellX = cellSize()
+        val cellY = padY[1] - padY[0]
+        val sequences = listOf(
+            listOf(1, 3, 4, 7),   // detour around 2 (edge row: room above)
+            listOf(1, 9, 5, 6),   // detour around 5 (pad center)
+            listOf(2, 1, 3, 7),   // prefix cross + detour around 5
+            listOf(4, 6, 7, 1),   // detour around 5 for a horizontal segment
+            listOf(2, 8, 4, 6),   // detour around 5 for a vertical segment
+        )
+        for (cells in sequences) {
+            val step = PatternRecorder.buildPathStep(cells, positions, 900L, 200L)
+            assertNotNull("no replayable step for $cells", step)
+            val vias = step!!.points.filter { v ->
+                (1..9).none { n -> center(n) == v }
+            }
+            assertTrue("no via-point in $cells", vias.isNotEmpty())
+            vias.forEach { v ->
+                (1..9).forEach { n ->
+                    val c = center(n)
+                    val inX = kotlin.math.abs(v.first - c.first) <= 0.3 * cellX
+                    val inY = kotlin.math.abs(v.second - c.second) <= 0.3 * cellY
+                    assertFalse("via $v sits inside dot $n's band ($cells)", inX && inY)
+                }
+            }
+        }
     }
 
     @Test

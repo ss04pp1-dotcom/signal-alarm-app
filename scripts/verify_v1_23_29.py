@@ -151,7 +151,7 @@ check("GUIDE real-position learning intact (v1.23.28)",
 print("== 7. tests ==")
 pt = read(f"{TST}/unlock/PatternRecorderTest.kt")
 n_tests = len(re.findall(r"@Test", pt))
-check("PatternRecorderTest exists with 20 tests", n_tests == 20)
+check("PatternRecorderTest exists with 21 tests", n_tests == 21)
 for marker in [
     "capturesDrawOrderAndBuildsReplayablePath",
     "joiningMidDrawPoisonsTheTrail",

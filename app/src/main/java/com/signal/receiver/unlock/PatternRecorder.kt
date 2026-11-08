@@ -42,16 +42,21 @@ import kotlin.math.hypot
  *  - While [UnlockRecorder.controlSessionActive] the recorder discards:
  *    the owner's own replayed pattern stroke would re-record itself.
  *
- * REPLAY GEOMETRY — the detour rule. AOSP auto-adds an intermediate dot
- * when a stroke segment passes through its hit rect (hit half-extent =
- * 0.6 * cell). When consecutive drawn cells have an intermediate dot that
- * is NOT in the sequence (the finger curved around it — and note a
- * LATER-drawn intermediate still means the earlier segment curved around
- * it, or it would have been drawn in between), the replay polyline must
- * curve too: one via-point offset perpendicular from the skipped dot's
- * center by [DETOUR_CELL_MULT] * cell (0.85 > 0.6 hit extent + margin),
- * clamped on-screen. Prefix dots are safe to cross (their hit test is a
- * no-op once used).
+ * REPLAY GEOMETRY — the detour rule. AOSP auto-adds a dot when the
+ * stroke lands in its hit band: getRowHit/getColumnHit (verified in
+ * android-10.0.0_r41) accept a coordinate within mHitFactor (0.6) of
+ * a cell — a band ±0.3 cells wide around each center line, boundaries
+ * inclusive, per axis (a hit needs BOTH axes). On the stock pad the
+ * fill-in-gap heuristic adds the intermediate even when the stroke
+ * only REACHES the far cell, so straight-line skips come from maker
+ * pads; either way the replay must respect the band model. When
+ * consecutive drawn cells have an intermediate dot that is NOT in the
+ * sequence (the finger curved around it), the replay polyline must
+ * curve too — one via-point off the skipped dot's center, on the side
+ * and at a depth that clears EVERY dot's hit band (a naive fixed
+ * offset lands on the next dot's band and types a different pattern);
+ * no clear candidate means no replay (evidence kept, honest). Prefix
+ * dots are safe to cross (their hit test is a no-op once used).
  *
  * Pure Kotlin, injectable clock, no Android imports — JVM-testable.
  */
@@ -70,14 +75,34 @@ class PatternRecorder(
         const val MAX_CELLS = 9
 
         /**
-         * Detour via-point distance from a skipped dot's center, in cell
-         * units. AOSP's hit half-extent is 0.6 cells; 0.85 leaves margin
-         * without leaving the pad.
+         * Detour via-point preference, in units of the pad's WIDEST axis
+         * span (a physically square pad maps wider in normalized X on a
+         * portrait screen). [DETOUR_DEPTH_LADDER] walks down from here
+         * toward the inter-row mid-gap when the roomier side is blocked;
+         * every candidate is verified against every dot's hit band.
          */
         const val DETOUR_CELL_MULT = 0.85
 
+        /**
+         * AOSP's hit band, verified in android-10.0.0_r41
+         * LockPatternView: getRowHit/getColumnHit accept a coordinate
+         * within mHitFactor (0.6) of a cell — a band this many cells
+         * either side of each center line, boundaries INCLUSIVE, sized
+         * per axis in that axis's own cell span. A replay via-point must
+         * sit strictly outside it for EVERY dot, on at least one axis.
+         */
+        const val HIT_HALF_CELLS = 0.30
+
         /** Fallback cell size (normalized) when positions are too few. */
         const val FALLBACK_CELL = 0.18
+
+        /** Both sides of the skipped dot, roomier-first preference. */
+        private val DETOUR_SIGNS = intArrayOf(1, -1)
+
+        /** Detour depths tried per side, deepest first. */
+        private val DETOUR_DEPTH_LADDER = doubleArrayOf(
+            DETOUR_CELL_MULT, 0.70, 0.55, 0.45,
+        )
 
         /**
          * Extract a dot number (1..9) from a virtual child's text — the
@@ -172,22 +197,90 @@ class PatternRecorder(
             return out
         }
 
-        /** The via-point that steers the polyline around skipped dot [c]. */
+        /**
+         * Adjacent-center span per axis (normalized). Real screens are
+         * portrait: a physically square pad maps to cellX > cellY, and
+         * AOSP sizes each axis's hit band in that axis's own span — so
+         * both are measured. Same-row pairs give cellX, same-column
+         * pairs cellY; missing axes fall back conservatively.
+         */
+        fun axisCellSpans(positions: Map<Int, Pair<Double, Double>>): Pair<Double, Double> {
+            if (positions.size < 2) return FALLBACK_CELL to FALLBACK_CELL
+            var minDx = Double.MAX_VALUE
+            var minDy = Double.MAX_VALUE
+            val keys = positions.keys.toList()
+            for (i in keys.indices) for (j in i + 1 until keys.size) {
+                val p = positions[keys[i]]!!
+                val q = positions[keys[j]]!!
+                val dx = kotlin.math.abs(q.first - p.first)
+                val dy = kotlin.math.abs(q.second - p.second)
+                if (dx > 1e-6 && dy <= dx * 0.45) minDx = minOf(minDx, dx) // same row
+                if (dy > 1e-6 && dx <= dy * 0.45) minDy = minOf(minDy, dy) // same column
+            }
+            val x = if (minDx.isFinite() && minDx > 0.01) minDx else FALLBACK_CELL
+            val y = if (minDy.isFinite() && minDy > 0.01) minDy else x
+            return x to y
+        }
+
+        /**
+         * The via-point that steers the replay polyline around skipped
+         * dot [c]. The first cut placed it blindly at +0.85 cells
+         * perpendicular — which can land inside the NEXT dot's hit band
+         * (a detour around 2 dropping onto 5) and make the replay type a
+         * different pattern. This one tries BOTH sides at descending
+         * depths (in widest-axis units, clamped on-screen) and keeps the
+         * candidate with the best worst-case band clearance against
+         * EVERY dot — deeper wins ties, the roomier side naturally wins
+         * because its clearance is larger. Null when nothing clears
+         * every band: the caller then refuses to replay at all.
+         */
         fun detourPoint(
             a: Pair<Double, Double>,
             b: Pair<Double, Double>,
             c: Pair<Double, Double>,
-            cell: Double,
-        ): Pair<Double, Double> {
+            cellX: Double,
+            cellY: Double,
+            all: List<Pair<Double, Double>>,
+        ): Pair<Double, Double>? {
             val dx = b.first - a.first
             val dy = b.second - a.second
             val len = hypot(dx, dy)
-            val px: Double; val py: Double
-            if (len < 1e-9) { px = 0.0; py = 1.0 } else { px = -dy / len; py = dx / len }
-            val off = cell * DETOUR_CELL_MULT
-            val vx = (c.first + px * off).coerceIn(0.02, 0.98)
-            val vy = (c.second + py * off).coerceIn(0.02, 0.98)
-            return vx to vy
+            var px = 0.0
+            var py = 1.0
+            if (len >= 1e-9) { px = -dy / len; py = dx / len }
+            val hx = HIT_HALF_CELLS * cellX
+            val hy = HIT_HALF_CELLS * cellY
+            val widest = maxOf(cellX, cellY)
+            var best: Pair<Double, Double>? = null
+            var bestScore = -Double.MAX_VALUE
+            var bestDepth = -1.0
+            for (sign in DETOUR_SIGNS) {
+                for (f in DETOUR_DEPTH_LADDER) {
+                    val t = sign * f * widest
+                    val v = (
+                        (c.first + px * t).coerceIn(0.02, 0.98)
+                    ) to (
+                        (c.second + py * t).coerceIn(0.02, 0.98)
+                    )
+                    var score = Double.MAX_VALUE
+                    for (d in all) {
+                        val cx = kotlin.math.abs(v.first - d.first) - hx
+                        val cy = kotlin.math.abs(v.second - d.second) - hy
+                        // safe against this dot iff EITHER axis sits outside its band
+                        val clear = maxOf(cx, cy)
+                        if (clear < score) score = clear
+                    }
+                    val depth = kotlin.math.abs(t)
+                    if (score > bestScore + 1e-12 ||
+                        (score > bestScore - 1e-12 && depth > bestDepth + 1e-12)
+                    ) {
+                        bestScore = score
+                        bestDepth = depth
+                        best = v
+                    }
+                }
+            }
+            return if (bestScore > 0.0) best else null
         }
 
         /**
@@ -205,7 +298,8 @@ class PatternRecorder(
             if (cells.size !in MIN_CELLS..MAX_CELLS) return null
             if (cells.toSet().size != cells.size) return null
             if (cells.any { it !in positions }) return null
-            val cell = cellSize(positions)
+            val (cellX, cellY) = axisCellSpans(positions)
+            val everyDot = positions.values.toList()
             val pts = ArrayList<Pair<Double, Double>>(cells.size + 2)
             pts.add(positions[cells.first()]!!)
             val drawn = HashSet<Int>()
@@ -215,7 +309,10 @@ class PatternRecorder(
                 val b = cells[i]
                 for (c in skippedIntermediates(a, b, drawn)) {
                     val cp = positions[c] ?: return null
-                    pts.add(detourPoint(positions[a]!!, positions[b]!!, cp, cell))
+                    pts.add(
+                        detourPoint(positions[a]!!, positions[b]!!, cp, cellX, cellY, everyDot)
+                            ?: return null,
+                    )
                 }
                 pts.add(positions[b]!!)
                 drawn.add(b)
