@@ -161,6 +161,8 @@ sap = read(f"{APP}/SignalApp.kt")
 check("SignalApp registers the sweeper after the fallback listener",
       "ConnectivitySweeper.ensureStarted(this)" in sap and
       sap.find("SignalsListener.ensureStarted(this)") < sap.find("ConnectivitySweeper.ensureStarted"))
+check("SignalApp IMPORTS the sweeper (the CI round-1 compile slip)",
+      "import com.signal.receiver.firebase.ConnectivitySweeper" in sap)
 
 print("== 8. LocationService — instant seed (the Find Hub lesson) ==")
 loc = read(f"{APP}/location/LocationService.kt")

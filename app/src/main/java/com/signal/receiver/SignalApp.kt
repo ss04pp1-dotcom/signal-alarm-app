@@ -14,6 +14,7 @@ import com.signal.receiver.firebase.FcmTokenRegistrar
 import com.signal.receiver.firebase.FirebaseAuthGate
 import com.signal.receiver.firebase.FirestoreRepository
 import com.signal.receiver.firebase.PairingGate
+import com.signal.receiver.firebase.ConnectivitySweeper
 import com.signal.receiver.firebase.SignalsListener
 import com.signal.receiver.notification.NotificationChannels
 import com.signal.receiver.notification.NotificationHelper
