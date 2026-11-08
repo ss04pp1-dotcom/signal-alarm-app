@@ -25,10 +25,13 @@
  *     under that device's key, so a compromised kid phone can never decrypt
  *     another device's stored media even though the (already-deployed-shape)
  *     rules let kid sessions LIST the signals collection.
- *   • App Check: X-Firebase-AppCheck is verified when PRESENT on every new
+ *   • App Check: X-Firebase-AppCheck is verified when PRESENT on every
  *     route (invalid present token = 403). It becomes REQUIRED only when the
  *     ENFORCE_APP_CHECK wrangler var is '1' — flip that in rollout step 3,
  *     after every phone runs v1.21.0+.
+ *     v1.23.33 (audit M-64): "every route" is finally TRUE — /api/send,
+ *     /api/pair/register, /api/pair/poll and /api/pair/report used to skip
+ *     the check entirely (only turn/pair-token/key had it).
  *   • /api/turn additionally accepts paired kid sessions (role:'kid' + did);
  *     /api/send stays owner-email-only (only the owner app ever calls it).
  *   • v1.21.2: /api/turn now verifies with requireEmail:false. The v1.21.0
@@ -367,7 +370,25 @@ async function kvAllowRequest(env, key, limit, windowMs) {
 }
 
 async function allowRequest(env, key, limit, windowMs) {
+  // v1.23.33 (audit L-74): a route-GLOBAL ceiling now rides on top of the
+  // per-identity buckets. The per-uid keys meant an attacker minting fresh
+  // anonymous uids got a FRESH budget every time (the KV counter is keyed
+  // by uid, and uid rotation is free). The two real phones cannot come
+  // near 1000 req/5 min on any route; a flood hits the ceiling no matter
+  // how many identities it rotates through. Still best-effort KV (no
+  // atomic increment exists in KV — a Durable Object would be the strong
+  // fix, documented as overkill for this deployment), and the in-memory
+  // twin applies when the KV binding is absent.
+  const route = key.split('/')[0];
+  const globalKey = 'global/' + route;
+  if (!(await kvAllowRequest(env, globalKey, ROUTE_GLOBAL_CEILING, windowMs))) return false;
+  if (!memAllow(globalKey, ROUTE_GLOBAL_CEILING, windowMs)) return false;
   if (!(await kvAllowRequest(env, key, limit, windowMs))) return false;
+  return memAllow(key, limit, windowMs);
+}
+
+/** Per-isolate sliding window (the in-memory half of [allowRequest]). */
+function memAllow(key, limit, windowMs) {
   const now = Date.now();
   const arr = rateBuckets.get(key) || [];
   while (arr.length && now - arr[0] > windowMs) arr.shift();
@@ -386,6 +407,8 @@ async function allowRequest(env, key, limit, windowMs) {
 const SEND_LIMIT = 30;      // per 5 min per identity
 const SEND_WINDOW_MS = 5 * 60 * 1000;
 const TURN_LIMIT = 20;      // per 5 min per identity
+// v1.23.33 (audit L-74): per-ROUTE global ceiling (see allowRequest).
+const ROUTE_GLOBAL_CEILING = 1000; // per 5 min, cross-identity
 // v1.19.11: ANON_LIMIT (the shared grace-window bucket) was removed together
 // with the grace window — every caller is now an authenticated identity.
 
@@ -508,21 +531,30 @@ async function fsDeleteDoc(projectId, token, path) {
 // the SA path BYPASSES the Firestore rules (works before AND after the
 // locked-rules deploy).
 //
-//   every 30 min: delete /signals docs with expiresAt < now (fallback:
-//   createdAt < now-26h for docs without expiresAt) and /rt_sessions docs
-//   older than 2 h — batched at 100 per run per collection so a burst can
-//   never blow the 30 s CPU budget; the next run continues the sweep.
+//   every 30 min: delete /signals docs older than 26 h by createdAt
+//   (primary), or by expiresAt < now when that query ERRORS (docs whose
+//   createdAt index is broken), or by updatedAt < now-26h as the last tier
+//   (v1.23.33, audit L-75) — and /rt_sessions docs older than 2 h (createdAt
+//   primary, updatedAt fallback). Batched at 100 per run per collection so
+//   a burst can never blow the 30 s CPU budget; the next run continues the
+//   sweep. A doc carrying NONE of the timestamps a tier queries is not
+//   caught by any tier — the app always stamps createdAt on signal docs,
+//   so only hostile writes could produce one (and the rules bound those).
 // ---------------------------------------------------------------------------
 
 const TTL_SIGNAL_MS = 26 * 60 * 60 * 1000; // 24 h doc TTL + 2 h slack
 const TTL_RT_SESSION_MS = 2 * 60 * 60 * 1000; // sessions live <= 10 min
 const TTL_BATCH_LIMIT = 100;
 
-async function ttlSweepCollection(pid, token, collection, primary, fallback) {
-  // primary/fallback: { field, cutoffIso } — the fallback ONLY runs when the
-  // primary QUERY itself errors (never when it merely returns empty), and it
-  // carries its OWN cutoff so a "delete old docs" rule can never become
-  // "delete everything". Mirrors the retired Functions job's behavior.
+async function ttlSweepCollection(pid, token, collection, tiers) {
+  // tiers: [{ field, cutoffIso }, ...] — each tier ONLY runs when the
+  // PREVIOUS query itself ERRORED (never when it merely returns empty),
+  // and every tier carries its OWN cutoff so a "delete old docs" rule can
+  // never become "delete everything". Mirrors the retired Functions job's
+  // behavior. v1.23.33 (audit L-75): generalized from the two-tier
+  // primary/fallback pair to a chain, so signals can try
+  // createdAt -> expiresAt -> updatedAt (a doc missing the first two used
+  // to land in NO queue at all).
   const mkQuery = (q) => ({
     from: [{ collectionId: collection }],
     where: {
@@ -534,14 +566,16 @@ async function ttlSweepCollection(pid, token, collection, primary, fallback) {
     },
     limit: TTL_BATCH_LIMIT,
   });
-  let rows;
-  try {
-    rows = await fsRunQuery(pid, token, mkQuery(primary));
-  } catch (e) {
-    console.warn('ttl(' + collection + ') primary sweep failed:', e && e.message);
-    if (!fallback) return 0;
-    rows = await fsRunQuery(pid, token, mkQuery(fallback));
+  let rows = null;
+  for (const tier of tiers) {
+    try {
+      rows = await fsRunQuery(pid, token, mkQuery(tier));
+      break;
+    } catch (e) {
+      console.warn('ttl(' + collection + ') ' + tier.field + ' sweep failed:', e && e.message);
+    }
   }
+  if (!rows) return 0;
   let deleted = 0;
   for (const r of rows) {
     try {
@@ -566,22 +600,28 @@ async function ttlSweep(env) {
   let sessionsDeleted = 0;
   try {
     // signals: createdAt older than 26 h (24 h doc TTL + 2 h slack);
-    // fallback expiresAt < now for old docs that lack createdAt.
+    // fallback expiresAt < now for old docs that lack createdAt;
+    // last resort updatedAt (v1.23.33, audit L-75).
     signalsDeleted = await ttlSweepCollection(
       pid, token, 'signals',
-      { field: 'createdAt', cutoffIso: new Date(now - TTL_SIGNAL_MS).toISOString() },
-      { field: 'expiresAt', cutoffIso: new Date(now).toISOString() }
+      [
+        { field: 'createdAt', cutoffIso: new Date(now - TTL_SIGNAL_MS).toISOString() },
+        { field: 'expiresAt', cutoffIso: new Date(now).toISOString() },
+        { field: 'updatedAt', cutoffIso: new Date(now - TTL_SIGNAL_MS).toISOString() },
+      ]
     );
   } catch (e) {
     console.warn('ttl signals sweep failed:', e && e.message);
   }
   try {
     // rt_sessions: a session lives <= 10 min; 2 h covers every clock skew +
-    // the kid's delete-on-end path. updatedAt is the same cutoff fallback.
+    // the kid's delete-on-end path. updatedAt is the cutoff fallback.
     sessionsDeleted = await ttlSweepCollection(
       pid, token, 'rt_sessions',
-      { field: 'createdAt', cutoffIso: new Date(now - TTL_RT_SESSION_MS).toISOString() },
-      { field: 'updatedAt', cutoffIso: new Date(now - TTL_RT_SESSION_MS).toISOString() }
+      [
+        { field: 'createdAt', cutoffIso: new Date(now - TTL_RT_SESSION_MS).toISOString() },
+        { field: 'updatedAt', cutoffIso: new Date(now - TTL_RT_SESSION_MS).toISOString() },
+      ]
     );
   } catch (e) {
     console.warn('ttl rt_sessions sweep failed:', e && e.message);
@@ -747,14 +787,26 @@ async function silenceWatchdog(env) {
     if (pushed > 0) {
       // Stamp the episode marker ONLY after at least one owner was reached —
       // a total push failure retries on the next cron pass instead of
-      // silently swallowing the alert.
-      try {
-        await fsPatchFields(pid, token, 'devices/' + encodeURIComponent(r.id), {
-          silentAlertAt: { timestampValue: new Date(now).toISOString() },
-        });
+      // silently swallowing the alert. v1.23.33 (audit L-82): the stamp now
+      // RETRIES once — a single transient PATCH failure used to leave the
+      // episode unrecorded, and the very next 30-min pass re-alerted the
+      // owner for the SAME silence (double-alert).
+      let stamped = false;
+      for (let attempt = 1; attempt <= 2 && !stamped; attempt++) {
+        try {
+          await fsPatchFields(pid, token, 'devices/' + encodeURIComponent(r.id), {
+            silentAlertAt: { timestampValue: new Date(now).toISOString() },
+          });
+          stamped = true;
+        } catch (e) {
+          console.warn(
+            'watchdog: silentAlertAt stamp failed (attempt ' + attempt + ') for ' + r.id + ':',
+            e && e.message
+          );
+        }
+      }
+      if (stamped) {
         console.log('watchdog: alerted owner for ' + r.id + ' (silent ' + hours + ' h)');
-      } catch (e) {
-        console.warn('watchdog: silentAlertAt stamp failed for ' + r.id + ':', e && e.message);
       }
     }
   }
@@ -780,13 +832,18 @@ function extractFcmError(text) {
   }
 }
 
-/** Parse env.SERVICE_ACCOUNT once per call (string or object). */
+/** Parse env.SERVICE_ACCOUNT once per ISOLATE (v1.23.33, audit L-78): the
+ *  secret is immutable for the isolate's lifetime, so the old per-request
+ *  JSON.parse of a multi-KB blob was pure waste on every route + cron tick. */
+let cachedServiceAccount = null;
 function serviceAccount(env) {
+  if (cachedServiceAccount) return cachedServiceAccount;
   const sa =
     typeof env.SERVICE_ACCOUNT === 'string'
       ? safeJsonParse(env.SERVICE_ACCOUNT)
       : env.SERVICE_ACCOUNT;
   if (!sa || !sa.project_id || !sa.client_email || !sa.private_key) return null;
+  cachedServiceAccount = sa;
   return sa;
 }
 
@@ -804,17 +861,11 @@ function safeJsonParse(s) {
 
 let cachedTurnBody = null;
 let cachedTurnExpiresAt = 0; // epoch ms — the credential's REAL death
-// v1.23.17 (realtime post-mortem): when the cached credential was actually
-// MINTED. The old code stamped `expiresAt = now + 12h` on every SERVE —
-// but the credential was minted when the CACHE ENTRY was created, so a
-// long-lived isolate's cache handed out credentials that were ALREADY DEAD
-// (or hours from death) with a fresh-looking expiry. Honest clients honored
-// the lie and cached them for up to 10 MORE hours; every TURN allocation
-// then 401'd — relay=0 on both sides, realtime dead on carrier NATs until
-// the app was restarted (the "realtime worked yesterday, not today" bug).
-// The fix: track the mint time, serve the REAL expiry (mint + TTL), and let
-// the cache die 10 h after the MINT (never after the latest serve).
-let cachedTurnMintedAt = 0; // epoch ms
+// v1.23.17 (realtime post-mortem): the cache window is anchored to the
+// MINT, never to the latest serve — see the mint block in handleTurn.
+// (v1.23.33, audit L-78: the write-only cachedTurnMintedAt global that
+// used to "track" this is gone; the local mintedAt already anchors both
+// the served expiry and the cache window.)
 const TURN_CRED_TTL_SEC = 43200; // 12 h
 // 10 h isolate window counted FROM THE MINT (>= 2 h of true life in every
 // served credential; the response carries the REAL expiresAt so honest
@@ -853,7 +904,11 @@ async function handleTurn(request, env) {
     reason: 'verify_error: ' + (e && e.message),
   }));
   if (!verdict.ok) {
-    return json({ error: 'unauthorized: ' + verdict.reason }, 403);
+    // v1.23.33 (audit L-76): 401 for a BAD/MISSING token (this is a
+    // verification failure, not an identity refusal — matches /api/send,
+    // /api/key and the pairing routes; 403 stays for valid-token-wrong-
+    // identity below).
+    return json({ error: 'unauthorized: ' + verdict.reason }, 401);
   }
   // v1.19.11: OWNER_EMAIL is REQUIRED — a missing secret FAILS CLOSED with
   // 500 instead of silently accepting any token of this Firebase project.
@@ -936,7 +991,6 @@ async function handleTurn(request, env) {
     iceServers: data.iceServers,
     expiresAt: mintedAt + TURN_CRED_TTL_SEC * 1000,
   });
-  cachedTurnMintedAt = mintedAt;
   // v1.23.17: the cache dies 10 h after the MINT (not after the latest
   // serve): a credential is never served past mint+10h, so every holder
   // sees >= 2 h of true life, and the next request after that re-mints.
@@ -1076,6 +1130,12 @@ async function handlePairRegister(request, env) {
   if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
   const id = await pairIdentity(request, env);
   if (id.error) return id.error;
+  // v1.23.33 (audit M-63/M-64): App Check on the pairing channel too —
+  // the header comment always claimed it; now register/poll/report all
+  // actually check it (observation mode until ENFORCE_APP_CHECK='1').
+  if (!(await appCheckOk(request, env))) {
+    return json({ error: 'app_check_failed' }, 403);
+  }
   if (!(await allowRequest(env, 'pairreg/' + id.uid, PAIR_REG_LIMIT, SEND_WINDOW_MS))) {
     return json({ error: 'rate_limited' }, 429);
   }
@@ -1130,6 +1190,26 @@ async function handlePairRegister(request, env) {
     batt = body.batt;
   }
   const chg = typeof body.chg === 'boolean' ? body.chg : null;
+
+  // v1.23.33 (audit M-63): appType is SERVER-DECIDED for ANONYMOUS callers.
+  // The full/owner flavor NEVER registers through this channel — its
+  // direct Firestore write is rules-allowed — so an anonymous session
+  // claiming 'full' is a spoof whose doc would become a fake watchdog-alert
+  // target, a phantom dropdown entry and did=all sweep growth. Account-
+  // sessions and paired kid sessions keep their client-declared type
+  // (kid self-heal forces 'kid' further below regardless).
+  const anonymous = !id.email && id.role !== 'kid';
+  const effectiveAppType = anonymous ? 'kid' : appType;
+
+  // v1.23.33 (audit M-63): the fcmToken is validated with an FCM
+  // validate_only dry-run BEFORE the doc is written — a junk token can no
+  // longer plant a device doc (fake watchdog target / dropdown entry /
+  // did=all sweep growth). Best-effort by design: only an explicit
+  // token-invalid verdict rejects; an FCM 5xx or network hiccup allows
+  // (a legitimate registration must never brick on a Google hiccup).
+  if (fcmToken && (await fcmTokenLooksValid(id.sa, fcmToken)) === false) {
+    return json({ error: 'invalid_fcm_token' }, 400);
+  }
 
   try {
     const token = await getAccessToken(id.sa);
@@ -1208,7 +1288,12 @@ async function handlePairRegister(request, env) {
     // lastSeen may still be fresh (the swap just happened), but the direct
     // heartbeat is what is BROKEN here; refusing with device_linked would
     // make the deadlock permanent.
-    if (existing && existing.accountLinked === true && !kidHeal) {
+    // v1.23.33 (audit L-73): a same-session re-register of its OWN linked
+    // doc skips this guard entirely — keep the link state, refresh the
+    // liveness fields, stamp nothing (a rebindAt here would be a false
+    // "different install" alarm for the owner).
+    const sameSession = !!existing && existing.pairAnonUid === id.uid;
+    if (existing && existing.accountLinked === true && !kidHeal && !sameSession) {
       const seenMs = existing.lastSeen ? Date.parse(existing.lastSeen) : NaN;
       // v1.23.32 (audit H-02): env-tunable stale window — see the constant.
       const staleMs = Number(env.PAIR_REBIND_STALE_MS) || PAIR_REBIND_STALE_MS;
@@ -1257,11 +1342,17 @@ async function handlePairRegister(request, env) {
       // the caller uid binds the doc, and a worker registration always
       // means "not on the account yet" (the owner re-links after reinstall
       // or password change — both need a fresh encrypted delivery anyway).
+      // v1.23.33 (audit L-73): EXCEPT when this very session already owns
+      // the doc AND it is linked — then the link fields are OMITTED from
+      // the PATCH (preserved server-side), so a mid-pairing restart cannot
+      // un-link the phone out from under the token swap.
       pairAnonUid: { stringValue: id.uid },
-      accountLinked: { booleanValue: false },
-      linkedEmail: { stringValue: '' },
-      linkedAt: { nullValue: null },
     };
+    if (!sameSession) {
+      fields.accountLinked = { booleanValue: false };
+      fields.linkedEmail = { stringValue: '' };
+      fields.linkedAt = { nullValue: null };
+    }
     // v1.21.4 (audit M11): a kid-session self-heal writes the doc in its
     // PAIRED state — the phone just recovered from an owner-side delete,
     // not from a reinstall; un-pairing it here would lock it out of every
@@ -1283,7 +1374,9 @@ async function handlePairRegister(request, env) {
     }
     // Client-supplied appType only for NON-kid registrations — the kid
     // self-heal branch above forces 'kid' and must not be overwritten.
-    if (appType && id.role !== 'kid') fields.appType = { stringValue: appType };
+    // v1.23.33 (audit M-63): anonymous callers get the SERVER-decided
+    // 'kid' (see effectiveAppType above), never their claimed type.
+    if (effectiveAppType && id.role !== 'kid') fields.appType = { stringValue: effectiveAppType };
     if (perm) {
       const pf = {};
       for (const [k, v] of Object.entries(perm)) pf[k] = { booleanValue: v };
@@ -1302,7 +1395,45 @@ async function handlePairRegister(request, env) {
     return json({ success: true }, 200);
   } catch (error) {
     console.error('pair/register error:', error && error.message);
-    return json({ error: (error && error.message) || 'internal_error' }, 500);
+    // v1.23.33 (audit L-76): opaque 500 — the old body echoed the upstream
+    // Firestore error (project id and all) to an anonymous caller.
+    return json({ error: 'internal_error' }, 500);
+  }
+}
+
+// v1.23.33 (audit M-63): best-effort FCM token validation via a
+// validate_only dry-run (no message is ever delivered). Returns:
+//   true  — token usable (or the check was inconclusive)
+//   false — FCM explicitly rejected the token for THIS project
+// (UNREGISTERED / SENDER_ID_MISMATCH / INVALID_ARGUMENT verdicts).
+async function fcmTokenLooksValid(sa, fcmToken) {
+  try {
+    const token = await getAccessToken(sa);
+    const res = await fetch(
+      'https://fcm.googleapis.com/v1/projects/' +
+        encodeURIComponent(sa.project_id) + '/messages:send',
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: { token: fcmToken, data: { probe: '1' } },
+          validate_only: true,
+        }),
+      }
+    );
+    if (res.ok) return true;
+    const text = (await res.text()).slice(0, 300);
+    if (res.status === 400 || res.status === 403 || res.status === 404) {
+      if (/UNREGISTERED|SENDER_ID_MISMATCH|INVALID_ARGUMENT|NOT_FOUND/i.test(text)) {
+        console.warn('pair/register: FCM dry-run rejected the token:', text.slice(0, 160));
+        return false;
+      }
+    }
+    console.warn('pair/register: FCM dry-run inconclusive (' + res.status + '), allowing');
+    return true;
+  } catch (e) {
+    console.warn('pair/register: FCM dry-run failed, allowing —', e && e.message);
+    return true;
   }
 }
 
@@ -1379,19 +1510,28 @@ async function verifyAppCheckToken(appToken, env) {
     if (typeof payload.exp !== 'number' || payload.exp < now - 30) return false;
     // Project binding: iss must be this project's App Check issuer, aud the
     // project number. PROJECT_NUMBER is a [vars] entry (public value — it
-    // is embedded in every APK anyway). A missing var degrades to
-    // signature+exp only (still a Google-signed App Check token).
+    // is embedded in every APK anyway).
+    // v1.23.33 (audit L-80): a MISSING var used to degrade to
+    // signature+exp only — i.e. any Google-signed App Check token from ANY
+    // project passed verification. Now it fails CLOSED (observation mode
+    // still allows, with the loud warn below; ENFORCE_APP_CHECK=1 plus a
+    // missing var locks the API — the honest failure, and the deploy log
+    // makes it obvious).
     const pn = env.PROJECT_NUMBER || '';
-    if (pn) {
-      if (payload.iss !== 'https://firebaseappcheck.googleapis.com/' + pn) return false;
-      // v1.22.23 (audit bug 1): App Check's aud claim is a JSON ARRAY
-      // (["projects/1042705255107", "projects/signalalarm"]) —
-      // String(payload.aud) glued it into
-      // "projects/1042705255107,projects/signalalarm", which could NEVER
-      // equal the bare project number, so every honest token failed here.
-      const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-      if (!aud.includes('projects/' + pn) && !aud.includes(pn)) return false;
+    if (!pn) {
+      console.warn(
+        'appcheck: PROJECT_NUMBER var missing — cannot project-bind the token; failing verification'
+      );
+      return false;
     }
+    if (payload.iss !== 'https://firebaseappcheck.googleapis.com/' + pn) return false;
+    // v1.22.23 (audit bug 1): App Check's aud claim is a JSON ARRAY
+    // (["projects/1042705255107", "projects/signalalarm"]) —
+    // String(payload.aud) glued it into
+    // "projects/1042705255107,projects/signalalarm", which could NEVER
+    // equal the bare project number, so every honest token failed here.
+    const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+    if (!aud.includes('projects/' + pn) && !aud.includes(pn)) return false;
     let set = await appCheckKeys();
     let jwk = set.keys.find((k) => k.kid === header.kid);
     if (!jwk) {
@@ -1570,7 +1710,9 @@ async function handlePairToken(request, env, ctx) {
     return json({ token: jwt }, 200);
   } catch (error) {
     console.error('pair/token error:', error && error.message);
-    return json({ error: (error && error.message) || 'internal_error' }, 500);
+    // v1.23.33 (audit L-76): opaque 500 — the mint path used to leak the
+    // upstream Firestore/FCM error text (project id included).
+    return json({ error: 'internal_error' }, 500);
   }
 }
 
@@ -1703,9 +1845,27 @@ async function handleKey(request, env, ctx) {
         from: [{ collectionId: 'devices' }],
         limit: 500,
       });
+      // v1.23.33 (audit L-77): ONE query for every existing media_key_* doc
+      // instead of an N+1 sequential read per device (the owner's presence
+      // tick used to pay ~500 round-trips EVERY sweep). Only genuinely
+      // missing keys go through the atomic create below. A device whose
+      // key doc is missing but which has fallen out of the devices list is
+      // NOT resurrected — junk key docs can no longer grow.
+      const existingKeyRows = await fsRunQuery(pid, token, {
+        from: [{ collectionId: 'config' }],
+        limit: 500,
+      });
+      const existingKeys = {};
+      for (const row of existingKeyRows) {
+        if (!row.id.startsWith('media_key_')) continue;
+        const did = row.id.slice('media_key_'.length);
+        if (row.fields && row.fields.keyB64 && row.fields.keyId) {
+          existingKeys[did] = { keyId: row.fields.keyId, key: row.fields.keyB64 };
+        }
+      }
       const keys = {};
       for (const d of devices) {
-        keys[d.id] = await getOrCreateMediaKey(pid, token, d.id);
+        keys[d.id] = existingKeys[d.id] || (await getOrCreateMediaKey(pid, token, d.id));
       }
       // v1.21.1: rollout observability (docs/SECURITY.md step 3.4
       // pre-flight). The owner phone calls did=all on every presence tick,
@@ -1732,11 +1892,18 @@ async function handleKey(request, env, ctx) {
     }
     const did = kidOk ? verdict.did : (wantDid || '');
     if (!did) return json({ error: 'Missing did' }, 400);
+    // v1.23.33 (audit L-77): a key doc is only ever minted for a REAL
+    // device — the owner asking for did=<junk> used to plant
+    // config/media_key_<junk> forever (which the did=all sweep then fed
+    // back into every future owner response).
+    const deviceDoc = await fsGetDoc(pid, token, 'devices/' + encodeURIComponent(did));
+    if (!deviceDoc) return json({ error: 'device_not_found' }, 404);
     const k = await getOrCreateMediaKey(pid, token, did);
     return json(k, 200);
   } catch (error) {
     console.error('key error:', error && error.message);
-    return json({ error: (error && error.message) || 'internal_error' }, 500);
+    // v1.23.33 (audit L-76): opaque 500 (no upstream Firestore detail).
+    return json({ error: 'internal_error' }, 500);
   }
 }
 
@@ -1744,6 +1911,10 @@ async function handlePairPoll(request, env) {
   if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
   const id = await pairIdentity(request, env);
   if (id.error) return id.error;
+  // v1.23.33 (audit M-63/M-64): App Check on the poll channel too.
+  if (!(await appCheckOk(request, env))) {
+    return json({ error: 'app_check_failed' }, 403);
+  }
   if (!(await allowRequest(env, 'pairpoll/' + id.uid, PAIR_POLL_LIMIT, SEND_WINDOW_MS))) {
     return json({ error: 'rate_limited' }, 429);
   }
@@ -1766,7 +1937,10 @@ async function handlePairPoll(request, env) {
     if (!device) return json({ error: 'pair_not_registered' }, 404);
     if (device.pairAnonUid !== id.uid) {
       // Only the session that registered this device may fetch its link.
-      return json({ error: 'pair_not_registered' }, 409);
+      // v1.23.33 (audit L-76): same code + body as the missing-doc branch —
+      // the old 409/404 split was a free "is this deviceId registered?"
+      // oracle for anyone probing ids.
+      return json({ error: 'pair_not_registered' }, 404);
     }
 
     // v1.19.5: OWNER-VISIBLE LIVENESS. Stamp devices.lastPollAt (throttled
@@ -1838,7 +2012,8 @@ async function handlePairPoll(request, env) {
     return json({ signalId: best.id, payload: best.payload, serve: serves }, 200);
   } catch (error) {
     console.error('pair/poll error:', error && error.message);
-    return json({ error: (error && error.message) || 'internal_error' }, 500);
+    // v1.23.33 (audit L-76): opaque 500 (no upstream Firestore detail).
+    return json({ error: 'internal_error' }, 500);
   }
 }
 
@@ -1870,6 +2045,10 @@ async function handlePairReport(request, env) {
   if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
   const id = await pairIdentity(request, env);
   if (id.error) return id.error;
+  // v1.23.33 (audit M-63/M-64): App Check on the report channel too.
+  if (!(await appCheckOk(request, env))) {
+    return json({ error: 'app_check_failed' }, 403);
+  }
   if (!(await allowRequest(env, 'pairreport/' + id.uid, PAIR_REPORT_LIMIT, SEND_WINDOW_MS))) {
     return json({ error: 'rate_limited' }, 429);
   }
@@ -1897,7 +2076,8 @@ async function handlePairReport(request, env) {
     if (!device) return json({ error: 'pair_not_registered' }, 404);
     if (device.pairAnonUid !== id.uid) {
       // Only the session that registered this device may report on its docs.
-      return json({ error: 'pair_not_registered' }, 409);
+      // v1.23.33 (audit L-76): same body + code as missing — no oracle.
+      return json({ error: 'pair_not_registered' }, 404);
     }
     const signal = await fsGetDoc(pid, token, 'signals/' + encodeURIComponent(signalId));
     if (!signal || signal.targetDeviceId !== deviceId ||
@@ -1914,7 +2094,8 @@ async function handlePairReport(request, env) {
     return json({ success: true, reason: code }, 200);
   } catch (error) {
     console.error('pair/report error:', error && error.message);
-    return json({ error: (error && error.message) || 'internal_error' }, 500);
+    // v1.23.33 (audit L-76): opaque 500 (no upstream detail).
+    return json({ error: 'internal_error' }, 500);
   }
 }
 
@@ -1971,11 +2152,15 @@ export default {
   },
 
   async fetch(request, env, ctx) {
+    // v1.23.33 (audit L-78): EXACT pathname matches only — the old
+    // .endsWith() routing sent /foo/turn and /anything/health into the
+    // handlers (suffix spoofing surface, plus path confusion in logs).
+    // /turn and /health stay as exact legacy aliases for pre-v1.18 clients.
     const path = new URL(request.url).pathname.toLowerCase();
-    if (path === '/api/health' || path.endsWith('/health')) {
+    if (path === '/api/health' || path === '/health') {
       return handleHealth(request, env);
     }
-    if (path === '/api/turn' || path.endsWith('/turn')) {
+    if (path === '/api/turn' || path === '/turn') {
       return handleTurn(request, env);
     }
     if (path === '/api/pair/register') {
@@ -2046,6 +2231,13 @@ export default {
       // legitimate use for it.
       if (verdict.role === 'kid') {
         return json({ error: 'forbidden: kid session' }, 403);
+      }
+      // v1.23.33 (audit M-64): App Check on the push trigger — the header
+      // comment had claimed "every new route" since v1.21.0, but /api/send
+      // (and the three pairing routes, fixed in their handlers) never
+      // actually checked the header.
+      if (!(await appCheckOk(request, env))) {
+        return json({ error: 'app_check_failed' }, 403);
       }
       const identity = 'id:' + verdict.email;
       if (!(await allowRequest(env, 'send/' + identity, SEND_LIMIT, SEND_WINDOW_MS))) {
@@ -2157,7 +2349,10 @@ export default {
       return json({ success: true }, 200);
     } catch (error) {
       console.error('Error:', error && error.message);
-      return json({ error: (error && error.message) || 'internal_error' }, 500);
+      // v1.23.33 (audit L-76): opaque 500 — the old body could echo
+      // upstream Firestore/FCM error text (project id included) to the
+      // caller. The full detail stays in the worker log.
+      return json({ error: 'internal_error' }, 500);
     }
   },
 };

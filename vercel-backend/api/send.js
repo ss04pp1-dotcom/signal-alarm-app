@@ -131,6 +131,13 @@ export default async function handler(req, res) {
 
     const data = snap.data();
     const targetDeviceId = data.targetDeviceId;
+    // v1.23.33 (audit L-79): a signal doc without targetDeviceId used to hit
+    // devices/undefined and 500 here, while the Worker path answers 404
+    // device_not_found — the two backends now agree on the contract.
+    if (!targetDeviceId || typeof targetDeviceId !== 'string') {
+      await snap.ref.update({ status: 'expired', reason: 'device_not_found' });
+      return res.status(404).json({ error: 'Device not found' });
+    }
 
     const deviceSnap = await db.collection('devices').doc(targetDeviceId).get();
     if (!deviceSnap.exists) {

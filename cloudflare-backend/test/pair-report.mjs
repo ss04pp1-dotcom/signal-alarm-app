@@ -151,7 +151,10 @@ store.set('signals/sig_1', {
     payload: { stringValue: 'CIPHERTEXT' },
   });
   const r = await post(mintIdToken('anon-OTHER'), { deviceId: 'dev_V2556', signalId: 'sig_2', reason: 'decrypt_failed' });
-  check('foreign session -> 409', r.status === 409);
+  // v1.23.33 (audit L-76): the old 409/404 split was an existence oracle —
+  // a foreign session now gets the SAME 404 pair_not_registered as a
+  // missing doc, so probing deviceIds learns nothing.
+  check('foreign session -> 404 (same as missing doc)', r.status === 404);
   check('foreign report stamped nothing', store.get('signals/sig_2').status.stringValue === 'sent');
 }
 
