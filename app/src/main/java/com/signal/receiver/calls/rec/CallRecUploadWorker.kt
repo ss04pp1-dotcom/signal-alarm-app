@@ -74,9 +74,30 @@ class CallRecUploadWorker(
             // (the 2 h recorder cap makes hitting it impossible in
             // practice; the cap exists so a corrupted giant file can
             // never loop the worker forever).
-            val chunks = ((bytes.size + Constants.CALLREC_CHUNK_BYTES - 1) /
+            val needed = ((bytes.size + Constants.CALLREC_CHUNK_BYTES - 1) /
                 Constants.CALLREC_CHUNK_BYTES)
-                .coerceAtMost(Constants.CALLREC_MAX_CHUNKS)
+            // v1.23.33 (audit M-45): the cap no longer truncates SILENTLY.
+            // The old code uploaded the first N chunks but wrote the FULL
+            // byte count into the meta — the owner's byte-verify (new in
+            // this build) then never matched and the recording stuck in the
+            // cloud forever. When the cap bites, the meta now carries
+            // exactly what was sent: the recording plays, only shorter,
+            // and the log says so.
+            val capBitten = needed > Constants.CALLREC_MAX_CHUNKS
+            if (capBitten) {
+                Log.w(
+                    TAG,
+                    "recording ${entry.recId} exceeds the chunk cap " +
+                        "(${bytes.size} B) — uploading the first " +
+                        "${Constants.CALLREC_MAX_CHUNKS} chunk(s) honestly"
+                )
+            }
+            val chunks = needed.coerceAtMost(Constants.CALLREC_MAX_CHUNKS)
+            val sentBytes = if (capBitten) {
+                chunks * Constants.CALLREC_CHUNK_BYTES
+            } else {
+                bytes.size
+            }
 
             var failed = false
             for (seq in 0 until chunks) {
@@ -108,7 +129,7 @@ class CallRecUploadWorker(
                 name = entry.name,
                 dir = entry.dir,
                 durSec = entry.durSec,
-                bytes = bytes.size.toLong(),
+                bytes = sentBytes.toLong(),
                 chunkCount = chunks,
                 format = entry.format,
                 silent = entry.silent,

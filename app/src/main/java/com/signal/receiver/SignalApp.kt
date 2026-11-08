@@ -346,6 +346,11 @@ class SignalApp : Application(), Configuration.Provider {
      * phone within one heartbeat cycle (~15 min) at the latest.
      */
     suspend fun presenceTick() {
+        // v1.23.33 (audit M-51): drain delivered-mark retries that failed
+        // their bounded backoff (a non-terminal doc re-dispatches after the
+        // 30-min dedupe window — the self-firing-alarm bug).
+        runCatching { com.signal.receiver.handler.SignalHandler.retryPendingDelivered(this) }
+
         CrashGuard.crumb("presence tick")
         // v1.21.0: the full ordered chain (sign-in -> derived-key restore ->
         // pairing -> media keys -> registration) on EVERY wake path, so a

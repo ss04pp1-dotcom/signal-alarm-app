@@ -149,25 +149,34 @@ class AlarmAudioManager(
     }
 
     /**
-     * v1.22.3 (audit correctness): set the alarm stream volume from the
-     * owner's persisted Alarm Volume setting (0..100) instead of blindly
-     * forcing MAX — the Settings slider was dead until now. A value ≥ 100
-     * still forces MAX (the old "Find My Device" behavior).
+     * v1.23.33 (audit M-49): the DOCUMENTED §9 policy, implemented at last.
+     * LIMITATIONS.md has promised since v1.22.x that the app "does NOT
+     * raise the alarm volume to maximum silently — only from 0 to ~1/3 of
+     * max on the first alarm". The code did the opposite: it set the alarm
+     * stream to the owner's percent (default 70) on EVERY alarm,
+     * overriding the holder's explicit alarm-stream choice (and LOWERING
+     * it when they kept it high). Now: a SILENCED (0) stream is lifted to
+     * ~1/3 of max — audible, never max, never the owner percent; any
+     * non-zero configured level is the user's own choice and stands.
+     * [volumePercent] stays in the signature (the Settings slider) but no
+     * longer overrides a configured level.
      */
     private fun applyAlarmStreamVolume(volumePercent: Int) {
         val am = audioManager
         val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-        if (max > 0) {
-            // v1.22.25 (audit 1.6): remember the pre-alarm level so
-            // stopInternal() can put it back.
-            savedStreamVolume = runCatching {
-                am.getStreamVolume(AudioManager.STREAM_ALARM)
-            }.getOrDefault(-1)
-            val target = ((max * volumePercent.coerceIn(0, 100)) / 100).coerceIn(0, max)
+        if (max <= 0) return
+        // v1.22.25 (audit 1.6): remember the pre-alarm level so
+        // stopInternal() can put it back (no-op when nothing moved).
+        val current = runCatching {
+            am.getStreamVolume(AudioManager.STREAM_ALARM)
+        }.getOrDefault(-1)
+        savedStreamVolume = current
+        if (current == 0) {
+            val floor = (max / 3).coerceAtLeast(1).coerceAtMost(max)
             runCatching {
                 am.setStreamVolume(
                     AudioManager.STREAM_ALARM,
-                    target,
+                    floor,
                     0, // no UI flag (silent)
                 )
             }

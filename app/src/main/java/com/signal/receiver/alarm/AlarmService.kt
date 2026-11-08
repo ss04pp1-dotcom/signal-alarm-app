@@ -90,6 +90,8 @@ class AlarmService : LifecycleService() {
         // not yet been consumed by a START (see snoozeAlarm /
         // cancelScheduledSnooze).
         @Volatile private var snoozeArmed = false
+    /** v1.23.33 (audit M-48): the running alarm's TEST-ness (snooze PI). */
+    @Volatile private var currentIsTest = false
 
         private fun isRunning(): Boolean = instance?._running?.value == true
 
@@ -304,6 +306,9 @@ class AlarmService : LifecycleService() {
         )
         currentSignal = signal
         val isTest = intent.getBooleanExtra(Constants.EXTRA_TEST, false)
+        // v1.23.33 (audit M-48): the snooze PI carries the test marker —
+        // a snoozed TEST alarm used to re-fire as a REAL one.
+        currentIsTest = isTest
 
         // Acquire wake lock for the duration of the alarm.
         acquireWakeLock()
@@ -407,6 +412,7 @@ class AlarmService : LifecycleService() {
             message = sig?.message,
             signalType = sig?.type?.name,
             timestamp = sig?.createdAt ?: System.currentTimeMillis(),
+            isTest = currentIsTest,
         )
         val am = getSystemService<android.app.AlarmManager>()!!
         val triggerAt = System.currentTimeMillis() + Constants.SNOOZE_DURATION_MS
@@ -443,7 +449,21 @@ class AlarmService : LifecycleService() {
         // a process death must find (and cancel) the armed snooze.
         clearPersistedSnooze(this)
         val am = getSystemService<android.app.AlarmManager>() ?: return
-        am.cancel(AlarmActionReceiver.pendingIntent(this, Constants.ACTION_START_ALARM))
+        // v1.23.33 (audit M-48): the PI slot is per-signalId now — cancel
+        // every slot this instance can name: the current signal, the
+        // persisted twin's id, and the legacy empty-id slot.
+        val ids = listOfNotNull(
+            currentSignal?.signalId?.takeIf { it.isNotBlank() },
+            runCatching {
+                snoozePrefs(this).getString(KEY_SNOOZE_SIGNAL_ID, null)
+            }.getOrNull()?.takeIf { it.isNotBlank() },
+            "",
+        ).distinct()
+        ids.forEach { id ->
+            am.cancel(
+                AlarmActionReceiver.pendingIntent(this, Constants.ACTION_START_ALARM, signalId = id)
+            )
+        }
     }
 
     /**

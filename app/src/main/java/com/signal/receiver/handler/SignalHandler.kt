@@ -18,6 +18,8 @@ import com.signal.receiver.realtime.RealtimeService
 import com.signal.receiver.realtime.RealtimeSignaling
 import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.SignalApp
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import com.signal.receiver.model.Signal
 import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
@@ -145,7 +147,16 @@ object SignalHandler {
         }
 
         // 2. Persist locally.
-        history.append(signal.copy(status = SignalStatus.received))
+        // v1.23.33 (audit M-50): set_password/account_link carry their
+        // SECRET in `message` (the new PIN itself). The cloud copy of the
+        // field is wiped when the handler consumes it, but the LOCAL
+        // history JSON kept the plaintext PIN on disk until Settings→Clear
+        // history. History never needs the secret — blanked at the boundary.
+        val historySafe = if (
+            signal.type == SignalType.set_password ||
+            signal.type == SignalType.account_link
+        ) signal.copy(message = "") else signal
+        history.append(historySafe.copy(status = SignalStatus.received))
 
         // 3. Route. `failed` suppresses the "delivered" write below so a
         //    permission failure is reported as failed (not overwritten).
@@ -1430,10 +1441,55 @@ object SignalHandler {
             }
         }
 
-        // 4. Mark delivered (best-effort; if Firestore is offline, skip).
+        // 4. Mark delivered.
         if (!failed && !skipDelivered) {
-            runCatching { app.firestoreRepository.markSignalDelivered(signal.signalId) }
-                .onFailure { Log.w(TAG, "Could not mark delivered: ${it.message}") }
+            // v1.23.33 (audit M-51): the terminal write is no longer
+            // fire-and-forget. A failure left the doc non-TERMINAL; once
+            // the 30-minute dedupe window passed, a later catch-up pass
+            // re-dispatched the signal — an alarm could re-fire ~30+
+            // minutes after the fact, all by itself. Bounded backoff now
+            // (2 s / 8 s); if it still fails, the next presence tick
+            // retries once more via markPendingDelivered.
+            app.appScope.launch {
+                var attempt = 0
+                while (attempt < 3) {
+                    val ok = runCatching {
+                        withTimeoutOrNull(10_000L) {
+                            app.firestoreRepository.markSignalDelivered(signal.signalId)
+                        }
+                    }.getOrNull()?.isSuccess == true
+                    if (ok) return@launch
+                    attempt++
+                    Log.w(TAG, "delivered-mark attempt $attempt/3 failed for ${signal.signalId}")
+                    if (attempt < 3) kotlinx.coroutines.delay(if (attempt == 1) 2_000L else 8_000L)
+                }
+                // Still failing — park it for the next presence tick.
+                pendingDeliveredRetry.add(signal.signalId)
+            }
+        }
+    }
+
+    /** v1.23.33 (audit M-51): delivered-writes that failed all 3 attempts;
+     *  the presence tick retries them once before its heartbeat. */
+    private val pendingDeliveredRetry =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Called by the presence tick — drain failed delivered-marks. */
+    fun retryPendingDelivered(app: com.signal.receiver.SignalApp) {
+        if (pendingDeliveredRetry.isEmpty()) return
+        val ids = pendingDeliveredRetry.toList()
+        pendingDeliveredRetry.clear()
+        app.appScope.launch {
+            ids.forEach { id ->
+                runCatching {
+                    withTimeoutOrNull(10_000L) {
+                        app.firestoreRepository.markSignalDelivered(id)
+                    }
+                }.onFailure {
+                    Log.w(TAG, "delivered retry failed again for $id: ${it.message}")
+                    pendingDeliveredRetry.add(id)
+                }
+            }
         }
     }
 }

@@ -105,21 +105,36 @@ class AlarmActionReceiver : BroadcastReceiver() {
             message: String? = null,
             signalType: String? = null,
             timestamp: Long = -1L,
+            isTest: Boolean = false,
         ): PendingIntent {
             val intent = Intent(context, AlarmActionReceiver::class.java).apply {
                 this.action = action
-                putExtra(Constants.EXTRA_SIGNAL_ID, signalId)
+                // v1.23.33 (audit M-48): a BLANK signalId rides as null (a
+                // cold-start re-fire used to resurrect "" as an id), and
+                // the TEST marker is carried so a snoozed test stays a
+                // test instead of ringing as a REAL alarm.
+                putExtra(Constants.EXTRA_SIGNAL_ID, signalId.takeIf { it.isNotBlank() })
                 title?.let { putExtra(Constants.EXTRA_TITLE, it) }
                 message?.let { putExtra(Constants.EXTRA_MESSAGE, it) }
                 signalType?.let { putExtra(Constants.EXTRA_SIGNAL_TYPE, it) }
                 if (timestamp > 0) putExtra(Constants.EXTRA_TIMESTAMP, timestamp)
+                if (isTest) putExtra(Constants.EXTRA_TEST, true)
             }
+            // v1.23.33 (audit M-48): the requestCode derives from the ACTION
+            // **AND the signalId**. The old action-only code shared ONE slot
+            // across every snooze: the second snooze's FLAG_UPDATE_CURRENT
+            // rewrote the FIRST's payload while it was still armed, so the
+            // first alarm re-fired with the second's title/message/id.
             return PendingIntent.getBroadcast(
                 context,
-                action.hashCode() and 0xFFFF,
+                piRequestCode(action, signalId),
                 intent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
         }
+
+        /** v1.23.33 (audit M-48): the per-alarm PI slot key. */
+        fun piRequestCode(action: String, signalId: String): Int =
+            (action.hashCode() xor signalId.hashCode()) and 0x7FFFFFFF
     }
 }
