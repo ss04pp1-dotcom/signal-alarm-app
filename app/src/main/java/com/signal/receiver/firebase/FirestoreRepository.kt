@@ -631,12 +631,31 @@ class FirestoreRepository(
             .set(
                 mapOf(
                     "accountLinked" to true,
-                    "linkedEmail" to accountEmail,
+                    // v1.23.32 (audit H-04): the FULL account email used to sit
+                    // in the devices doc in plaintext — a Firestore console /
+                    // leaked-dump reader saw the owner's identity on every
+                    // linked phone. Nothing in the app ever reads this field
+                    // back (it is a diagnostic hint only), so a MASKED form
+                    // carries the same information with none of the PII.
+                    "linkedEmail" to maskEmail(accountEmail),
                     "linkedAt" to Timestamp.now(),
                 ),
                 com.google.firebase.firestore.SetOptions.merge(),
             )
             .await()
+    }
+
+    /** v1.23.32 (audit H-04): "owner@gmail.com" -> "o•••@•••.com" — enough
+     *  to tell WHICH account, not enough to BE the account. */
+    private fun maskEmail(email: String): String {
+        val at = email.indexOf('@')
+        if (at <= 0) return "•"
+        val local = email.substring(0, at)
+        val domain = email.substring(at + 1)
+        val localMasked = if (local.length <= 1) "•" else local.take(1) + "•••"
+        val dot = domain.indexOf('.')
+        val domainMasked = if (dot <= 0) "•••" else "•••" + domain.substring(dot)
+        return "$localMasked@$domainMasked"
     }
 
     /**
@@ -1099,7 +1118,7 @@ class FirestoreRepository(
      *  ever exists in Firestore ("record → send → keep nothing" flow).
      *  Also drops the audioBase64 payload from any doc we keep (paranoia).
      *  Best-effort: a failure here never blocks the new recording. */
-    suspend fun clearPreviousAudio(targetDeviceId: String) {
+    suspend fun clearPreviousAudio(targetDeviceId: String, excludeSignalId: String? = null) {
         runCatching {
             // Equality-only query: Firestore merges the two single-field
             // indexes automatically — no composite index needed.
@@ -1111,6 +1130,10 @@ class FirestoreRepository(
             snapshot.documents
                 .filter { it.contains("audioBase64") }
                 .forEach { doc ->
+                    // v1.23.32 (audit H-08): never delete the LIVE attempt's
+                    // own doc — the sweep now runs AFTER the send, while the
+                    // new doc is mid-flight.
+                    if (doc.id == excludeSignalId) return@forEach
                     runCatching {
                         // Delete the whole doc — a finished audio signal has
                         // no further purpose and must not linger anywhere.
@@ -1125,7 +1148,7 @@ class FirestoreRepository(
      *  so only the LATEST photos ever exist in Firestore. This also sweeps
      *  payloads whose post-receive field-wipe never ran (e.g. the owner's
      *  app was closed when the photos arrived). Best-effort, never blocks. */
-    suspend fun clearPreviousImages(targetDeviceId: String) {
+    suspend fun clearPreviousImages(targetDeviceId: String, excludeSignalId: String? = null) {
         runCatching {
             listOf(SignalType.snapshot, SignalType.screenshot).forEach { t ->
                 val snapshot = fs.collection(Constants.FS_COLLECTION_SIGNALS)
@@ -1139,6 +1162,10 @@ class FirestoreRepository(
                             it.contains("screenshotBase64")
                     }
                     .forEach { doc ->
+                        // v1.23.32 (audit H-08): same live-doc exclusion as
+                        // clearPreviousAudio — the new capture's OWN doc must
+                        // survive the sweep that follows its send.
+                        if (doc.id == excludeSignalId) return@forEach
                         runCatching { doc.reference.delete().await() }
                     }
             }
