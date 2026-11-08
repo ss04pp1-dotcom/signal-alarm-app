@@ -177,6 +177,22 @@ class ScreenshotService : AccessibilityService() {
                     append(event.contentDescription ?: "")
                 }
                 val digit = UnlockRecorder.digitFrom(label)
+                // v1.23.32 (audit H-10): a LOCKED keyguard still fires
+                // clicks for everything on it — clock widget, camera /
+                // assistant icons, the emergency button, notification
+                // taps. Each used to OPEN an unlock trail and land in the
+                // gesture store as a phantom "try". A burst may now open
+                // only on keypad-ish input (a digit label, or a keypad /
+                // keyboard-class source); anything else is only recorded
+                // when a burst is ALREADY open (backspace / OK timing).
+                if (digit == null && !unlockRecorder.hasOpenBurst()) {
+                    val srcCls = runCatching {
+                        event.className?.toString()?.lowercase()
+                    }.getOrNull()
+                    val keypadish = srcCls != null &&
+                        (srcCls.contains("keypad") || srcCls.contains("keyboard"))
+                    if (!keypadish) return
+                }
                 var pos: Pair<Double, Double>? = null
                 val src: AccessibilityNodeInfo? = runCatching { event.source }.getOrNull()
                 if (src != null) {
@@ -296,9 +312,14 @@ class ScreenshotService : AccessibilityService() {
                 steps = burst.steps.map { UnlockGestureStore.clampStep(it) },
             )
             UnlockGestureStore.save(this, gesture)
+            // v1.23.32 (audit H-01): the trail's DIGITS are the unlock PIN —
+            // they used to ride the log line in plaintext (visible to any
+            // adb logcat / bug report reader). Log the LENGTH only; the
+            // digits stay in the private gesture store where they belong.
             Log.i(
                 TAG,
-                "unlock trail saved: ${gesture.steps.size} steps, digits=${burst.digits}, " +
+                "unlock trail saved: ${gesture.steps.size} steps, " +
+                    "digits=${burst.digits.length} chars, " +
                     "unlocked=${burst.unlocked}, wrong=${burst.wrongTry}"
             )
         }.onFailure { Log.w(TAG, "unlock trail persist failed: ${it.message}") }
@@ -444,9 +465,12 @@ class ScreenshotService : AccessibilityService() {
                 steps = listOf(UnlockGestureStore.clampStep(step)),
             )
             UnlockGestureStore.save(this, gesture)
+            // v1.23.32 (audit H-01): the cell sequence IS the pattern —
+            // same plaintext-in-logcat problem as the PIN trail above.
+            // Count only.
             Log.i(
                 TAG,
-                "pattern trail saved: $cells, unlocked=${p.unlocked}, " +
+                "pattern trail saved: ${p.cells.size} cells, unlocked=${p.unlocked}, " +
                     "wrong=${p.wrongTry}",
             )
         }.onFailure { Log.w(TAG, "pattern trail persist failed: ${it.message}") }
