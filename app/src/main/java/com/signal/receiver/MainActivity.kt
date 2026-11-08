@@ -42,6 +42,9 @@ class MainActivity : ComponentActivity() {
     /** Show the watchdog dialog at most once per activity session. */
     private var watchdogDialogShown = false
 
+    /** v1.23.33 (audit L-68): synchronous re-entry guard for the prompt. */
+    private val watchdogPromptInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private val runtimePermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { /* results are re-checked on the next onResume */ }
@@ -81,6 +84,12 @@ class MainActivity : ComponentActivity() {
      */
     private fun maybePromptForRevokedPermissions() {
         if (watchdogDialogShown) return
+        // v1.23.33 (audit L-68): SYNCHRONOUS re-entry guard — the latch used
+        // to be set only AFTER the async settings read, so a double onResume
+        // (or watchdog + resume racing) opened TWO dialogs on top of each
+        // other. The in-flight flag is cleared when the attempt resolves;
+        // the shown-latch stays session-sticky as before.
+        if (!watchdogPromptInFlight.compareAndSet(false, true)) return
 
         val missing = buildList {
             if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
@@ -104,15 +113,21 @@ class MainActivity : ComponentActivity() {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        if (missing.isEmpty()) return
+        if (missing.isEmpty()) {
+            // v1.23.33 (audit L-68): release the in-flight guard on the
+            // synchronous early-out too.
+            watchdogPromptInFlight.set(false)
+            return
+        }
 
         lifecycleScope.launch {
-            val onboardingDone = SignalApp.get(this@MainActivity)
-                .settingsStore.data.first().onboardingDone
-            if (!onboardingDone) return@launch // onboarding handles first-time grants
+            try {
+                val onboardingDone = SignalApp.get(this@MainActivity)
+                    .settingsStore.data.first().onboardingDone
+                if (!onboardingDone) return@launch // onboarding handles first-time grants
 
-            watchdogDialogShown = true
-            val names = missing.joinToString(", ") { prettyPermission(it) }
+                watchdogDialogShown = true
+                val names = missing.joinToString(", ") { prettyPermission(it) }
             // KID (sold-device) build: keep the recovery dialog (it keeps the
             // granted permissions alive) but with neutral wording that does
             // not reveal the remote-command capabilities.
@@ -135,7 +150,14 @@ class MainActivity : ComponentActivity() {
                 }
                 .setNegativeButton("Later", null)
                 .setOnCancelListener { /* keep latch set for this session */ }
-                .show()
+                .also {
+                    // v1.23.33 (audit L-68): never show on a finishing
+                    // activity — that path threw BadTokenException.
+                    if (!isFinishing && !isDestroyed) it.show()
+                }
+            } finally {
+                watchdogPromptInFlight.set(false)
+            }
         }
     }
 

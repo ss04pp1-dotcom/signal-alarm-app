@@ -119,9 +119,20 @@ class LinkApplyService : Service() {
         applyJob?.cancel()
         serviceScope.cancel()
         releaseWakeLock()
-        // Anything still waiting must not hang until the caller timeout.
-        pending.forEach { (_, d) -> runCatching { d.complete(false) } }
+        // v1.23.33 (audit L-13): the blanket-false used to fire the INSTANT
+        // onDestroy ran — every still-waiting caller got a hard false even
+        // when its apply was inside the final flush. The completions now
+        // wait out a short grace on a scope that survives this service's
+        // cancellation (an apply that managed to complete in the window
+        // already removed its entry from `pending`).
+        val stillPending = pending.toMap()
         pending.clear()
+        if (stillPending.isNotEmpty()) {
+            CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+                delay(2_000L)
+                stillPending.forEach { (_, d) -> runCatching { d.complete(false) } }
+            }
+        }
         super.onDestroy()
     }
 
@@ -143,6 +154,10 @@ class LinkApplyService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
 
     private fun acquireWakeLock() {
+        // v1.23.33 (audit L-13): REUSE a held lock — a second onStartCommand
+        // used to overwrite the reference without releasing, leaking the
+        // first lock until its timeout burned battery behind a dead apply.
+        if (wakeLock?.isHeld == true) return
         runCatching {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SignalApp:linkApply").apply {
