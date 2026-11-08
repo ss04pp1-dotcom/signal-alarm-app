@@ -538,7 +538,20 @@ class ScreenControlViewModel(
                 }
 
                 // ---- 2. pick the best trail THIS phone holds for THAT phone
+                // v1.23.33 (audit L-26): import quiescence. The pull ACK can
+                // arrive BEFORE the last ugrec chunk has been assembled and
+                // saved (the ack rides the reliable lane, chunks may trail on
+                // the lossy one) — picking immediately then replayed a STALE
+                // stored trail while the fresh one was still landing. Wait
+                // for the import counter to stop moving first.
                 val target = _ui.value.targetDeviceId
+                var lastImported = pullImported.get()
+                for (i in 0 until 12) { // up to ~2.4 s of quiet
+                    delay(200L)
+                    val nowImported = pullImported.get()
+                    if (nowImported == lastImported) break
+                    lastImported = nowImported
+                }
                 val trails = withContext(Dispatchers.IO) {
                     UnlockGestureStore.list(app).filter { it.targetDeviceId == target }
                 }

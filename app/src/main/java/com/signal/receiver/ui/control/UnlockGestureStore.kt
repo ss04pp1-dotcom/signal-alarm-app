@@ -53,6 +53,9 @@ object UnlockGestureStore {
     /** The whole store stays tiny; a single gesture file is bounded too. */
     const val MAX_POINTS_PER_STEP = 64
 
+    /** v1.23.33 (audit L-29): the file schema this build writes/reads. */
+    const val SCHEMA_VERSION = 1
+
     /** v1.23.33 (audit M-25): WireAssembler flood caps. */
     const val MAX_ASSEMBLING_GIDS = 128
     const val MAX_DELIVERED_GIDS = 512
@@ -110,11 +113,22 @@ object UnlockGestureStore {
 
     private fun prune(context: Context) {
         runCatching {
+            // v1.23.33 (audit L-29): pruned by the SAME clock the list is
+            // ordered by — createdAtMs from the JSON. The old lastModified
+            // sort disagreed with the listing order whenever the two clocks
+            // diverged (restored backups, adb pushes), deleting the WRONG
+            // "oldest" entry.
             val files = dir(context).listFiles()
                 ?.filter { it.isFile && it.name.endsWith(".json") }
-                ?.sortedByDescending { it.lastModified() }
+                ?.mapNotNull { f ->
+                    val at = runCatching {
+                        JSONObject(f.readText()).optLong("createdAt", 0L)
+                    }.getOrDefault(0L)
+                    (f to at)
+                }
+                ?.sortedByDescending { it.second }
                 ?: return
-            files.drop(MAX_SAVED).forEach { it.delete() }
+            files.drop(MAX_SAVED).forEach { it.first.delete() }
         }
     }
 
@@ -135,6 +149,11 @@ object UnlockGestureStore {
 
     private fun decode(text: String): UnlockGesture? {
         val o = runCatching { JSONObject(text) }.getOrNull() ?: return null
+        // v1.23.33 (audit L-29): the schema version is finally READ. A file
+        // from a FUTURE schema (an older phone restored a backup made by a
+        // newer app) must not decode into silently-wrong shapes — skip it.
+        val v = o.optInt("v", 1)
+        if (v < 1 || v > SCHEMA_VERSION) return null
         val id = o.optString("id")
         if (id.isBlank()) return null
         val arr = o.optJSONArray("steps") ?: return null

@@ -421,7 +421,10 @@ private fun activityPowerViewModel(): PowerViewModel {
     val owner = remember(context) {
         var c: android.content.Context = context
         while (c !is ComponentActivity && c is ContextWrapper) c = c.baseContext
-        c as ComponentActivity
+        // v1.23.33 (audit L-34): guarded cast — a non-activity context used
+        // to ClassCastException raw; now a clear error names the problem.
+        c as? ComponentActivity
+            ?: error("PowerConsoleScreen must be hosted in a ComponentActivity")
     }
     return viewModel(viewModelStoreOwner = owner)
 }

@@ -57,12 +57,10 @@ class PowerViewModel(
             ) }
             loadDevices()
         }
-        viewModelScope.launch {
-            while (true) {
-                kotlinx.coroutines.delay(60_000L)
-                loadDevices(quiet = true)
-            }
-        }
+        // v1.23.33 (audit L-34): the forever 60 s poll is GONE — it kept
+        // reading device docs the whole time the ViewModel lived, screen or
+        // no screen. Freshness is covered where it matters: ON_RESUME
+        // (OnResumeEffect) and every dropdown expansion.
     }
 
     /** ON_RESUME of the Power screens — re-reads grants + device docs. */
@@ -124,9 +122,6 @@ class PowerViewModel(
     /** The currently selected OTHER phone (null = own phone / none). */
     fun selectedDevice(): DeviceInfo? = _ui.value.devices
         .find { it.deviceId == _ui.value.targetDeviceId }
-
-    fun selectedCfg(): Map<String, Long> =
-        AdminPowers.parse(selectedDevice()?.powerCfg)
 
     /** The Power screens' LOCAL group needs the grant checkers + openers. */
     val permissionManager: com.signal.receiver.permission.PermissionManager
