@@ -84,7 +84,14 @@ fun QuranListScreen(onOpenSurah: (Int) -> Unit, onBack: (() -> Unit)? = null) {
             if (q.isEmpty()) surahIndex
             else surahIndex.filter {
                 it.nameBn.contains(q) || it.meaningBn.contains(q) ||
-                    it.nameAr.contains(q) || it.number.toString() == q.bengaliDigitsToAscii()
+                    it.nameAr.contains(q) ||
+                        it.number.toString() == q ||
+                        // v1.23.33 (audit L-38): ASCII digits match too —
+                        // the shared BengaliDigits converter (the private
+                        // duplicate below is gone).
+                        com.signal.receiver.ui.kid.islamic.BengaliDigits
+                            .searchKey(it.number.toString()) ==
+                            com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(q)
             }
         }
         val akMatch = q.isNotEmpty() && ("আয়াতুল কুরসি".contains(q) || "কুরসি".contains(q))
@@ -126,19 +133,6 @@ fun QuranListScreen(onOpenSurah: (Int) -> Unit, onBack: (() -> Unit)? = null) {
                 SurahIndexCard(entry = entry, cached = cached, onClick = { onOpenSurah(entry.number) })
             }
         }
-    }
-}
-
-/** "১১২" -> "112" so Bengali-number search also works. */
-private fun String.bengaliDigitsToAscii(): String = buildString {
-    for (c in this@bengaliDigitsToAscii) {
-        append(
-            when (c) {
-                '০' -> '0'; '১' -> '1'; '২' -> '2'; '৩' -> '3'; '৪' -> '4'
-                '৫' -> '5'; '৬' -> '6'; '৭' -> '7'; '৮' -> '8'; '৯' -> '9'
-                else -> c
-            }
-        )
     }
 }
 

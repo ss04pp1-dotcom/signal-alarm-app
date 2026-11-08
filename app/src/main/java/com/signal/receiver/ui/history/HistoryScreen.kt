@@ -15,6 +15,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -55,7 +56,9 @@ fun HistoryScreen(viewModel: HistoryViewModel = viewModel()) {
             // dedupes on load AND append, but a crash here costs the whole
             // app, so never hand LazyColumn a duplicate key even if a
             // poisoned file somehow slips through.
-            val unique = items.distinctBy { it.signalId }
+            // v1.23.33 (audit L-46): keyed to items — the dedup used to
+            // re-run on EVERY recomposition of this list.
+            val unique = remember(items) { items.distinctBy { it.signalId } }
             items(unique, key = { it.signalId }) { signal -> SignalItem(signal) }
         }
     }

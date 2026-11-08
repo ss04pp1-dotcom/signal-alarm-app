@@ -17,6 +17,26 @@ object BengaliDigits {
         for (c in this@toBn) append(map[c] ?: c)
     }
 
+    /**
+     * v1.23.33 (audit L-38): the reverse direction, finally. The global
+     * search compared typed ASCII digits against Bengali-rendered content
+     * one-way — searching "112" never matched "১১২" (and vice versa).
+     */
+    fun String.toAsciiDigits(): String = buildString {
+        for (c in this@toAsciiDigits) {
+            append(
+                when (c) {
+                    '০' -> '0'; '১' -> '1'; '২' -> '2'; '৩' -> '3'; '৪' -> '4'
+                    '৫' -> '5'; '৬' -> '6'; '৭' -> '7'; '৮' -> '8'; '৯' -> '9'
+                    else -> c
+                }
+            )
+        }
+    }
+
+    /** Normalize BOTH sides of a search: ASCII digits, lowercase, trimmed. */
+    fun searchKey(s: String): String = s.toAsciiDigits().trim().lowercase()
+
     fun Int.toBn(): String = toString().toBn()
 
     fun Long.toBn(): String = toString().toBn()

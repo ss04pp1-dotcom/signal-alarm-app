@@ -211,12 +211,10 @@ fun OnboardingScreen(
             add("Location" to state.permLocation)
             add("Camera & Mic" to (state.permCamera && state.permMicrophone))
             add("Overlay" to state.permOverlay)
-            if (AppMode.KID &&
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                !state.permScreenshot
-            ) {
-                add("Restricted settings" to state.permScreenshot)
-            }
+            // v1.23.33 (audit L-43): "Restricted settings" is a HINT step
+            // for the same grant as "Screenshot" (the TIRAMISU walk that
+            // leads to enabling the accessibility service) — it used to
+            // count the SAME missing permission twice in the progress line.
             add("Screenshot" to state.permScreenshot)
             if (!AppMode.KID) add("Notifications" to state.permNotifications)
             add("Full-Screen Intent" to state.permFullScreen)

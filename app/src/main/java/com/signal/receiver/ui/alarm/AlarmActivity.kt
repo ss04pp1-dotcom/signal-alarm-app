@@ -174,7 +174,11 @@ private fun AlarmScreen(
     // dismissed screen must never strand a ringing siren the holder can no
     // longer reach (the activity is excluded from recents, and on Android
     // 13+ there is no notification to reopen it from).
-    BackHandler(enabled = isKidStop) { onStop() }
+    // v1.23.33 (audit L-42): the OWNER build used to let back simply
+    // finish() while the siren kept ringing somewhere behind it — the same
+    // stranded-siren hazard the kid path already guards against. Back =
+    // stop on every ringing path now.
+    BackHandler(enabled = !isMessageOnly) { onStop() }
     val bgColor = if (isMessageOnly) Color(0xFF0A101A) else Color(0xFF1A0A0A)
     val accentColor = if (isMessageOnly) Color(0xFF1976D2) else Color(0xFFD32F2F)
     val glowColor = accentColor.copy(alpha = 0.15f)

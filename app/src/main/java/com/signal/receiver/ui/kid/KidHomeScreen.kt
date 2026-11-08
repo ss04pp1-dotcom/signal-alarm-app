@@ -186,7 +186,11 @@ fun KidHomeScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Security,
-                            contentDescription = "Permission Status",
+                            // v1.23.33 (audit L-37): everything around this
+                            // icon is Bengali/religious — an English TalkBack
+                            // label broke the disguise for screen-reader
+                            // users.
+                            contentDescription = "সেটিংস",
                             modifier = Modifier.size(20.dp),
                         )
                     }

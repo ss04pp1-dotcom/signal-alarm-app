@@ -280,6 +280,8 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
  */
 @Composable
 private fun DiagnosticsSection() {
+        val crashScope = rememberCoroutineScope()
+
     val context = LocalContext.current
     var showDetails by remember { mutableStateOf(false) }
 
@@ -354,7 +356,11 @@ private fun DiagnosticsSection() {
             ) { Text("Share") }
             OutlinedButton(
                 onClick = {
-                    CrashGuard.clear(context)
+                    // v1.23.33 (audit L-45): disk delete off the click
+                    // thread (StrictMode/ANR territory on a big report).
+                    crashScope.launch(Dispatchers.IO) {
+                        CrashGuard.clear(context)
+                    }
                     report = null
                 },
                 enabled = report != null,

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -394,18 +395,33 @@ fun SearchScreen(onOpenSurah: (Int) -> Unit, onBack: (() -> Unit)? = null) {
                     EmptyHint("উপরে কিছু লিখে খুঁজুন — সূরার নাম, দোয়া বা হাদিস")
                 }
             } else {
-                val q = query.trim()
-                // v1.22.30: search covers the FULL 114-surah index (cloud
-                // surahs open + download on tap), plus the pinned AK card.
-                val surahHits = com.signal.receiver.ui.kid.islamic.data.surahIndex.filter {
-                    it.nameBn.contains(q) || it.meaningBn.contains(q) || it.nameAr.contains(q)
+                // v1.23.33 (audit L-41 + L-38): the 3-source scan is
+                // keyed to the query (it used to re-run on EVERY
+                // recomposition), and matching runs through BengaliDigits
+                // .searchKey so "112" matches "১১২" both ways.
+                val q = com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(query)
+                val surahHits = remember(q) {
+                    com.signal.receiver.ui.kid.islamic.data.surahIndex.filter {
+                        com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(it.nameBn).contains(q) ||
+                            com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(it.meaningBn).contains(q) ||
+                            it.nameAr.contains(q) ||
+                            it.number.toString() == q
+                    }
                 }
-                val akHit = "আয়াতুল কুরসি".contains(q) || "কুরসি".contains(q)
-                val duaHits = com.signal.receiver.ui.kid.islamic.data.duaCategories.flatMap { c ->
-                    c.duas.filter { it.bn.contains(q) }.map { c.titleBn to it }
+                val akHit = remember(q) {
+                    "আয়াতুল কুরসি".contains(q) || "কুরসি".contains(q)
                 }
-                val hadithHits = com.signal.receiver.ui.kid.islamic.data.hadithList.filter {
-                    it.bn.contains(q)
+                val duaHits = remember(q) {
+                    com.signal.receiver.ui.kid.islamic.data.duaCategories.flatMap { c ->
+                        c.duas.filter {
+                            com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(it.bn).contains(q)
+                        }.map { c.titleBn to it }
+                    }
+                }
+                val hadithHits = remember(q) {
+                    com.signal.receiver.ui.kid.islamic.data.hadithList.filter {
+                        com.signal.receiver.ui.kid.islamic.BengaliDigits.searchKey(it.bn).contains(q)
+                    }
                 }
                 if (!akHit && surahHits.isEmpty() && duaHits.isEmpty() && hadithHits.isEmpty()) {
                     item { EmptyHint("কিছু পাওয়া যায়নি") }
@@ -425,11 +441,22 @@ fun SearchScreen(onOpenSurah: (Int) -> Unit, onBack: (() -> Unit)? = null) {
                         onOpenSurah(s.number)
                     }
                 }
+                // v1.23.33 (audit L-41): these rows used to LOOK tappable
+                // (ripple, pressed state) while their onClick was empty —
+                // visually inert text rows now.
                 items(duaHits) { (cat, d) ->
-                    SearchResultRow(title = d.bn.take(60) + "…", subtitle = "দোয়া • $cat") { }
+                    SearchResultRow(
+                        title = d.bn.take(60) + "…",
+                        subtitle = "দোয়া • $cat",
+                        clickable = false,
+                    )
                 }
                 items(hadithHits) { h ->
-                    SearchResultRow(title = h.bn.take(60) + "…", subtitle = "হাদিস • ${h.ref}") { }
+                    SearchResultRow(
+                        title = h.bn.take(60) + "…",
+                        subtitle = "হাদিস • ${h.ref}",
+                        clickable = false,
+                    )
                 }
             }
         }
@@ -437,15 +464,22 @@ fun SearchScreen(onOpenSurah: (Int) -> Unit, onBack: (() -> Unit)? = null) {
 }
 
 @Composable
-private fun SearchResultRow(title: String, subtitle: String, onClick: () -> Unit) {
+private fun SearchResultRow(
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit = {},
+    // v1.23.33 (audit L-41): false = an inert text row (no ripple, no
+    // pressed state) — dua/hadith search hits have nowhere to open.
+    clickable: Boolean = true,
+) {
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = KidPalette.White,
         shadowElevation = 1.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(0.dp),
-        onClick = onClick,
+            .padding(0.dp)
+            .then(if (clickable) Modifier.clickable(onClick = onClick) else Modifier),
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(
