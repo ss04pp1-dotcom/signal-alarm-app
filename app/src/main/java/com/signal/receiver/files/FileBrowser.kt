@@ -121,15 +121,30 @@ object FileBrowser {
      * refers to an existing directory we can read.
      */
     fun isSafeDirectory(rawPath: String): Boolean {
+        // v1.23.33 (audit M-46): the ONE jail (see [jailedFile]) — this used
+        // to be the first of FOUR hand-copied canonicalize-and-prefix checks.
+        val dir = jailedFile(rawPath) ?: return false
+        return dir.isDirectory && dir.canRead()
+    }
+
+    /**
+     * v1.23.33 (audit M-46): THE storage-root jail — one implementation for
+     * every caller (browse, download, peek). Canonicalizes [rawPath] and
+     * returns the File only when it sits INSIDE the shared-storage root;
+     * null = rejected (escape attempt, unreadable path, gone). This is the
+     * app's #1 security control — a hardening fix lands HERE now, once,
+     * instead of in four drifting copies.
+     */
+    fun jailedFile(rawPath: String?): File? {
+        if (rawPath.isNullOrBlank()) return null
         val root = storageRoot()
         val canonical = try {
-            File(rawPath).canonicalPath
+            File(rawPath.trim()).canonicalPath
         } catch (_: Exception) {
-            return false
+            return null
         }
-        if (canonical != root && !canonical.startsWith("$root/")) return false
-        val dir = File(canonical)
-        return dir.isDirectory && dir.canRead()
+        if (canonical != root && !canonical.startsWith("$root/")) return null
+        return File(canonical)
     }
 
     /**
@@ -140,19 +155,12 @@ object FileBrowser {
      */
     fun listDirectory(context: Context, rawPath: String?): Listing? {
         val root = storageRoot()
-        val target = when {
-            rawPath.isNullOrBlank() || rawPath.trim() == PATH_ROOT -> File(root)
-            else -> File(rawPath.trim())
+        // v1.23.33 (audit M-46): the ONE jail (see [jailedFile]).
+        val dir = if (rawPath.isNullOrBlank() || rawPath.trim() == PATH_ROOT) {
+            File(root)
+        } else {
+            jailedFile(rawPath) ?: return null
         }
-
-        // Canonicalize + jail-check BEFORE touching the filesystem further.
-        val canonical = try {
-            target.canonicalPath
-        } catch (_: Exception) {
-            return null
-        }
-        if (canonical != root && !canonical.startsWith("$root/")) return null
-        val dir = File(canonical)
         if (!dir.isDirectory) return null
 
         val children = dir.listFiles() ?: return null
@@ -162,10 +170,17 @@ object FileBrowser {
         // photos / videos / downloads, which is what the owner's default
         // view (and the owner request behind it) wants at the top. The
         // owner's app re-sorts its copy locally for the other modes.
-        val sorted = children.sortedWith(
-            compareByDescending<File> { it.isDirectory }
-                .thenByDescending { safeLastModified(it) }
-        )
+        // v1.23.33 (audit M-47): ONE stat pass, then sort on the cached
+        // values — the comparator used to stat() BOTH files on EVERY
+        // comparison (~2n·log n syscalls; a 20k-file folder froze for
+        // seconds behind one tap).
+        val sorted = children
+            .map { Triple(it, it.isDirectory, safeLastModified(it)) }
+            .sortedWith(
+                compareByDescending<Triple<File, Boolean, Long>> { it.second }
+                    .thenByDescending { it.third }
+            )
+            .map { it.first }
 
         val total = sorted.size
         val shown = sorted.take(Constants.FILE_LIST_MAX_ENTRIES)

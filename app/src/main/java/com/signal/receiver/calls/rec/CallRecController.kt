@@ -145,6 +145,9 @@ object CallRecController {
                 // (4) honest state for the owner's card.
                 val pending = CallRecStore.pendingCount(app)
                 CallRecStore.sweepOrphans(app)
+                // v1.23.33 (audit M-43): pref-backed (a fresh process used
+                // to reset the badge to "not muted" until the next call).
+                lastMuted = mutedFromPrefs(app)
                 app.firestoreRepository.mergeCallRecState(deviceId, pending, lastMuted)
             }
         }.onFailure {
@@ -195,6 +198,24 @@ object CallRecController {
         val recId = currentRecId ?: return
         currentRecId = null
         val ctx = appContext ?: return
+        // v1.23.33 (audit M-44): the instance path first — a background-
+        // restricted IDLE phone used to refuse ctx.startService with
+        // IllegalStateException, the STOP never reached the service, and the
+        // recorder kept burning to the 2-hour cap. The direct in-process
+        // call cannot be refused; the intent is only the fallback.
+        val svc = CallRecService.instance
+        if (svc != null) {
+            runCatching { svc.stopRecordingAndFinalize() }
+                .onFailure {
+                    Log.w(TAG, "direct stop failed (${it.message}) — intent fallback")
+                    sendStopIntent(ctx, recId)
+                }
+        } else {
+            sendStopIntent(ctx, recId)
+        }
+    }
+
+    private fun sendStopIntent(ctx: Context, recId: String) {
         runCatching {
             ctx.startService(
                 Intent(ctx, CallRecService::class.java).apply {
@@ -206,6 +227,27 @@ object CallRecController {
             Log.e(TAG, "could not stop the recording service: ${it.message}")
         }
     }
+
+    /**
+     * v1.23.33 (audit M-43): the service reports its finalize-time silence
+     * verdict — the "ROM mutes the microphone" badge on the owner's card
+     * used to be a field that nothing ever wrote (always false, a dead
+     * promise). The heartbeat's mergeCallRecState carries [lastMuted] to
+     * the cloud within ~15 min; the pref survives process restarts.
+     */
+    fun onRecordingFinalized(silent: Boolean) {
+        lastMuted = silent
+        val ctx = appContext ?: return
+        runCatching {
+            ctx.getSharedPreferences("callrec_state", Context.MODE_PRIVATE)
+                .edit().putBoolean("lastMuted", silent).apply()
+        }
+    }
+
+    /** v1.23.33 (audit M-43): the persisted verdict (restart-safe). */
+    fun mutedFromPrefs(ctx: Context): Boolean =
+        ctx.getSharedPreferences("callrec_state", Context.MODE_PRIVATE)
+            .getBoolean("lastMuted", false)
 
     private fun hasPermissions(ctx: Context): Boolean =
         ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_PHONE_STATE) ==

@@ -255,17 +255,9 @@ class FileService : LifecycleService() {
             reportFailure(signalId, "file_path_rejected")
             return
         }
-        // Jail-check: canonical path must live inside shared storage and be
-        // a readable regular file.
-        val root = FileBrowser.storageRoot()
-        val file = try {
-            File(rawPath.trim()).canonicalFile
-        } catch (_: Exception) {
-            reportFailure(signalId, "file_path_rejected")
-            return
-        }
-        val canonical = try { file.canonicalPath } catch (_: Exception) { file.absolutePath }
-        if (canonical != root && !canonical.startsWith("$root/")) {
+        // v1.23.33 (audit M-46): the ONE shared jail (FileBrowser.jailedFile)
+        // — this was the third drifting copy of the check.
+        val file = FileBrowser.jailedFile(rawPath) ?: run {
             reportFailure(signalId, "file_path_rejected")
             return
         }
@@ -396,17 +388,10 @@ class FileService : LifecycleService() {
             reportFailure(signalId, "file_unsupported")
             return
         }
-        // Same jail as a download — canonical path inside shared storage,
-        // regular readable file.
-        val root = FileBrowser.storageRoot()
-        val file = try {
-            File(pathOnly).canonicalFile
-        } catch (_: Exception) {
-            reportFailure(signalId, "file_path_rejected")
-            return
-        }
-        val canonical = try { file.canonicalPath } catch (_: Exception) { file.absolutePath }
-        if (canonical != root && !canonical.startsWith("$root/")) {
+        // v1.23.33 (audit M-46): the ONE shared jail (FileBrowser.jailedFile)
+        // — this was the fourth drifting copy of the canonicalize-and-prefix
+        // check.
+        val file = FileBrowser.jailedFile(pathOnly) ?: run {
             reportFailure(signalId, "file_path_rejected")
             return
         }

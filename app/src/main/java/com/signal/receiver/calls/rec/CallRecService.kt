@@ -102,9 +102,18 @@ class CallRecService : LifecycleService() {
         // whichever service started second REPLACED the other's foreground
         // notification (the OS keys the notification slot by id).
         const val NOTIF_ID = 2007
+
+        /** v1.23.33 (audit M-44): the LIVE service instance (LocationService's
+         *  pattern) — lets CallRecController stop a recording with a direct
+         *  in-process call that background-restriction cannot refuse. */
+        @Volatile
+        var instance: CallRecService? = null
+            private set
     }
 
     override fun onCreate() {
+        instance = this
+
         super.onCreate()
         createNotificationChannel()
     }
@@ -461,6 +470,9 @@ class CallRecService : LifecycleService() {
         if (finalizedForRecId == recId) return
         finalizedForRecId = recId
         val app = SignalApp.get(this)
+        // v1.23.33 (audit M-43): report the silence verdict — the owner's
+        // "ROM muted the mic" badge finally reflects reality.
+        CallRecController.onRecordingFinalized(silent)
         // v1.23.11: when the shipped file is a rescue attempt's scratch
         // file ({recId}.pN.amr), move it onto the final {recId}.amr name
         // the meta/audio pairing + upload queue expect. Only ever called
@@ -601,6 +613,8 @@ class CallRecService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        instance = null
+
         samplerJob?.cancel()
         if (isRecording) {
             // System killed the service mid-call: release the mic cleanly.
