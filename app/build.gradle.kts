@@ -774,8 +774,8 @@ android {
         //      dropped, dim wake lock swapped for a bright one; the
         //      Light (un-dim) quick key does the brightness half by
         //      hand. Both phones should update.
-        versionCode = 147
-        versionName = "1.23.31"
+        versionCode = 148
+        versionName = "1.23.32"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
