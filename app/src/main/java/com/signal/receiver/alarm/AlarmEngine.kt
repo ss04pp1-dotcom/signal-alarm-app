@@ -71,8 +71,9 @@ class AlarmEngine(
         // (several hundred ms) saw "nothing to stop" and DROPPED the
         // command; the siren then rang to its 5-min cap while the owner
         // tapped a dead STOP button. stop() now ALSO records a timestamped
-        // pending-stop latch, and startAlarm() consumes a FRESH one (<=60 s)
-        // before the siren ever starts. In-memory only — it covers the
+        // pending-stop latch, and startAlarm() consumes a FRESH one (<=10 s,
+        // SCOPED to the alarm that was ringing — v1.23.32 audit H-11) before
+        // the siren ever starts. In-memory only — it covers the
         // startup race, not process death (the PERSISTED snooze flag covers
         // that half; see AlarmService).
         AlarmService.notePendingStop()

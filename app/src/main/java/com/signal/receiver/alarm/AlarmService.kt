@@ -97,24 +97,55 @@ class AlarmService : LifecycleService() {
         // v1.23.12 (audit 4): PENDING-STOP latch — the startup-race half of
         // the "early STOP was dropped" fix. AlarmEngine.stop() records a
         // timestamp even when there is nothing to stop yet; startAlarm()
-        // consumes a FRESH one (<=60 s) before the siren ever starts.
+        // consumes a FRESH one (<=10 s, signal-scoped — v1.23.32 audit
+        // H-11) before the siren ever starts.
         // ------------------------------------------------------------------
         @Volatile private var pendingStopAtMs = 0L
-        private const val PENDING_STOP_FRESH_MS = 60_000L
+
+        // v1.23.32 (audit H-11): the latch is now SCOPED to the alarm that
+        // was ringing when the stop landed (null when nothing rang — the
+        // pure startup-race case). Unscoped, every successful STOP left
+        // the latch armed for the whole window and the NEXT alarm inside
+        // it was silently eaten (startAlarm consumed a stop that was never
+        // meant for it).
+        @Volatile private var pendingStopTargetId: String? = null
+
+        // v1.23.32 (audit H-11): 60 s was ~100x the startup race this latch
+        // exists to cover (startForegroundService dispatch ->
+        // onStartCommand, sub-second). 10 s stays generous and stops a
+        // stale latch from swallowing fresh alarms.
+        private const val PENDING_STOP_FRESH_MS = 10_000L
 
         /** Record that the owner asked for a stop RIGHT NOW — consumed by
          *  the next START if it lands inside the startup race window. */
         fun notePendingStop() {
             pendingStopAtMs = SystemClock.elapsedRealtime()
+            pendingStopTargetId =
+                if (isRunning()) instance?.currentSignal?.signalId else null
         }
 
-        /** Consume + report a FRESH (<=60 s) pending stop. Stale latches
-         *  (an old STOP long since irrelevant) never block a new alarm. */
-        fun consumePendingStop(): Boolean {
+        /** The stop has been DELIVERED for real — drop the latch so it can
+         *  never swallow a later, unrelated alarm. */
+        fun clearPendingStop() {
+            pendingStopAtMs = 0L
+            pendingStopTargetId = null
+        }
+
+        /** Consume + report a FRESH (<=10 s) pending stop aimed at
+         *  [startingSignalId] (or at nothing — the startup race). */
+        fun consumePendingStop(startingSignalId: String?): Boolean {
             val at = pendingStopAtMs
             if (at == 0L) return false
+            val target = pendingStopTargetId
             pendingStopAtMs = 0L
-            return SystemClock.elapsedRealtime() - at <= PENDING_STOP_FRESH_MS
+            pendingStopTargetId = null
+            if (SystemClock.elapsedRealtime() - at > PENDING_STOP_FRESH_MS) return false
+            if (target != null && startingSignalId != null &&
+                target != startingSignalId
+            ) {
+                return false
+            }
+            return true
         }
 
         // ------------------------------------------------------------------
@@ -198,6 +229,10 @@ class AlarmService : LifecycleService() {
             // it used to leave the 5-minute re-fire scheduled, so a remotely
             // stopped alarm rang again.
             Constants.ACTION_STOP_ALARM -> {
+                // v1.23.32 (audit H-11): the stop has now been DELIVERED —
+                // drop the pending-stop latch too, or it stays armed and
+                // eats the next alarm inside the window.
+                clearPendingStop()
                 satisfyForegroundContract()
                 cancelScheduledSnooze()
                 stopSelfSafely()
@@ -246,15 +281,19 @@ class AlarmService : LifecycleService() {
         // latched by AlarmEngine.stop() — honor a FRESH one BEFORE the siren
         // starts: the owner already changed their mind, so satisfy the FGS
         // contract and leave quietly instead of ringing to the 5-min cap.
-        if (consumePendingStop()) {
+        // v1.23.32 (audit H-11): the latch is signal-scoped — only a stop
+        // aimed at THIS alarm (or at nothing, the startup race) can
+        // silence it; a stale stop from an earlier alarm no longer does.
+        val startingSignalId = intent.getStringExtra(Constants.EXTRA_SIGNAL_ID)
+            ?: "local_${System.currentTimeMillis()}"
+        if (consumePendingStop(startingSignalId)) {
             Log.i(tag, "pending STOP consumed before the siren started — not ringing")
             satisfyForegroundContract()
             stopSelfSafely()
             return
         }
         val signal = Signal(
-            signalId = intent.getStringExtra(Constants.EXTRA_SIGNAL_ID)
-                ?: "local_${System.currentTimeMillis()}",
+            signalId = startingSignalId,
             type = SignalType.fromWire(intent.getStringExtra(Constants.EXTRA_SIGNAL_TYPE))
                 ?: SignalType.alarm,
             title = intent.getStringExtra(Constants.EXTRA_TITLE) ?: getString(R.string.alarm_title),
