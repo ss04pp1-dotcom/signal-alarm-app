@@ -98,4 +98,88 @@ class PayloadCryptoTest {
         assertFalse(p1 == p2)
         PayloadCrypto.setDerivedKey(null)
     }
+
+    // ------------------------------------------------------------------
+    // v1.23.33 (audit M-59): the CURRENT format (enc3, live since v1.21.0)
+    // finally has tests — every prior case pinned enc2/enc1/plain only, so
+    // a regression in the server-key path would have shipped silently.
+    // ------------------------------------------------------------------
+
+    @org.junit.After
+    fun resetKeysAfterEach() {
+        PayloadCrypto.resetForTest()
+    }
+
+    private val kidRaw = ByteArray(32) { (it + 1).toByte() }
+    private val otherRaw = ByteArray(32) { (it + 101).toByte() }
+    private val kidKeyId = "dev_KID01#aa11bb22"
+    private val otherKeyId = "dev_OWNR2#cc33dd44"
+
+    @Test
+    fun `enc3 round trip with this device's server key`() {
+        PayloadCrypto.setPrimaryServerKey(kidKeyId, kidRaw)
+        assertTrue(PayloadCrypto.hasV3Key())
+        assertEquals(kidKeyId, PayloadCrypto.primaryKeyId())
+        val plain = "enc3 media bytes".toByteArray()
+        val payload = PayloadCrypto.encryptToPayload(plain)
+        assertTrue("payload=$payload", payload.startsWith("enc3:$kidKeyId:"))
+        val decoded = PayloadCrypto.decodePayload(payload)
+        assertNotNull(decoded)
+        assertTrue(java.util.Arrays.equals(plain, decoded))
+    }
+
+    @Test
+    fun `unknown keyId decodes to null instead of throwing`() {
+        PayloadCrypto.setPrimaryServerKey(kidKeyId, kidRaw)
+        val payload = PayloadCrypto.encryptToPayload("secret".toByteArray())
+        // Simulate a phone that never registered the kid's key.
+        PayloadCrypto.resetForTest()
+        assertNull(PayloadCrypto.decodePayload(payload))
+    }
+
+    @Test
+    fun `owner phone decodes a kid payload via addServerKey (decode-only)`() {
+        PayloadCrypto.setPrimaryServerKey(kidKeyId, kidRaw)
+        val plain = "cross-device".toByteArray()
+        val payload = PayloadCrypto.encryptToPayload(plain)
+        // The OWNER phone holds the kid's key as a DECODE-ONLY key — it must
+        // never become the owner's own write key.
+        PayloadCrypto.resetForTest()
+        PayloadCrypto.addServerKey(kidKeyId, kidRaw)
+        PayloadCrypto.setPrimaryServerKey(otherKeyId, otherRaw)
+        val decoded = PayloadCrypto.decodePayload(payload)
+        assertNotNull(decoded)
+        assertTrue(java.util.Arrays.equals(plain, decoded))
+        assertEquals(otherKeyId, PayloadCrypto.primaryKeyId())
+    }
+
+    @Test
+    fun `multi-device keys coexist and route by keyId`() {
+        PayloadCrypto.setPrimaryServerKey(kidKeyId, kidRaw)
+        PayloadCrypto.addServerKey(otherKeyId, otherRaw)
+        val kidPayload = PayloadCrypto.encryptToPayload("kid writes".toByteArray())
+        PayloadCrypto.setPrimaryServerKey(otherKeyId, otherRaw)
+        val otherPayload = PayloadCrypto.encryptToPayload("other writes".toByteArray())
+        assertTrue(kidPayload.startsWith("enc3:$kidKeyId:"))
+        assertTrue(otherPayload.startsWith("enc3:$otherKeyId:"))
+        // Both decode regardless of which is primary right now.
+        assertNotNull(PayloadCrypto.decodePayload(kidPayload))
+        assertNotNull(PayloadCrypto.decodePayload(otherPayload))
+    }
+
+    @Test
+    fun `no v3 key still falls back to enc2 write`() {
+        PayloadCrypto.setDerivedKey(keyA)
+        val payload = PayloadCrypto.encryptToPayload("fallback".toByteArray())
+        assertTrue(payload.startsWith("enc2:"))
+    }
+
+    @Test
+    fun `malformed enc3 payloads return null`() {
+        PayloadCrypto.setPrimaryServerKey(kidKeyId, kidRaw)
+        assertNull(PayloadCrypto.decodePayload("enc3:"))
+        assertNull(PayloadCrypto.decodePayload("enc3:$kidKeyId:"))
+        assertNull(PayloadCrypto.decodePayload("enc3:$kidKeyId:!!!not-base64!!!"))
+        assertNull(PayloadCrypto.decodePayload("enc3:$kidKeyId:" + Base64.getEncoder().encodeToString(ByteArray(3))))
+    }
 }

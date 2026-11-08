@@ -18,7 +18,6 @@ build/
 
 # Gradle files
 .gradle/
-build/
 
 # Local configuration file (sdk path, etc)
 local.properties
@@ -46,9 +45,11 @@ keystore.properties
 # NDK
 .cxx/
 
-# Node (for functions/)
-functions/node_modules/
-functions/.runtimeconfig.json
+# Node
+# v1.23.33 (audit L-89): the functions/ rules are gone — that directory
+# was removed in the v1.19.2 backend consolidation; node_modules is covered
+# by the root-level ignores below where it actually exists.
+node_modules/
 
 # Firebase CLI
 .firebase/

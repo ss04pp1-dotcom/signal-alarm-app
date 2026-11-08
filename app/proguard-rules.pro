@@ -54,6 +54,11 @@
 -keepattributes *Annotation*, InnerClasses, Signature, Exceptions
 
 # kotlinx.serialization
+# v1.23.33 (audit L-86): SUBSUMPTION NOTE — the blanket
+# "-keep class com.signal.receiver.** { *; }" above already covers every
+# rule in this section and the model keeps below. They stay DELIBERATELY:
+# if the blanket is ever narrowed (the planned follow-up to shrink the
+# APK), these targeted rules must already be in place, exactly correct.
 -keepattributes RuntimeVisibleAnnotations,AnnotationDefault
 -keep,includedescriptorclasses class com.signal.receiver.**$$serializer { *; }
 -keepclassmembers class com.signal.receiver.** {

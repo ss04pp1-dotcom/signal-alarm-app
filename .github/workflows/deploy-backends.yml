@@ -1,5 +1,11 @@
 name: Deploy Backends (v1.19.2)
 
+# v1.23.33 (audit M-68): least-privilege GITHUB_TOKEN — this workflow never
+# pushes, comments or releases anything; the default token scope (which can
+# include write on some repo settings) is narrowed to contents: read.
+permissions:
+  contents: read
+
 # =============================================================================
 # ONE workflow for ALL backend services (audit B1..B7):
 #
@@ -482,7 +488,11 @@ jobs:
             echo "::error::OWNER_EMAIL secret not set. The locked rules authorize exactly ONE account email — deploy cannot proceed without it. Set the secret to the shared account's email, then re-run with deploy_rules=true."
             exit 1
           fi
-          sed "s/__OWNER_EMAIL__/$OWNER_EMAIL/g" firestore-rules/firestore.rules > /tmp/rules.deploy
+          # v1.23.33 (audit L-88): sed is GONE — an OWNER_EMAIL containing
+          # sed metacharacters (&, /, \) used to silently corrupt the rules
+          # template. python one-liner (kept single-line on purpose — see the
+          # v1.23.7 note about multi-line python in YAML block scalars).
+          python3 -c 'import sys; e=sys.argv[1]; sys.stdout.write(open("firestore-rules/firestore.rules").read().replace("__OWNER_EMAIL__", e))' "$OWNER_EMAIL" > /tmp/rules.deploy
           if grep -q '__OWNER_EMAIL__' /tmp/rules.deploy; then
             echo "::error::Placeholder substitution failed."; exit 1
           fi
@@ -496,7 +506,10 @@ jobs:
           echo "RULES_VERSION=$RULES_VERSION" >> "$GITHUB_ENV"
           echo "rules version: $RULES_VERSION"
           cp /tmp/rules.deploy firestore-rules/firestore.rules
-          echo "rules prepared for owner: $OWNER_EMAIL"
+          # v1.23.33 (audit L-88): the owner email never lands in CI logs —
+          # masked to the same shape the app itself uses (first char only).
+          OLOCAL="${OWNER_EMAIL%%@*}"; ODOMAIN="${OWNER_EMAIL#*@}"
+          echo "rules prepared for owner: ${OLOCAL:0:1}•••@•••.${ODOMAIN##*.} (len ${#OWNER_EMAIL})"
 
       - name: Delete legacy onSignalCreated (best-effort, no billing needed)
         id: legacy_delete

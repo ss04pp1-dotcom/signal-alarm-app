@@ -2,6 +2,21 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- v1.23.33 (audit M-56): package visibility for the OEM battery /
+         autostart deep links. On Android 11+ (targetSdk 30+) resolveActivity
+         filters invisible packages — without these entries the Huawei/Vivo/
+         MIUI/ColorOS/Samsung/Asus systemmanager intents resolved to null and
+         the permission chain silently fell into the generic battery list. -->
+    <queries>
+        <package android:name="com.huawei.systemmanager" />
+        <package android:name="com.vivo.abe" />
+        <package android:name="com.vivo.permissionmanager" />
+        <package android:name="com.miui.securitycenter" />
+        <package android:name="com.coloros.safecenter" />
+        <package android:name="com.samsung.android.lool" />
+        <package android:name="com.asus.mobilemanager" />
+    </queries>
+
     <!-- Normal permissions (auto-granted at install) -->
     <uses-permission android:name="android.permission.INTERNET" />
     

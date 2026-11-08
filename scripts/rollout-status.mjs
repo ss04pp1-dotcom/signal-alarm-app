@@ -178,7 +178,15 @@ async function main() {
     console.log('  lastPollAt   : ' + (f.lastPollAt ? f.lastPollAt + ' (' + ageMin(f.lastPollAt) + 'm ago)' : 'never'));
     console.log('  rebindAt     : ' + (f.rebindAt ? f.rebindAt + ' (' + ageMin(f.rebindAt) + 'm ago)' : 'never'));
     console.log('  fcmToken     : ' + (f.fcmToken ? 'set (' + String(f.fcmToken).length + ' chars)' : (f.fcmToken === '' ? 'EMPTY STRING' : 'missing')));
-    console.log('  linkedEmail  : ' + (f.linkedEmail || 'missing'));
+    // v1.23.33 (audit L-87): linkedEmail is printed MASKED — pre-H-04 docs
+    // carry the FULL account email, and this output lands in CI logs.
+    const le = String(f.linkedEmail || '');
+    const leMasked = !le
+      ? 'missing'
+      : (le.includes('@')
+          ? le.slice(0, 1) + '•••@' + (le.slice(le.indexOf('@') + 1).includes('.') ? '•••' + le.slice(le.lastIndexOf('.')) : '•••')
+          : 'present (unmasked legacy value, len ' + le.length + ')');
+    console.log('  linkedEmail  : ' + leMasked);
     console.log('  createdAt    : ' + (f.createdAt || 'missing'));
     console.log('  doc fields   : ' + Object.keys(f).sort().join(', '));
   }

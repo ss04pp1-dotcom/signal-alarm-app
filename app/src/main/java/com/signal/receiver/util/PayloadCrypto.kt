@@ -104,6 +104,18 @@ object PayloadCrypto {
      */
     fun primaryKeyId(): String = primaryServerKey?.keyId.orEmpty()
 
+    /**
+     * v1.23.33 (audit M-59): TEST-ONLY reset — the object outlives every
+     * unit test, so the enc3 suite needs a clean key state between cases.
+     * Never call from app code (a production caller resetting keys would
+     * silently downgrade its next write to enc2/enc1).
+     */
+    fun resetForTest() {
+        primaryServerKey = null
+        serverKeys.clear()
+        derivedKey = null
+    }
+
     // ------------------------------------------------------------------
     // v1.18.0: PBKDF2-derived key (enc2). LEGACY WRITE FALLBACK ONLY —
     // FIX 4 removal block #1 (see header).
