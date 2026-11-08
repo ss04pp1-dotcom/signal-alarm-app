@@ -367,8 +367,11 @@ class ScreenshotService : AccessibilityService() {
                 runCatching {
                     val text = child.text?.toString()
                         ?: child.contentDescription?.toString()
+                    // NB: AccessibilityNodeInfo.ACTION_CLICK alone is the
+                    // DEPRECATED Int flag — the action OBJECT lives on
+                    // AccessibilityAction (the a11y actions list's type).
                     val clickable = child.actionList.any {
-                        it.id == AccessibilityNodeInfo.ACTION_CLICK.id
+                        it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK.id
                     }
                     val r = Rect()
                     child.getBoundsInScreen(r)
