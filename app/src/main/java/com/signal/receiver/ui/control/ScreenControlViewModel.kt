@@ -148,14 +148,24 @@ class ScreenControlViewModel(
             steps = recordBuf.take(UnlockGestureStore.MAX_STEPS)
                 .map { UnlockGestureStore.clampStep(it) },
         )
-        UnlockGestureStore.save(app, gesture)
+        // v1.23.33 (audit M-24): the SAVE button's disk write used to run
+        // ON THE MAIN THREAD with NO catching — an IOException here was an
+        // uncaught crash in the feature's PRIMARY action. Async on IO now;
+        // the honest message only claims the save when it happened.
         recordBuf.clear()
-        _ui.update {
-            it.copy(
-                recording = false, recordStepCount = 0,
-                lastAction = "Saved \"${gesture.name}\" (${gesture.steps.size} steps) — " +
-                    "replay it from Unlock Replay.",
-            )
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = runCatching { UnlockGestureStore.save(app, gesture) }.isSuccess
+            _ui.update {
+                it.copy(
+                    recording = false, recordStepCount = 0,
+                    lastAction = if (ok) {
+                        "Saved \"${gesture.name}\" (${gesture.steps.size} steps) — " +
+                            "replay it from Unlock Replay."
+                    } else {
+                        "Could NOT save \"${gesture.name}\" (storage problem) — try again."
+                    },
+                )
+            }
         }
         return true
     }
@@ -262,6 +272,7 @@ class ScreenControlViewModel(
             val phoneAnswered = java.util.concurrent.atomic.AtomicBoolean(false)
             val client = RealtimeClient(app)
             rtClient = client
+            liveRtSessionId = sid
             client.start(
                 sid, RealtimeService.KIND_CONTROL,
                 wakeTimeoutMs = rtWakeBudgetMs(),
@@ -341,13 +352,16 @@ class ScreenControlViewModel(
                         // already hold.
                         if (!pullKnownIds.add(gesture.id)) return
                         val target = _ui.value.targetDeviceId
-                        runCatching {
-                            UnlockGestureStore.save(app, gesture.copy(targetDeviceId = target))
-                        }.onFailure {
-                            pullKnownIds.remove(gesture.id)
-                            return
+                        // v1.23.33 (audit M-24): this callback lands on a
+                        // WEBRTC thread — the save hops to IO and the
+                        // import counter only counts real writes.
+                        viewModelScope.launch(Dispatchers.IO) {
+                            val ok = runCatching {
+                                UnlockGestureStore.save(app, gesture.copy(targetDeviceId = target))
+                            }.isSuccess
+                            if (!ok) pullKnownIds.remove(gesture.id)
+                            else pullImported.incrementAndGet()
                         }
-                        pullImported.incrementAndGet()
                         refreshGuideDigits()
                         _ui.update {
                             it.copy(
@@ -370,6 +384,7 @@ class ScreenControlViewModel(
         pendingAcks.clear()
         rtClient?.stop(byOwner = true)
         rtClient = null
+        liveRtSessionId = null
         _ui.update {
             it.copy(
                 active = false, phase = "stopped", statusText = "Session ended.",
@@ -689,7 +704,15 @@ class ScreenControlViewModel(
             val out2 = if (sentOk) withTimeoutOrNull(stepAckTimeoutMs) { a2.await() } else null
             pendingAcks.remove(s2)
             when {
-                !sentOk -> failCount++ // channel closed — later steps fail fast
+                !sentOk -> {
+                    // v1.23.33 (audit M-20): the channel is DEAD — STOP the
+                    // replay. The old loop ground through every remaining
+                    // step with the button disabled; the UnlockReplay engine
+                    // has always broken here (the two engines had drifted —
+                    // M-20 is exactly that drift).
+                    failCount += best.steps.size - i
+                    break
+                }
                 out2 == null -> slowCount++
                 out2 == "ok" || out2 == "cancelled" -> okCount++ // superseded still landed
                 else -> failCount++
@@ -768,6 +791,14 @@ class ScreenControlViewModel(
     }
 
     /**
+     * v1.23.33 (audit L-32): the wake loop's OWN session token. The loop used
+     * to check the SHARED `_ui.value.active` flag — a stop→start race let the
+     * OLD session's loop keep pushing wakes for the NEW session. The loop now
+     * stops unless ITS session is still the live one.
+     */
+    @Volatile private var liveRtSessionId: String? = null
+
+    /**
      * The cold-wake retry loop (same pattern as the Sender's rt_* sessions):
      * a deeply frozen phone can take minutes to deliver the FIRST push, and
      * each fresh push is another chance to be the one that lands while
@@ -778,7 +809,8 @@ class ScreenControlViewModel(
         while (pushes < Constants.WAKE_RETRY_MAX_PUSHES) {
             delay(Constants.WAKE_RETRY_INTERVAL_MS)
             if (answered()) return
-            if (!_ui.value.active) return
+            // v1.23.33 (audit L-32): session-scoped, not the shared flag.
+            if (liveRtSessionId != sessionId) return
             pushes++
             val sent = withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(

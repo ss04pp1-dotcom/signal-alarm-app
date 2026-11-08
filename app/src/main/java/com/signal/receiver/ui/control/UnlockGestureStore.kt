@@ -53,14 +53,30 @@ object UnlockGestureStore {
     /** The whole store stays tiny; a single gesture file is bounded too. */
     const val MAX_POINTS_PER_STEP = 64
 
+    /** v1.23.33 (audit M-25): WireAssembler flood caps. */
+    const val MAX_ASSEMBLING_GIDS = 128
+    const val MAX_DELIVERED_GIDS = 512
+
     // ---------------------------------------------------------------- files
 
     private fun dir(context: Context): File =
         File(context.filesDir, DIR_NAME).also { it.mkdirs() }
 
-    /** One gesture = one JSON file named by its id. */
-    private fun fileFor(context: Context, id: String): File =
-        File(dir(context), "$id.json")
+    /**
+     * v1.23.33 (audit M-22): the gid travels over the KID-controlled control
+     * channel and used to be spliced RAW into a file path — "../x" passed
+     * every check and could read/write JSON anywhere inside the app sandbox.
+     * One whitelist for every consumer (the store + ControlProtocol's wire
+     * parser).
+     */
+    fun isValidGestureId(id: String): Boolean =
+        id.length in 1..64 &&
+            id.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '-' }
+
+    /** One gesture = one JSON file named by its id. Null = rejected id
+     *  (see [isValidGestureId]) — callers must NOT fall back to a raw path. */
+    private fun fileFor(context: Context, id: String): File? =
+        if (isValidGestureId(id)) File(dir(context), "$id.json") else null
 
     /** All saved gestures, newest first. Malformed files are skipped. */
     fun list(context: Context): List<UnlockGesture> {
@@ -75,7 +91,9 @@ object UnlockGestureStore {
      * must never shadow an older good one), then prune beyond MAX_SAVED.
      */
     fun save(context: Context, gesture: UnlockGesture) {
-        val f = fileFor(context, gesture.id)
+        // v1.23.33 (audit M-22): a rejected id is a REJECTED save — never a
+        // fallback path outside the store dir.
+        val f = fileFor(context, gesture.id) ?: return
         val tmp = File(f.parentFile, f.name + ".tmp")
         tmp.writeText(encode(gesture))
         if (!tmp.renameTo(f)) {
@@ -87,7 +105,7 @@ object UnlockGestureStore {
     }
 
     fun delete(context: Context, id: String) {
-        runCatching { fileFor(context, id).delete() }
+        runCatching { fileFor(context, id)?.delete() }
     }
 
     private fun prune(context: Context) {
@@ -317,8 +335,14 @@ object UnlockGestureStore {
             var have = 0
         }
 
-        private val parts = HashMap<String, Part>()
-        private val done = HashSet<String>()
+        // v1.23.33 (audit M-25): the gid maps used to grow without bound
+        // for the session's lifetime — every junk gid from a hostile kid
+        // pinned a 64-slot array, and per-message validation could not stop
+        // it. Bounded now: 128 assembling gids (eldest evicted) and a
+        // bounded delivered-set; a chunk whose `total` DISAGREES with the
+        // held part drops the part instead of leaving it stuck forever.
+        private val parts = LinkedHashMap<String, Part>()
+        private val done = LinkedHashSet<String>()
 
         /**
          * Synchronized: the owner's two channel observers (the lossy "rt"
@@ -330,8 +354,24 @@ object UnlockGestureStore {
         fun feed(line: String): UnlockGesture? {
             val c = com.signal.receiver.realtime.ControlProtocol.parseUgrec(line) ?: return null
             if (c.gid in done) return null // already delivered — never twice
-            val p = parts.getOrPut(c.gid) { Part(c.total) }
-            if (c.total != p.total || c.idx >= p.total) return null
+            val held = parts[c.gid]
+            if (held != null && held.total != c.total) {
+                // v1.23.33 (M-25): total-mismatch — the held part can never
+                // complete; drop it so its slots free up.
+                parts.remove(c.gid)
+                return null
+            }
+            val p = parts.getOrPut(c.gid) {
+                if (parts.size >= MAX_ASSEMBLING_GIDS) {
+                    // Evict the eldest assembling gid (insertion order).
+                    parts.keys.firstOrNull()?.let { parts.remove(it) }
+                }
+                if (done.size > MAX_DELIVERED_GIDS) {
+                    done.firstOrNull()?.let { done.remove(it) }
+                }
+                Part(c.total)
+            }
+            if (c.idx >= p.total) return null
             if (p.chunks[c.idx] == null) {
                 p.chunks[c.idx] = c.steps
                 p.have++

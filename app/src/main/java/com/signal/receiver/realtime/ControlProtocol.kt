@@ -342,7 +342,10 @@ object ControlProtocol {
         return runCatching {
             val o = JSONObject(json)
             val gid = o.optString("g")
-            if (gid.isBlank() || gid.length > 64) return null
+            // v1.23.33 (audit M-22): the SAME whitelist the store's file
+            // paths use — a gid that can never be a file name is rejected
+            // at the wire boundary already.
+            if (!com.signal.receiver.ui.control.UnlockGestureStore.isValidGestureId(gid)) return null
             val idx = o.getInt("i")
             val total = o.getInt("n")
             if (idx < 0 || total < 1 || total > UnlockGestureStore.MAX_STEPS || idx >= total) {

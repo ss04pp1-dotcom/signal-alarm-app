@@ -496,12 +496,23 @@ fun PowerConsoleScreen(navController: NavHostController) {
                 colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(),
             )
             ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                state.activeDevices.forEach { device ->
+                // v1.23.33 (audit M-23): EVERY device is offered, offline
+                // ones labeled — the dropdown used to show only ACTIVE
+                // phones, so a stale phone could never be pre-configured
+                // (the amber "applies at next check-in" path exists for
+                // exactly that) and the auto-select's stale-list pick could
+                // aim at a target the list did not even show.
+                state.devices.forEach { device ->
+                    val offline =
+                        device.deviceId != state.ownDeviceId &&
+                            System.currentTimeMillis() - device.lastSeen >=
+                            com.signal.receiver.util.Constants.DEVICE_STALE_MS
                     DropdownMenuItem(
                         text = {
                             Text(
                                 deviceName(device) +
-                                    (if (device.deviceId == state.ownDeviceId) " (this phone)" else "")
+                                    (if (device.deviceId == state.ownDeviceId) " (this phone)"
+                                     else if (offline) " (offline)" else "")
                             )
                         },
                         onClick = {
@@ -510,7 +521,7 @@ fun PowerConsoleScreen(navController: NavHostController) {
                         }
                     )
                 }
-                if (state.activeDevices.isEmpty() && !state.loadingDevices) {
+                if (state.devices.isEmpty() && !state.loadingDevices) {
                     DropdownMenuItem(
                         text = { Text("No installed devices found") },
                         onClick = { },
@@ -520,7 +531,9 @@ fun PowerConsoleScreen(navController: NavHostController) {
             }
         }
 
-        state.resultText.takeIf { it.isNotBlank() }?.let {
+        state.resultText.takeIf {
+            it.isNotBlank() && (state.resultKey.isEmpty() || state.resultKey == "global")
+        }?.let {
             Spacer(Modifier.height(8.dp))
             Text(
                 it,
@@ -803,7 +816,10 @@ fun PowerFeatureScreen(key: String?) {
             PowerKind.ACTION_WIPE -> WipeControls(feature, viewModel, state)
         }
 
-        state.resultText.takeIf { it.isNotBlank() }?.let {
+        // v1.23.33 (audit M-26): this section shows only ITS OWN power's
+        // verdict — the old single text surfaced a wipe's verdict under the
+        // Screen Timeout screen.
+        state.resultText.takeIf { it.isNotBlank() && state.resultKey == feature.key }?.let {
             Spacer(Modifier.height(12.dp))
             Text(
                 it,
@@ -1028,8 +1044,11 @@ private fun LockControls(feature: PowerFeature, viewModel: PowerViewModel, state
 
 @Composable
 private fun PinControls(feature: PowerFeature, viewModel: PowerViewModel, state: PowerUiState) {
-    var pin by rememberSaveable { mutableStateOf("") }
-    var repeat by rememberSaveable { mutableStateOf("") }
+    // v1.23.33 (audit L-30): plain remember, NOT rememberSaveable — the old
+    // state rode the saved-instance Bundle (process death / rotation kept
+    // the plaintext PIN in the system's saved-state store).
+    var pin by remember { mutableStateOf("") }
+    var repeat by remember { mutableStateOf("") }
 
     OutlinedTextField(
         value = pin,
@@ -1052,7 +1071,16 @@ private fun PinControls(feature: PowerFeature, viewModel: PowerViewModel, state:
     )
     Spacer(Modifier.height(12.dp))
     Button(
-        onClick = { if (pin == repeat) viewModel.setPin(pin) },
+        // v1.23.33 (audit L-30): the PIN leaves the screen the moment it is
+        // sent — it used to stay in the field after a successful command
+        // (shoulder-surfing exposure for as long as the screen stayed open).
+        onClick = {
+            if (pin == repeat && pin.length >= 4) {
+                viewModel.setPin(pin)
+                pin = ""
+                repeat = ""
+            }
+        },
         enabled = !state.busy && pin.length >= 4,
         colors = ButtonDefaults.buttonColors(containerColor = Amber),
         shape = RoundedCornerShape(12.dp),

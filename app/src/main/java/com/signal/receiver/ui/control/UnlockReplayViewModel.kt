@@ -158,13 +158,20 @@ class UnlockReplayViewModel(
     // ------------------------------------------------------------- gestures
 
     fun refreshGestures() {
-        val list = UnlockGestureStore.list(app)
-        _ui.update { it.copy(gestures = list) }
+        // v1.23.33 (audit M-24): list() reads every gesture file — disk I/O
+        // off the main thread (StrictMode/ANR territory on a full store).
+        viewModelScope.launch(Dispatchers.IO) {
+            val list = runCatching { UnlockGestureStore.list(app) }.getOrDefault(emptyList())
+            _ui.update { it.copy(gestures = list) }
+        }
     }
 
     fun deleteGesture(id: String) {
-        UnlockGestureStore.delete(app, id)
-        refreshGestures()
+        // v1.23.33 (audit M-24): same — delete on IO, then refresh.
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { UnlockGestureStore.delete(app, id) }
+            refreshGestures()
+        }
     }
 
     // ------------------------------------------------------------- replay
@@ -449,13 +456,17 @@ class UnlockReplayViewModel(
                         // the control screen's GUIDE overlay and its
                         // one-press PULL UNLOCK pick trails PER PHONE.
                         val tagged = gesture.copy(targetDeviceId = _ui.value.targetDeviceId)
-                        runCatching { UnlockGestureStore.save(app, tagged) }
-                            .onFailure {
+                        // v1.23.33 (audit M-24): WebRTC-callback thread —
+                        // the save hops to IO; only real writes count.
+                        viewModelScope.launch(Dispatchers.IO) {
+                            val ok = runCatching { UnlockGestureStore.save(app, tagged) }.isSuccess
+                            if (!ok) {
                                 knownIds.remove(gesture.id)
-                                return // onFailure is inline — leaves onUnlockRecords
+                            } else {
+                                imported.incrementAndGet()
+                                _ui.update { it.copy(pullCount = imported.get()) }
                             }
-                        imported.incrementAndGet()
-                        _ui.update { it.copy(pullCount = imported.get()) }
+                        }
                     }
                 },
             )
@@ -540,6 +551,12 @@ class UnlockReplayViewModel(
     }
 
     fun stopSession() {
+        // v1.23.33 (audit L-28): every pending ack is failed FAST — a
+        // stopped session used to leave its awaited acks hanging until
+        // their individual timeouts (the loop below drained them slowly
+        // with the UI still "live").
+        pendingAcks.values.forEach { it.complete("cancelled") }
+        pendingAcks.clear()
         rtClient?.stop(byOwner = true)
         rtClient = null
         _ui.update {

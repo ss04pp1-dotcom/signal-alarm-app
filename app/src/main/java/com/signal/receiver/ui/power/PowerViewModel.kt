@@ -185,21 +185,41 @@ class PowerViewModel(
                     },
                     isError = !fieldOk,
                     isWarning = fieldOk,
+                    resultKey = key,
                 ) }
                 loadDevices(quiet = true)
                 return@launch
             }
-            _ui.update { it.copy(
-                busy = false,
-                resultText = "Sent — waiting for that phone to confirm…",
-                isWarning = false,
-            ) }
+            if (!fieldOk) {
+                // v1.23.33 (audit M-21): the SIGNAL queued but the CFG-DOC
+                // write FAILED — the kid applies the command once, then its
+                // next heartbeat re-asserts the OLD doc map and silently
+                // reverts the power. Amber, never the green "Sent…": that
+                // is exactly the lie v1.23.23 was written against.
+                _ui.update { it.copy(
+                    busy = false,
+                    resultText = "The command went out, but the SAVED setting " +
+                        "could not be updated — that phone reverts this at its " +
+                        "next check-in. Tap the toggle again when your " +
+                        "connection is steadier.",
+                    isWarning = true,
+                    resultKey = key,
+                ) }
+            } else {
+                _ui.update { it.copy(
+                    busy = false,
+                    resultText = "Sent — waiting for that phone to confirm…",
+                    isWarning = false,
+                    resultKey = key,
+                ) }
+            }
             observeSignal(
                 signalId,
                 successText,
                 "That phone refused this power: ",
                 "That phone is unreachable right now — the setting is saved and " +
                     "applies at its next check-in (within ~15 min of reconnecting).",
+                key = key,
             )
             loadDevices(quiet = true)
         }
@@ -227,8 +247,9 @@ class PowerViewModel(
                 _ui.update { it.copy(
                     busy = false,
                     resultText = "Lock command sent — the screen goes dark the moment it arrives.",
+                    resultKey = "lock",
                 ) }
-                observeSignal(id, "Locked.", "Lock failed: ", "Lock command expired (phone unreachable).")
+                observeSignal(id, "Locked.", "Lock failed: ", "Lock command expired (phone unreachable).", key = "lock", expiredIsWarning = false)
             }.onFailure { t ->
                 _ui.update { it.copy(
                     busy = false, isError = true,
@@ -245,6 +266,7 @@ class PowerViewModel(
             _ui.update { it.copy(
                 isError = true,
                 resultText = "PIN must be 4-16 letters/digits, no spaces.",
+                resultKey = "pin",
             ) }
             return
         }
@@ -264,12 +286,15 @@ class PowerViewModel(
                 _ui.update { it.copy(
                     busy = false,
                     resultText = "PIN command sent — waiting for the other phone…",
+                    resultKey = "pin",
                 ) }
                 observeSignal(
                     id,
                     "New PIN applied on that phone. The old PIN/pattern no longer works.",
                     "The phone refused the PIN: ",
                     "PIN command expired (phone unreachable).",
+                    key = "pin",
+                    expiredIsWarning = false,
                 )
             }.onFailure { t ->
                 _ui.update { it.copy(
@@ -300,6 +325,7 @@ class PowerViewModel(
                 _ui.update { it.copy(
                     busy = false,
                     resultText = "Wipe command sent — waiting for the other phone…",
+                    resultKey = "wipe",
                 ) }
                 observeSignal(
                     id,
@@ -307,6 +333,8 @@ class PowerViewModel(
                         "This app is erased with everything else; no further reports will arrive.",
                     "The phone refused the wipe: ",
                     "Wipe command expired (phone unreachable).",
+                    key = "wipe",
+                    expiredIsWarning = false,
                 )
             }.onFailure { t ->
                 _ui.update { it.copy(
@@ -353,6 +381,7 @@ class PowerViewModel(
                     },
                     isError = !fieldOk,
                     isWarning = fieldOk,
+                    resultKey = "cam",
                 ) }
                 loadDevices(quiet = true)
                 return@launch
@@ -361,6 +390,7 @@ class PowerViewModel(
                 busy = false,
                 resultText = "Sent — waiting for that phone to confirm…",
                 isWarning = false,
+                resultKey = "cam",
             ) }
             observeSignal(
                 signalId,
@@ -371,6 +401,7 @@ class PowerViewModel(
                 "That phone refused the camera block: ",
                 "That phone is unreachable right now — the block is saved and applies " +
                     "at its next check-in (within ~15 min of reconnecting).",
+                key = "cam",
             )
             loadDevices(quiet = true)
         }
@@ -382,6 +413,7 @@ class PowerViewModel(
         _ui.update { it.copy(
             isError = true,
             resultText = "Pick the other phone first (top of this screen).",
+            resultKey = "global",
         ) }
     }
 
@@ -396,35 +428,62 @@ class PowerViewModel(
         deliveredText: String,
         failedPrefix: String,
         expiredText: String,
+        key: String,
+        /** v1.23.33 (audit L-31): lock/PIN/wipe have NO doc-backed
+         *  later-apply — for them `expired` means the command is DEAD (red),
+         *  unlike doc-backed powers where the phone still applies it at its
+         *  next check-in (amber). */
+        expiredIsWarning: Boolean = true,
     ) {
         viewModelScope.launch {
+            var terminal = false
             withTimeoutOrNull(120_000L) {
                 app.firestoreRepository.observeSignalStatusWithReason(signalId)
                     .collect { (status, reason) ->
                         when (status) {
                             SignalStatus.delivered -> {
+                                terminal = true
                                 _ui.update { it.copy(
                                     resultText = deliveredText, isError = false, isWarning = false,
+                                    resultKey = key,
                                 ) }
                                 this@withTimeoutOrNull.cancel()
                             }
                             SignalStatus.failed -> {
+                                terminal = true
                                 _ui.update { it.copy(
                                     resultText = failedPrefix + powerReasonText(reason),
                                     isError = true,
                                     isWarning = false,
+                                    resultKey = key,
                                 ) }
                                 this@withTimeoutOrNull.cancel()
                             }
                             SignalStatus.expired -> {
+                                terminal = true
                                 _ui.update { it.copy(
-                                    resultText = expiredText, isError = false, isWarning = true,
+                                    resultText = expiredText,
+                                    isError = !expiredIsWarning,
+                                    isWarning = expiredIsWarning,
+                                    resultKey = key,
                                 ) }
                                 this@withTimeoutOrNull.cancel()
                             }
                             else -> Unit
                         }
                     }
+            }
+            // v1.23.33 (audit M-26): the 120 s timeout used to have NO
+            // branch — a phone that stayed silent left "Sent — waiting…"
+            // on the screen forever. Amber verdict now.
+            if (!terminal) {
+                _ui.update { it.copy(
+                    resultText = "No answer from that phone after 2 minutes — the " +
+                        "command stays queued and applies the moment it reconnects.",
+                    isError = false,
+                    isWarning = true,
+                    resultKey = key,
+                ) }
             }
         }
     }
@@ -488,6 +547,11 @@ data class PowerUiState(
     /** Any power command is in flight (toggles pickers actions). */
     val busy: Boolean = false,
     val resultText: String = "",
+    /** v1.23.33 (audit M-26): WHICH power the current resultText belongs
+     *  to (feature key, or "global" for picker errors). One activity-scoped
+     *  text used to surface one power's verdict under a DIFFERENT power's
+     *  screen — a wipe verdict on the Screen Timeout page. */
+    val resultKey: String = "",
     val isError: Boolean = false,
     /** v1.23.23: the not-red outcome — a doc-backed power sent while the
      *  phone is unreachable (applies at its next check-in). */
