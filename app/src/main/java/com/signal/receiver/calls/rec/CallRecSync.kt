@@ -122,6 +122,20 @@ object CallRecSync {
                 }
 
                 val audio = buffer.toByteArray()
+                // v1.23.33 (audit M-45): the header always claimed "verify
+                // the byte count" — now it actually happens. A mismatch
+                // (kid-side truncation at the cap, a torn upload) would
+                // make the saved file a LIE: never save it, never wipe the
+                // cloud copy on its word.
+                if (meta.bytes > 0 && audio.size.toLong() != meta.bytes) {
+                    decodeFailures++
+                    Log.w(
+                        TAG,
+                        "${meta.recId}: byte count mismatch (meta ${meta.bytes}, assembled ${audio.size})" +
+                            " — NOT saved, cloud copy KEPT"
+                    )
+                    return@runCatching
+                }
                 val saved = audio.isNotEmpty() && OwnerCallRecStore.save(app, meta, audio)
                 if (saved) {
                     // RECEIVED — the cloud copy goes, exactly per the spec.

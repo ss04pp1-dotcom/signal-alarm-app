@@ -9,6 +9,8 @@ import com.signal.receiver.storage.SettingsStore
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -39,6 +41,17 @@ class FcmTokenRegistrar(
     private val fcm: FirebaseMessaging by lazy { FirebaseMessaging.getInstance() }
 
     /**
+     * v1.23.33 (audit L-07 + L-08): the registrar is now a serialized
+     * section. Two parallel passes on a phone with a BLANK deviceId used to
+     * both mint a random id and register the LOSER's doc (duplicate device
+     * docs, split identity); and a presence tick racing a token rotation
+     * could read the OLD token and publish it back over the fresh one
+     * (<=15 min of dead-token pushes, self-healing but wrong). One caller
+     * at a time now — the second entrant re-reads the store under the lock.
+     */
+    private val regMutex = Mutex()
+
+    /**
      * Make sure we have a locally-cached token, persisted, and published to
      * Firestore. Safe to call repeatedly.
      *
@@ -56,7 +69,10 @@ class FcmTokenRegistrar(
      *
      * @param force if true, bypass the local cache and re-fetch (used after boot).
      */
-    suspend fun ensureRegistered(force: Boolean = false): Result<String> = runCatching {
+    suspend fun ensureRegistered(force: Boolean = false): Result<String> =
+        regMutex.withLock { ensureRegisteredLocked(force) }
+
+    private suspend fun ensureRegisteredLocked(force: Boolean): Result<String> = runCatching {
         val settings = settingsStore.data.first()
 
         // 1. Ensure device ID is determined and persisted first
@@ -177,11 +193,15 @@ class FcmTokenRegistrar(
                 || board.contains("vsoc")
     }
 
-    /** Called by FcmService.onNewToken — re-publish. */
-    suspend fun onNewToken(token: String) {
+    /** Called by FcmService.onNewToken — re-publish.
+     *  v1.23.33 (audit L-08): the writes AND the re-publish run under the
+     *  same mutex as every tick pass, so no pass can wedge a stale token
+     *  between them (Mutex is non-reentrant — this calls the Locked body
+     *  directly, never ensureRegistered()). */
+    suspend fun onNewToken(token: String) = regMutex.withLock {
         settingsStore.setFcmToken(token)
         settingsStore.setFcmRegistered(false) // force a re-publish
-        ensureRegistered(force = true)
+        ensureRegisteredLocked(force = true)
     }
 
     private suspend fun ensureDeviceId(existing: String): String {

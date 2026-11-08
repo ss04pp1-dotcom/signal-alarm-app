@@ -516,6 +516,9 @@ jobs:
           #      ("Error:" / "HTTP Error"), never benign prose.
           set -o pipefail
           firebase deploy --only firestore:rules --project "$PID" --non-interactive 2>&1 | tee /tmp/rules.log
+          # v1.23.33 (audit L-11): composite indexes ride with the manual
+          # rules deploy (idempotent — existing indexes are no-ops).
+          firebase deploy --only firestore:indexes --project "$PID" --non-interactive 2>&1 | tee /tmp/indexes.log || echo "::warning::firestore:indexes deploy failed (see log) — rules are live, indexes may lag."
           if grep -qE 'Error:|HTTP Error' /tmp/rules.log; then
             echo "::error::Rules deploy failed — see log above."; exit 1
           fi

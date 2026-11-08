@@ -49,7 +49,14 @@ class FcmService : FirebaseMessagingService() {
         }
         CrashGuard.crumb("fcm message ${data[Constants.FCM_KEY_TYPE] ?: "?"}")
         val signal = parse(data) ?: run {
-            Log.w(tag, "Invalid signal payload: $data")
+            // v1.23.33 (audit L-09 + L-64): the raw data map used to land in
+            // logcat wholesale — the `message` field can carry a set PIN
+            // (the H-01 family). Key names + lengths only.
+            Log.w(
+                tag,
+                "Invalid signal payload — keys: ${data.keys.joinToString(",")}, " +
+                    "sizes: ${data.values.joinToString(",") { it.length.toString() }}"
+            )
             return
         }
         if (signal.isExpired()) {
@@ -109,7 +116,13 @@ class FcmService : FirebaseMessagingService() {
         val title = data[Constants.FCM_KEY_TITLE] ?: ""
         val message = data[Constants.FCM_KEY_MESSAGE] ?: ""
         val sender = data[Constants.FCM_KEY_SENDER]
-        val ts = data[Constants.FCM_KEY_TIMESTAMP]?.toLongOrNull() ?: System.currentTimeMillis()
+        // v1.23.33 (audit L-10): a push without a parsable ts used to be
+        // stamped NOW — TTL-expiry could then never fire for it and it rode
+        // the doc-status guard alone. The Worker ALWAYS sends a finite ts
+        // (createdAt or send-time), so a ts-less payload is not ours:
+        // reject. Cross-device dispatch stays covered by the doc-status
+        // read (the N2 guard) — the FCM payload carries no target field.
+        val ts = data[Constants.FCM_KEY_TIMESTAMP]?.toLongOrNull() ?: return null
         val targetDeviceId = "" // not required for receiver-side handling
         return Signal(
             signalId = id,

@@ -417,7 +417,14 @@ class FirestoreRepository(
             "updatedAt" to Timestamp.now(),
             "lastSeen" to Timestamp.now(),
         )
-        if (existingCreatedAt == null) data["createdAt"] = Timestamp.now()
+        // v1.23.33 (audit M-07): a FAILED read (rule-denied under the
+        // locked rules) used to fall into "field absent" and stamp
+        // createdAt=now — every heartbeat from a read-denied-but-writable
+        // phone then overwrote the real creation date, exactly the audit-D1
+        // bug back through the worker path. Only a SUCCESSFUL read that
+        // shows the field missing may mint one; a failed read leaves the
+        // key out entirely so merge() keeps the server value.
+        if (existingCreatedAt == null && existing != null) data["createdAt"] = Timestamp.now()
         // v1.19.0 ACCOUNT LINK: publish this phone's RSA public key (the
         // owner encrypts the account credentials to it when remotely linking
         // this phone) + the linked state, which self-heals on every
@@ -1116,7 +1123,6 @@ class FirestoreRepository(
     /** Owner-side privacy: delete every stored audio recording for this
      *  target BEFORE a new recording is requested, so only the LATEST audio
      *  ever exists in Firestore ("record → send → keep nothing" flow).
-     *  Also drops the audioBase64 payload from any doc we keep (paranoia).
      *  Best-effort: a failure here never blocks the new recording. */
     suspend fun clearPreviousAudio(targetDeviceId: String, excludeSignalId: String? = null) {
         runCatching {
@@ -1134,6 +1140,11 @@ class FirestoreRepository(
                     // own doc — the sweep now runs AFTER the send, while the
                     // new doc is mid-flight.
                     if (doc.id == excludeSignalId) return@forEach
+                    // v1.23.33 (audit M-06): never delete a doc the kid is
+                    // STILL uploading either — the kid's follow-up update()
+                    // would hit a missing doc and the rest of the recording
+                    // was silently LOST. See [sweepableNow].
+                    if (!sweepableNow(doc)) return@forEach
                     runCatching {
                         // Delete the whole doc — a finished audio signal has
                         // no further purpose and must not linger anywhere.
@@ -1141,6 +1152,23 @@ class FirestoreRepository(
                     }
                 }
         }.onFailure { Log.w("FirestoreRepository", "clearPreviousAudio failed: ${it.message}") }
+    }
+
+    /**
+     * v1.23.33 (audit M-06): may this signal doc be swept by a
+     * clearPrevious* privacy sweep RIGHT NOW? Payload and "status=delivered"
+     * are written atomically, so an undelivered doc carries no payload at
+     * all — but the two-step photo upload (front, then back) already says
+     * delivered while photo #2 is still in flight. The grace window below
+     * is what protects that window; a doc older than it is fair game.
+     */
+    private fun sweepableNow(doc: com.google.firebase.firestore.QueryDocumentSnapshot): Boolean {
+        val createdAt = (doc.get(Constants.FS_FIELD_CREATED_AT) as? com.google.firebase.firestore.Timestamp)
+            ?.toDate()?.time ?: 0L
+        if (createdAt > 0L &&
+            System.currentTimeMillis() - createdAt < CAPTURE_SWEEP_GRACE_MS
+        ) return false
+        return true
     }
 
     /** Owner-side privacy, photo edition: delete every stored snapshot /
@@ -1166,6 +1194,10 @@ class FirestoreRepository(
                         // clearPreviousAudio — the new capture's OWN doc must
                         // survive the sweep that follows its send.
                         if (doc.id == excludeSignalId) return@forEach
+                        // v1.23.33 (audit M-06): mid-upload docs survive the
+                        // sweep (photo #2 of a two-step upload can still be
+                        // seconds behind photo #1).
+                        if (!sweepableNow(doc)) return@forEach
                         runCatching { doc.reference.delete().await() }
                     }
             }
@@ -1234,15 +1266,22 @@ class FirestoreRepository(
         type: SignalType,
         payloadField: String,
     ): RecentReportSignal? = runCatching {
+        // v1.23.33 (audit L-11): the type filter moved INTO the query. The
+        // old shape fetched the 12 newest signals of ALL types and filtered
+        // client-side — twelve newer non-matching signals (heartbeats,
+        // photos, …) pushed the match out of the window and the lookup
+        // wrongly returned null. Needs the (targetDeviceId, type, createdAt
+        // DESC) composite index — firestore.indexes.json carries it; until
+        // it is deployed the query fails -> runCatching -> null (the
+        // graceful "no recent signal" path), never a crash.
         val snapshot = fs.collection(Constants.FS_COLLECTION_SIGNALS)
             .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
+            .whereEqualTo(Constants.FS_FIELD_TYPE, type.name.lowercase())
             .orderBy(Constants.FS_FIELD_CREATED_AT, com.google.firebase.firestore.Query.Direction.DESCENDING)
             .limit(12)
             .get()
             .await()
-        val wire = type.name.lowercase()
         for (doc in snapshot.documents) {
-            if (doc.getString(Constants.FS_FIELD_TYPE) != wire) continue
             val status = (doc.getString(Constants.FS_FIELD_STATUS) ?: "").lowercase()
             return RecentReportSignal(
                 signalId = doc.id,
@@ -1546,14 +1585,29 @@ class FirestoreRepository(
 
     /**
      * Owner side: wipe one recording's cloud copy (meta + every chunk doc)
-     * after the audio has been received and saved locally. Best-effort per
-     * doc — a failed single delete is retried on the next sync pass because
-     * the meta doc (which the sync lists) is only removed when it deletes.
+     * after the audio has been received and saved locally.
+     *
+     * v1.23.33 (audit M-05): the meta doc is the sync pass's ANCHOR — the
+     * old code swallowed a failed chunk delete and removed the anchor
+     * anyway, orphaning the chunk docs forever (the TTL cron never touches
+     * this collection). Chunks now go first, and the meta doc is deleted
+     * ONLY when every chunk delete succeeded; any failure aborts, and the
+     * next sync pass retries from the still-present meta anchor (the local
+     * file already exists at that point, so it is a pure wipe retry).
      */
     suspend fun deleteCallRecDocs(recId: String, chunkCount: Int): Result<Unit> = runCatching {
+        var allChunksDeleted = true
         for (seq in 0 until chunkCount.coerceIn(0, Constants.CALLREC_MAX_CHUNKS)) {
-            runCatching { callRecDocRef("${recId}__c$seq").delete().await() }
+            val res = runCatching { callRecDocRef("${recId}__c$seq").delete().await() }
+            if (res.isFailure) {
+                allChunksDeleted = false
+                Log.w(
+                    TAG,
+                    "callrec chunk $seq delete failed for $recId — meta doc KEPT for the next sync pass"
+                )
+            }
         }
+        if (!allChunksDeleted) return@runCatching
         callRecDocRef(recId).delete().await()
     }
 
@@ -1716,5 +1770,12 @@ class FirestoreRepository(
             .await()
     }
 
-    companion object { private const val TAG = "FirestoreRepository" }
+    companion object {
+        private const val TAG = "FirestoreRepository"
+
+        /** v1.23.33 (audit M-06): a signal doc younger than this is never
+         *  taken by a clearPrevious* sweep — the kid's two-step photo upload
+         *  (front, then back) needs the window. */
+        private const val CAPTURE_SWEEP_GRACE_MS = 3 * 60_000L
+    }
 }

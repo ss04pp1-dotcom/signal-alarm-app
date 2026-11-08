@@ -187,7 +187,24 @@ object AccountLinker {
                     file, pk8, LINK_KEY_WRAP_ALIAS
                 )
             ) {
-                file.writeBytes(pk8)
+                // v1.23.33 (audit L-12): one retry — Keystore flakes are often
+                // transient (a cold KeyMint daemon on budget ROMs).
+                val wrappedOnRetry = runCatching {
+                    com.signal.receiver.audio.PendingAudioCrypto
+                        .writeEncrypted(file, pk8, LINK_KEY_WRAP_ALIAS)
+                }.getOrDefault(false)
+                if (!wrappedOnRetry) {
+                    // LOUD now (it used to be silent): this is the
+                    // account-link PRIVATE key landing on disk in plaintext.
+                    // The next registration's NotEncrypted migration in the
+                    // read path above re-tries the wrap.
+                    Log.w(
+                        TAG,
+                        "Keystore wrap failed twice — account-link private key " +
+                            "written PLAINTEXT (audit L-12); next registration retries the wrap"
+                    )
+                    file.writeBytes(pk8)
+                }
             }
             val pubB64 = Base64.getEncoder().encodeToString(fresh.public.encoded)
             cachedPublicKeyB64 = pubB64
