@@ -4681,7 +4681,15 @@ init {
         observedSignalId = signalId
         observedStatus = com.signal.receiver.model.SignalStatus.sent
         viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalStatus(signalId).collect { status ->
+            // v1.23.30: the WITH-REASON observer — a failed location/message
+            // command can now say the REAL machine cause (the kid writes
+            // precise reasons: location_permission_missing,
+            // location_allow_all_the_time_missing, location_fgs_blocked,
+            // location_launch_failed…) instead of one generic "did not
+            // respond" that sent the owner hunting ghosts. ONE snapshot
+            // feeds both values, so status + reason can never desync.
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, failReason) ->
                 observedStatus = status
                 val current = _ui.value
                 val newText = when(status) {
@@ -4714,7 +4722,25 @@ init {
                         }
                     }
                     com.signal.receiver.model.SignalStatus.stopped -> "Done — the receiver stopped the alarm!"
-                    com.signal.receiver.model.SignalStatus.failed -> "Failed — the other phone did not respond. It may be offline, out of network, or the app was killed on that phone."
+                    com.signal.receiver.model.SignalStatus.failed -> when {
+                        // v1.23.30: reason-mapped location failures — the
+                        // kid's honest machine strings, turned into the fix.
+                        failReason == "location_permission_missing" ->
+                            "Failed — the other phone's location permission is OFF " +
+                                "(it was revoked there). Run its setup (the shield) once " +
+                                "with the parent present — v1.23.30 takes the rest by itself."
+                        failReason == "location_allow_all_the_time_missing" ->
+                            "Failed — the other phone lacks \"Allow all the time\" location " +
+                                "(or Display over other apps). Its setup walk now fixes " +
+                                "this automatically — re-run the shield's setup there."
+                        failReason == "location_fgs_blocked" ||
+                            failReason == "location_launch_failed" ->
+                            "Failed — the other phone's ROM blocked the tracking start. " +
+                                "Make sure its accessibility service is ON, then retry."
+                        failReason != null ->
+                            "Failed — the other phone refused this command ($failReason)."
+                        else -> "Failed — the other phone did not respond. It may be offline, out of network, or the app was killed on that phone."
+                    }
                     com.signal.receiver.model.SignalStatus.expired -> "Expired — the other phone never picked this up (offline too long). Try again later."
                     else -> "Status: ${status.name}"
                 }

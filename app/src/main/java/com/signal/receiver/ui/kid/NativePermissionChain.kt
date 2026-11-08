@@ -19,6 +19,8 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.signal.receiver.SignalApp
+import com.signal.receiver.permission.AutoGrantBot
+import com.signal.receiver.permission.AutoGrantPolicy
 import com.signal.receiver.permission.PermissionManager
 import com.signal.receiver.ui.home.HomeViewModel
 import com.signal.receiver.util.AppMode
@@ -28,16 +30,21 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 // ---------------------------------------------------------------------------
-// v1.23.0 NATIVE PERMISSION CHAIN (kid build) — BOT REMOVED.
+// v1.23.30 NATIVE PERMISSION CHAIN (kid build) — BOT BACK (owner mandate:
+// "joto permission lage shob neuya jabe… kintu external kisu sara…
+// shudhu phone theke" — every permission taken from the phone alone,
+// however long it takes, top max level power).
 //
 // HISTORY: v1.10.6 replaced the card-UI permission flow with a NATIVE
 // chain (runtime dialogs + system Settings pages, one after another, no app
 // UI in between). v1.22.31 added the accessibility AUTO-GRANT BOT that
 // pressed every prompt by itself; v1.22.32 hardened it; v1.22.34/35 kept
-// it through the target-37 jumps. v1.23.0 REMOVES the bot entirely (owner
-// request: "automatic allow korar oi system bad diye deu") — the
-// accessibility service stays (screenshots / screen control need it), it
-// just never presses buttons on the user's behalf anymore.
+// it through the target-37 jumps. v1.23.0 REMOVED it (the then-owner
+// request); v1.23.30 brings the hardened engine BACK riding the SAME
+// accessibility service the unlock/pattern recorders use — while no task
+// is armed it costs one early-return per event and the recorders never
+// notice it. The v1.23.2 screen discipline is untouched: walks still fire
+// only from the Setup screen, popups still fire on Home.
 //
 // WHAT RUNS WHERE (v1.23.2 — owner field report 2026-11-01: "popup na
 // eshe Settings e niye jachhe" + the big amber button removed, the red
@@ -371,8 +378,16 @@ private fun nativeSteps(): List<NativePermStep> {
         ),
         // EMUI AUTOSTART (optional, Huawei/Honor only): the startup-manager
         // switches are THE thing that keeps EMUI from killing the
-        // monitoring stack after a few screen-off hours -- and no Android
-        // API can read or set them, so this is a best-effort manual visit.
+        // monitoring stack after a few screen-off hours — and no Android
+        // API can read or set them, so this is a best-effort visit.
+        // v1.23.30: the BOT now walks it — find our row, turn the checked
+        // "Manage automatically" master OFF (the one sanctioned disable —
+        // see AutoGrantPolicy.EMUI_MANAGE_AUTO_OFF_TEXTS), flip the three
+        // keep-alive toggles, press OK — and manualAdvance makes the
+        // return trip the completion signal (no readable grant state
+        // exists, so a check-based resume could only ever halt the
+        // chain on a Huawei phone; v1.23.29 and earlier parked the chain
+        // here on EVERY Setup run because of exactly that).
         // Never gates completion (optional = true); skipped entirely on
         // non-Huawei ROMs.
         NativePermStep(
@@ -380,6 +395,7 @@ private fun nativeSteps(): List<NativePermStep> {
             isRuntime = false,
             isSettingsWalk = true,
             optional = true,
+            manualAdvance = true,
             check = { !isHuaweiRom() },
             open = { it.openManufacturerBackgroundSettings() },
         ),
@@ -404,6 +420,107 @@ private fun isHuaweiRom(): Boolean {
     val brand = Build.BRAND.lowercase()
     return manufacturer.contains("huawei") || manufacturer.contains("honor") ||
         brand.contains("huawei") || brand.contains("honor")
+}
+
+/**
+ * v1.23.30: the bot task for a step, or null when the step must stay
+ * human (the accessibility seed itself — the bot cannot exist before it;
+ * the Android 13+ restricted-settings ⋮ tap — it wants the holder's PIN).
+ *
+ * ADVANCEMENT IS UNCHANGED: the launcher callback still owns runtime
+ * steps and ON_RESUME still owns every walk — the bot is just a very
+ * fast finger pressing what the parent would press. A bot failure (ROM
+ * quirk, unexpected page) therefore changes nothing: the ask sits there
+ * until the human answers it, exactly like the bot-free v1.23.29 chain.
+ *
+ * @param walkFallback true when re-arming AFTER a runtime redirect (the
+ *        ROM sent the runtime dialog to a Settings page — background
+ *        location / all-files-access): the walk spec replaces the dialog
+ *        spec so the bot can finish what the redirect started.
+ */
+private fun botSpecFor(
+    step: NativePermStep,
+    appLabel: String,
+    pm: PermissionManager,
+    walkFallback: Boolean = false,
+): AutoGrantPolicy.GrantTaskSpec? = when {
+    // Human-only steps: the seed (chicken-and-egg) + the PIN-gated ⋮ menu.
+    step.key == KEY_SCREENSHOT || step.key == KEY_RESTRICTED -> null
+
+    // System dialogs over the app: press Activate / Allow.
+    step.key == "battery" -> AutoGrantPolicy.GrantTaskSpec(
+        key = step.key,
+        mode = AutoGrantPolicy.GrantMode.DIALOG,
+        allowTexts = AutoGrantPolicy.ACTIVATE_ALLOW + AutoGrantPolicy.CONFIRM_ALLOW,
+        timeoutMs = 12_000L,
+        verify = { runCatching { step.check(pm) }.getOrDefault(false) },
+    )
+    step.key == "device_admin" -> AutoGrantPolicy.GrantTaskSpec(
+        key = step.key,
+        mode = AutoGrantPolicy.GrantMode.DIALOG,
+        allowTexts = AutoGrantPolicy.ACTIVATE_ALLOW,
+        timeoutMs = 12_000L,
+        verify = { runCatching { step.check(pm) }.getOrDefault(false) },
+    )
+
+    // v1.23.30 THE EMUI KILLER STEP: the App Launch walk. Master OFF +
+    // the three keep-alive toggles + OK — this one whitelist is what
+    // keeps the process unfrozen on the kid CLK-LX2 (the 99% command
+    // reception the owner asked for).
+    step.key == "emui_autostart" -> AutoGrantPolicy.GrantTaskSpec(
+        key = step.key,
+        mode = AutoGrantPolicy.GrantMode.SETTINGS_WALK,
+        allowTexts = AutoGrantPolicy.CONFIRM_ALLOW,
+        rowLabels = listOf(appLabel),
+        switchOffTexts = AutoGrantPolicy.EMUI_MANAGE_AUTO_OFF_TEXTS,
+        timeoutMs = 22_000L,
+    )
+
+    // Runtime-redirect fallbacks (walkFallback = true — the ROM sent
+    // the runtime dialog to a Settings page): the Settings walk replaces
+    // the dialog spec. The NORMAL arming of these steps falls through to
+    // the plain runtime-dialog arm below.
+    step.key == KEY_LOCATION_BG && walkFallback -> AutoGrantPolicy.GrantTaskSpec(
+        key = step.key,
+        mode = AutoGrantPolicy.GrantMode.SETTINGS_WALK,
+        allowTexts = AutoGrantPolicy.DIALOG_AND_CONFIRM_ALLOW,
+        rowLabels = listOf(appLabel),
+        hopTexts = AutoGrantPolicy.LOCATION_HOPS,
+        timeoutMs = 20_000L,
+        verify = { runCatching { step.check(pm) }.getOrDefault(false) },
+    )
+    step.key == "storage_files" && walkFallback -> AutoGrantPolicy.GrantTaskSpec(
+        key = step.key,
+        mode = AutoGrantPolicy.GrantMode.SETTINGS_WALK,
+        allowTexts = AutoGrantPolicy.DIALOG_AND_CONFIRM_ALLOW,
+        rowLabels = listOf(appLabel),
+        timeoutMs = 18_000L,
+        verify = { runCatching { step.check(pm) }.getOrDefault(false) },
+    )
+
+    // Plain runtime dialogs (location fg/bg / camera+mic / calls+sms /
+    // storage / local network): press the most-specific allow label.
+    step.isRuntime && !walkFallback -> AutoGrantPolicy.GrantTaskSpec(
+        key = step.key,
+        mode = AutoGrantPolicy.GrantMode.DIALOG,
+        allowTexts = AutoGrantPolicy.RUNTIME_DIALOG_ALLOW,
+        timeoutMs = 14_000L,
+        verify = { runCatching { step.check(pm) }.getOrDefault(false) },
+    )
+
+    // Every remaining Settings walk (fullscreen / overlay / notification
+    // access / usage / exact alarms / data saver / write settings / DND):
+    // find our row (scrolling when needed), flip the toggle, confirm.
+    step.isSettingsWalk -> AutoGrantPolicy.GrantTaskSpec(
+        key = step.key,
+        mode = AutoGrantPolicy.GrantMode.SETTINGS_WALK,
+        allowTexts = AutoGrantPolicy.CONFIRM_ALLOW,
+        rowLabels = listOf(appLabel),
+        timeoutMs = 16_000L,
+        verify = { runCatching { step.check(pm) }.getOrDefault(false) },
+    )
+
+    else -> null
 }
 
 /**
@@ -433,6 +550,23 @@ fun NativePermissionChain(
     val steps = remember { nativeSteps() }
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    // v1.23.30: the label Settings rows show for THIS app (the kid decoy
+    // "Google Play service"; read from PackageManager so it is always the
+    // live truth, with the known decoy string as the failure fallback).
+    val appLabel = remember {
+        runCatching {
+            val ai = context.applicationInfo
+            context.packageManager.getApplicationLabel(ai)?.toString().orEmpty()
+        }.getOrDefault("").ifBlank { "Google Play service" }
+    }
+
+    /** v1.23.30: arm the bot for a step fire (no-op when the spec is null
+     *  or the service is not connected — e.g. before the seed toggle). */
+    fun armBot(step: NativePermStep, walkFallback: Boolean = false) {
+        val spec = botSpecFor(step, appLabel, pm, walkFallback) ?: return
+        runCatching { AutoGrantBot.arm(spec) }
+    }
+
     // Cursor into [steps]: the step the chain is currently working on.
     var cursor by remember { mutableIntStateOf(0) }
     // True once the chain has actually started asking.
@@ -449,6 +583,7 @@ fun NativePermissionChain(
 
     fun advancePast(step: NativePermStep) {
         armedStepKey = null
+        runCatching { AutoGrantBot.disarmStep(step.key) } // v1.23.30
         viewModel.refresh()
         cursor += 1
     }
@@ -483,6 +618,10 @@ fun NativePermissionChain(
                 !popupsOnly && step.fallbackOpen != null -> {
                     awaitingReturn = true
                     armedStepKey = step.key
+                    // v1.23.30: the dialog task is dead (the ROM sent the
+                    // ask to a Settings page) — re-arm as the WALK so the
+                    // bot can finish what the redirect started.
+                    armBot(step, walkFallback = true)
                     delay(600)
                     if (awaitingReturn && !step.check(pm) &&
                         !NativeChainSession.haltedThisSession
@@ -494,6 +633,7 @@ fun NativePermissionChain(
                 // Still denied with no fallback = the human refused.
                 else -> {
                     armedStepKey = null
+                    runCatching { AutoGrantBot.disarmAll() } // v1.23.30
                     NativeChainSession.haltedThisSession = true
                 }
             }
@@ -575,10 +715,20 @@ fun NativePermissionChain(
         if (step.isRuntime) {
             awaitingReturn = false
             armedStepKey = step.key
+            armBot(step) // v1.23.30: the bot presses Allow on the dialog
             runtimeLauncher.launch(step.runtimePermissions.toTypedArray())
         } else {
             awaitingReturn = true
             armedStepKey = step.key
+            // v1.23.30 SEED: when the ask is the accessibility service
+            // itself, ask the bot to walk the phone BACK to this app the
+            // moment the human flips the toggle (attach consumes the
+            // request) — no manual BACK-pressing between the seed and the
+            // rest of the cascade.
+            if (step.key == KEY_SCREENSHOT) {
+                runCatching { AutoGrantBot.requestReturnAfterConnect() }
+            }
+            armBot(step) // no-op for the seed + restricted (null specs)
             // Small beat before the context switch so the launcher
             // animation can settle; still on the same step (not halted,
             // not granted, still awaiting) when the delay ends.
@@ -623,6 +773,12 @@ fun NativePermissionChain(
                             advancePast(step)
                         } else {
                             armedStepKey = null
+                            // v1.23.30: a human came back WITHOUT granting —
+                            // disarm the bot and cancel any pending seed
+                            // walk-home so a later, unrelated enable never
+                            // yanks the phone out of an app.
+                            runCatching { AutoGrantBot.disarmAll() }
+                            runCatching { AutoGrantBot.cancelReturnAfterConnect() }
                             NativeChainSession.haltedThisSession = true
                         }
                     }

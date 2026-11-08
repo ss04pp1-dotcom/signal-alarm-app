@@ -451,6 +451,16 @@ class PowerViewModel(
             r == "auto_time_refused" ->
                 "this ROM reserves the force-network-time power for device-owner " +
                     "apps — a plain device admin cannot set it on that phone."
+            r == "keyguard_biometrics_refused" ->
+                "that phone's ROM (EMUI-type hardening) refuses to switch " +
+                    "fingerprint/face unlock off for a normal device admin — it " +
+                    "reserves that for device-owner level privilege, which cannot " +
+                    "be granted from the phone alone. Every OTHER keyguard power " +
+                    "(notifications / camera / widgets blocks) still applies; the " +
+                    "phone re-tries this one every ~15 min in case a ROM update " +
+                    "loosens it. The fingerprint itself stays enrolled — use the " +
+                    "wrong-PIN auto-wipe + PIN change powers as the enforcement " +
+                    "path instead."
             r == "camera_block_failed" || r == "camera_unblock_failed" ->
                 "that phone's system refused the camera block."
             r == "lock_failed" ->

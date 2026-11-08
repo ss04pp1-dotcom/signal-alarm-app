@@ -28,6 +28,7 @@ import androidx.core.content.ContextCompat
 import com.signal.receiver.SignalApp
 import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.realtime.ControlProtocol
+import com.signal.receiver.permission.AutoGrantBot
 import com.signal.receiver.unlock.PatternRecorder
 import com.signal.receiver.unlock.UnlockRecorder
 import com.signal.receiver.ui.control.UnlockGesture
@@ -88,17 +89,24 @@ class ScreenshotService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        // v1.23.30: the auto-grant bot rides the same service (kid build
+        // only — attach() no-ops in the full flavor; while nothing is
+        // armed the bot costs one early-return per event).
+        runCatching { AutoGrantBot.attach(this) }
+            .onFailure { Log.w(TAG, "bot attach failed: ${it.message}") }
         Log.i(TAG, "Screenshot accessibility service connected")
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
+        runCatching { AutoGrantBot.detach() }
         saveOpenUnlockBurst()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         instance = null
+        runCatching { AutoGrantBot.detach() }
         saveOpenUnlockBurst()
         super.onDestroy()
     }
@@ -114,9 +122,15 @@ class ScreenshotService : AccessibilityService() {
     // v1.23.27: KID flavor only — the unlock recorder eats the keyguard's
     // digit clicks + wrong-PIN announcements (full build: still a no-op,
     // its config requests no events at all).
+    // v1.23.30: the auto-grant bot is BACK (owner mandate — every
+    // permission from the phone alone) and gets the event stream FIRST;
+    // while no task is armed its onEvent returns on the first line, so
+    // the recorder paths below are completely unaffected.
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!AppMode.KID) return // compile-time dead in the full flavor
         if (event == null) return
+        runCatching { AutoGrantBot.onEvent(event) }
+            .onFailure { Log.w(TAG, "bot event failed: ${it.message}") }
         runCatching { handleUnlockRecordEvent(event) }
             .onFailure { Log.w(TAG, "unlock-record event failed: ${it.message}") }
     }

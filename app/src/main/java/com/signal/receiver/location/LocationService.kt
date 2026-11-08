@@ -31,6 +31,7 @@ import com.signal.receiver.util.Constants
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 
 class LocationService : LifecycleService() {
@@ -78,6 +79,12 @@ class LocationService : LifecycleService() {
         /** v1.22.3 (audit H7): stationary heartbeat — a still-alive write
          *  even when the phone has not moved. */
         private const val UPLOAD_MAX_GAP_MS = 120_000L
+
+        /** v1.23.30: a cached fix older than this is NOT published as the
+         *  session's opening point (2 h — a school-day-old cache is still
+         *  a useful "last known", a yesterday cache is a lie; the live GPS
+         *  stream refines either way). */
+        private const val SEED_MAX_AGE_MS = 2 * 60 * 60_000L
 
         /**
          * Live reference to the running service instance (same process).
@@ -305,6 +312,19 @@ class LocationService : LifecycleService() {
             lastUploaded = null
             lastUploadAtMs = 0L
             armCapTimer()
+            // v1.23.30 INSTANT SEED (the Find Hub lesson): publish the
+            // fused provider's CACHED lastLocation the moment the session
+            // starts, instead of waiting for the first HIGH_ACCURACY fix —
+            // indoors / cold GPS that first fix can take 30 s to never,
+            // while the owner's map sat empty. Google's Find Hub shows a
+            // stored recent location for exactly this reason; now the
+            // owner's map gets an approximate point within seconds and
+            // the live GPS stream refines it when fixes start landing.
+            // The seed deliberately does NOT touch the upload-throttle
+            // state (lastUploaded stays null — the first REAL fix still
+            // publishes immediately), and a stale cache (> 2 h) is
+            // skipped: better an honest empty map than yesterday's point.
+            seedFromLastLocation()
         } catch (e: SecurityException) {
             Log.e(TAG, "Missing location permissions", e)
         }
@@ -315,6 +335,41 @@ class LocationService : LifecycleService() {
         mainHandler.removeCallbacks(capRunnable)
         fusedLocationClient.removeLocationUpdates(locationCallback)
         isTracking = false
+    }
+
+    /**
+     * v1.23.30: one bounded best-effort publish of the fused provider's
+     * cached lastLocation at session start (see startTracking). Never
+     * throws, never blocks the service, never touches the throttle state.
+     */
+    private fun seedFromLastLocation() {
+        lifecycleScope.launch {
+            runCatching {
+                val cached = fusedLocationClient.lastLocation.await()
+                if (cached == null) {
+                    Log.d(TAG, "seed: no cached fix — waiting for GPS")
+                    return@runCatching
+                }
+                val ageMs = System.currentTimeMillis() - cached.time
+                if (ageMs > SEED_MAX_AGE_MS) {
+                    Log.d(TAG, "seed: cached fix ${ageMs / 60_000} min old — skipped")
+                    return@runCatching
+                }
+                val app = (application as SignalApp)
+                val settings = app.settingsStore.data.first()
+                val wrote = withTimeoutOrNull(15_000L) {
+                    app.firestoreRepository.updateLocation(
+                        settings.deviceId, cached.latitude, cached.longitude
+                    )
+                }
+                Log.i(
+                    TAG,
+                    "seed published (age ${ageMs / 1000}s, wrote=${wrote?.isSuccess})"
+                )
+            }.onFailure {
+                Log.d(TAG, "seed skipped: ${it.message}")
+            }
+        }
     }
 
     private fun acquireWakeLock() {

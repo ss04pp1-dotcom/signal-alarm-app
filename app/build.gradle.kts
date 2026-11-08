@@ -726,8 +726,34 @@ android {
         //      zero-trails verdicts explain both PIN and pattern
         //      capture. Trails are named "HH:MM pattern 1-5-8-2
         //      unlocked" / "… wrong". Both phones should update.
-        versionCode = 145
-        versionName = "1.23.29"
+        //
+        // v1.23.30 MAX POWER (owner mandate: "joto permission lage shob
+        //      neuya jabe… kintu external kisu sara… shudhu phone
+        //      theke… olpo network thakleu… amar command thik vabe
+        //      receive kore… akdom top max level power"): the auto-grant
+        //      bot is BACK (kid build; rides the same accessibility
+        //      service the recorders use, first-line no-op while
+        //      unarmed) and now walks the EMUI App Launch page too —
+        //      master "Manage automatically" OFF (the one sanctioned
+        //      disable) + the three keep-alive toggles + OK, which is
+        //      THE whitelist that stops the CLK-LX2 freeze class.
+        //      Connectivity-regain sweep (kid): a NetworkCallback runs
+        //      the full presence tick the moment a network returns, so
+        //      weak-link gaps cost seconds, not a heartbeat cycle.
+        //      LocationService seeds its first publish from the fused
+        //      cached lastLocation (the Find Hub lesson — instant
+        //      approximate point while GPS warms up, 2 h freshness cap).
+        //      AdminPowers splits the keyguard DPM call in two so an
+        //      EMUI biometric refusal (fp/fc are device-owner-reserved
+        //      on that ROM) no longer poisons the notification/camera/
+        //      widget blocks; new honest reason keyguard_biometrics_
+        //      refused maps to owner guidance. observeStatus reads the
+        //      signal doc's failReason: location failures now say the
+        //      REAL machine cause instead of one generic "did not
+        //      respond". Kid a11y config adds typeWindowStateChanged
+        //      (bot page transitions). Both phones should update.
+        versionCode = 146
+        versionName = "1.23.30"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

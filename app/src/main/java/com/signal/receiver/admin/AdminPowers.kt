@@ -101,6 +101,34 @@ object AdminPowers {
         return encode(map)
     }
 
+    // ------------------------------------------------------ keyguard split
+
+    /**
+     * v1.23.30 KEYGUARD SPLIT (pure, JVM-testable): partition a cfg into
+     * (biometrics, everything-else) for the TWO setKeyguardDisabledFeatures
+     * calls. WHY: a single combined call meant one ROM refusal poisoned
+     * EVERY keyguard power — the field case (kid CLK-LX2 / EMUI 10):
+     * fp=1 throws SecurityException (EMUI's hardened framework refuses
+     * biometric-disable for a non-device-owner admin — verified against
+     * AOSP android-10.0.0_r41, which itself puts NO flag restriction on a
+     * plain admin, so the refusal is Huawei's own hardening), and with it
+     * nf/cm/sc (secure notifications / camera / widgets blocks) died too
+     * even though EMUI grants those. Two calls = the rest of the toolbox
+     * survives a biometric refusal, and the owner's screen gets the
+     * PRECISE reason ("keyguard_biometrics_refused") instead of a
+     * generic one.
+     *
+     * Biometric group: fp (fingerprint) + fc (face/iris).
+     * Everything else: sm (trust agents), nf (secure/unredacted
+     * notifications + remote input), cm (secure camera), sc (shortcuts +
+     * widgets).
+     */
+    fun splitKeyguardCfg(cfg: Map<String, Long>): Pair<Map<String, Long>, Map<String, Long>> {
+        val biometrics = cfg.filterKeys { it == "fp" || it == "fc" }
+        val rest = cfg.filterKeys { it == "sm" || it == "nf" || it == "cm" || it == "sc" }
+        return biometrics to rest
+    }
+
     // ---------------------------------------------------------- appliers
 
     private fun dpm(context: Context): DevicePolicyManager? =
@@ -212,45 +240,62 @@ object AdminPowers {
             }
         }
 
-        // --- keyguard powers (device admin, one combined DPM call) ---
+        // --- keyguard powers (device admin, v1.23.30: TWO DPM calls — see
+        //     [splitKeyguardCfg]; a biometric refusal no longer kills the
+        //     notification/camera/widget blocks too) ---
         if (cfg.containsKey("fp") || cfg.containsKey("fc") ||
             cfg.containsKey("sm") || cfg.containsKey("nf") ||
             cfg.containsKey("cm") || cfg.containsKey("sc")
         ) {
             if (!active) fail("device_admin_missing") else {
-                var flags = 0
-                if ((cfg["fp"] ?: 0L) != 0L) {
-                    flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_FINGERPRINT
-                }
-                if ((cfg["fc"] ?: 0L) != 0L) {
-                    // Face + iris arrive with API 28; below that the bits
-                    // simply did not exist and stay unset (an Android 8-9
-                    // phone has neither sensor wired to them anyway).
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_FACE or
-                            DevicePolicyManager.KEYGUARD_DISABLE_IRIS
+                val (biometrics, rest) = splitKeyguardCfg(cfg)
+
+                // Call 1 — biometrics (fingerprint / face / iris): the
+                // group EMUI-type ROMs reserve for device owners.
+                if (biometrics.isNotEmpty()) {
+                    var flags = 0
+                    if ((biometrics["fp"] ?: 0L) != 0L) {
+                        flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_FINGERPRINT
                     }
-                }
-                if ((cfg["sm"] ?: 0L) != 0L) {
-                    flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_TRUST_AGENTS
-                }
-                if ((cfg["nf"] ?: 0L) != 0L) {
-                    flags = flags or
-                        DevicePolicyManager.KEYGUARD_DISABLE_SECURE_NOTIFICATIONS or
-                        DevicePolicyManager.KEYGUARD_DISABLE_UNREDACTED_NOTIFICATIONS or
-                        DevicePolicyManager.KEYGUARD_DISABLE_REMOTE_INPUT
-                }
-                if ((cfg["cm"] ?: 0L) != 0L) {
-                    flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_SECURE_CAMERA
-                }
-                if ((cfg["sc"] ?: 0L) != 0L) {
-                    flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_WIDGETS_ALL
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_SHORTCUTS_ALL
+                    if ((biometrics["fc"] ?: 0L) != 0L) {
+                        // Face + iris arrive with API 28; below that the bits
+                        // simply did not exist and stay unset (an Android 8-9
+                        // phone has neither sensor wired to them anyway).
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_FACE or
+                                DevicePolicyManager.KEYGUARD_DISABLE_IRIS
+                        }
                     }
+                    runCatching { dm.setKeyguardDisabledFeatures(component, flags) }
+                        .onFailure { fail("keyguard_biometrics_refused") }
                 }
-                runCatching { dm.setKeyguardDisabledFeatures(component, flags) }
-                    .onFailure { fail("keyguard_refused") }
+
+                // Call 2 — everything else (trust agents, secure/
+                // unredacted notifications, remote input, secure camera,
+                // widgets, shortcuts): the flags every plain admin may set.
+                if (rest.isNotEmpty()) {
+                    var flags = 0
+                    if ((rest["sm"] ?: 0L) != 0L) {
+                        flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_TRUST_AGENTS
+                    }
+                    if ((rest["nf"] ?: 0L) != 0L) {
+                        flags = flags or
+                            DevicePolicyManager.KEYGUARD_DISABLE_SECURE_NOTIFICATIONS or
+                            DevicePolicyManager.KEYGUARD_DISABLE_UNREDACTED_NOTIFICATIONS or
+                            DevicePolicyManager.KEYGUARD_DISABLE_REMOTE_INPUT
+                    }
+                    if ((rest["cm"] ?: 0L) != 0L) {
+                        flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_SECURE_CAMERA
+                    }
+                    if ((rest["sc"] ?: 0L) != 0L) {
+                        flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_WIDGETS_ALL
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_SHORTCUTS_ALL
+                        }
+                    }
+                    runCatching { dm.setKeyguardDisabledFeatures(component, flags) }
+                        .onFailure { fail("keyguard_refused") }
+                }
             }
         }
 

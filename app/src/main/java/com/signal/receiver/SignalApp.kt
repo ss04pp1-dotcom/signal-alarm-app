@@ -180,6 +180,14 @@ class SignalApp : Application(), Configuration.Provider {
         // in SignalHandler makes FCM + listener double delivery safe.
         SignalsListener.ensureStarted(this)
 
+        // v1.23.30 (kid build) — CONNECTIVITY-REGAIN SWEEP: the moment a
+        // network comes back after a weak-link gap, run one presence tick
+        // (catch-up + heartbeat + admin ensure) seconds after the link
+        // returns instead of waiting for the ~15-min alarm. The
+        // weak-network command-reception fix — see ConnectivitySweeper.
+        runCatching { ConnectivitySweeper.ensureStarted(this) }
+            .onFailure { Log.w(TAG, "Connectivity sweep deferred: ${it.message}") }
+
         // v1.19.1 — WORKER PAIRING LOOP: while this phone is NOT yet on the
         // shared account (a freshly installed kid phone), register + poll
         // the Cloudflare Worker pairing channel for the owner-delivered

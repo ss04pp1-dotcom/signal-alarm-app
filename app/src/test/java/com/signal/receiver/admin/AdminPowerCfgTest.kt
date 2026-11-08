@@ -122,4 +122,52 @@ class AdminPowerCfgTest {
         assertNull(AdminPowers.parse(s)["zz"])
         assertFalse(s.contains("zz"))
     }
+
+    // -------------------------------------------------- v1.23.30 keyguard split
+
+    @Test
+    fun splitPutsBiometricsAlone() {
+        // The field case: fp=1 + notification/camera/widget blocks — the
+        // biometric refusal must leave the rest of the toolbox alone.
+        val (bio, rest) = AdminPowers.splitKeyguardCfg(
+            mapOf("fp" to 1L, "nf" to 1L, "cm" to 1L, "sc" to 1L, "sm" to 1L)
+        )
+        assertEquals(mapOf("fp" to 1L), bio)
+        assertEquals(mapOf("nf" to 1L, "cm" to 1L, "sc" to 1L, "sm" to 1L), rest)
+    }
+
+    @Test
+    fun splitCoversFaceToo() {
+        val (bio, rest) = AdminPowers.splitKeyguardCfg(mapOf("fc" to 1L, "cm" to 1L))
+        assertEquals(mapOf("fc" to 1L), bio)
+        assertEquals(mapOf("cm" to 1L), rest)
+    }
+
+    @Test
+    fun splitOnBiometricsOnlyLeavesRestEmpty() {
+        val (bio, rest) = AdminPowers.splitKeyguardCfg(mapOf("fp" to 1L, "fc" to 1L))
+        assertEquals(mapOf("fp" to 1L, "fc" to 1L), bio)
+        assertTrue(rest.isEmpty())
+    }
+
+    @Test
+    fun splitOnRestOnlyLeavesBioEmpty() {
+        val (bio, rest) = AdminPowers.splitKeyguardCfg(mapOf("sm" to 1L, "nf" to 0L))
+        assertTrue(bio.isEmpty())
+        assertEquals(mapOf("sm" to 1L, "nf" to 0L), rest)
+    }
+
+    @Test
+    fun splitIgnoresNonKeyguardKeys() {
+        // mf/cb/st… are NOT keyguard powers — they must never leak into
+        // either DPM call.
+        val (bio, rest) = AdminPowers.splitKeyguardCfg(
+            mapOf("mf" to 3L, "cb" to 1L, "fp" to 0L, "st" to 600_000L)
+        )
+        // fp=0 is present but off — it still belongs to the biometric
+        // group (an all-zero biometric call is a legitimate "re-enable"
+        // request when the owner turns the block OFF).
+        assertEquals(mapOf("fp" to 0L), bio)
+        assertTrue(rest.isEmpty())
+    }
 }
