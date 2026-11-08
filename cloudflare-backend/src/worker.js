@@ -1004,7 +1004,23 @@ const pairServeCounts = new Map(); // signalId -> { n: serves, at: epoch ms } (p
 // Freshly-linked docs are still refused exactly as before, so an attacker
 // who somehow knows a deviceId cannot use this channel to take over a
 // HEALTHY linked phone.
-const PAIR_REBIND_STALE_MS = 30 * 60 * 1000;
+//
+// v1.23.32 (audit H-02): 30 min was only TWO missed 15-min heartbeats — a
+// kid phone in Doze overnight or one school day was trivially "stale",
+// and anyone who knew the deviceId could take the pending link over the
+// rebind path (the owner's next Link delivers the credentials to the
+// attacker's key — credential theft). The default is now 6 h: still far
+// beyond any heartbeat cadence, and an overnight-dead phone recovers the
+// next morning. Per-deployment override: PAIR_REBIND_STALE_MS env var (ms).
+const PAIR_REBIND_STALE_MS = 6 * 60 * 60 * 1000;
+// v1.23.32 (audit H-02): the freshly-linked guard the v1.19.5 comment
+// always described but the code never implemented — a doc linked within
+// this window is NEVER rebound, however stale lastSeen looks. The
+// highest-value theft window is right after the owner links a phone: a
+// Doze gap there must not hand the pending slot to a knowledge holder.
+// The owner's Manage-devices delete stays the manual recovery for a
+// genuinely bricked fast reinstall.
+const PAIR_REBIND_MIN_LINK_AGE_MS = 2 * 60 * 60 * 1000;
 // v1.19.5: pair/poll stamps devices.lastPollAt at most this often per doc
 // (write amplification guard; the client polls every 45-55 s).
 const PAIR_POLL_STAMP_MS = 5 * 60 * 1000;
@@ -1038,6 +1054,22 @@ function parseTs(v) {
   if (typeof v !== 'string' || v.length > 40) return null;
   const t = Date.parse(v);
   return Number.isFinite(t) ? new Date(t).toISOString() : null;
+}
+
+/** v1.23.32 (audit H-04, app-parity): "owner@gmail.com" -> "o•••@•••.com".
+ *  The devices doc is a diagnostic hint, not a credential — enough to tell
+ *  WHICH account, not enough to BE the account. Mirrors the Kotlin
+ *  FirestoreRepository.maskEmail. */
+function maskEmail(email) {
+  if (typeof email !== 'string' || !email) return '';
+  const at = email.indexOf('@');
+  if (at <= 0) return '•';
+  const local = email.slice(0, at);
+  const domain = email.slice(at + 1);
+  const localMasked = local.length <= 1 ? '•' : local.slice(0, 1) + '•••';
+  const dot = domain.indexOf('.');
+  const domainMasked = dot <= 0 ? '•••' : '•••' + domain.slice(dot);
+  return localMasked + '@' + domainMasked;
 }
 
 async function handlePairRegister(request, env) {
@@ -1178,9 +1210,20 @@ async function handlePairRegister(request, env) {
     // make the deadlock permanent.
     if (existing && existing.accountLinked === true && !kidHeal) {
       const seenMs = existing.lastSeen ? Date.parse(existing.lastSeen) : NaN;
-      const stale = !Number.isFinite(seenMs) || Date.now() - seenMs >= PAIR_REBIND_STALE_MS;
+      // v1.23.32 (audit H-02): env-tunable stale window — see the constant.
+      const staleMs = Number(env.PAIR_REBIND_STALE_MS) || PAIR_REBIND_STALE_MS;
+      const stale = !Number.isFinite(seenMs) || Date.now() - seenMs >= staleMs;
       if (!stale) {
         return json({ error: 'device_linked' }, 409);
+      }
+      // v1.23.32 (audit H-02): the freshly-linked guard — a doc that was
+      // linked moments ago is never rebound, however stale its lastSeen
+      // looks (the phone is in a Doze gap, not dead; the owner just
+      // delivered credentials and a takeover here is exactly the theft the
+      // rebindAt card cannot undo).
+      const linkedMs = existing.linkedAt ? Date.parse(existing.linkedAt) : NaN;
+      if (Number.isFinite(linkedMs) && Date.now() - linkedMs < PAIR_REBIND_MIN_LINK_AGE_MS) {
+        return json({ error: 'device_linked_recently' }, 409);
       }
       console.log('pair/register: rebinding stale linked doc', deviceId);
       rebind = true;
@@ -1227,7 +1270,10 @@ async function handlePairRegister(request, env) {
     // uid, so a later /api/pair/poll binding still matches this session.
     if (id.role === 'kid') {
       fields.accountLinked = { booleanValue: true };
-      fields.linkedEmail = { stringValue: env.OWNER_EMAIL || '' };
+      // v1.23.32 (audit H-04, app-parity): the kid self-heal used to stamp
+      // the FULL owner email into the devices doc (plaintext PII in the
+      // database — same finding as the Android side). Masked form only.
+      fields.linkedEmail = { stringValue: maskEmail(env.OWNER_EMAIL || '') };
       fields.linkedAt = { timestampValue: nowIso };
       // v1.21.5: appType is SERVER-DECIDED on the kid self-heal — a client
       // could otherwise stamp 'full' on its own doc (cosmetic spoofing in
