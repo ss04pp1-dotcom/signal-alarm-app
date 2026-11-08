@@ -5,7 +5,9 @@ import android.util.Log
 import com.google.firebase.auth.FirebaseAuth
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -183,32 +185,38 @@ object TurnCredentials {
 
     // ---------------------------------------------------------------- fetch
 
-    private suspend fun fetchFresh(): String? = runCatching {
+    private suspend fun fetchFresh(): String? {
+        // v1.23.33 (audit M-02): the two token fetches below are the ONLY
+        // suspension points. The old single runCatching swallowed the
+        // TimeoutCancellationException that withTimeoutOrNull delivers
+        // mid-await, so the block kept running in a CANCELLED state —
+        // straight into the blocking HTTP call, now WITHOUT the auth
+        // header (the interrupted await returned null), hogging an IO
+        // thread for up to 8 s (connect+read timeouts). Tokens are now
+        // fetched FIRST and an ensureActive() gate stands in front of
+        // the HTTP section — a cancelled caller can no longer fire a
+        // doomed, auth-less request.
+        val idToken = runCatching {
+            FirebaseAuth.getInstance().currentUser
+                ?.getIdToken(false)?.await()?.token
+        }.getOrNull()
+        val appCheckToken = runCatching {
+            com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
+                .getAppCheckToken(false)?.await()?.token
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+        // A cancelled/timed-out caller must not start the request at all.
+        currentCoroutineContext().ensureActive()
+        return runCatching {
         val conn = URL(Constants.PUSH_TURN_URL).openConnection() as HttpURLConnection
         try {
             conn.connectTimeout = 4_000
             conn.readTimeout = 4_000
             conn.setRequestProperty("X-Turn-Client", "signal-alarm")
-            // v1.18.0 (audit S5): authenticate the credential request with
-            // this phone's Firebase ID token. The Worker verifies it and (once
-            // the grace window ends) refuses to mint TURN credentials for
-            // unauthenticated callers. Old-app compat header stays — the
-            // Worker treats the bearer token as the real gate.
-            val idToken = runCatching {
-                FirebaseAuth.getInstance().currentUser
-                    ?.getIdToken(false)?.await()?.token
-            }.getOrNull()
             if (!idToken.isNullOrBlank()) {
                 conn.setRequestProperty("Authorization", "Bearer $idToken")
             }
-            // v1.21.0: App Check attestation — proves a genuine, unmodified
-            // APK is calling. Best-effort (the Worker verifies when present;
-            // it becomes required only after the ENFORCE_APP_CHECK flip).
-            runCatching {
-                com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
-                    .getAppCheckToken(false).await()?.token
-            }.getOrNull()?.takeIf { it.isNotBlank() }?.let {
-                conn.setRequestProperty("X-Firebase-AppCheck", it)
+            if (appCheckToken != null) {
+                conn.setRequestProperty("X-Firebase-AppCheck", appCheckToken)
             }
             val code = conn.responseCode
             if (code != 200) {
@@ -229,7 +237,8 @@ object TurnCredentials {
         } finally {
             conn.disconnect()
         }
-    }.getOrNull()
+        }.getOrNull()
+    }
 
     /**
      * v1.23.17: drop every cached credential (memory + disk). Called when a

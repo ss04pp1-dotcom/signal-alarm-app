@@ -54,6 +54,105 @@ import kotlin.math.abs
  * path that can ever work is the relay — and forcing it also stops ICE
  * from wasting time on pairs that are guaranteed to fail.
  */
+/**
+ * v1.23.33 (audit L-06): the ONE selected-pair scanner. The selected-pair
+ * predicate and the relay verdict existed as THREE hand-copied getStats
+ * walkers (owner pair report, owner inbound-net snapshot, kid netinfo) and
+ * had already drifted — a future fix must land here once, not three times.
+ * Pure: operates on any RTCStatsReport map, never throws, never touches
+ * engine/client state.
+ */
+class SelectedPairStats(
+    val pairId: String? = null,
+    val rttMs: Double? = null,
+    val bwIncomingBps: Double? = null,
+    val bwOutgoingBps: Double? = null,
+    val localCandidateId: String? = null,
+    val remoteCandidateId: String? = null,
+    val localType: String? = null,
+    val remoteType: String? = null,
+    val localUrl: String? = null,
+    val remoteUrl: String? = null,
+) {
+    /** true = a TURN allocation carries the pair (either end relay — the
+     *  cloud bills either way); false = both ends readable, neither relay
+     *  (direct phone-to-phone); null = candidate types unreadable. */
+    val viaRelay: Boolean?
+        get() = when {
+            localType == "relay" || remoteType == "relay" -> true
+            localType != null || remoteType != null -> false
+            else -> null
+        }
+
+    /** Diagnostics text for one side: "owner: relay via turn:..." /
+     * "kid: srflx" — the exact shape the owner's pair report always used. */
+    fun describeSide(label: String, local: Boolean): String {
+        val typ = if (local) localType else remoteType
+        val url = if (local) localUrl else remoteUrl
+        return if (typ == "relay" && url != null) "$label: relay via $url"
+        else "$label: ${typ ?: "?"}"
+    }
+
+    companion object {
+        /** The predicate every scanner must agree on: `selected` when the
+         *  build exposes it, otherwise nominated + succeeded. */
+        fun isSelected(m: Map<String, Any?>?): Boolean {
+            val selected = m?.get("selected") as? Boolean
+            val nominated = m?.get("nominated") as? Boolean
+            val state = m?.get("state") as? String
+            return selected == true || (nominated == true && state == "succeeded")
+        }
+
+        /** Single pass over the whole stats map (order is unspecified, so
+         *  candidates are collected wherever they appear and resolved after
+         *  the loop). Returns a stats object with nullable fields — a
+         *  missing pair is not an error. */
+        fun scan(stats: Map<String, Any?>): SelectedPairStats {
+            var pairId: String? = null
+            var rttMs: Double? = null
+            var bwIn: Double? = null
+            var bwOut: Double? = null
+            var localId: String? = null
+            var remoteId: String? = null
+            val types = HashMap<String, String>()
+            val urls = HashMap<String, String>()
+            for (anyS in stats.values) {
+                val s = anyS as? org.webrtc.RTCStats ?: continue
+                val m = s.getMembers() as? Map<String, Any?> ?: continue
+                when (s.getType()) {
+                    "local-candidate", "remote-candidate" -> {
+                        (m["candidateType"] as? String)?.let { types[s.getId()] = it }
+                        (m["url"] as? String)?.takeIf { it.isNotBlank() }
+                            ?.let { urls[s.getId()] = it }
+                    }
+                    "candidate-pair" -> {
+                        if (pairId == null && isSelected(m)) {
+                            pairId = s.getId()
+                            (m["currentRoundTripTime"] as? Number)
+                                ?.let { rttMs = it.toDouble() * 1000 }
+                            (m["availableIncomingBitrate"] as? Number)
+                                ?.let { bwIn = it.toDouble() }
+                            (m["availableOutgoingBitrate"] as? Number)
+                                ?.let { bwOut = it.toDouble() }
+                            localId = m["localCandidateId"] as? String
+                            remoteId = m["remoteCandidateId"] as? String
+                        }
+                    }
+                }
+            }
+            return SelectedPairStats(
+                pairId = pairId, rttMs = rttMs,
+                bwIncomingBps = bwIn, bwOutgoingBps = bwOut,
+                localCandidateId = localId, remoteCandidateId = remoteId,
+                localType = localId?.let { types[it] },
+                remoteType = remoteId?.let { types[it] },
+                localUrl = localId?.let { urls[it] },
+                remoteUrl = remoteId?.let { urls[it] },
+            )
+        }
+    }
+}
+
 class RealtimeEngine(
     private val context: Context,
     private val kind: String,
@@ -1198,6 +1297,11 @@ class RealtimeEngine(
 
     private val pcObserver = object : PeerConnection.Observer {
         override fun onIceCandidate(candidate: IceCandidate) {
+            // v1.23.33 (audit L-05): every OTHER pc callback here is
+            // stopped/pcEpoch-guarded; this one could still fire after a
+            // relay-retry swap (stop() + epoch bump), pushing a DEAD pc's
+            // candidates into the session doc as if they were live ones.
+            if (stopped) return
             ownCandidates.add(candidate.sdp)
             listener.onLocalCandidate(candidateToString(candidate))
         }
@@ -1739,60 +1843,34 @@ class RealtimeEngine(
                         var encFps = 0.0
                         var encW = 0
                         var encH = 0
-                        var bwBps = -1.0
-                        var rttMs = -1.0
-                        // v1.22.21 PATH VERDICT: id -> candidateType for
-                        // every gathered local/remote candidate, plus the
-                        // selected pair's two ends — read AFTER the loop
-                        // (map order is unspecified, so the pair can show
-                        // up before its candidates).
-                        val candTypes = HashMap<String, String>()
-                        var localCandId: String? = null
-                        var remoteCandId: String? = null
+                        // v1.23.33 (audit L-06): the selected pair, its RTT /
+                        // bandwidth and the relay verdict now come from the
+                        // ONE shared scanner — this walker keeps only the
+                        // outbound-rtp numbers it alone needs.
+                        val sp = SelectedPairStats.scan(stats)
                         for (anyS in stats.values) {
                             val s = anyS as? RTCStats ?: continue
+                            if (s.getType() != "outbound-rtp") continue
                             val m = s.getMembers() as? Map<String, Any?> ?: continue
-                            when (s.getType()) {
-                                "outbound-rtp" -> {
-                                    // Only the VIDEO sender carries
-                                    // framesPerSecond; the kind member is
-                                    // checked when the build exposes it.
-                                    val mediaKind = m["kind"] as? String
-                                    if (mediaKind == "audio") continue
-                                    if (mediaKind == null &&
-                                        m["framesPerSecond"] == null
-                                    ) continue
-                                    (m["bytesSent"] as? Number)
-                                        ?.let { outBytes = it.toLong() }
-                                    (m["framesPerSecond"] as? Number)
-                                        ?.let { encFps = it.toDouble() }
-                                    (m["frameWidth"] as? Number)
-                                        ?.let { encW = it.toInt() }
-                                    (m["frameHeight"] as? Number)
-                                        ?.let { encH = it.toInt() }
-                                }
-                                "local-candidate", "remote-candidate" -> {
-                                    val typ = m["candidateType"] as? String
-                                    if (typ != null) candTypes[s.getId()] = typ
-                                }
-                                "candidate-pair" -> {
-                                    val selected = m["selected"] as? Boolean
-                                    val nominated = m["nominated"] as? Boolean
-                                    val state = m["state"] as? String
-                                    if (selected != true &&
-                                        !(nominated == true && state == "succeeded")
-                                    ) continue
-                                    (m["availableOutgoingBitrate"] as? Number)
-                                        ?.let { bwBps = it.toDouble() }
-                                    (m["currentRoundTripTime"] as? Number)
-                                        ?.let { rttMs = it.toDouble() * 1000 }
-                                    (m["localCandidateId"] as? String)
-                                        ?.let { localCandId = it }
-                                    (m["remoteCandidateId"] as? String)
-                                        ?.let { remoteCandId = it }
-                                }
-                            }
+                            // Only the VIDEO sender carries framesPerSecond;
+                            // the kind member is checked when the build
+                            // exposes it.
+                            val mediaKind = m["kind"] as? String
+                            if (mediaKind == "audio") continue
+                            if (mediaKind == null &&
+                                m["framesPerSecond"] == null
+                            ) continue
+                            (m["bytesSent"] as? Number)
+                                ?.let { outBytes = it.toLong() }
+                            (m["framesPerSecond"] as? Number)
+                                ?.let { encFps = it.toDouble() }
+                            (m["frameWidth"] as? Number)
+                                ?.let { encW = it.toInt() }
+                            (m["frameHeight"] as? Number)
+                                ?.let { encH = it.toInt() }
                         }
+                        val bwBps = sp.bwOutgoingBps ?: -1.0
+                        val rttMs = sp.rttMs ?: -1.0
                         // Send rate over the window (cumulative bytes).
                         val now = SystemClock.elapsedRealtime()
                         var upKbps = -1
@@ -1831,11 +1909,11 @@ class RealtimeEngine(
                         // steady state never churns setParameters. Unknown
                         // types (a build that hides them) keep the last
                         // verdict instead of crying wolf.
-                        val lTyp = localCandId?.let { candTypes[it] }
-                        val rTyp = remoteCandId?.let { candTypes[it] }
-                        val via = when {
-                            lTyp == "relay" || rTyp == "relay" -> "relay"
-                            lTyp != null || rTyp != null -> "direct"
+                        val lTyp = sp.localType
+                        val rTyp = sp.remoteType
+                        val via = when (sp.viaRelay) {
+                            true -> "relay"
+                            false -> "direct"
                             else -> null
                         }
                         if (via != null) {

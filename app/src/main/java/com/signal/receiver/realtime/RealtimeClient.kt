@@ -395,27 +395,56 @@ class RealtimeClient(private val context: Context) {
         scope.launch {
             // v1.21.10 (audit E): owner-side candidate FLUSH LOOP — drain
             // [candidateOut], absorb a 600 ms burst window, push ONE batched
-            // arrayUnion; one 2 s retry on a failed write (a lost candidate
-            // write is a lost ICE pair). Dies with the client scope at
-            // teardown. Candidates from ALL pc generations ride the same
-            // session-doc array (arrayUnion dedupes server-side).
+            // arrayUnion. v1.23.33 (audit M-03): the old "one 2 s retry then
+            // silently drop the batch" is now the SAME 3-attempt backoff
+            // (2 s / 4 s) + CARRY into the next flush the kid side has had
+            // since v1.22.5 (R1) — a lost candidate write is a lost ICE pair
+            // on this side too, and the asymmetry was pure drift. Dies with
+            // the client scope at teardown. Candidates from ALL pc
+            // generations ride the same session-doc array (arrayUnion
+            // dedupes server-side).
             launch {
                 val batch = ArrayList<String>(8)
+                var carried: List<String> = emptyList()
                 while (true) {
-                    batch.add(candidateOut.receive())
+                    if (carried.isEmpty()) {
+                        batch.add(candidateOut.receive())
+                    } else {
+                        // v1.23.33 (M-03): a batch that failed all retries
+                        // rides the next flush (prepended) instead of
+                        // vanishing.
+                        batch.addAll(carried)
+                        carried = emptyList()
+                    }
                     withTimeoutOrNull(600L) {
                         while (true) batch.add(candidateOut.receive())
                     }
-                    val sid = sessionId
-                    if (sid != null && batch.isNotEmpty()) {
+                    var sent = false
+                    var attempt = 0
+                    while (!sent && attempt < 3) {
+                        val sid = sessionId
+                        if (sid == null) break // no session doc yet — carry
                         val res = RealtimeSignaling.addOwnerCandidates(sid, batch.toList())
-                        if (res.isFailure) {
-                            Log.w(TAG, "owner candidate batch flush failed — one retry")
-                            delay(2_000L)
-                            runCatching {
-                                RealtimeSignaling.addOwnerCandidates(sid, batch.toList())
-                            }
+                        sent = res.isSuccess
+                        if (!sent) {
+                            attempt++
+                            Log.w(
+                                TAG,
+                                "owner candidate batch flush attempt $attempt/3 failed: " +
+                                    "${res.exceptionOrNull()?.message}"
+                            )
+                            if (attempt < 3) delay(2_000L * attempt)
                         }
+                    }
+                    if (!sent) {
+                        if (attempt >= 3) {
+                            Log.e(
+                                TAG,
+                                "owner candidate flush failed 3x — carrying " +
+                                    "${batch.size} candidates into the next flush"
+                            )
+                        }
+                        carried = batch.toList()
                     }
                     batch.clear()
                 }
@@ -1038,7 +1067,27 @@ class RealtimeClient(private val context: Context) {
                         if (kind == RealtimeService.KIND_CHECK) startDcOpenWatchdog()
                     }
                     PeerConnection.PeerConnectionState.FAILED -> {
-                        if (!stopped && !gotRtt) {
+                        // v1.23.33 (audit M-01): branch ORDER swapped. The old
+                        // `!gotRtt` test came first, and gotRtt only ever turns
+                        // true in CHECK mode — so every audio/camera/screen
+                        // stream took the relay-retry branch even AFTER a live
+                        // connection, and the v1.23.13 link-loss watchdog below
+                        // was unreachable for exactly the streams it was built
+                        // for (mid-stream death = stuck "live" card, wrong
+                        // "network blocking" verdict). wasConnected wins now.
+                        if (!stopped && wasConnected) {
+                            // v1.23.13 (realtime re-audit): the link DIED
+                            // mid-stream (post-connect FAILED = ICE consent
+                            // expired — the other phone went silent without a
+                            // clean close). Give the kid the full grace window
+                            // to relay-retry or self-heal, then end honestly
+                            // instead of sitting on a dead "live" card: when
+                            // the kid app was KILLED (battery manager / swipe /
+                            // plane mode) nothing else on ANY side will ever
+                            // end this session — every other owner watchdog
+                            // retired at the first frame long ago.
+                            armLinkLossDeadline()
+                        } else if (!stopped && !gotRtt) {
                             // v1.14.0: do NOT tear the client down — the kid's
                             // relay-only retry is arriving as a fresh offer.
                             // Drop only the dead pc (silently: bump epoch so
@@ -1058,18 +1107,6 @@ class RealtimeClient(private val context: Context) {
                                     "to retry through the TURN relay…"
                             )
                             scheduleConnectDeadline()
-                        } else if (!stopped && wasConnected) {
-                            // v1.23.13 (realtime re-audit): the link DIED
-                            // mid-stream (post-connect FAILED = ICE consent
-                            // expired — the other phone went silent without a
-                            // clean close). Give the kid the full grace window
-                            // to relay-retry or self-heal, then end honestly
-                            // instead of sitting on a dead "live" card: when
-                            // the kid app was KILLED (battery manager / swipe /
-                            // plane mode) nothing else on ANY side will ever
-                            // end this session — every other owner watchdog
-                            // retired at the first frame long ago.
-                            armLinkLossDeadline()
                         }
                     }
                     PeerConnection.PeerConnectionState.DISCONNECTED -> {
@@ -1226,7 +1263,14 @@ class RealtimeClient(private val context: Context) {
                     // "camwide:off 1600x1200@24", "camwide_failed:<reason>".
                     if (message.startsWith("camwide:")) {
                         val rest = message.removePrefix("camwide:")
-                        val state = if (rest.startsWith("on")) "on" else "off"
+                        // v1.23.33 (audit L-04): anything that is neither
+                        // "on" nor "off" used to land in a VALID "off" state
+                        // — junk is dropped now, not reported.
+                        val state = when {
+                            rest.startsWith("on") -> "on"
+                            rest.startsWith("off") -> "off"
+                            else -> null
+                        } ?: return
                         val detail = rest.removePrefix("on").removePrefix("off")
                             .trim().take(40)
                         listener?.onCameraWide(state, detail)
@@ -1496,7 +1540,9 @@ class RealtimeClient(private val context: Context) {
                 if (stopped || gotRtt) return@launch
                 if (dataChannel?.state() != DataChannel.State.OPEN) return@launch
                 if (pc?.connectionState() != PeerConnection.PeerConnectionState.CONNECTED) return@launch
-                if (SystemClock.elapsedRealtime() - sentAt < 10_000L) return@launch
+                // v1.23.33 (audit L-04): the old "if (elapsed - sentAt <
+                // 10_000L) return@launch" here was unreachable — delay(10s)
+                // guarantees the elapsed time is >= 10 s — dead code, gone.
                 stopped = true
                 listener?.onPhase(
                     "failed",
@@ -1682,41 +1728,18 @@ class RealtimeClient(private val context: Context) {
                     runCatching {
                         if (report == null) return
                         val stats = report.getStatsMap() as? Map<String, Any?> ?: return
-                        var pairId: String? = null
-                        var rttMs: Long? = null
-                        for (anyS in stats.values) {
-                            val s = anyS as? RTCStats ?: continue
-                            if (s.getType() != "candidate-pair") continue
-                            val m = s.getMembers() as? Map<String, Any?>
-                            val selected = m?.get("selected") as? Boolean
-                            val nominated = m?.get("nominated") as? Boolean
-                            val state = m?.get("state") as? String
-                            if (selected == true || (nominated == true && state == "succeeded")) {
-                                pairId = s.getId()
-                                (m?.get("currentRoundTripTime") as? Number)
-                                    ?.let { rttMs = (it.toDouble() * 1000).toLong() }
-                                break
-                            }
-                        }
-                        val pid = pairId ?: return
-                        val pair = stats[pid] as? RTCStats ?: return
-                        val pm = pair.getMembers() as? Map<String, Any?>
-                        val localId = pm?.get("localCandidateId") as? String
-                        val remoteId = pm?.get("remoteCandidateId") as? String
-                        fun cand(label: String, id: String?): String {
-                            val c = id?.let { stats[it] } as? RTCStats ?: return "$label:?"
-                            val cm = c.getMembers() as? Map<String, Any?>
-                            val typ = (cm?.get("candidateType") as? String) ?: "?"
-                            val url = cm?.get("url") as? String
-                            return if (typ == "relay" && url != null)
-                                "$label: relay via $url"
-                            else "$label: $typ"
-                        }
+                        // v1.23.33 (audit L-06): shared scanner — same
+                        // predicate + verdict as the kid's netinfo and the
+                        // inbound-net snapshot, one place to fix them all.
+                        val sp = SelectedPairStats.scan(stats)
+                        if (sp.pairId == null) return
                         val info = buildString {
-                            append(cand("owner", localId))
+                            append(sp.describeSide("owner", local = true))
                             append("; ")
-                            append(cand("kid", remoteId))
-                            if (rttMs != null) append("; rtt ").append(rttMs).append(" ms")
+                            append(sp.describeSide("kid", local = false))
+                            if (sp.rttMs != null) {
+                                append("; rtt ").append(sp.rttMs!!.toLong()).append(" ms")
+                            }
                         }
                         Log.i(TAG, "selected pair: $info")
                         listener?.onPairInfo(info)
@@ -2135,14 +2158,9 @@ class RealtimeClient(private val context: Context) {
                         val stats =
                             report.getStatsMap() as? Map<String, Any?> ?: return@runCatching null
                         var snap: InboundNetSnapshot? = null
-                        var bw = -1.0
-                        var rtt = -1.0
-                        // v1.22.21 PATH VERDICT: same single-pass map trick
-                        // as the kid's monitor — candidate types collected
-                        // wherever they appear, resolved after the loop.
-                        val candTypes = HashMap<String, String>()
-                        var localCandId: String? = null
-                        var remoteCandId: String? = null
+                        // v1.23.33 (audit L-06): pair + relay verdict from
+                        // the ONE shared scanner (see SelectedPairStats).
+                        val sp = SelectedPairStats.scan(stats)
                         for (anyS in stats.values) {
                             val s = anyS as? RTCStats ?: continue
                             val m = s.getMembers() as? Map<String, Any?> ?: continue
@@ -2170,40 +2188,15 @@ class RealtimeClient(private val context: Context) {
                                         )
                                     }
                                 }
-                                "local-candidate", "remote-candidate" -> {
-                                    val typ = m["candidateType"] as? String
-                                    if (typ != null) candTypes[s.getId()] = typ
-                                }
-                                "candidate-pair" -> {
-                                    val selected = m["selected"] as? Boolean
-                                    val nominated = m["nominated"] as? Boolean
-                                    val state = m["state"] as? String
-                                    if (selected != true &&
-                                        !(nominated == true && state == "succeeded")
-                                    ) continue
-                                    (m["availableIncomingBitrate"] as? Number)
-                                        ?.let { bw = it.toDouble() }
-                                    (m["currentRoundTripTime"] as? Number)
-                                        ?.let { rtt = it.toDouble() * 1000 }
-                                    (m["localCandidateId"] as? String)
-                                        ?.let { localCandId = it }
-                                    (m["remoteCandidateId"] as? String)
-                                        ?.let { remoteCandId = it }
-                                }
                             }
                         }
                         // v1.22.21: relay on EITHER end of the selected pair
                         // = a TURN allocation carries the bytes (ours or the
                         // kid's — the cloud bills either way); both ends
                         // readable and neither relay = DIRECT phone-to-phone.
-                        val lTyp = localCandId?.let { candTypes[it] }
-                        val rTyp = remoteCandId?.let { candTypes[it] }
-                        val viaRelay = when {
-                            lTyp == "relay" || rTyp == "relay" -> true
-                            lTyp != null || rTyp != null -> false
-                            else -> null
-                        }
-                        snap?.copy(rttMs = rtt, bwBps = bw, viaRelay = viaRelay)
+                        val rtt = sp.rttMs ?: -1.0
+                        val bw = sp.bwIncomingBps ?: -1.0
+                        snap?.copy(rttMs = rtt, bwBps = bw, viaRelay = sp.viaRelay)
                     }.getOrNull()
                     if (result.isActive) result.complete(value)
                 }
@@ -2300,7 +2293,10 @@ class RealtimeClient(private val context: Context) {
             if (wifiLock?.isHeld != true) {
                 wifiLock = wm.createWifiLock(wifiLockMode(), "SignalReceiver::RtOwnerWifi").apply {
                     setReferenceCounted(false)
-                    acquire()
+                    // v1.23.33 (audit L-01): the doc comment above claimed
+                    // "both time out at the session cap" — only the wake lock
+                    // did. WifiLock.acquire(timeout) exists; now both do.
+                    acquire(Constants.RT_WAKE_LOCK_MS)
                 }
             }
         }.onFailure { Log.w(TAG, "owner wifi lock failed: ${it.message}") }

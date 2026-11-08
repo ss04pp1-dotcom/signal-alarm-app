@@ -353,7 +353,6 @@ class RealtimeService : LifecycleService() {
             stopSelf()
             return START_NOT_STICKY
         }
-        acquireWakeLock()
         instance = this
 
         if (duplicateWake) {
@@ -363,6 +362,14 @@ class RealtimeService : LifecycleService() {
             )
             return START_NOT_STICKY
         }
+        // v1.23.33 (audit L-02): the wake lock used to be taken ABOVE the
+        // duplicateWake early-return — a duplicate wake for a session in
+        // warm-hold (locks already released) grabbed a fresh
+        // RT_WAKE_LOCK_MS lock that no session ever used or released:
+        // ~11 minutes of battery burn per stray duplicate push. Only a
+        // session that actually starts takes the lock now (a running
+        // session already holds it).
+        acquireWakeLock()
         currentSessionId = sessionId
         runningKind = kind
         // v1.22.16: mic eligibility — captured here (AFTER the duplicate-wake
@@ -417,8 +424,14 @@ class RealtimeService : LifecycleService() {
         // v1.18.0 (audit R2): record this session's wake-signal creation time
         // for the stale-stop guard (a duplicate wake for the SAME session
         // carries the same createdAt, so setting it here is idempotent).
-        sessionStartedAtMs = intent.getLongExtra("createdAt", 0L)
-            .takeIf { it > 0 } ?: sessionStartedAtMs
+        sessionStartedAtMs = intent.getLongExtra("createdAt", 0L).takeIf { it > 0 }
+            // v1.23.33 (audit L-03): an absent extra used to inherit the
+            // PREVIOUS session's timestamp (duplicates return above, so
+            // every path reaching here is a NEW session) — a late stale-stop
+            // from the old session then compared fresh against the inherited
+            // time and could kill the new session. No createdAt -> no
+            // stale-stop protection (0), never the wrong one.
+            ?: 0L
 
         // One realtime session at a time — a new signal replaces the old one.
         // v1.23.6: the cancel now carries a REASON — the old session's
@@ -853,7 +866,13 @@ class RealtimeService : LifecycleService() {
                                         if (dead.ownCandidateCounts()
                                                 .contains("relay=0")
                                         ) {
-                                            TurnCredentials.invalidate(applicationContext)
+                                            // v1.23.33 (audit M-04): this
+                                            // callback runs on a WEBRTC NATIVE
+                                            // thread — invalidate() deletes a
+                                            // file; hop to eScope (IO).
+                                            eScope.launch {
+                                                TurnCredentials.invalidate(applicationContext)
+                                            }
                                         }
                                         runCatching { dead.stop() }
                                         diag("attempt 2 started: relay-only engine (turn.cloudflare.com candidates only)")
@@ -863,7 +882,14 @@ class RealtimeService : LifecycleService() {
                                             // the NEXT session starts at full speed.
                                             // (ownTurnJson is null in here by the
                                             // check, so the source is ownerIceJson.)
-                                            TurnCredentials.seedFromShared(applicationContext, ownerIceJson.get())
+                                            // v1.23.33 (audit M-04): file write —
+                                            // off the WebRTC native thread.
+                                            eScope.launch {
+                                                TurnCredentials.seedFromShared(
+                                                    applicationContext,
+                                                    ownerIceJson.get()
+                                                )
+                                            }
                                         }
                                         // v1.20.3: clear applied candidates + re-feed already-seen
                                         // owner candidates so the new relay-only engine receives them.
@@ -914,7 +940,11 @@ class RealtimeService : LifecycleService() {
                                         // Invalidate so the next session
                                         // re-fetches fresh credentials.
                                         if (kidCounts.contains("relay=0")) {
-                                            TurnCredentials.invalidate(applicationContext)
+                                            // v1.23.33 (audit M-04): file I/O off
+                                            // the WebRTC native thread.
+                                            eScope.launch {
+                                                TurnCredentials.invalidate(applicationContext)
+                                            }
                                         }
                                         eScope.launch {
                                             RealtimeSignaling.setStatus(sessionId, "failed")
@@ -1864,15 +1894,16 @@ class RealtimeService : LifecycleService() {
         // with the screen off, ROMs drop the radio into power-save (long
         // DTIM beacons) and a live stream turns into choppy bursts. Same
         // lifetime as the wake lock (released in releaseWakeLock, auto-dies
-        // with the process; WifiLock has no timeout variant, but every
-        // terminal path funnels through releaseWakeLock).
+        // with the process). v1.23.33 (audit L-01): the old comment claimed
+        // "WifiLock has no timeout variant" — it does; the lock now carries
+        // the same session-cap timeout as a leak guard on every path.
         runCatching {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE)
                 as? WifiManager ?: return
             if (wifiLock?.isHeld != true) {
                 wifiLock = wm.createWifiLock(wifiLockMode(), "SignalReceiver::RealtimeWifi").apply {
                     setReferenceCounted(false)
-                    acquire()
+                    acquire(Constants.RT_WAKE_LOCK_MS)
                 }
             }
         }.onFailure { Log.w(TAG, "wifi lock failed: ${it.message}") }
