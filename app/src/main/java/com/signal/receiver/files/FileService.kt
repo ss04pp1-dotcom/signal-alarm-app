@@ -163,6 +163,12 @@ class FileService : LifecycleService() {
             ?: System.currentTimeMillis()
 
         val myGen = generation.incrementAndGet()
+        // v1.23.33 (audit L-53): capture THIS action's lock object — the
+        // finally below used to release only on a generation match, so a
+        // REPLACED action leaked its lock until the 5-minute timeout; and
+        // releasing the shared field would have killed the REPLACEMENT's
+        // lock instead. The local reference releases exactly ours.
+        val myLock = wakeLock
         // Download reads + uploads run on IO (the v1.11.0 lesson: never let
         // blocking file/network work near the main thread). Browse is quick
         // but rides the same lane for consistency.
@@ -198,10 +204,8 @@ class FileService : LifecycleService() {
                 Log.e(TAG, "file action crashed: ${t.message}")
                 runCatching { reportFailure(signalId, "file_read_failed") }
             } finally {
-                if (generation.get() == myGen) {
-                    runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
-                    wakeLock = null
-                }
+                runCatching { myLock?.let { if (it.isHeld) it.release() } }
+                if (wakeLock === myLock) wakeLock = null
                 scheduleEndOfAction(signalId, myGen)
             }
         }
@@ -293,13 +297,23 @@ class FileService : LifecycleService() {
             FileInputStream(file).use { input ->
                 var seq = 0
                 while (true) {
-                    val n = input.read(buffer)
-                    if (n <= 0) break
+                    // v1.23.33 (audit L-60): FILL-READ loop — a single
+                    // short read used to consume a whole chunk slot, so a
+                    // valid <=20 MB file could exceed the chunk cap on a
+                    // slow storage stack and fail with a false
+                    // "file_too_large".
+                    var off = 0
+                    while (off < buffer.size) {
+                        val n = input.read(buffer, off, buffer.size - off)
+                        if (n <= 0) break
+                        off += n
+                    }
+                    if (off == 0) break
                     if (seq >= Constants.FILE_DOWNLOAD_MAX_CHUNKS) {
                         reportFailure(signalId, "file_too_large")
                         return
                     }
-                    val slice = if (n == buffer.size) buffer else buffer.copyOf(n)
+                    val slice = if (off == buffer.size) buffer else buffer.copyOf(off)
                     val b64 = Base64.encodeToString(slice, Base64.DEFAULT)
                     // Sequential (awaited) write — the done marker must never
                     // overtake a chunk. A single failure aborts the whole
@@ -318,6 +332,7 @@ class FileService : LifecycleService() {
                     // v1.22.23: chunk published — the sweep's zero-data
                     // delete count (over-stating is a harmless no-op).
                     writtenChunkCount = seq
+                    if (off < buffer.size) break // EOF reached — done
                 }
                 // All chunks landed — tell the owner the byte count + chunk
                 // count so the assemble step can verify completeness.
@@ -376,7 +391,9 @@ class FileService : LifecycleService() {
         val isVideo = FileBrowser.isVideoFileName(pathOnly)
         val isAudio = FileBrowser.isAudioFileName(pathOnly)
         if (!isImage && !isVideo && !isAudio) {
-            reportFailure(signalId, "image_unsupported")
+            // v1.23.33 (audit L-60): the honest per-kind reason — a
+            // VIDEO/AUDIO peek used to fail as "image_unsupported".
+            reportFailure(signalId, "file_unsupported")
             return
         }
         // Same jail as a download — canonical path inside shared storage,

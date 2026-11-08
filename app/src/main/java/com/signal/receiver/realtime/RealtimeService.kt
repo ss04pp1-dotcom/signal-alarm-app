@@ -60,6 +60,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 class RealtimeService : LifecycleService() {
 
     companion object {
+        /** v1.23.33 (audit M-38): drain window for in-flight a11y events
+         *  after a control session's last injected tap. */
+        private const val CONTROL_FLAG_GRACE_MS = 1_500L
+
         private const val TAG = "RealtimeService"
         private const val NOTIF_ID = 2007
         private const val CHANNEL_ID = "realtime_stream"
@@ -1645,7 +1649,17 @@ class RealtimeService : LifecycleService() {
                     controlDimWakeLock = null
                     // v1.23.27: no control session owns the phone anymore —
                     // the keyguard recorder may listen to real fingers again.
-                    UnlockRecorder.controlSessionActive = false
+                    // v1.23.33 (audit M-38): GRACE — the last injected tap's
+                    // VIEW_CLICKED can still be ~100-300 ms behind in the
+                    // a11y pipeline; clearing the flag NOW let that event
+                    // through as a "real" one and planted a fake trail in
+                    // the store. The flag clears after the pipeline drains
+                    // (unless a NEW control session took over meanwhile).
+                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                        if (runningKind != KIND_CONTROL) {
+                            UnlockRecorder.controlSessionActive = false
+                        }
+                    }, CONTROL_FLAG_GRACE_MS)
                     if (controlWokeIt) {
                         // Only when THIS session lit the display — never when
                         // the kid was actively using the phone.

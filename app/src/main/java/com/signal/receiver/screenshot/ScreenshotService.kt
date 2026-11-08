@@ -171,7 +171,15 @@ class ScreenshotService : AccessibilityService() {
                 // Only a LOCKED keyguard counts — SystemUI also clicks QS
                 // tiles, dialogs and the shade while the phone is open.
                 val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-                if (km?.isKeyguardLocked != true) return
+                val lockedNow = km?.isKeyguardLocked == true
+                // v1.23.33 (audit M-37): a11y batches events (~100 ms) —
+                // the tap that COMPLETES the PIN can arrive when the
+                // keyguard has ALREADY flipped to unlocked. It used to be
+                // dropped, truncating every successful trail and saving it
+                // as "not-unlocked" — the one trail the owner wanted was
+                // the one this lost. With a burst open the click is still
+                // recorded, and the unlocked state closes it as the winner.
+                if (!lockedNow && !unlockRecorder.hasOpenBurst()) return
                 val label = buildString {
                     event.text?.forEach { append(it).append(' ') }
                     append(event.contentDescription ?: "")
@@ -213,6 +221,11 @@ class ScreenshotService : AccessibilityService() {
                     ny = pos?.second,
                 )
                 if (burst != null) persistUnlockBurst(burst)
+                if (!lockedNow && unlockRecorder.hasOpenBurst()) {
+                    // The keyguard lifted mid-burst — this trail is the one
+                    // that worked (v1.23.33, audit M-37).
+                    unlockRecorder.onKeyguardLocked(false)?.let { persistUnlockBurst(it) }
+                }
                 scheduleKeyguardPoll()
             }
             AccessibilityEvent.TYPE_ANNOUNCEMENT -> {

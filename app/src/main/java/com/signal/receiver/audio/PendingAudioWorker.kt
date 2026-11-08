@@ -72,7 +72,14 @@ class PendingAudioWorker(
                 runCatching { f.delete() }
                 continue
             }
-            val result = app.firestoreRepository.updateSignalAudio(signalId, base64)
+            // v1.23.33 (audit M-40): a 60 s ceiling per upload — a
+            // connected-but-unreachable Firebase network used to suspend
+            // doWork INDEFINITELY, and the unique worker jammed the whole
+            // queue behind it (the same class of hang H5 fixed for the
+            // recording itself). A timeout counts as remaining++.
+            val result = kotlinx.coroutines.withTimeoutOrNull(60_000L) {
+                app.firestoreRepository.updateSignalAudio(signalId, base64)
+            } ?: Result.failure(Exception("pending audio upload timed out"))
             if (result.isSuccess) {
                 runCatching { f.delete() }
                 Log.i(TAG, "Pending audio uploaded for $signalId")

@@ -150,8 +150,6 @@ class AudioService : LifecycleService() {
             return START_NOT_STICKY
         }
 
-        acquireWakeLock(durationSec)
-
         // v1.21.4 (audit M5): honest busy-guard. A second record command
         // arriving while one is running (or uploading) used to be SILENTLY
         // ignored — the owner's card sat on "RECORDING…" until their own
@@ -161,6 +159,11 @@ class AudioService : LifecycleService() {
             return START_NOT_STICKY
         }
         busy = true
+        // v1.23.33 (audit M-41): the lock is taken AFTER the busy-guard —
+        // every duplicate tap used to acquire a fresh timed wake lock and
+        // then leak it for its full duration (up to 6 minutes of battery
+        // burn per stray push).
+        acquireWakeLock(durationSec)
 
         // v1.21.4 (audit F3): a one-shot recording REPLACES a running LIVE
         // audio broadcast / realtime mic session on the same microphone —

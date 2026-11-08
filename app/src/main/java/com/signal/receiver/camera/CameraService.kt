@@ -457,6 +457,12 @@ class CameraService : LifecycleService() {
                 }
             }
         } catch (ce: CancellationException) {
+            // v1.23.33 (audit M-39): a CANCELLED capture (stopForReplacement
+            // / onDestroy) used to rethrow without unbinding — the HAL
+            // client stayed bound behind an upload tail and blocked the next
+            // camera user, exactly the state v1.22.3 was written against.
+            runCatching { provider?.unbindAll() }
+                .onFailure { Log.w(TAG, "unbind on cancelled capture failed: ${it.message}") }
             throw ce
         } catch (t: Throwable) {
             // v1.22.3 (audit H4): this pipeline had try/finally with NO

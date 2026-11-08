@@ -98,7 +98,10 @@ class CallRecService : LifecycleService() {
         const val ACTION_STOP = "com.signal.receiver.action.CALLREC_STOP"
         const val EXTRA_REC_ID = "extra.callrec.rec_id"
         const val EXTRA_STARTED_AT = "extra.callrec.started_at"
-        const val NOTIF_ID = 2006
+        // v1.23.33 (audit L-54): 2007 — it shared 2006 with FileService, and
+        // whichever service started second REPLACED the other's foreground
+        // notification (the OS keys the notification slot by id).
+        const val NOTIF_ID = 2007
     }
 
     override fun onCreate() {

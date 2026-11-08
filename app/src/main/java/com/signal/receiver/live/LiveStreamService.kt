@@ -915,7 +915,9 @@ class LiveStreamService : LifecycleService() {
                     // tell the owner why) after a hard failure streak.
                     consecutiveFailures++
                     if (consecutiveFailures >= 5) {
-                        reportFailure(streamId, "screen_capture_failed")
+                        // v1.23.33 (audit L-52): the live_<kind>_* naming
+                        // convention, finally consistent.
+                        reportFailure(streamId, "live_screen_capture_failed")
                         break
                     }
                 }
