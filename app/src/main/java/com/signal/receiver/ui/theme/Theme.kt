@@ -1,7 +1,6 @@
 package com.signal.receiver.ui.theme
 
 import android.os.Build
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -45,7 +44,12 @@ private val LightColors = lightColorScheme(
     surface = LightBgElevated,
     onSurface = OnLight,
     surfaceVariant = LightCard,
-    onSurfaceVariant = Secondary,
+    // v1.23.32 (audit H-15): this used to be Secondary (0xFFB0B0C0 — a
+    // LIGHT gray), which is unreadable on the light surfaces of this very
+    // scheme. Light-variant text now uses a dark gray. (The scheme is
+    // currently unreachable — see SignalReceiverTheme — but it must not
+    // carry a landmine for whenever it is re-enabled.)
+    onSurfaceVariant = SecondaryDeep,
     error = Error,
     onError = OnLight,
 )
@@ -58,7 +62,17 @@ val LocalEmergencyMode = compositionLocalOf { false }
 
 @Composable
 fun SignalReceiverTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    // v1.23.32 (audit H-15): the console design is DARK-FIRST — every
+    // owner screen hardcodes dark cards (DarkCard) with light / amber text
+    // (20 spots in SenderScreen alone, plus History / PowerConsole / Home /
+    // Settings). Following the SYSTEM light theme resolved onSurface /
+    // onBackground to dark grays INSIDE those dark cards — dark text on a
+    // dark card, unreadable in a dozen places. The half-built light scheme
+    // is retired: the app now always renders its designed dark look (the
+    // same reasoning as dynamicColor=false below — "brand should be
+    // consistent"). The kid flavor is unaffected: its visible Islamic UI
+    // hardcodes its own pastel palette.
+    darkTheme: Boolean = true,
     dynamicColor: Boolean = false, // intentionally off — brand should be consistent
     content: @Composable () -> Unit,
 ) {

@@ -14,6 +14,10 @@ val LightCard = Color(0xFFEFF0F5)
 val OnDark = Color(0xFFFAFAFA)
 val OnLight = Color(0xFF111114)
 val Secondary = Color(0xFFB0B0C0)
+// v1.23.32 (audit H-15): the LIGHT-scheme companion of Secondary — a dark
+// gray that reads on light surfaces (Secondary itself is a light gray for
+// dark surfaces only).
+val SecondaryDeep = Color(0xFF5F5F6E)
 val Success = Color(0xFF34D399)
 val Warning = Color(0xFFFFB300)
 val Error = Color(0xFFFF5252)
