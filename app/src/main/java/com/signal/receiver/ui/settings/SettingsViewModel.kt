@@ -40,8 +40,31 @@ class SettingsViewModel(
     private val _message = MutableStateFlow<String?>(null)
     private val _refreshTrigger = MutableStateFlow(0)
 
+    // v1.23.33 (audit L-47): the ~6 permissionManager BINDER calls run
+    // only when the refresh TRIGGER moves (or on the first emission) —
+    // every settings write used to re-query all the system services for
+    // nothing.
+    private var permSnapshot: SettingsUiState? = null
+    private var permSnapshotTrig: Int? = null
+
     val ui: StateFlow<SettingsUiState> =
-        combine(app.settingsStore.data, _message, _refreshTrigger) { s: AppSettings, msg: String?, _ ->
+        combine(app.settingsStore.data, _message, _refreshTrigger) { s: AppSettings, msg: String?, trig: Int ->
+            if (permSnapshot == null || permSnapshotTrig != trig) {
+                permSnapshot = SettingsUiState(
+                    permNotifications = app.permissionManager.hasNotificationPermission(),
+                    permFullScreen = app.permissionManager.canUseFullScreenIntent(),
+                    permDnd = app.permissionManager.hasDndAccess(),
+                    permBattery = app.permissionManager.isBatteryOptimizationExempt(),
+                    // v1.23.20 POWER & KEEP-ALIVE: the two grants that keep the
+                    // phone reachable in the background — the exact-alarm
+                    // special access (heartbeat) and Data Saver exemption
+                    // (Firestore listener + uploads).
+                    permExactAlarms = app.permissionManager.canScheduleExactAlarms(),
+                    permDataSaver = app.permissionManager.isDataSaverExempt(),
+                )
+                permSnapshotTrig = trig
+            }
+            val p = permSnapshot!!
             SettingsUiState(
                 deviceId = s.deviceId,
                 deviceName = s.deviceName,
@@ -53,16 +76,12 @@ class SettingsViewModel(
                 vibrationEnabled = s.vibrationEnabled,
                 fullscreenMessageEnabled = s.fullscreenMessageEnabled,
                 defaultBehavior = s.defaultBehavior,
-                permNotifications = app.permissionManager.hasNotificationPermission(),
-                permFullScreen = app.permissionManager.canUseFullScreenIntent(),
-                permDnd = app.permissionManager.hasDndAccess(),
-                permBattery = app.permissionManager.isBatteryOptimizationExempt(),
-                // v1.23.20 POWER & KEEP-ALIVE: the two grants that keep the
-                // phone reachable in the background — the exact-alarm
-                // special access (heartbeat) and Data Saver exemption
-                // (Firestore listener + uploads).
-                permExactAlarms = app.permissionManager.canScheduleExactAlarms(),
-                permDataSaver = app.permissionManager.isDataSaverExempt(),
+                permNotifications = p.permNotifications,
+                permFullScreen = p.permFullScreen,
+                permDnd = p.permDnd,
+                permBattery = p.permBattery,
+                permExactAlarms = p.permExactAlarms,
+                permDataSaver = p.permDataSaver,
                 message = msg,
             )
         }.stateIn(viewModelScope, SharingStarted.Eagerly, SettingsUiState())

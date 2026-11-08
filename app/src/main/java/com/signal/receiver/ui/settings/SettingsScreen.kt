@@ -265,6 +265,15 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
             modifier = Modifier.fillMaxWidth().height(56.dp),
         ) { Text("CLEAR SIGNAL HISTORY", color = androidx.compose.ui.graphics.Color.White, fontWeight = FontWeight.Bold) }
 
+        // v1.23.33 (audit L-48): the status message auto-clears after 6 s —
+        // clearMessage() had no call site, so a stale "History cleared."
+        // lingered into unrelated settings rows.
+        LaunchedEffect(state.message) {
+            if (state.message != null) {
+                kotlinx.coroutines.delay(6_000L)
+                viewModel.clearMessage()
+            }
+        }
         state.message?.let { msg ->
             Text(msg, color = Success)
         }

@@ -184,7 +184,14 @@ private fun AlarmScreen(
     val glowColor = accentColor.copy(alpha = 0.15f)
     
     val timeFormat = SimpleDateFormat("hh:mm:ss a", Locale.getDefault())
-    val currentTime = timeFormat.format(Date())
+    // v1.23.33 (audit L-44): a live 1 s ticker — the clock used to freeze
+    // at the first composition and showed the START time all alarm long.
+    val currentTime by androidx.compose.runtime.produceState(timeFormat.format(Date())) {
+        while (true) {
+            kotlinx.coroutines.delay(1_000L)
+            value = timeFormat.format(Date())
+        }
+    }
 
     Surface(
         modifier = Modifier.fillMaxSize(),
