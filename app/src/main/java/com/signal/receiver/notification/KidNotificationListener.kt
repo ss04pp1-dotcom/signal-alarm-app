@@ -126,23 +126,30 @@ class KidNotificationListener : NotificationListenerService() {
                     val payload =
                         json.encodeToString(Envelope(capped)).toByteArray(Charsets.UTF_8)
                     // v1.22.3 (audit privacy): the buffer holds WhatsApp /
-                    // Messenger preview text — SENSITIVE. It is now ENCRYPTED
-                    // at rest (Keystore-wrapped AES-GCM — the same
+                    // Messenger preview text — SENSITIVE. It is ENCRYPTED at
+                    // rest (Keystore-wrapped AES-GCM — the same
                     // PendingAudioCrypto protection the audio queue has had
                     // since v1.21.5; the encrypted write is itself atomic
-                    // tmp+rename). A Keystore/disk refusal falls back to the
-                    // old atomic plaintext write — a readable buffer beats a
-                    // lost one.
+                    // tmp+rename).
+                    //
+                    // v1.23.32 (audit H-16): the old plaintext fallback is
+                    // GONE. It used to silently store the SENSITIVE buffer
+                    // UNENCRYPTED whenever the Keystore refused — the
+                    // privacy promise broken with no signal to anyone. The
+                    // buffer is best-effort reporting data (a capped 48 h
+                    // ring, never the only copy of anything), so the
+                    // fail-safe side is to DROP the write and log LOUDLY;
+                    // readLocked() still understands the legacy plaintext
+                    // format written by pre-v1.22.3 builds.
                     if (!com.signal.receiver.audio.PendingAudioCrypto.writeEncrypted(
                             target, payload, BUFFER_KEY_ALIAS
                         )
                     ) {
-                        val tmp = File(target.parentFile, target.name + ".tmp")
-                        tmp.writeText(json.encodeToString(Envelope(capped)))
-                        if (!tmp.renameTo(target)) {
-                            target.writeText(json.encodeToString(Envelope(capped)))
-                            runCatching { tmp.delete() }
-                        }
+                        Log.e(
+                            TAG,
+                            "encrypted buffer write refused — entry DROPPED, " +
+                                "never silently stored plaintext"
+                        )
                     }
                 }.onFailure { Log.w(TAG, "buffer write failed: ${it.message}") }
             }
