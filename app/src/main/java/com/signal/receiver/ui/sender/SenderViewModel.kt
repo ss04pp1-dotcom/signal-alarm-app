@@ -831,13 +831,16 @@ init {
             _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "", isRecordingAudio = true, audioBase64 = null)
 
             // PRIVACY FLOW (owner's request): a new recording must be the ONLY
-            // audio that exists anywhere. Delete every previous audio doc in
-            // Firestore, the local playback temp file AND the previously saved
-            // local copy BEFORE sending — only the latest recording is ever
-            // kept, and only on this phone.
+            // audio that exists anywhere.
+            // v1.23.32 (audit H-08): the old pre-send sweep (delete the local
+            // latest_audio + every previous cloud doc) ran BEFORE the signal
+            // was even sent — a failed send or an offline kid then destroyed
+            // the ONLY copy of the last recording. Now: the local file is
+            // replaced atomically by OwnerMediaStore.saveAudio when the new
+            // audio actually ARRIVES, and the cloud sweep runs only after the
+            // send SUCCEEDS (see onSuccess below). The temp playback cache is
+            // derived data — safe to drop here.
             runCatching { java.io.File(app.cacheDir, "temp_playback.3gp").delete() }
-            runCatching { OwnerMediaStore.clearAudio(app) }
-            runCatching { app.firestoreRepository.clearPreviousAudio(_ui.value.targetDeviceId) }
 
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
                 app.firestoreRepository.sendSignal(
@@ -851,6 +854,11 @@ init {
 
             result.onSuccess { signalId ->
                 _ui.value = _ui.value.copy(sending = false, resultText = "Signal sent. Waiting ${duration}s for audio to be recorded..." + unlinkedTargetNote())
+                // v1.23.32 (audit H-08): the old-doc cloud sweep moved here —
+                // the send succeeded, the new doc exists and is excluded, so
+                // only genuinely OLD audio docs go; a FAILED send destroys
+                // nothing.
+                runCatching { app.firestoreRepository.clearPreviousAudio(_ui.value.targetDeviceId, excludeSignalId = signalId) }
                 observeAudioResult(signalId, duration)
             }.onFailure { t ->
                 _ui.value = _ui.value.copy(sending = false, isError = true, isRecordingAudio = false, resultText = "Failed to send signal: ${t.message}")
@@ -868,11 +876,12 @@ init {
 
         viewModelScope.launch {
             _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "", isTakingSnapshot = true, frontImageBase64 = null, backImageBase64 = null)
-            // PRIVACY: only the LATEST photos may exist — drop the previously
-            // saved local copies AND any old cloud photo payloads before
-            // requesting a new snapshot.
-            runCatching { OwnerMediaStore.clearPhotos(app) }
-            runCatching { app.firestoreRepository.clearPreviousImages(_ui.value.targetDeviceId) }
+            // PRIVACY: only the LATEST photos may exist.
+            // v1.23.32 (audit H-08): local clearPhotos removed (saveFront /
+            // saveBack atomically REPLACE the fixed-name files when the new
+            // photos actually arrive) and the cloud sweep moved to the
+            // send-success path — a failed send no longer destroys the only
+            // copy of the last snapshot.
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Take Snapshot",
@@ -887,6 +896,9 @@ init {
                     sending = false,
                     resultText = "Signal sent. Waiting for photos..." + unlinkedTargetNote(),
                 )
+                // v1.23.32 (audit H-08): cloud sweep AFTER the send succeeded;
+                // the live doc (signalId) is excluded from deletion.
+                runCatching { app.firestoreRepository.clearPreviousImages(_ui.value.targetDeviceId, excludeSignalId = signalId) }
                 observeSnapshotResult(signalId)
             }.onFailure { t ->
                 _ui.value = _ui.value.copy(sending = false, isError = true, isTakingSnapshot = false, resultText = "Failed to send signal: ${t.message}")
@@ -1107,11 +1119,10 @@ init {
                 sending = true, isError = false, resultText = "",
                 isTakingScreenshot = true, screenshotBase64 = null,
             )
-            // PRIVACY: only the LATEST screenshot may exist — drop the
-            // previously saved local copy AND any old cloud photo payloads
-            // before requesting a new one.
-            runCatching { OwnerMediaStore.clearScreenshot(app) }
-            runCatching { app.firestoreRepository.clearPreviousImages(_ui.value.targetDeviceId) }
+            // PRIVACY: only the LATEST screenshot may exist.
+            // v1.23.32 (audit H-08): same relocation as the snapshot flow —
+            // saveScreenshot atomically replaces the local file on arrival;
+            // the old-doc cloud sweep runs after the send succeeds.
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Take Screenshot",
@@ -1126,6 +1137,9 @@ init {
                     sending = false,
                     resultText = "Signal sent. Waiting for screenshot..." + unlinkedTargetNote(),
                 )
+                // v1.23.32 (audit H-08): cloud sweep AFTER the send succeeded;
+                // the live doc (signalId) is excluded from deletion.
+                runCatching { app.firestoreRepository.clearPreviousImages(_ui.value.targetDeviceId, excludeSignalId = signalId) }
                 observeScreenshotResult(signalId)
             }.onFailure { t ->
                 _ui.value = _ui.value.copy(sending = false, isError = true, isTakingScreenshot = false, resultText = "Failed to send signal: ${t.message}")
@@ -4184,10 +4198,18 @@ init {
 
                 // Assemble + save off the main thread.
                 val saved = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    // v1.23.32 (audit H-05): build the expectation list ONLY
+                    // after the settle window proved the chunk count is real.
+                    // The old code ran (0 until chunkCount).map BEFORE the
+                    // settled check — a corrupt or hostile done-marker with a
+                    // huge "chunks" value allocated a multi-gigabyte list of
+                    // nulls and OOM-killed the owner app, even though the
+                    // settle loop had already rejected that count.
+                    if (!settled) return@withContext null
                     val expected = synchronized(fileLock) {
                         (0 until chunkCount).map { chunks[it] }
                     }
-                    if (!settled || expected.any { it == null } || expected.isEmpty()) {
+                    if (expected.any { it == null } || expected.isEmpty()) {
                         null
                     } else {
                         // v1.22.3 (audit H9): the old reduce { acc + b } copied
