@@ -14,6 +14,7 @@ package com.signal.receiver.ui.sender
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,7 +22,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Info
@@ -90,7 +93,14 @@ internal fun ManageDevicesDialog(
         onDismissRequest = onDismiss,
         title = { Text("Manage Devices") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // v1.23.33 (audit L-22): scrollable + bounded — on small screens
+            // the lower rows (and the DELETE buttons) were simply cut off.
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .heightIn(max = 400.dp),
+            ) {
                 Text(
                     "Phones with the app installed stay listed automatically. " +
                         "Remove an entry only if that phone no longer has the app — " +
@@ -303,7 +313,14 @@ internal fun DeviceInfoDialog(
         onDismissRequest = onDismiss,
         title = { Text(deviceDisplayName(device, state.deviceLabels)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            // v1.23.33 (audit L-22): scrollable + bounded (see Manage
+            // Devices).
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .heightIn(max = 400.dp),
+            ) {
                 // v1.19.12: the direct answer to "which phone is this
                 // entry?" — either the phone in your hand, or another
                 // one (which the 🔔 Ring button below will identify

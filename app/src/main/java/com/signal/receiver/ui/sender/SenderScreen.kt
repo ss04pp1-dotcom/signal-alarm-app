@@ -79,8 +79,10 @@ import com.signal.receiver.realtime.RealtimeService
 import com.signal.receiver.files.FileBrowser
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
+import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.model.SignalType
@@ -769,7 +771,16 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             // never starts).
             var isPreparing by remember { mutableStateOf(false) }
             var pauseDuringPrepare by remember { mutableStateOf(false) }
+            // v1.23.33 (audit L-24): the Prepared-state latch — a real RESUME
+            // is now start() on the already-prepared player; the old code
+            // re-decoded the whole payload and re-prepared on every PLAY
+            // after a PAUSE (restart from 0:00).
+            var preparedFile by remember { mutableStateOf<File?>(null) }
+            // v1.23.33 (audit L-20): playback failures show ON the card —
+            // they used to go to logcat only (printStackTrace).
+            var playError by remember { mutableStateOf<String?>(null) }
             val mediaPlayer = remember { MediaPlayer() }
+            val playScope = rememberCoroutineScope()
             
             DisposableEffect(Unit) {
                 onDispose {
@@ -813,55 +824,88 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                     runCatching { mediaPlayer.pause() }
                                 }
                                 isPlaying = false
+                            } else if (preparedFile != null) {
+                                // v1.23.33 (audit L-24): TRUE resume — the
+                                // player is still Prepared from the pause;
+                                // no decode, no reset, no restart at 0:00.
+                                runCatching { mediaPlayer.start() }
+                                isPlaying = true
                             } else {
-                                try {
-                                    val bytes = Base64.decode(state.audioBase64, Base64.DEFAULT)
+                                // v1.23.33 (audit M-14): the multi-MB Base64
+                                // decode + temp-file write ran ON THE MAIN
+                                // THREAD inside this click handler (only the
+                                // prepare had been moved in v1.22.14). It is
+                                // a Dispatchers.IO job now; the button keeps
+                                // working during the write so the H-12
+                                // pause-during-prepare window stays intact.
+                                playError = null
+                                isPreparing = true
+                                playScope.launch(Dispatchers.IO) {
                                     val tempFile = File(context.cacheDir, "temp_playback.3gp")
-                                    tempFile.writeBytes(bytes)
+                                    try {
+                                        val bytes = Base64.decode(state.audioBase64, Base64.DEFAULT)
+                                        tempFile.writeBytes(bytes)
+                                    } catch (e: Exception) {
+                                        kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                            isPlaying = false
+                                            isPreparing = false
+                                            playError = "Could not decode the recording: ${e.message}"
+                                        }
+                                        return@launch
+                                    }
+                                    kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                        try {
+                                            mediaPlayer.reset()
+                                            mediaPlayer.setDataSource(tempFile.absolutePath)
+                                            // v1.22.14: prepareAsync — prepare() on the
+                                            // main thread janked/ANR'd on longer
+                                            // recordings; the async prepare starts
+                                            // playback from OnPreparedListener instead.
+                                            mediaPlayer.setOnPreparedListener { mp ->
+                                                isPreparing = false
+                                                if (pauseDuringPrepare) {
+                                                    // The owner tapped PAUSE inside
+                                                    // the prepare window — do not
+                                                    // start. Stay in Prepared state;
+                                                    // the next PLAY resumes cleanly.
+                                                    pauseDuringPrepare = false
+                                                } else {
+                                                    mp.start()
+                                                    preparedFile = tempFile
+                                                }
+                                            }
+                                            mediaPlayer.setOnErrorListener { mp, _, what ->
+                                                isPlaying = false
+                                                isPreparing = false
+                                                preparedFile = null
+                                                playError = "Playback failed ($what) — the recording is kept, try again."
+                                                // PRIVACY: a failed playback must not
+                                                // leave the temp file behind either.
+                                                runCatching { tempFile.delete() }
+                                                runCatching { mp.reset() }
+                                                true
+                                            }
+                                            mediaPlayer.prepareAsync()
+                                            isPlaying = true
 
-                                    mediaPlayer.reset()
-                                    mediaPlayer.setDataSource(tempFile.absolutePath)
-                                    // v1.22.14: prepareAsync — prepare() on the
-                                    // main thread janked/ANR'd on longer
-                                    // recordings; the async prepare starts
-                                    // playback from OnPreparedListener instead.
-                                    mediaPlayer.setOnPreparedListener { mp ->
-                                        isPreparing = false
-                                        if (pauseDuringPrepare) {
-                                            // The owner tapped PAUSE inside
-                                            // the prepare window — do not
-                                            // start. Stay in Prepared state;
-                                            // the next PLAY resets and
-                                            // re-prepares cleanly.
-                                            pauseDuringPrepare = false
-                                        } else {
-                                            mp.start()
+                                            mediaPlayer.setOnCompletionListener {
+                                                isPlaying = false
+                                                // Completed: the next PLAY is a
+                                                // fresh prepare from the start.
+                                                preparedFile = null
+                                                // PRIVACY: nothing of the recording may
+                                                // stay on this phone — wipe the temp
+                                                // playback file as soon as it ends.
+                                                tempFile.delete()
+                                            }
+                                        } catch (e: Exception) {
+                                            // v1.23.33 (audit L-20): the failure is
+                                            // on the card, not just logcat.
+                                            isPlaying = false
+                                            isPreparing = false
+                                            playError = "Could not play: ${e.message}"
                                         }
                                     }
-                                    mediaPlayer.setOnErrorListener { mp, _, _ ->
-                                        isPlaying = false
-                                        isPreparing = false
-                                        // PRIVACY: a failed playback must not
-                                        // leave the temp file behind either.
-                                        runCatching { tempFile.delete() }
-                                        runCatching { mp.reset() }
-                                        true
-                                    }
-                                    mediaPlayer.prepareAsync()
-                                    isPreparing = true
-                                    isPlaying = true
-
-                                    mediaPlayer.setOnCompletionListener {
-                                        isPlaying = false
-                                        // PRIVACY: nothing of the recording may
-                                        // stay on this phone — wipe the temp
-                                        // playback file as soon as it ends.
-                                        tempFile.delete()
-                                    }
-                                } catch(e: Exception) {
-                                    e.printStackTrace()
-                                    isPlaying = false
-                                    isPreparing = false
                                 }
                             }
                         },
@@ -870,6 +914,14 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(if (isPlaying) "PAUSE" else "PLAY RECORDING", color = Color.Black)
+                    }
+                    playError?.let {
+                        Text(
+                            it,
+                            color = Color(0xFFFF6B6B),
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
                     }
                 }
             }
@@ -2668,7 +2720,10 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 modifier = Modifier.weight(1f, fill = false),
                             )
                             Text(
-                                "%.5f, %.5f".format(c.lat, c.lng),
+                                // v1.23.33 (audit L-21): Locale.US — bn_BD
+                                // phones rendered Bengali digits here while
+                                // the rest of the screen stayed Western.
+                                "%.5f, %.5f".format(java.util.Locale.US, c.lat, c.lng),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color.White, fontWeight = FontWeight.SemiBold,
                             )
@@ -2718,17 +2773,18 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                         Spacer(modifier = Modifier.height(8.dp))
                     }
                     
-                    // Always show the map, use default coordinates if null (Dhaka, Bangladesh)
-                    val mapLat = state.targetLat ?: 23.8103
-                    val mapLng = state.targetLng ?: 90.4125
-                    
-                    LiveSatelliteMap(
-                        lat = mapLat,
-                        lng = mapLng,
-                        modifier = Modifier.fillMaxWidth().height(250.dp)
-                    )
-                    
+                    // v1.23.33 (audit M-16): no GPS fix, no map. The old
+                    // fallback painted Dhaka's coordinates (23.8103, 90.4125)
+                    // as if they were the phone's REAL position — to a
+                    // Bangladesh user that default is indistinguishable from
+                    // a genuine fix. The map renders only with a real fix;
+                    // otherwise an honest placeholder.
                     if (state.targetLat != null && state.targetLng != null) {
+                        LiveSatelliteMap(
+                            lat = state.targetLat,
+                            lng = state.targetLng,
+                            modifier = Modifier.fillMaxWidth().height(250.dp)
+                        )
                         Spacer(modifier = Modifier.height(8.dp))
                         val context = androidx.compose.ui.platform.LocalContext.current
                         Button(
@@ -2742,6 +2798,25 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("OPEN IN GOOGLE MAPS APP", color = Color.Black)
+                        }
+                    } else {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = DarkCard),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().height(120.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Text("🛰️ No GPS fix yet", color = Amber, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "The map appears with the first real position from the phone.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }

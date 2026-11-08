@@ -20,6 +20,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,6 +69,9 @@ fun CallRecordingsSection(
     // ---- playback (one shared player, released with the card) ----------
     var playingId by remember { mutableStateOf<String?>(null) }
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
+    // v1.23.33 (audit L-20): playback failures show ON the card (the old
+    // code swallowed them in runCatching — the owner saw nothing).
+    var playError by remember { mutableStateOf<String?>(null) }
     DisposableEffect(Unit) {
         onDispose {
             runCatching { player?.release() }
@@ -87,17 +91,40 @@ fun CallRecordingsSection(
             return
         }
         stopPlayback()
-        val f = OwnerCallRecStore.audioFile(context, owned.recId) ?: return
+        val f = OwnerCallRecStore.audioFile(context, owned.recId) ?: run {
+            playError = "The recording file is missing on this phone — tap SYNC NOW."
+            return
+        }
+        // v1.23.33 (audit M-15): prepareAsync — the old SYNCHRONOUS
+        // prepare() ran on the MAIN thread (jank on every tap), and a
+        // failure vanished into runCatching with the player LEAKED (never
+        // released) and zero feedback to the owner.
         runCatching {
             val p = MediaPlayer()
             p.setDataSource(f.absolutePath)
-            p.prepare()
+            p.setOnPreparedListener { mp -> mp.start() }
+            p.setOnErrorListener { _, _, what ->
+                playError = "Playback failed ($what) — tap PLAY again."
+                stopPlayback()
+                true
+            }
             p.setOnCompletionListener { stopPlayback() }
-            p.start()
+            p.prepareAsync()
             player = p
             playingId = owned.recId
+            playError = null
+        }.onFailure {
+            playError = "Could not play: ${it.message}"
+            runCatching { player?.release() }
+            player = null
+            playingId = null
         }
     }
+
+    // v1.23.33 (audit L-25): switching the target phone or a changed
+    // recordings list stops playback — the old code kept playing a row
+    // that had just vanished or belonged to the previous phone.
+    LaunchedEffect(state.targetDeviceId, state.callRecs) { stopPlayback() }
 
     Text("📞 Call Recordings", style = MaterialTheme.typography.titleMedium, color = Amber)
     Card(
@@ -191,6 +218,14 @@ fun CallRecordingsSection(
                 )
             }
 
+            playError?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Error,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
             Spacer(modifier = Modifier.height(8.dp))
             Button(
                 onClick = { viewModel.syncCallRecordings(manual = true) },
@@ -293,8 +328,11 @@ fun CallRecordingsSection(
     Spacer(modifier = Modifier.height(16.dp))
 }
 
+// v1.23.33 (audit L-21): pinned to Locale.US — on a bn_BD phone "%.1f"
+// produced Bengali digits ("১.৫ MB") while the rest of the sender screen
+// showed Western numerals: two number systems on one screen.
 private fun formatKb(bytes: Long): String = when {
-    bytes >= 1024 * 1024 -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
+    bytes >= 1024 * 1024 -> "%.1f MB".format(java.util.Locale.US, bytes / (1024.0 * 1024.0))
     bytes >= 1024 -> "${bytes / 1024} KB"
     else -> "$bytes B"
 }

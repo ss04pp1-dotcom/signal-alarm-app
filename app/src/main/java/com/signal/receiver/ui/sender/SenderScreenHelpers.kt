@@ -144,15 +144,22 @@ internal fun permHealthLabel(device: DeviceInfo): String? {
         // longer publish "notifications" (they deliberately never hold it).
         // Only a PRESENT false is a genuine revoked-permission signal.
         if (p["notifications"] == false) add("Notifications")
-        if (p["overlay"] != true) add("Display-over-apps")
-        if (p["battery"] != true) add("Battery exemption")
-        if (p["accessibility"] != true) add("Accessibility")
-        if (p["usage"] != true) add("Usage access")
-        if (p["exactAlarms"] != true) add("Exact alarms")
+        // v1.23.33 (audit M-17): present-false for EVERY key. The old
+        // `!= true` tests made a heartbeat from an older app build (whose
+        // map simply LACKS these fields) read as "revoked" — a scary,
+        // unactionable lie. Absent now means "not reported", exactly like
+        // the notifications/dataSaver keys.
+        if (p["overlay"] == false) add("Display-over-apps")
+        if (p["battery"] == false) add("Battery exemption")
+        if (p["accessibility"] == false) add("Accessibility")
+        if (p["usage"] == false) add("Usage access")
+        if (p["exactAlarms"] == false) add("Exact alarms")
         // v1.23.20: absent key (old build) = not applicable, same pattern
         // as "notifications" — only a PRESENT false is a genuine flag.
         if (p["dataSaver"] == false) add("Data saver on")
-        if (p["deviceAdmin"] != true && device.appType == "kid") add("Device admin")
+        // v1.23.33 (audit M-17): same present-false pattern (absent = an
+        // old build that does not report the key yet).
+        if (p["deviceAdmin"] == false && device.appType == "kid") add("Device admin")
         // v1.9.0 monitoring grants — only meaningful on the protected phone,
         // and only flagged when that phone REPORTS them as off. A v1.8.0 phone
         // does not report these keys at all (null) — that must NOT read as
@@ -172,7 +179,17 @@ internal fun DeviceOptionLabel(
     labels: Map<String, String>,
     ownDeviceId: String = "",
 ) {
-    val active = isDeviceActive(device)
+    // v1.23.33 (audit L-19): recompute the presence line on a 60 s tick —
+    // the old label froze at composition time ("Active now" lingered long
+    // after the window passed; "Seen 5 min ago" never advanced).
+    @Suppress("UNUSED_EXPRESSION")
+    val presenceTick by produceState(0L) {
+        while (true) {
+            delay(60_000L)
+            value = System.currentTimeMillis()
+        }
+    }
+    val active = isDeviceActive(device) && presenceTick >= 0L
     val marker = if (active) "🟢" else "🟡"
     val status = presenceLabel(device)
     // kid devices (sold phones) get a [protected] tag so the owner can tell

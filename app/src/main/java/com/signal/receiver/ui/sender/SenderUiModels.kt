@@ -400,4 +400,13 @@ data class RtFramePayload(
     /** Monotonic frame counter (the produceState decode key + the
      * "Frames received" readout). */
     val seq: Int = 0,
-)
+) {
+    // v1.23.33 (audit M-19): data-class equals/hashCode are REFERENCE-based
+    // for the ByteArray field — every instance looked "new" to
+    // distinctUntilChanged/diff, and a future consumer silently relying on
+    // structural equality would misbehave. The frame's identity IS its seq;
+    // equality/hashCode follow it.
+    override fun equals(other: Any?): Boolean =
+        other is RtFramePayload && other.seq == seq && other.bytes?.size == bytes?.size
+    override fun hashCode(): Int = seq * 31 + (bytes?.size ?: 0)
+}

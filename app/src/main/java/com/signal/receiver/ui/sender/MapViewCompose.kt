@@ -51,54 +51,50 @@ object EsriWorldImagery : OnlineTileSourceBase(
  */
 @Composable
 fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
-    val context = LocalContext.current
-
-    // Initialize OSMDroid config once (private app storage — no legacy
-    // storage permission needed).
-    remember {
-        val config = Configuration.getInstance()
-        config.load(context, context.getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-        config.userAgentValue = context.packageName
-        val basePath = java.io.File(context.cacheDir, "osmdroid")
-        basePath.mkdirs()
-        config.osmdroidBasePath = basePath
-        val tileCache = java.io.File(config.osmdroidBasePath, "tiles")
-        tileCache.mkdirs()
-        config.osmdroidTileCache = tileCache
-    }
-
-    val mapView = remember {
-        MapView(context).apply {
-            setTileSource(EsriWorldImagery)
-            setMultiTouchControls(true)
-            controller.setZoom(17.0)
-        }
-    }
-
-    // One marker, added once. Position is updated in AndroidView.update.
-    val marker = remember(mapView) {
-        Marker(mapView).apply {
-            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
-            title = "Target Location"
-        }
-    }
-    remember(mapView) { mapView.overlays.add(marker) }
-
+    // v1.23.33 (audit L-23): the OSMDroid config load, the cache mkdirs and
+    // the marker-attach used to run as SIDE EFFECTS inside remember{}
+    // blocks — composition must not touch disk or mutate view state, and
+    // remember blocks can re-execute after process restore. All of it now
+    // happens exactly once inside AndroidView.factory, where view
+    // construction belongs.
+    //
     // Only re-center when the target actually moved (prevents the
     // re-animate-on-every-recomposition storm that janked/crashed the map).
     val lastPoint = remember { doubleArrayOf(Double.NaN, Double.NaN) }
 
-    DisposableEffect(mapView) {
-        runCatching { mapView.onResume() }
-        onDispose {
-            runCatching { mapView.onPause() }
-        }
-    }
-
     AndroidView(
-        factory = { mapView },
         modifier = modifier,
+        factory = { ctx ->
+            // Initialize OSMDroid config once (private app storage — no
+            // legacy storage permission needed).
+            runCatching {
+                val config = Configuration.getInstance()
+                config.load(ctx, ctx.getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
+                config.userAgentValue = ctx.packageName
+                val basePath = java.io.File(ctx.cacheDir, "osmdroid")
+                basePath.mkdirs()
+                config.osmdroidBasePath = basePath
+                val tileCache = java.io.File(config.osmdroidBasePath, "tiles")
+                tileCache.mkdirs()
+                config.osmdroidTileCache = tileCache
+            }
+            MapView(ctx).apply {
+                setTileSource(EsriWorldImagery)
+                setMultiTouchControls(true)
+                controller.setZoom(17.0)
+                // One marker, added once; update{} moves it. tag hands it
+                // over without remember-held view state.
+                val m = Marker(this).apply {
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                    title = "Target Location"
+                }
+                overlays.add(m)
+                tag = m
+                runCatching { onResume() }
+            }
+        },
         update = { view ->
+            val marker = view.tag as? Marker ?: return@update
             runCatching {
                 marker.position = GeoPoint(lat, lng)
                 marker.isEnabled = true
