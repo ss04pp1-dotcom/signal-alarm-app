@@ -988,11 +988,15 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     } else {
+                        // v1.23.32 (audit H-17): the chunk counter rides its
+                        // own flow — reading it here no longer recomposes the
+                        // whole screen on every played chunk.
+                        val liveAudioChunks by viewModel.liveAudioChunks.collectAsState()
                         Text("LIVE AUDIO - listening...", color = Amber, fontWeight = FontWeight.SemiBold)
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            if (state.live.audioChunksPlayed > 0)
-                                "Playing live sound (${state.live.audioChunksPlayed} chunks played)"
+                            if (liveAudioChunks > 0)
+                                "Playing live sound ($liveAudioChunks chunks played)"
                             else "Waiting for the first sound chunk...",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -2322,9 +2326,15 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
 
                     // --- Entries (dirs first, then the selected sort) ---
                     if (!state.files.requesting || state.files.entries.isNotEmpty()) {
-                        var showAll by remember(state.files.path) { mutableStateOf(false) }
-                        val shown = if (showAll) state.files.entries
-                        else state.files.entries.take(100)
+                        var shownCount by remember(state.files.path) { mutableStateOf(100) }
+                        // v1.23.32 (audit H-18): the old showAll flag composed
+                        // EVERY entry at once — a 3000-file folder put 3000
+                        // Rows on screen in one frame inside the screen-level
+                        // verticalScroll (no windowing anywhere). Paging by
+                        // 100 keeps a frame bounded while staying inside the
+                        // single-scroll architecture; the full LazyColumn
+                        // restructure stays the Phase-3 refactor.
+                        val shown = state.files.entries.take(shownCount)
                         shown.forEach { e ->
                             // v1.17.0: VIEW covers all three peekable media
                             // kinds — a photo shows itself, a video shows a
@@ -2375,11 +2385,16 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 }
                             }
                         }
-                        if (!showAll && state.files.entries.size > 100) {
+                        if (shownCount < state.files.entries.size) {
                             TextButton(
-                                onClick = { showAll = true },
+                                onClick = { shownCount += 100 },
                                 modifier = Modifier.fillMaxWidth(),
-                            ) { Text("SHOW ALL ${state.files.entries.size} ENTRIES", color = Amber) }
+                            ) {
+                                Text(
+                                    "SHOW 100 MORE (${state.files.entries.size - shownCount} left)",
+                                    color = Amber,
+                                )
+                            }
                         }
                         if (state.files.entries.isEmpty() && !state.files.requesting && !state.files.isError) {
                             Text(

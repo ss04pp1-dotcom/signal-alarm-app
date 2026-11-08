@@ -31,10 +31,11 @@ data class LiveStreamUiState(
     val active: Boolean = false,
     val kind: String = "audio",          // LiveStreamService.KIND_AUDIO / KIND_VIDEO / KIND_SCREEN
     val signalId: String = "",
-    val audioChunksPlayed: Int = 0,
-    // v1.22.3 (audit H10): videoFrames + latestFrameBase64 MOVED OUT (they
-    // changed on EVERY frame) — frames now ride [SenderViewModel.liveFrame];
-    // the "Frames received" readout reads that flow's seq.
+    // v1.23.32 (audit H-17): audioChunksPlayed MOVED OUT — it changed on
+    // EVERY played chunk and each bump copied the whole SenderUiState,
+    // recomposing the entire SenderScreen at the chunk cadence. The counter
+    // now rides [SenderViewModel.liveAudioChunks] (same treatment as the
+    // v1.22.3 frame fix).
     val lastAudioBase64: String? = null,
     // v1.10.8: live delivery feedback so the owner SEES what is happening
     // instead of staring at "Waiting for the first frame…" forever:

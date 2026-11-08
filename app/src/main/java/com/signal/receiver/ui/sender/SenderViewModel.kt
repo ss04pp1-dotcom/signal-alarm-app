@@ -80,6 +80,13 @@ class SenderViewModel(
     private val _liveFrame = MutableStateFlow(RtFramePayload())
     val liveFrame: StateFlow<RtFramePayload> = _liveFrame
 
+    // v1.23.32 (audit H-17): the live-audio chunk counter. It used to live in
+    // LiveStreamUiState — every played chunk copied the whole SenderUiState
+    // and recomposed the ENTIRE SenderScreen at the chunk cadence. It now
+    // rides its own flow, exactly like the v1.22.3 frame fix (liveFrame).
+    private val _liveAudioChunks = MutableStateFlow(0)
+    val liveAudioChunks: StateFlow<Int> = _liveAudioChunks
+
     /** v1.22.3 (audit H10): drop the current realtime frame (session
      *  end/reset — the preview must not keep painting a dead session). */
     private fun clearRtFrame() {
@@ -1684,6 +1691,7 @@ init {
 
         liveWakeJob?.cancel()
         cancelLiveJobs()
+        _liveAudioChunks.value = 0
         _ui.value = _ui.value.copy(
             sending = true, isError = false, resultText = "",
             live = LiveStreamUiState(active = true, kind = kind),
@@ -1966,8 +1974,8 @@ init {
         } else {
             // WAV in, raw PCM out; playback stays gapless even
             // against an older receiver that still sends 5 s chunks.
-            // (audioChunksPlayed stays owned by pumpLiveAudio —
-            // counted when PLAYED, not when merely received.)
+            // (the chunk COUNT is bumped by pumpLiveAudio when the chunk is
+            // PLAYED, not when merely received — see _liveAudioChunks.)
             val pcm = wavToPcm(plainBytes) ?: return
             synchronized(livePcmLock) { livePcmQueue.addLast(pcm) }
             pumpLiveAudio()
@@ -2224,15 +2232,11 @@ init {
                         if (written <= 0) return@launch
                         off += written
                     }
-                    // v1.23.12 (audit H1): atomic update — this pump runs on
-                    // IO and can interleave with Main-thread state writers.
-                    _ui.update {
-                        it.copy(
-                            live = it.live.copy(
-                                audioChunksPlayed = it.live.audioChunksPlayed + 1
-                            )
-                        )
-                    }
+                    // v1.23.32 (audit H-17): the per-chunk counter rides its
+                    // own StateFlow — the old whole-UiState copy here
+                    // recomposed the entire SenderScreen at the audio chunk
+                    // cadence just to repaint one "chunks played" number.
+                    _liveAudioChunks.value += 1
                 }
             } catch (_: Exception) {
                 // Track released mid-write (STOP LIVE) — quiet exit.
