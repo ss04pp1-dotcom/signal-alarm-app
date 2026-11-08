@@ -497,14 +497,27 @@ fun NativePermissionChain(
                 // any walk step). In popup-only mode (kid Home) NEVER walk
                 // into Settings -- halt for the session; the shield's
                 // Setup run takes that step there.
+                //
+                // v1.23.32 (audit H-09): awaitingReturn is armed only WHEN
+                // the Settings page actually opens. It used to be armed the
+                // instant the denial callback ran — but the permission
+                // dialog's OWN close-resume can land AFTER that callback,
+                // and the ON_RESUME observer then saw awaitingReturn=true +
+                // a still-denied permission and HALTED the chain before the
+                // Settings page ever opened — the denied->Settings fallback
+                // was dead on those ROM orderings. Arming late makes the
+                // dialog-close resume a no-op (awaitingReturn still false)
+                // under every ordering.
                 !popupsOnly && step.fallbackOpen != null -> {
-                    awaitingReturn = true
-                    armedStepKey = step.key
                     delay(600)
-                    if (awaitingReturn && !step.check(pm) &&
-                        !NativeChainSession.haltedThisSession
-                    ) {
-                        step.fallbackOpen?.invoke(pm)
+                    when {
+                        // The grant committed late after all — advance.
+                        step.check(pm) -> advancePast(step)
+                        !NativeChainSession.haltedThisSession -> {
+                            awaitingReturn = true
+                            armedStepKey = step.key
+                            step.fallbackOpen?.invoke(pm)
+                        }
                     }
                 }
 
