@@ -296,19 +296,38 @@ jobs:
             # compromised Worker env holds account-wide Cloudflare control.
             # A dedicated, scoped TURN token in the CF_TURN_TOKEN secret is
             # the real fix; until it exists every deploy says so.
+            # v1.23.33 (post-H-03 hardening): PROBE FIRST, BIND SECOND.
+            # The 2026-11-08 re-run shipped a CF_TURN_TOKEN whose value
+            # Cloudflare rejects (probe HTTP 401) straight into the Worker
+            # runtime — /api/turn went dark for STUN-only fallback until the
+            # next deploy. Now the candidate token must PASS the mint probe
+            # BEFORE it is bound; a failing dedicated token falls back to the
+            # deploy-level one (loudly) so a typo in the secret can never
+            # take relay down.
+            MINT_TOKEN=""
             if [ -n "$DEDICATED_TURN_TOKEN" ]; then
-              MINT_TOKEN="$DEDICATED_TURN_TOKEN"
+              CANDIDATE="$(printf '%s' "$DEDICATED_TURN_TOKEN" | tr -d '[:space:]')"
+              PROBE="$(curl -s -o /tmp/turn-probe.json -w '%{http_code}' -X POST \
+                -H "Authorization: Bearer $CANDIDATE" -H 'Content-Type: application/json' -d '{"ttl":600}' \
+                "https://rtc.live.cloudflare.com/v1/turn/keys/$TURN_KEY_ID/credentials/generate-ice-servers" || true)"
+              echo "TURN mint probe (dedicated CF_TURN_TOKEN): HTTP $PROBE"
+              if [ "$PROBE" = "200" ] || [ "$PROBE" = "201" ]; then
+                MINT_TOKEN="$CANDIDATE"
+              else
+                echo "::warning::CF_TURN_TOKEN is set but Cloudflare REJECTS it (probe HTTP $PROBE) — NOT bound. Falling back to the deploy-level CLOUDFLARE_API_TOKEN for this deploy. Fix: create the token at Cloudflare dashboard -> My Profile -> API Tokens -> Create Token with permission Account / Calls / Edit, paste its VALUE (40+ chars) into the CF_TURN_TOKEN secret, then re-run."
+              fi
             else
               echo "::warning::CF_TURN_TOKEN secret not set — using the deploy-level CLOUDFLARE_API_TOKEN as the Worker runtime TURN mint key (account-wide privilege; audit H-03). Create a scoped token (Cloudflare dashboard -> My Profile -> API Tokens -> Create Token, limited to Account / Calls: Edit) and set it as the CF_TURN_TOKEN GitHub secret, then re-run this workflow."
-              MINT_TOKEN="$CLOUDFLARE_API_TOKEN"
             fi
-            MINT_TOKEN="$(printf '%s' "$MINT_TOKEN" | tr -d '[:space:]')"
+            if [ -z "$MINT_TOKEN" ]; then
+              MINT_TOKEN="$(printf '%s' "$CLOUDFLARE_API_TOKEN" | tr -d '[:space:]')"
+              PROBE="$(curl -s -o /tmp/turn-probe.json -w '%{http_code}' -X POST \
+                -H "Authorization: Bearer $MINT_TOKEN" -H 'Content-Type: application/json' -d '{"ttl":600}' \
+                "https://rtc.live.cloudflare.com/v1/turn/keys/$TURN_KEY_ID/credentials/generate-ice-servers" || true)"
+              echo "TURN mint probe (deploy-level fallback): HTTP $PROBE"
+            fi
             printf '%s' "$TURN_KEY_ID" | npx wrangler secret put TURN_KEY_ID
             printf '%s' "$MINT_TOKEN" | npx wrangler secret put CF_API_TOKEN
-            PROBE="$(curl -s -o /tmp/turn-probe.json -w '%{http_code}' -X POST \
-              -H "Authorization: Bearer $MINT_TOKEN" -H 'Content-Type: application/json' -d '{"ttl":600}' \
-              "https://rtc.live.cloudflare.com/v1/turn/keys/$TURN_KEY_ID/credentials/generate-ice-servers" || true)"
-            echo "TURN mint probe: HTTP $PROBE"
             if [ "$PROBE" != "200" ] && [ "$PROBE" != "201" ]; then
               echo "::warning::TURN mint failed (HTTP $PROBE) — realtime falls back to STUN-only until the TURN secrets are fixed."
             fi

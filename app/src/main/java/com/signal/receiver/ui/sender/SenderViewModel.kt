@@ -60,6 +60,24 @@ private const val PHOTO_WAIT_TIMEOUT_MS = 90_000L
 private const val LINK_WATCH_MS = 4 * 60_000L
 private const val LINK_POLL_MS = 6_000L
 
+/** v1.23.33 (audit L-16): the previously-inline magic delays, named.
+ *  60 s = "still waiting" hint cadence for every report-style card
+ *  (usage/calls/notif/files + the device-list refresh poll); 30 s = the
+ *  second-photo grace timer (old kids never write the completion marker);
+ *  25 s = the slow-send status probe; 20 s = the live command stall hint. */
+private const val REPORT_HINT_MS = 60_000L
+private const val DEVICE_REFRESH_MS = 60_000L
+private const val PHOTO_GRACE_MS = 30_000L
+private const val STATUS_PROBE_MS = 25_000L
+private const val LIVE_STALL_HINT_MS = 20_000L
+
+/** v1.23.33 (audit M-08): owner-side live-audio RAM ceiling — ~60 s of
+ *  8 kHz 16-bit mono PCM. Overflow drops the oldest audio (live wants the
+ *  recent end) and reports the loss honestly instead of OOM-ing the app. */
+private const val LIVE_PCM_MAX_BYTES = 960_000L
+/** Re-notify the owner only after another ~5 s of dropped audio. */
+private const val LIVE_PCM_DROP_NOTICE_BYTES = 80_000L
+
 /** v1.22.7 (audit H10 part 3): the thirteen UI-state data classes that
  *  used to sit here moved VERBATIM to SenderUiModels.kt (same package —
  *  no reference changes); the pure helpers moved to SenderVmDecoders.kt
@@ -101,21 +119,21 @@ class SenderViewModel(
 init {
         viewModelScope.launch {
             val s = app.settingsStore.data.first()
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 targetDeviceId = s.deviceId,
                 // v1.19.12: remembered so every device row can badge the
                 // owner's OWN entry ("📱 this phone") — the anchor that makes
                 // every OTHER entry identifiable at a glance.
                 ownDeviceId = s.deviceId,
                 loadingDevices = true,
-            )
+            ) }
             loadDevices()
         }
         // Keep the device list + presence fresh while the Sender screen is
         // open (quiet — no "Loading..." flicker). Auto-cancelled with the VM.
         viewModelScope.launch {
             while (true) {
-                delay(60_000L)
+                delay(DEVICE_REFRESH_MS)
                 loadDevices(quiet = true)
             }
         }
@@ -131,12 +149,12 @@ init {
         // warnings the owner already dismissed with "It was me".
         viewModelScope.launch {
             app.settingsStore.deviceLabels.collect { labels ->
-                _ui.value = _ui.value.copy(deviceLabels = labels)
+                _ui.update { it.copy(deviceLabels = labels) }
             }
         }
         viewModelScope.launch {
             app.settingsStore.rebindAcks.collect { acks ->
-                _ui.value = _ui.value.copy(rebindAcks = acks)
+                _ui.update { it.copy(rebindAcks = acks) }
             }
         }
 
@@ -150,12 +168,12 @@ init {
             val back = OwnerMediaStore.readBackBase64(app)
             val shot = OwnerMediaStore.readScreenshotBase64(app)
             if (audio != null || front != null || back != null || shot != null) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     audioBase64 = audio ?: _ui.value.audioBase64,
                     frontImageBase64 = front ?: _ui.value.frontImageBase64,
                     backImageBase64 = back ?: _ui.value.backImageBase64,
                     screenshotBase64 = shot ?: _ui.value.screenshotBase64,
-                )
+                ) }
             }
         }
 
@@ -166,28 +184,28 @@ init {
         // recordings that landed here; per-recording failures skip to the
         // next pass without blocking anything else.
         viewModelScope.launch(Dispatchers.IO) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 callRecs = com.signal.receiver.calls.rec.OwnerCallRecStore.list(app),
-            )
+            ) }
             runCatching { com.signal.receiver.calls.rec.CallRecSync.syncOnce(app) }
                 .onSuccess { res ->
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         callRecs = com.signal.receiver.calls.rec.OwnerCallRecStore.list(app),
                         callRecCloudWaiting = res.waiting,
-                    )
+                    ) }
                 }
         }
     }
 
     /** Fetch the device list and split it into active / stale. */
     private fun loadDevices(quiet: Boolean = false) {
-        if (!quiet) _ui.value = _ui.value.copy(loadingDevices = true)
+        if (!quiet) _ui.update { it.copy(loadingDevices = true) }
         viewModelScope.launch {
             val devsResult = kotlinx.coroutines.withTimeoutOrNull(10000L) { app.firestoreRepository.getDevices() }
             when {
-                devsResult == null -> if (!quiet) _ui.value = _ui.value.copy(loadingDevices = false)
+                devsResult == null -> if (!quiet) _ui.update { it.copy(loadingDevices = false) }
                 devsResult.isSuccess -> applyDevices(devsResult.getOrDefault(emptyList()))
-                else -> if (!quiet) _ui.value = _ui.value.copy(loadingDevices = false)
+                else -> if (!quiet) _ui.update { it.copy(loadingDevices = false) }
             }
         }
     }
@@ -231,7 +249,7 @@ init {
         viewModelScope.launch {
             app.firestoreRepository.deleteDevice(deviceId)
             if (_ui.value.targetDeviceId == deviceId) {
-                _ui.value = _ui.value.copy(targetDeviceId = "")
+                _ui.update { it.copy(targetDeviceId = "") }
             }
             loadDevices(quiet = true)
         }
@@ -264,7 +282,7 @@ init {
             // 2. Cloud push — so the name shows on THAT phone's app too.
             val push = app.firestoreRepository.setDeviceOwnerLabel(deviceId, name)
             val trimmed = name.trim()
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 isError = push.isFailure,
                 resultText = when {
                     push.isSuccess && trimmed.isEmpty() ->
@@ -276,7 +294,7 @@ init {
                             "(${push.exceptionOrNull()?.message ?: "network error"}). " +
                             "Rename it again when this phone is online."
                 },
-            )
+            ) }
         }
     }
 
@@ -296,20 +314,20 @@ init {
     fun identifyDevice(deviceId: String) {
         if (deviceId.isBlank() || _ui.value.identifyBusyFor != null) return
         if (!Extensions.isOnline(app)) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 isError = true,
                 resultText = "No internet connection — the identify ring cannot be sent.",
-            )
+            ) }
             return
         }
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 identifyBusyFor = deviceId,
                 isError = false,
                 resultText = "Identify ring sent — that phone will ring loudly for " +
                     "${Constants.IDENTIFY_RING_MS / 1000} seconds, then stop by itself. " +
                     "Whichever phone just rang is THIS entry.",
-            )
+            ) }
             var ringId: String? = null
             val ring = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
@@ -321,11 +339,11 @@ init {
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             ring.onSuccess { ringId = it }
             if (ring.isFailure) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     identifyBusyFor = null,
                     isError = true,
                     resultText = "Identify ring could not be sent: ${ring.exceptionOrNull()?.message ?: "unknown error"}",
-                )
+                ) }
                 return@launch
             }
             // Let it ring…
@@ -359,7 +377,7 @@ init {
                 }.getOrNull() == true
                 if (!stopped && attempt == 0) kotlinx.coroutines.delay(3_000L)
             }
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 identifyBusyFor = null,
                 isError = !stopped,
                 resultText = if (stopped)
@@ -368,7 +386,7 @@ init {
                 else
                     "The ring was sent, but the auto-stop may have failed — if that phone " +
                         "is still ringing, stop it from its own screen (STOP button).",
-            )
+            ) }
         }
     }
 
@@ -393,24 +411,24 @@ init {
         if (_ui.value.linkBusy) return
         val publicKey = device.linkPublicKey
         if (publicKey.isNullOrBlank()) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 linkMessage = "That phone is not linkable yet — update its app " +
                     "to v1.19.0+ and wait for its next heartbeat (~15 min).",
                 linkError = true,
-            )
+            ) }
             return
         }
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(linkBusy = true, linkMessage = null, linkError = false)
+            _ui.update { it.copy(linkBusy = true, linkMessage = null, linkError = false) }
             // 1. Local password verification — NEVER send a wrong password.
             val verified = app.authGate.verifyPassword(password)
             if (verified.isFailure) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     linkBusy = false,
                     linkMessage = "Wrong password — nothing was sent. (" +
                         (verified.exceptionOrNull()?.message ?: "check and try again") + ")",
                     linkError = true,
-                )
+                ) }
                 return@launch
             }
             // 2. Read this phone's account email (the one being delivered).
@@ -423,12 +441,12 @@ init {
             val email = app.settingsStore.data.first().accountEmail
                 .ifBlank { app.authGate.accountUser()?.email ?: "" }
             if (email.isBlank()) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     linkBusy = false,
                     linkMessage = "This phone has no account email on file — " +
                         "sign in again on the Account screen first.",
                     linkError = true,
-                )
+                ) }
                 return@launch
             }
             // 3. Send the RSA-encrypted credentials to the target device.
@@ -584,7 +602,7 @@ init {
 
     /** Clear the LINK ACCOUNT result card (also frees the button). */
     fun dismissLinkMessage() {
-        _ui.value = _ui.value.copy(linkMessage = null, linkBusy = false)
+        _ui.update { it.copy(linkMessage = null, linkBusy = false) }
     }
 
     /**
@@ -596,7 +614,7 @@ init {
     fun checkConnection() {
         if (_ui.value.connection.checking) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(connection = ConnectionUiState(checking = true))
+            _ui.update { it.copy(connection = ConnectionUiState(checking = true)) }
             val internet = withContext(Dispatchers.IO) {
                 runCatching { httpOk("https://www.google.com/generate_204", expect = 200..299) }
                     .getOrDefault(false)
@@ -634,7 +652,7 @@ init {
                         ?.let { (System.currentTimeMillis() - it.lastSeen) / 60_000L }
                 }
             }.getOrNull()
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 connection = ConnectionUiState(
                     checking = false,
                     internet = internet,
@@ -642,7 +660,7 @@ init {
                     backend = backend,
                     receiverLastSeenMin = receiverMin,
                 )
-            )
+            ) }
         }
     }
 
@@ -662,41 +680,41 @@ init {
         }
     }
 
-    fun setTitle(v: String) { _ui.value = _ui.value.copy(title = v) }
-    fun setMessage(v: String) { _ui.value = _ui.value.copy(message = v) }
-    fun setType(v: SignalType) { _ui.value = _ui.value.copy(type = v) }
+    fun setTitle(v: String) { _ui.update { it.copy(title = v) } }
+    fun setMessage(v: String) { _ui.update { it.copy(message = v) } }
+    fun setType(v: SignalType) { _ui.update { it.copy(type = v) } }
     fun setTargetDeviceId(v: String) {
         // v1.19.14 (audit M2): any manual pick locks the target — the
         // one-time auto-select in applyDevices() only ever replaces the
         // untouched own-phone default, never the owner's explicit choice.
         userPickedTarget = true
-        _ui.value = _ui.value.copy(targetDeviceId = v)
+        _ui.update { it.copy(targetDeviceId = v) }
     }
     fun setAudioDurationSec(v: Int) {
-        _ui.value = _ui.value.copy(
+        _ui.update { it.copy(
             audioDurationSec = v.coerceIn(Constants.AUDIO_DURATION_MIN_SEC, Constants.AUDIO_DURATION_MAX_SEC)
-        )
+        ) }
     }
 
     fun send() {
         val current = _ui.value
         if (current.sending) return
         if (current.targetDeviceId.isBlank()) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 isError = true,
                 resultText = "No target device ID. Open the app once to register.",
-            )
+            ) }
             return
         }
         if (!Extensions.isOnline(app)) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 isError = true,
                 resultText = "No internet connection.",
-            )
+            ) }
             return
         }
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "")
+            _ui.update { it.copy(sending = true, isError = false, resultText = "") }
             val sentType = _ui.value.type
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
                 app.firestoreRepository.sendSignal(
@@ -713,7 +731,7 @@ init {
                     if (sentAlarmSignalIds.size >= 8) sentAlarmSignalIds.removeFirst()
                     sentAlarmSignalIds.addLast(it)
                 }
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false,
                     isError = false,
                     // v1.10.0: plainer language — the owner should never have
@@ -722,14 +740,14 @@ init {
                     resultText = "Signal sent — waiting for the other phone to pick it up…",
                     title = "",
                     message = "",
-                )
+                ) }
                 observeStatus(it, sentType)
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false,
                     isError = true,
                     resultText = "Failed to send signal: ${t.message ?: "unknown error"}",
-                )
+                ) }
             }
         }
     }
@@ -761,21 +779,21 @@ init {
         val current = _ui.value
         if (current.sending) return
         if (current.targetDeviceId.isBlank()) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 isError = true,
                 resultText = "No target device ID. Open the app once to register.",
-            )
+            ) }
             return
         }
         if (!Extensions.isOnline(app)) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 isError = true,
                 resultText = "No internet connection.",
-            )
+            ) }
             return
         }
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "")
+            _ui.update { it.copy(sending = true, isError = false, resultText = "") }
             // Cancel every still-undelivered alarm this owner sent
             // (best-effort; already-delivered/failed docs keep their
             // honest status — read-first inside).
@@ -790,18 +808,18 @@ init {
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             result.onSuccess {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false,
                     isError = false,
                     resultText = "Stop sent — waiting for the other phone…",
-                )
+                ) }
                 observeStatus(it, SignalType.stop)
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false,
                     isError = true,
                     resultText = "Failed to send stop: ${t.message ?: "unknown error"}",
-                )
+                ) }
             }
         }
     }
@@ -835,7 +853,7 @@ init {
         val duration = _ui.value.audioDurationSec
 
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "", isRecordingAudio = true, audioBase64 = null)
+            _ui.update { it.copy(sending = true, isError = false, resultText = "", isRecordingAudio = true, audioBase64 = null) }
 
             // PRIVACY FLOW (owner's request): a new recording must be the ONLY
             // audio that exists anywhere.
@@ -860,7 +878,7 @@ init {
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(sending = false, resultText = "Signal sent. Waiting ${duration}s for audio to be recorded..." + unlinkedTargetNote())
+                _ui.update { it.copy(sending = false, resultText = "Signal sent. Waiting ${duration}s for audio to be recorded..." + unlinkedTargetNote()) }
                 // v1.23.32 (audit H-08): the old-doc cloud sweep moved here —
                 // the send succeeded, the new doc exists and is excluded, so
                 // only genuinely OLD audio docs go; a FAILED send destroys
@@ -868,7 +886,7 @@ init {
                 runCatching { app.firestoreRepository.clearPreviousAudio(_ui.value.targetDeviceId, excludeSignalId = signalId) }
                 observeAudioResult(signalId, duration)
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(sending = false, isError = true, isRecordingAudio = false, resultText = "Failed to send signal: ${t.message}")
+                _ui.update { it.copy(sending = false, isError = true, isRecordingAudio = false, resultText = "Failed to send signal: ${t.message}") }
             }
         }
     }
@@ -882,7 +900,7 @@ init {
         if (ui.value.sending || ui.value.isTakingSnapshot) return
 
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "", isTakingSnapshot = true, frontImageBase64 = null, backImageBase64 = null)
+            _ui.update { it.copy(sending = true, isError = false, resultText = "", isTakingSnapshot = true, frontImageBase64 = null, backImageBase64 = null) }
             // PRIVACY: only the LATEST photos may exist.
             // v1.23.32 (audit H-08): local clearPhotos removed (saveFront /
             // saveBack atomically REPLACE the fixed-name files when the new
@@ -899,16 +917,16 @@ init {
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false,
                     resultText = "Signal sent. Waiting for photos..." + unlinkedTargetNote(),
-                )
+                ) }
                 // v1.23.32 (audit H-08): cloud sweep AFTER the send succeeded;
                 // the live doc (signalId) is excluded from deletion.
                 runCatching { app.firestoreRepository.clearPreviousImages(_ui.value.targetDeviceId, excludeSignalId = signalId) }
                 observeSnapshotResult(signalId)
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(sending = false, isError = true, isTakingSnapshot = false, resultText = "Failed to send signal: ${t.message}")
+                _ui.update { it.copy(sending = false, isError = true, isTakingSnapshot = false, resultText = "Failed to send signal: ${t.message}") }
             }
         }
     }
@@ -956,8 +974,8 @@ init {
                 gate.cancel() // a newer attempt owns the UI now
                 return
             }
-            _ui.value = _ui.value.copy(isTakingSnapshot = false, isError = error)
-            if (text != null) _ui.value = _ui.value.copy(resultText = text)
+            _ui.update { it.copy(isTakingSnapshot = false, isError = error) }
+            if (text != null) _ui.update { it.copy(resultText = text) }
             if (wipe) wipeCloudPayload {
                 app.firestoreRepository.clearSignalImageFields(signalId)
             }
@@ -988,6 +1006,11 @@ init {
         // Photos — progressive display; the listener stays alive for the
         // second photo instead of dying on the first.
         viewModelScope.launch(gate) {
+            // v1.23.33 (audit L-17): per-lens "already saved" latches — every
+            // snapshot emission used to re-DECODE + re-SAVE BOTH lenses' full
+            // payloads (multi-MB) even when only one side had newly landed.
+            var frontSaved = false
+            var backSaved = false
             app.firestoreRepository.observeSignalImages(signalId).collect { images ->
                 if (stale()) return@collect
                 val front = images["front"]
@@ -1003,16 +1026,24 @@ init {
                 var backBytes: ByteArray? = null
                 var saveFailed = false
                 kotlinx.coroutines.withContext(Dispatchers.IO) {
-                    front?.let { raw ->
-                        decodePayloadWithKeyRetry(raw)?.let { f ->
-                            if (OwnerMediaStore.saveFront(app, f)) frontBytes = f
-                            else saveFailed = true
+                    if (!frontSaved) front?.let { raw ->
+                        // v1.23.33 (audit M-11): sniff before save — junk
+                        // must not become the "latest photo" and wipe the
+                        // cloud copy (falls through to the honest
+                        // "could not be decoded" branch below).
+                        decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { f ->
+                            if (OwnerMediaStore.saveFront(app, f)) {
+                                frontBytes = f
+                                frontSaved = true
+                            } else saveFailed = true
                         }
                     }
-                    back?.let { raw ->
-                        decodePayloadWithKeyRetry(raw)?.let { b ->
-                            if (OwnerMediaStore.saveBack(app, b)) backBytes = b
-                            else saveFailed = true
+                    if (!backSaved) back?.let { raw ->
+                        decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { b ->
+                            if (OwnerMediaStore.saveBack(app, b)) {
+                                backBytes = b
+                                backSaved = true
+                            } else saveFailed = true
                         }
                     }
                 }
@@ -1026,13 +1057,13 @@ init {
                     return@collect
                 }
                 if (frontBytes != null || backBytes != null) {
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         frontImageBase64 = (frontBytes?.let { toPlainBase64(it) })
                             ?: _ui.value.frontImageBase64,
                         backImageBase64 = (backBytes?.let { toPlainBase64(it) })
                             ?: _ui.value.backImageBase64,
                         isTakingSnapshot = false,
-                    )
+                    ) }
                     val haveFront = _ui.value.frontImageBase64 != null
                     val haveBack = _ui.value.backImageBase64 != null
                     if (haveFront && haveBack) {
@@ -1041,15 +1072,15 @@ init {
                             error = false, wipe = true,
                         )
                     } else {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             resultText = "Photo received — waiting for the other camera..."
-                        )
+                        ) }
                         // OLD kid apps (≤ v1.19.6) never write the completion
                         // marker: start a one-shot grace timer on the first
                         // photo and finalize with whatever arrived.
                         if (graceStarted.compareAndSet(false, true)) {
                             viewModelScope.launch(gate) {
-                                kotlinx.coroutines.delay(30_000L)
+                                kotlinx.coroutines.delay(PHOTO_GRACE_MS)
                                 finish(missingPhotoNote(null, null), error = false, wipe = true)
                             }
                         }
@@ -1122,10 +1153,10 @@ init {
         if (ui.value.sending || ui.value.isTakingScreenshot) return
 
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 sending = true, isError = false, resultText = "",
                 isTakingScreenshot = true, screenshotBase64 = null,
-            )
+            ) }
             // PRIVACY: only the LATEST screenshot may exist.
             // v1.23.32 (audit H-08): same relocation as the snapshot flow —
             // saveScreenshot atomically replaces the local file on arrival;
@@ -1140,16 +1171,16 @@ init {
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false,
                     resultText = "Signal sent. Waiting for screenshot..." + unlinkedTargetNote(),
-                )
+                ) }
                 // v1.23.32 (audit H-08): cloud sweep AFTER the send succeeded;
                 // the live doc (signalId) is excluded from deletion.
                 runCatching { app.firestoreRepository.clearPreviousImages(_ui.value.targetDeviceId, excludeSignalId = signalId) }
                 observeScreenshotResult(signalId)
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(sending = false, isError = true, isTakingScreenshot = false, resultText = "Failed to send signal: ${t.message}")
+                _ui.update { it.copy(sending = false, isError = true, isTakingScreenshot = false, resultText = "Failed to send signal: ${t.message}") }
             }
         }
     }
@@ -1175,8 +1206,8 @@ init {
                 gate.cancel() // a newer attempt owns the UI now
                 return
             }
-            _ui.value = _ui.value.copy(isTakingScreenshot = false, isError = error)
-            if (text != null) _ui.value = _ui.value.copy(resultText = text)
+            _ui.update { it.copy(isTakingScreenshot = false, isError = error) }
+            if (text != null) _ui.update { it.copy(resultText = text) }
             if (wipe) wipeCloudPayload {
                 app.firestoreRepository.clearSignalScreenshotField(signalId)
             }
@@ -1196,16 +1227,19 @@ init {
                     var decoded: ByteArray? = null
                     var saveFailed = false
                     kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        // v1.23.33 (audit M-11): sniffed (see
+                        // plausibleImageBytes) — junk never saves + wipes.
                         decoded = decodePayloadWithKeyRetry(base64)
+                            ?.takeIf { plausibleImageBytes(it) }
                         if (decoded != null &&
                             !OwnerMediaStore.saveScreenshot(app, decoded!!)
                         ) saveFailed = true
                     }
                     val bytes = decoded
                     if (bytes != null) {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             screenshotBase64 = toPlainBase64(bytes),
-                        )
+                        ) }
                         if (saveFailed) {
                             finish(
                                 "Screenshot received, but could NOT be saved on " +
@@ -1237,7 +1271,12 @@ init {
             app.firestoreRepository.observeSignalStatusWithReason(signalId)
                 .collect { (status, reason) ->
                     if (stale()) return@collect
-                    if (status == SignalStatus.failed) {
+                    // v1.23.33 (audit M-12): the photo/audio watchers also
+                    // treat `expired` as terminal; this screenshot watcher was
+                    // the one drifted copy — an expired screenshot signal
+                    // then waited out the full 45 s ceiling instead of
+                    // failing fast with the honest reason.
+                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
                         finish(screenshotFailureText(reason), error = true, wipe = false)
                     }
                 }
@@ -1283,8 +1322,8 @@ init {
                 gate.cancel() // a newer attempt owns the UI now
                 return
             }
-            _ui.value = _ui.value.copy(isRecordingAudio = false, isError = error)
-            if (text != null) _ui.value = _ui.value.copy(resultText = text)
+            _ui.update { it.copy(isRecordingAudio = false, isError = error) }
+            if (text != null) _ui.update { it.copy(resultText = text) }
             gate.cancel()
         }
 
@@ -1297,7 +1336,8 @@ init {
                     // v1.21.5 (audit N5): the save result is CHECKED before
                     // the wipe — disk-full no longer destroys the only copy.
                     val decoded = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        decodePayloadWithKeyRetry(base64)
+                        // v1.23.33 (audit M-11): audio sniffed before save.
+                        decodePayloadWithKeyRetry(base64)?.takeIf { plausibleAudioBytes(it) }
                     }
                     if (decoded == null) {
                         finish(
@@ -1310,9 +1350,9 @@ init {
                     val saved = kotlinx.coroutines.withContext(Dispatchers.IO) {
                         OwnerMediaStore.saveAudio(app, decoded)
                     }
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         audioBase64 = toPlainBase64(decoded),
-                    )
+                    ) }
                     if (saved) {
                         finish(
                             "Audio received — saved on this phone (cloud copy deleted).",
@@ -1371,6 +1411,45 @@ init {
      * + retry recovers it instead of failing the whole capture (and, before
      * v1.21.5, wiping the only copy).
      */
+    /**
+     * v1.23.33 (audit M-11): content sniffing BEFORE a decoded remote payload
+     * is trusted enough to SAVE + wipe the cloud copy. Base64 "decoding"
+     * succeeds for any bytes (the legacy plain-base64 branch especially), so
+     * a hostile or buggy kid could plant junk as the "latest screenshot" —
+     * the owner would save the junk and destroy the only good copy. Only the
+     * magic numbers the capture pipeline can legitimately produce are
+     * accepted; anything else reads as a decode failure (cloud copy KEPT,
+     * honest message).
+     */
+    private fun plausibleImageBytes(b: ByteArray): Boolean {
+        if (b.size < 12) return false
+        val jpeg = b[0] == 0xFF.toByte() && b[1] == 0xD8.toByte() && b[2] == 0xFF.toByte()
+        val png = b[0] == 0x89.toByte() && b[1] == 0x50.toByte() &&
+            b[2] == 0x4E.toByte() && b[3] == 0x47.toByte()
+        val webp = b[0] == 'R'.code.toByte() && b[1] == 'I'.code.toByte() &&
+            b[2] == 'F'.code.toByte() && b[3] == 'F'.code.toByte() &&
+            b[8] == 'W'.code.toByte() && b[9] == 'E'.code.toByte()
+        return jpeg || png || webp
+    }
+
+    /** Same idea for audio: AMR / 3GP-MP4-M4A / OGG / MP3 / AAC / WAV. */
+    private fun plausibleAudioBytes(b: ByteArray): Boolean {
+        if (b.size < 12) return false
+        val amr = b[0] == '#'.code.toByte() && b[1] == '!'.code.toByte() &&
+            b[2] == 'A'.code.toByte() && b[3] == 'M'.code.toByte() && b[4] == 'R'.code.toByte()
+        val ftyp = b[4] == 'f'.code.toByte() && b[5] == 't'.code.toByte() &&
+            b[6] == 'y'.code.toByte() && b[7] == 'p'.code.toByte()
+        val ogg = b[0] == 'O'.code.toByte() && b[1] == 'g'.code.toByte() &&
+            b[2] == 'g'.code.toByte() && b[3] == 'S'.code.toByte()
+        val mp3 = (b[0] == 'I'.code.toByte() && b[1] == 'D'.code.toByte() &&
+            b[2] == '3'.code.toByte()) ||
+            (b[0] == 0xFF.toByte() && (b[1].toInt() and 0xE0) == 0xE0)
+        val wav = b[0] == 'R'.code.toByte() && b[1] == 'I'.code.toByte() &&
+            b[2] == 'F'.code.toByte() && b[3] == 'F'.code.toByte() &&
+            b[8] == 'W'.code.toByte() && b[9] == 'A'.code.toByte()
+        return amr || ftyp || ogg || mp3 || wav
+    }
+
     private suspend fun decodePayloadWithKeyRetry(payload: String): ByteArray? {
         PayloadCrypto.decodePayload(payload)?.let { return it }
         runCatching { app.mediaKeyStore.ensureAllKeys() }
@@ -1471,7 +1550,7 @@ init {
         // Replace any previous location listener (no stacking).
         trackingJob?.cancel()
         trackingJob = viewModelScope.launch {
-            _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "")
+            _ui.update { it.copy(sending = true, isError = false, resultText = "") }
             val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Location tracking",
@@ -1481,10 +1560,10 @@ init {
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false,
                     resultText = "Signal sent — waiting for the first GPS fix…",
-                )
+                ) }
                 observeStatus(signalId, SignalType.location_start)
                 // v1.22.16 STUCK-AT-SENT DIAGNOSTIC. Field report: "Location
                 // start dile signal sent hishebe thakei… location ashse na.
@@ -1498,7 +1577,7 @@ init {
                 // text-lags. One-shot read, no listener; the observeStatus
                 // collector keeps owning every later status change.
                 viewModelScope.launch {
-                    kotlinx.coroutines.delay(25_000L)
+                    kotlinx.coroutines.delay(STATUS_PROBE_MS)
                     val stillWaiting = observedSignalId == signalId &&
                         observedStatus == com.signal.receiver.model.SignalStatus.sent
                     if (!stillWaiting || !_ui.value.trackingActive) return@launch
@@ -1543,23 +1622,23 @@ init {
                     if (observedSignalId == signalId &&
                         observedStatus == com.signal.receiver.model.SignalStatus.sent
                     ) {
-                        _ui.value = _ui.value.copy(resultText = text, isError = false)
+                        _ui.update { it.copy(resultText = text, isError = false) }
                     }
                 }
-                _ui.value = _ui.value.copy(trackingActive = true)
+                _ui.update { it.copy(trackingActive = true) }
                 app.firestoreRepository.getDeviceLocation(target).collect { loc ->
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         targetLat = loc["lat"] as? Double,
                         targetLng = loc["lng"] as? Double,
                         targetLocationUpdatedAt = (loc["updatedAt"] as? Long) ?: 0L
-                    )
+                    ) }
                 }
             }.onFailure { t ->
                 trackingDeviceId = null
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isError = true,
                     resultText = "Failed to start tracking: ${t.message}",
-                )
+                ) }
             }
         }
     }
@@ -1579,11 +1658,11 @@ init {
             trackingDeviceId = null
             trackingJob?.cancel()
             trackingJob = null
-            _ui.value = _ui.value.copy(trackingActive = false, targetLat = null, targetLng = null)
+            _ui.update { it.copy(trackingActive = false, targetLat = null, targetLng = null) }
             return
         }
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(sending = true, isError = false, resultText = "Sending stop…")
+            _ui.update { it.copy(sending = true, isError = false, resultText = "Sending stop…") }
             val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Stop location tracking",
@@ -1596,17 +1675,17 @@ init {
                 trackingDeviceId = null
                 trackingJob?.cancel()
                 trackingJob = null
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, trackingActive = false,
                     targetLat = null, targetLng = null,
                     resultText = "Tracking stopped — the other phone ends its GPS session.",
-                )
+                ) }
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isError = true,
                     resultText = "STOP failed to send (${t.message}) — the other phone may " +
                         "still be streaming. Tap Stop again.",
-                )
+                ) }
             }
         }
     }
@@ -1640,7 +1719,7 @@ init {
     /** v1.19.10: idle-finish watchdog — restarted on every chunk doc that
      *  lands; when it fires, data was flowing and has gone silent → the
      *  stream finished (max length) or the phone went offline. */
-    private var liveIdleJob: Job? = null
+    @Volatile private var liveIdleJob: Job? = null
 
     // v1.12.0 FILE MANAGER — one gate per browse so a new folder tap
     // immediately replaces the previous request's listeners.
@@ -1664,9 +1743,24 @@ init {
     // receiver land ~3-4 s behind live.
     private val livePcmQueue = ArrayDeque<ByteArray>()
     private val livePcmLock = Any()
-    private var liveTrack: android.media.AudioTrack? = null
-    private var livePump: Job? = null
-    private var liveSampleRate = 8000
+
+    // v1.23.33 (audit M-08): the queue drains at PLAYBACK rate (real time).
+    // A hostile or buggy kid sending faster than that used to grow it
+    // without bound — owner-side OOM. Queued PCM is now capped at ~60 s of
+    // 8 kHz 16-bit mono; overflow drops the OLDEST audio (live monitoring
+    // wants the RECENT end) and says so honestly on screen.
+    private var livePcmQueuedBytes = 0L
+    private var livePcmDroppedBytes = 0L
+    // v1.23.33 (audit M-10): live-session field mutations are now confined
+    // behind one monitor (+ @Volatile for cross-thread readers). The IO
+    // consumer (chunk arrival: pump start, idle re-arm, sample-rate parse)
+    // and the Main thread (stop button / onCleared: cancels) used to
+    // interleave freely — double-pumped AudioTracks and idle watchdogs that
+    // nothing could ever cancel again.
+    private val liveLock = Any()
+    @Volatile private var livePump: Job? = null
+    @Volatile private var liveSampleRate = 8000
+    @Volatile private var liveTrack: android.media.AudioTrack? = null
     /** v1.14.0: route applied once per LIVE audio session (see pumpLiveAudio). */
     private var liveRouteApplied = false
 
@@ -1692,10 +1786,10 @@ init {
         liveWakeJob?.cancel()
         cancelLiveJobs()
         _liveAudioChunks.value = 0
-        _ui.value = _ui.value.copy(
+        _ui.update { it.copy(
             sending = true, isError = false, resultText = "",
             live = LiveStreamUiState(active = true, kind = kind),
-        )
+        ) }
 
         // v1.13.0 COLD-WAKE LOOP: on a deeply frozen kid phone the first
         // push can sit in the delivery queue for 2-6 MINUTES. Re-send a
@@ -1728,9 +1822,9 @@ init {
                 startLiveCollectorFor(sid, kind)
                 startLiveWatcherFor(sid, kind)
                 if (_ui.value.live.signalId.isBlank()) {
-                    _ui.value = _ui.value.copy(sending = false)
+                    _ui.update { it.copy(sending = false) }
                 }
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     live = _ui.value.live.copy(
                         signalId = sid,
                         phase = "sent",
@@ -1741,7 +1835,7 @@ init {
                                 "${Constants.WAKE_RETRY_MAX_PUSHES} sent (a deeply " +
                                 "sleeping phone can take a couple of minutes)…",
                     ),
-                )
+                ) }
                 if (push == Constants.WAKE_RETRY_MAX_PUSHES) break
                 kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
                 // A signal was picked up (delivered/live) or the session
@@ -1761,7 +1855,7 @@ init {
             if (isActive && _ui.value.live.active) {
                 val ph = _ui.value.live.phase
                 if (ph == "" || ph == "sent" || ph == "stalled") {
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         sending = false,
                         live = _ui.value.live.copy(
                             statusText = "The phone did not pick up any of the " +
@@ -1770,7 +1864,7 @@ init {
                                 "stream can still start on its own; otherwise open the app " +
                                 "once on that phone, tap STOP LIVE, and try again.",
                         ),
-                    )
+                    ) }
                 }
             }
         }
@@ -1854,17 +1948,19 @@ init {
         // forever: the LIVE buttons stayed greyed-out and the bottom status
         // bar kept its "waiting" classification (⏳ + a ticking timer) on
         // "Live broadcast ended." for HOURS (measured: 3164 s in the wild).
-        _ui.value = _ui.value.copy(
+        _ui.update { it.copy(
             sending = false,
             live = LiveStreamUiState(),
             resultText = if (keepResultText) "Live broadcast ended." else _ui.value.resultText,
-        )
+        ) }
     }
 
     /** Cancel every collector/watcher of the current live session. */
     private fun cancelLiveJobs() {
-        liveIdleJob?.cancel()
-        liveIdleJob = null
+        synchronized(liveLock) {
+            liveIdleJob?.cancel()
+            liveIdleJob = null
+        }
         liveCollectors.forEach { it.cancel() }
         liveCollectors.clear()
         liveWatchers.forEach { it.cancel() }
@@ -1937,17 +2033,19 @@ init {
         // total silence means the stream hit its max length or
         // the phone went offline — close the session as finished
         // instead of leaving a stale "streaming..." card forever.
-        liveIdleJob?.cancel()
-        liveIdleJob = viewModelScope.launch {
+        synchronized(liveLock) {
+            liveIdleJob?.cancel()
+            liveIdleJob = viewModelScope.launch {
             delay(Constants.LIVE_IDLE_FINISH_MS)
             val st = _ui.value.live
             if (st.active && st.phase == "live") {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     resultText = "Live broadcast finished — the " +
                         "phone stopped sending (max length reached " +
                         "or it went offline mid-stream).",
-                )
+                ) }
                 endLiveStreamLocally(false)
+            }
             }
         }
         // Chunks are encrypted in the cloud (owner-only privacy)
@@ -1962,10 +2060,11 @@ init {
             // state keeps only the once-per-session facts (the copy below
             // is idempotent: after the first frame it produces an EQUAL
             // state and StateFlow suppresses the re-emission).
-            _liveFrame.value = RtFramePayload(
-                bytes = plainBytes,
-                seq = _liveFrame.value.seq + 1,
-            )
+            // v1.23.33 (audit M-10): seq RMW made atomic (IO consumer vs
+            // any Main-thread reset used to lose a frame's counter bump).
+            _liveFrame.update {
+                RtFramePayload(bytes = plainBytes, seq = it.seq + 1)
+            }
             // v1.23.12 (audit H1): atomic update — this now runs on the IO
             // consumer thread while Main-thread writers (stop button,
             // end-of-stream) can interleave; the old read-modify-write could
@@ -1977,9 +2076,26 @@ init {
             // (the chunk COUNT is bumped by pumpLiveAudio when the chunk is
             // PLAYED, not when merely received — see _liveAudioChunks.)
             val pcm = wavToPcm(plainBytes) ?: return
-            synchronized(livePcmLock) { livePcmQueue.addLast(pcm) }
+            var overflowNote: String? = null
+            synchronized(livePcmLock) {
+                livePcmQueuedBytes += pcm.size
+                livePcmQueue.addLast(pcm)
+                while (livePcmQueuedBytes > LIVE_PCM_MAX_BYTES && livePcmQueue.size > 1) {
+                    val dropped = livePcmQueue.removeFirst()
+                    livePcmQueuedBytes -= dropped.size
+                    livePcmDroppedBytes += dropped.size
+                }
+                if (livePcmDroppedBytes >= LIVE_PCM_DROP_NOTICE_BYTES) {
+                    overflowNote =
+                        "audio lost in transit (~" + (livePcmDroppedBytes / 16_000) +
+                            " s) — sender outrunning playback"
+                    livePcmDroppedBytes = 0L
+                }
+            }
             pumpLiveAudio()
-            _ui.update { it.copy(live = it.live.copy(phase = "live", statusText = "")) }
+            _ui.update {
+                it.copy(live = it.live.copy(phase = "live", statusText = overflowNote ?: ""))
+            }
         }
         // Consume server-side too (keeps Firestore storage clean).
         app.firestoreRepository.deleteLiveChunk(signalId, seq)
@@ -2002,9 +2118,9 @@ init {
             // 20 s stall warning — the command is written but the phone has
             // not picked it up (frozen process delivers it late, not never).
             val stall = launch {
-                delay(20_000L)
+                delay(LIVE_STALL_HINT_MS)
                 if (_ui.value.live.signalId == signalId && _ui.value.live.phase == "sent") {
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         live = _ui.value.live.copy(
                             phase = "stalled",
                             statusText = "The phone has not picked the command up yet — " +
@@ -2012,7 +2128,7 @@ init {
                                 "Keep this screen open; this app keeps re-sending the " +
                                 "wake-up automatically and the stream will start on its own.",
                         )
-                    )
+                    ) }
                 }
             }
             try {
@@ -2051,13 +2167,13 @@ init {
                             if (_ui.value.live.phase != "live" &&
                                 _ui.value.live.phase != "delivered"
                             ) {
-                                _ui.value = _ui.value.copy(
+                                _ui.update { it.copy(
                                     live = _ui.value.live.copy(
                                         signalId = signalId,
                                         phase = "delivered",
                                         statusText = "Phone picked it up — starting the $kind stream...",
                                     )
-                                )
+                                ) }
                                 // v1.19.10 delivered-but-no-data watchdog: the
                                 // phone answered, but if no chunk doc lands
                                 // within 2 min the stream died right after
@@ -2074,7 +2190,7 @@ init {
                                     if (st.active && st.phase == "delivered" &&
                                         liveSeenDocs.isEmpty()
                                     ) {
-                                        _ui.value = _ui.value.copy(
+                                        _ui.update { it.copy(
                                             isError = true,
                                             resultText = "The phone picked the " +
                                                 "command up but no stream data arrived " +
@@ -2082,7 +2198,7 @@ init {
                                                 "that phone (deep freeze or its uploads " +
                                                 "were refused). Try again; if it repeats, " +
                                                 "update the app on that phone.",
-                                        )
+                                        ) }
                                         endLiveStreamLocally(false)
                                     }
                                 }
@@ -2104,10 +2220,10 @@ init {
                                     app.firestoreRepository.readFailReason(signalId)
                                 }.getOrNull() ?: ""
                             )
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 isError = true,
                                 resultText = "LIVE $kind failed on the phone: $reason",
-                            )
+                            ) }
                             endLiveStreamLocally(false)
                             return@collect
                         }
@@ -2207,8 +2323,16 @@ init {
      * of what has arrived, and consecutive chunks are gapless.
      */
     private fun pumpLiveAudio() {
-        if (livePump?.isActive == true) return
-        livePump = viewModelScope.launch(Dispatchers.IO) {
+        // v1.23.33 (audit M-10): check-then-launch and the stop-side cancel
+        // are now serialized on [liveLock] — a stop that raced the launch
+        // used to leave a SECOND, unstoppable pump holding a brand-new
+        // AudioTrack nobody could release.
+        synchronized(liveLock) {
+            if (livePump?.isActive == true) return
+            livePump = viewModelScope.launch(Dispatchers.IO) {
+            // v1.23.33 (M-10): the stop button may have won the race while
+            // this coroutine was queued — never start a dead session's pump.
+            if (!_ui.value.live.active) return@launch
             val track = liveTrack ?: createLiveTrack()?.also { liveTrack = it } ?: return@launch
             // v1.14.0: route the output BEFORE the first byte plays — the
             // WebRTC/LIVE sound was earpiece-only because nothing ever chose
@@ -2220,7 +2344,9 @@ init {
             runCatching { track.play() }
             try {
                 while (true) {
-                    val next = synchronized(livePcmLock) { livePcmQueue.removeFirstOrNull() } ?: break
+                    val next = synchronized(livePcmLock) {
+                        livePcmQueue.removeFirstOrNull()?.also { livePcmQueuedBytes -= it.size }
+                    } ?: break
                     var off = 0
                     while (off < next.size) {
                         // write() blocks when the track buffer is full (natural
@@ -2236,19 +2362,28 @@ init {
                     // own StateFlow — the old whole-UiState copy here
                     // recomposed the entire SenderScreen at the audio chunk
                     // cadence just to repaint one "chunks played" number.
-                    _liveAudioChunks.value += 1
+                    _liveAudioChunks.update { it + 1 }
                 }
             } catch (_: Exception) {
                 // Track released mid-write (STOP LIVE) — quiet exit.
+            }
             }
         }
     }
 
     /** Stop live-audio playback and release the track (stream end / VM clear). */
     private fun stopLiveAudio() {
-        livePump?.cancel()
-        livePump = null
-        synchronized(livePcmLock) { livePcmQueue.clear() }
+        // v1.23.33 (audit M-10): serialized with pumpLiveAudio's
+        // check-then-launch (see there).
+        synchronized(liveLock) {
+            livePump?.cancel()
+            livePump = null
+        }
+        synchronized(livePcmLock) {
+            livePcmQueue.clear()
+            livePcmQueuedBytes = 0L
+            livePcmDroppedBytes = 0L
+        }
         runCatching { liveTrack?.pause() }
         runCatching { liveTrack?.flush() }
         runCatching { liveTrack?.release() }
@@ -2266,7 +2401,7 @@ init {
      * audio/video-call/screen-cast + LIVE audio). Default: loud speaker.
      */
     fun setSpeakerMode(speakerOn: Boolean) {
-        _ui.value = _ui.value.copy(speakerOn = speakerOn)
+        _ui.update { it.copy(speakerOn = speakerOn) }
         val client = rtClient
         if (client != null) {
             client.setLoudspeaker(speakerOn)
@@ -2298,21 +2433,21 @@ init {
         if (cur.checking || cur.active) return
         rtClient?.stop(byOwner = false)
         rtClient = null
-        _ui.value = _ui.value.copy(
+        _ui.update { it.copy(
             rt = cur.copy(
                 checking = true, checkOk = null, checkText =
                 "Waking the other phone (push 1/${Constants.WAKE_RETRY_MAX_PUSHES})…",
             )
-        )
+        ) }
         viewModelScope.launch {
             val sid = newRtSessionId()
             if (!rtSetupOk(sid, RealtimeService.KIND_CHECK, SignalType.rt_check)) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     rt = _ui.value.rt.copy(
                         checking = false, checkOk = false,
                         checkText = "Check failed — network problem. Try again.",
                     )
-                )
+                ) }
                 return@launch
             }
             // v1.22.25 (audit 2.1): the user may have tapped STOP while the
@@ -2416,7 +2551,7 @@ init {
         rtClient = null
         // v1.22.3 (audit H10): a fresh session starts with a clean frame.
         clearRtFrame()
-        _ui.value = _ui.value.copy(
+        _ui.update { it.copy(
             rt = RtUiState(active = true, kind = kind, phase = "connecting",
                 cameraSide = when (kind) {
                     RealtimeService.KIND_CAMERA, RealtimeService.KIND_CAM_AUDIO -> "front"
@@ -2425,19 +2560,19 @@ init {
                 },
                 statusText = "Waking the other phone (push 1/${Constants.WAKE_RETRY_MAX_PUSHES}) " +
                     "and connecting directly…")
-        )
+        ) }
         viewModelScope.launch {
             val sid = newRtSessionId()
             if (!rtSetupOk(sid, kind, type)) {
                 clearRtFrame()
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     rt = RtUiState(active = false, checkText = _ui.value.rt.checkText,
                         checkOk = _ui.value.rt.checkOk)
-                )
-                _ui.value = _ui.value.copy(
+                ) }
+                _ui.update { it.copy(
                     resultText = "Could not start the realtime $label — network problem. Try again.",
                     isError = true
-                )
+                ) }
                 return@launch
             }
             // v1.22.25 (audit 2.1): cancelled while the session doc was being
@@ -2845,20 +2980,20 @@ init {
         if (r.kind != RealtimeService.KIND_CAM_AUDIO) return
         val client = rtClient ?: return
         if (!client.flipCamera()) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 rt = r.copy(
                     statusText = "Camera switch not sent — the live link's control channel is not open."
                 )
-            )
+            ) }
             return
         }
-        _ui.value = _ui.value.copy(
+        _ui.update { it.copy(
             rt = r.copy(
                 flipPending = true,
                 flipAck = false,
                 statusText = "Asking the other phone to switch camera…"
             )
-        )
+        ) }
         viewModelScope.launch {
             // v1.20.1: poll instead of a single fixed sleep — the flip can
             // legally finish at ANY moment via the kid's reply, and the two
@@ -2871,26 +3006,26 @@ init {
                 val cur = _ui.value.rt
                 if (!cur.flipPending) return@launch
                 if (waited >= 6_000L && !cur.flipAck) {
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         rt = cur.copy(
                             flipPending = false,
                             statusText = "No answer to the camera-switch request — the other " +
                                 "phone may be on an older version (needs v1.20.0+)."
                         )
-                    )
+                    ) }
                     return@launch
                 }
             }
             val cur = _ui.value.rt
             if (cur.flipPending) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     rt = cur.copy(
                         flipPending = false,
                         statusText = "The camera switch is taking unusually long on the other " +
                             "phone (slow camera re-open). If the view does not change in a " +
                             "moment, tap FLIP again."
                     )
-                )
+                ) }
             }
         }
     }
@@ -2914,19 +3049,19 @@ init {
         ) return
         val client = rtClient ?: return
         if (!client.toggleWideView()) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 rt = r.copy(
                     statusText = "Wide view not sent — the live link's control channel is not open."
                 )
-            )
+            ) }
             return
         }
-        _ui.value = _ui.value.copy(
+        _ui.update { it.copy(
             rt = r.copy(
                 widePending = true,
                 statusText = "Asking the other phone to switch its camera view…"
             )
-        )
+        ) }
         viewModelScope.launch {
             var waited = 0L
             while (waited < 8_000L) {
@@ -2936,14 +3071,14 @@ init {
             }
             val cur = _ui.value.rt
             if (cur.widePending) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     rt = cur.copy(
                         widePending = false,
                         statusText = "No answer to the wide-view request — the other " +
                             "phone's app is OLDER than v1.22.15 and ignores WIDE VIEW. " +
                             "Install the latest APK on THAT (kid) phone, then try again."
                     )
-                )
+                ) }
             }
         }
     }
@@ -2992,7 +3127,7 @@ init {
             // Honest progress — the owner sees it is still trying, not stuck.
             val r = _ui.value.rt
             if (r.active || r.checking) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     rt = if (r.active) r.copy(
                         statusText = "Still waking the other phone — push $pushes/" +
                             "${Constants.WAKE_RETRY_MAX_PUSHES} sent (a deeply sleeping " +
@@ -3001,7 +3136,7 @@ init {
                         checkText = "Still waking the other phone — push $pushes/" +
                             "${Constants.WAKE_RETRY_MAX_PUSHES} sent…"
                     )
-                )
+                ) }
             }
         }
     }
@@ -3033,10 +3168,10 @@ init {
         // v1.22.13 (audit): re-entrancy guard (double-send class).
         if (ui.value.sending || ui.value.isRequestingUsage) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 sending = true, isError = false, resultText = "",
                 isRequestingUsage = true, usageApps = emptyList(),
-            )
+            ) }
             // v1.10.7 RECOVERY: a previous request's report may have landed
             // while this screen was closed (kid was offline, push was slow —
             // the payload just sat in Firestore unconsumed). Show + wipe it
@@ -3053,25 +3188,25 @@ init {
                         decodeUsageReport(previous.payload)
                     }
                     if (entries != null) {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             sending = false, isRequestingUsage = false,
                             usageApps = entries,
                             resultText = "Recovered the app-usage report " +
                                 formatReportAge(previous.deliveredAtMs, previous.createdAtMs) +
                                 " (it arrived while nobody was watching — cloud copy deleted).",
-                        )
+                        ) }
                         wipeCloudPayload {
                             app.firestoreRepository.clearSignalUsageField(previous.signalId)
                         }
                         return@launch
                     }
                 } else if (System.currentTimeMillis() - previous.createdAtMs < 10 * 60_000L) {
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         sending = false,
                         resultText = "The previous request is still waiting — the other " +
                             "phone has not picked it up yet. Watching it; the report " +
                             "appears the moment that phone wakes (worst case ~15 min).",
-                    )
+                    ) }
                     observeUsageResult(previous.signalId)
                     return@launch
                 }
@@ -3086,16 +3221,16 @@ init {
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false,
                     resultText = "Signal sent. Waiting for the usage report...",
-                )
+                ) }
                 observeUsageResult(signalId)
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isError = true, isRequestingUsage = false,
                     resultText = "Failed to send signal: ${t.message}",
-                )
+                ) }
             }
         }
     }
@@ -3110,19 +3245,19 @@ init {
                         decodeUsageReport(payload)
                     }
                     if (entries != null) {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             isRequestingUsage = false,
                             usageApps = entries,
                             resultText = "Usage report received (cloud copy deleted).",
-                        )
+                        ) }
                         wipeCloudPayload {
                             app.firestoreRepository.clearSignalUsageField(signalId)
                         }
                     } else {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             isRequestingUsage = false, isError = true,
                             resultText = "Usage report received but could not be decoded.",
-                        )
+                        ) }
                     }
                     gate.cancel()
                 }
@@ -3133,10 +3268,10 @@ init {
                 .collect { (status, reason) ->
                     if (status == SignalStatus.failed || status == SignalStatus.expired) {
                         if (_ui.value.isRequestingUsage) {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 isRequestingUsage = false, isError = true,
                                 resultText = usageFailureText(reason),
-                            )
+                            ) }
                         }
                         gate.cancel()
                     }
@@ -3146,24 +3281,24 @@ init {
         // collectors above stay attached — a report that lands late still
         // displays and wipes its cloud copy.
         viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(60_000L)
+            kotlinx.coroutines.delay(REPORT_HINT_MS)
             if (_ui.value.isRequestingUsage) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     resultText = "Still waiting — the other phone has not picked this " +
                         "up yet (offline, dozing, or its push was missed). It lands " +
                         "when that phone wakes; worst case ~15 min.",
-                )
+                ) }
             }
         }
         viewModelScope.launch(gate) {
             kotlinx.coroutines.delay(10 * 60_000L)
             if (_ui.value.isRequestingUsage) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isRequestingUsage = false,
                     resultText = "No pickup after 10 min — the other phone is offline " +
                         "right now. The report will be recovered automatically the " +
                         "next time you tap this button.",
-                )
+                ) }
             }
         }
     }
@@ -3183,9 +3318,9 @@ init {
         // stacked two observeLockResult watchers.
         if (ui.value.sending || ui.value.isSendingLock) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 sending = true, isError = false, resultText = "", isSendingLock = true,
-            )
+            ) }
             val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Remote Lock",
@@ -3196,16 +3331,16 @@ init {
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isSendingLock = false,
                     resultText = "Lock command sent — waiting for the other phone…",
-                )
+                ) }
                 observeLockResult(signalId)
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isSendingLock = false, isError = true,
                     resultText = "Failed to send lock command: ${t.message}",
-                )
+                ) }
             }
         }
     }
@@ -3214,34 +3349,50 @@ init {
      *  (lockNow() ran), failed carries the machine reason (device admin
      *  missing). Terminal statuses end the listener (v1.7.5 rule). */
     private fun observeLockResult(signalId: String) {
-        viewModelScope.launch {
+        // v1.23.33 (audit L-14): gate + 10-minute ceiling — this watcher (and
+        // its PIN/wipe siblings) used to attach with NO gate and NO ceiling:
+        // a kid that never answered kept the collector alive for the
+        // ViewModel's whole life, and every tap stacked one more.
+        val gate = newGate()
+        viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalStatusWithReason(signalId)
                 .collect { (status, reason) ->
                     when (status) {
                         SignalStatus.delivered -> {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 resultText = "🔒 Screen LOCKED on the other phone.",
                                 isError = false,
-                            )
+                            ) }
                             this.cancel()
                         }
                         SignalStatus.failed -> {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 resultText = lockFailureText(reason),
                                 isError = true,
-                            )
+                            ) }
                             this.cancel()
                         }
                         SignalStatus.expired -> {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 resultText = "Lock command expired (phone unreachable).",
                                 isError = true,
-                            )
+                            ) }
                             this.cancel()
                         }
                         else -> Unit
                     }
                 }
+        }
+
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(10 * 60_000L)
+            if (_ui.value.isSendingLock) {
+                _ui.update { it.copy(
+                    sending = false, isSendingLock = false,
+                    resultText = "Lock command sent earlier got no answer for 10 min — it stays queued and applies when the phone returns.",
+                ) }
+            }
+            gate.cancel()
         }
     }
 
@@ -3261,16 +3412,16 @@ init {
         if (ui.value.targetDeviceId.isBlank()) return
         if (ui.value.sending || ui.value.isSendingPin) return
         if (!com.signal.receiver.admin.SecurityAdmin.isValidUnlockPin(pin)) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 isError = true,
                 resultText = "PIN must be 4-16 letters or digits (no spaces).",
-            )
+            ) }
             return
         }
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 sending = true, isError = false, resultText = "", isSendingPin = true,
-            )
+            ) }
             val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Set new unlock PIN",
@@ -3280,53 +3431,69 @@ init {
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isSendingPin = false,
                     resultText = "PIN command sent — waiting for the other phone…",
-                )
+                ) }
                 observeSetPinResult(signalId)
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isSendingPin = false, isError = true,
                     resultText = "Failed to send the PIN command: ${t.message}",
-                )
+                ) }
             }
         }
     }
 
     /** Delivered = the new PIN is live on the other phone. */
     private fun observeSetPinResult(signalId: String) {
-        viewModelScope.launch {
+        // v1.23.33 (audit L-14): gate + 10-minute ceiling — this watcher (and
+        // its PIN/wipe siblings) used to attach with NO gate and NO ceiling:
+        // a kid that never answered kept the collector alive for the
+        // ViewModel's whole life, and every tap stacked one more.
+        val gate = newGate()
+        viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalStatusWithReason(signalId)
                 .collect { (status, reason) ->
                     when (status) {
                         SignalStatus.delivered -> {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 resultText = "🔑 New unlock PIN applied on the other phone — " +
                                     "the old PIN / pattern no longer unlocks it. (Enrolled " +
                                     "fingerprints still work; the new PIN is wiped from the " +
                                     "cloud the moment it is applied.)",
                                 isError = false,
-                            )
+                            ) }
                             this.cancel()
                         }
                         SignalStatus.failed -> {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 resultText = pinFailureText(reason),
                                 isError = true,
-                            )
+                            ) }
                             this.cancel()
                         }
                         SignalStatus.expired -> {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 resultText = "PIN command expired (phone unreachable).",
                                 isError = true,
-                            )
+                            ) }
                             this.cancel()
                         }
                         else -> Unit
                     }
                 }
+        }
+
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(10 * 60_000L)
+            if (_ui.value.isSendingPin) {
+                _ui.update { it.copy(
+                    sending = false, isSendingPin = false,
+                    resultText = "PIN command sent earlier got no answer for 10 min — it stays queued and applies when the phone returns.",
+                ) }
+            }
+            gate.cancel()
         }
     }
 
@@ -3338,9 +3505,9 @@ init {
         if (ui.value.targetDeviceId.isBlank()) return
         if (ui.value.sending || ui.value.isWiping) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 sending = true, isError = false, resultText = "", isWiping = true,
-            )
+            ) }
             val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Remote wipe",
@@ -3350,53 +3517,69 @@ init {
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isWiping = false,
                     resultText = "Wipe command sent — waiting for the other phone…",
-                )
+                ) }
                 observeWipeResult(signalId)
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isWiping = false, isError = true,
                     resultText = "Failed to send the wipe command: ${t.message}",
-                )
+                ) }
             }
         }
     }
 
     /** Delivered = the reset is running (the phone acks first, then wipes). */
     private fun observeWipeResult(signalId: String) {
-        viewModelScope.launch {
+        // v1.23.33 (audit L-14): gate + 10-minute ceiling — this watcher (and
+        // its PIN/wipe siblings) used to attach with NO gate and NO ceiling:
+        // a kid that never answered kept the collector alive for the
+        // ViewModel's whole life, and every tap stacked one more.
+        val gate = newGate()
+        viewModelScope.launch(gate) {
             app.firestoreRepository.observeSignalStatusWithReason(signalId)
                 .collect { (status, reason) ->
                     when (status) {
                         SignalStatus.delivered -> {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 resultText = "💥 Factory reset STARTED on the other phone — " +
                                     "it reboots empty within a few minutes. This app is " +
                                     "erased with everything else; no further reports will " +
                                     "arrive from that phone.",
                                 isError = false,
-                            )
+                            ) }
                             this.cancel()
                         }
                         SignalStatus.failed -> {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 resultText = wipeFailureText(reason),
                                 isError = true,
-                            )
+                            ) }
                             this.cancel()
                         }
                         SignalStatus.expired -> {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 resultText = "Wipe command expired (phone unreachable).",
                                 isError = true,
-                            )
+                            ) }
                             this.cancel()
                         }
                         else -> Unit
                     }
                 }
+        }
+
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(10 * 60_000L)
+            if (_ui.value.isWiping) {
+                _ui.update { it.copy(
+                    sending = false, isWiping = false,
+                    resultText = "Wipe command sent earlier got no answer for 10 min — it stays queued and applies when the phone returns.",
+                ) }
+            }
+            gate.cancel()
         }
     }
 
@@ -3406,7 +3589,7 @@ init {
     fun toggleCameraBlock(deviceId: String, on: Boolean) {
         if (deviceId.isBlank() || ui.value.camBlockToggling) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(camBlockToggling = true, isError = false)
+            _ui.update { it.copy(camBlockToggling = true, isError = false) }
             val fieldOk = runCatching {
                 kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                     app.firestoreRepository.setDeviceCamBlockedOn(deviceId, on)
@@ -3422,7 +3605,7 @@ init {
                     )
                 }
             }.getOrNull()?.isSuccess == true
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 camBlockToggling = false,
                 resultText = when {
                     fieldOk || signalOk ->
@@ -3434,7 +3617,7 @@ init {
                     else -> "Could not toggle the camera block — check your connection and try again."
                 },
                 isError = !(fieldOk || signalOk),
-            )
+            ) }
         }
     }
 
@@ -3448,10 +3631,10 @@ init {
         // v1.22.13 (audit): re-entrancy guard (double-send class).
         if (ui.value.sending || ui.value.isRequestingCalls) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 sending = true, isError = false, resultText = "",
                 isRequestingCalls = true, callEntries = emptyList(), smsEntries = emptyList(),
-            )
+            ) }
             // v1.10.7 RECOVERY — same rationale as requestUsageReport.
             val previous = runCatching {
                 app.firestoreRepository.findRecentReportSignal(
@@ -3464,25 +3647,25 @@ init {
                         decodeCallsSmsReport(previous.payload)
                     }
                     if (decoded != null) {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             sending = false, isRequestingCalls = false,
                             callEntries = decoded.first, smsEntries = decoded.second,
                             resultText = "Recovered the calls + SMS report " +
                                 formatReportAge(previous.deliveredAtMs, previous.createdAtMs) +
                                 " (it arrived while nobody was watching — cloud copy deleted).",
-                        )
+                        ) }
                         wipeCloudPayload {
                             app.firestoreRepository.clearSignalCallsField(previous.signalId)
                         }
                         return@launch
                     }
                 } else if (System.currentTimeMillis() - previous.createdAtMs < 10 * 60_000L) {
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         sending = false,
                         resultText = "The previous request is still waiting — the other " +
                             "phone has not picked it up yet. Watching it; the report " +
                             "appears the moment that phone wakes (worst case ~15 min).",
-                    )
+                    ) }
                     observeCallsSmsResult(previous.signalId)
                     return@launch
                 }
@@ -3497,16 +3680,16 @@ init {
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false,
                     resultText = "Signal sent. Waiting for the calls + SMS report...",
-                )
+                ) }
                 observeCallsSmsResult(signalId)
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isError = true, isRequestingCalls = false,
                     resultText = "Failed to send signal: ${t.message}",
-                )
+                ) }
             }
         }
     }
@@ -3521,20 +3704,20 @@ init {
                         decodeCallsSmsReport(payload)
                     }
                     if (decoded != null) {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             isRequestingCalls = false,
                             callEntries = decoded.first,
                             smsEntries = decoded.second,
                             resultText = "Calls + SMS report received (cloud copy deleted).",
-                        )
+                        ) }
                         wipeCloudPayload {
                             app.firestoreRepository.clearSignalCallsField(signalId)
                         }
                     } else {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             isRequestingCalls = false, isError = true,
                             resultText = "Calls + SMS report received but could not be decoded.",
-                        )
+                        ) }
                     }
                     gate.cancel()
                 }
@@ -3545,10 +3728,10 @@ init {
                 .collect { (status, reason) ->
                     if (status == SignalStatus.failed || status == SignalStatus.expired) {
                         if (_ui.value.isRequestingCalls) {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 isRequestingCalls = false, isError = true,
                                 resultText = callsSmsFailureText(reason),
-                            )
+                            ) }
                         }
                         gate.cancel()
                     }
@@ -3556,24 +3739,24 @@ init {
         }
         // v1.10.7 honest waiting (see observeUsageResult).
         viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(60_000L)
+            kotlinx.coroutines.delay(REPORT_HINT_MS)
             if (_ui.value.isRequestingCalls) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     resultText = "Still waiting — the other phone has not picked this " +
                         "up yet (offline, dozing, or its push was missed). It lands " +
                         "when that phone wakes; worst case ~15 min.",
-                )
+                ) }
             }
         }
         viewModelScope.launch(gate) {
             kotlinx.coroutines.delay(10 * 60_000L)
             if (_ui.value.isRequestingCalls) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isRequestingCalls = false,
                     resultText = "No pickup after 10 min — the other phone is offline " +
                         "right now. The report will be recovered automatically the " +
                         "next time you tap this button.",
-                )
+                ) }
             }
         }
     }
@@ -3604,10 +3787,10 @@ init {
             // plenty (manual SYNC always re-runs).
         }
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(callRecSyncing = true)
+            _ui.update { it.copy(callRecSyncing = true) }
             runCatching {
                 val res = com.signal.receiver.calls.rec.CallRecSync.syncOnce(app)
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     callRecSyncing = false,
                     callRecCloudWaiting = res.waiting,
                     callRecs = com.signal.receiver.calls.rec.OwnerCallRecStore.list(app),
@@ -3618,13 +3801,13 @@ init {
                             "."
                     } else _ui.value.resultText,
                     isError = false,
-                )
+                ) }
             }.onFailure {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     callRecSyncing = false,
                     resultText = "Call recording sync failed: ${it.message ?: "unknown error"}",
                     isError = true,
-                )
+                ) }
             }
         }
     }
@@ -3635,7 +3818,7 @@ init {
     fun toggleCallRec(deviceId: String, on: Boolean) {
         if (deviceId.isBlank() || ui.value.callRecToggling) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(callRecToggling = true, isError = false)
+            _ui.update { it.copy(callRecToggling = true, isError = false) }
             val fieldOk = runCatching {
                 kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                     app.firestoreRepository.setDeviceCallRecOn(deviceId, on)
@@ -3651,7 +3834,7 @@ init {
                     )
                 }
             }.getOrNull()?.isSuccess == true
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 callRecToggling = false,
                 resultText = when {
                     fieldOk || signalOk ->
@@ -3660,7 +3843,7 @@ init {
                     else -> "Could not toggle call recording — check your connection and try again."
                 },
                 isError = !(fieldOk || signalOk),
-            )
+            ) }
         }
     }
 
@@ -3669,12 +3852,12 @@ init {
     fun deleteCallRecording(recId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val ok = com.signal.receiver.calls.rec.OwnerCallRecStore.delete(app, recId)
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 callRecs = com.signal.receiver.calls.rec.OwnerCallRecStore.list(app),
                 resultText = if (ok) "Recording deleted from this phone."
                 else "Could not delete that recording.",
                 isError = !ok,
-            )
+            ) }
         }
     }
 
@@ -3685,19 +3868,19 @@ init {
             val owned = com.signal.receiver.calls.rec.OwnerCallRecStore.list(app)
                 .firstOrNull { it.recId == recId }
             if (owned == null) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     resultText = "That recording is no longer on this phone.",
                     isError = true,
-                )
+                ) }
                 return@launch
             }
             val uri = com.signal.receiver.calls.rec.OwnerCallRecStore.exportToMusic(app, owned)
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 resultText = if (uri != null)
                     "Saved to Music / Call Recordings — it now behaves like any ordinary audio file."
                 else "Could not save that recording to the phone's Music library.",
                 isError = uri == null,
-            )
+            ) }
         }
     }
 
@@ -3707,10 +3890,10 @@ init {
         // v1.22.13 (audit): re-entrancy guard (double-send class).
         if (ui.value.sending || ui.value.isRequestingNotif) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 sending = true, isError = false, resultText = "",
                 isRequestingNotif = true, notifEntries = emptyList(),
-            )
+            ) }
             // v1.10.7 RECOVERY — same rationale as requestUsageReport.
             val previous = runCatching {
                 app.firestoreRepository.findRecentReportSignal(
@@ -3723,25 +3906,25 @@ init {
                         decodeNotifReport(previous.payload)
                     }
                     if (entries != null) {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             sending = false, isRequestingNotif = false,
                             notifEntries = entries,
                             resultText = "Recovered the notification report " +
                                 formatReportAge(previous.deliveredAtMs, previous.createdAtMs) +
                                 " (it arrived while nobody was watching — cloud copy deleted).",
-                        )
+                        ) }
                         wipeCloudPayload {
                             app.firestoreRepository.clearSignalNotifField(previous.signalId)
                         }
                         return@launch
                     }
                 } else if (System.currentTimeMillis() - previous.createdAtMs < 10 * 60_000L) {
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         sending = false,
                         resultText = "The previous request is still waiting — the other " +
                             "phone has not picked it up yet. Watching it; the report " +
                             "appears the moment that phone wakes (worst case ~15 min).",
-                    )
+                    ) }
                     observeNotifResult(previous.signalId)
                     return@launch
                 }
@@ -3756,16 +3939,16 @@ init {
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
             result.onSuccess { signalId ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false,
                     resultText = "Signal sent. Waiting for the notification report...",
-                )
+                ) }
                 observeNotifResult(signalId)
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isError = true, isRequestingNotif = false,
                     resultText = "Failed to send signal: ${t.message}",
-                )
+                ) }
             }
         }
     }
@@ -3780,19 +3963,19 @@ init {
                         decodeNotifReport(payload)
                     }
                     if (entries != null) {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             isRequestingNotif = false,
                             notifEntries = entries,
                             resultText = "Notification report received (cloud copy deleted).",
-                        )
+                        ) }
                         wipeCloudPayload {
                             app.firestoreRepository.clearSignalNotifField(signalId)
                         }
                     } else {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             isRequestingNotif = false, isError = true,
                             resultText = "Notification report received but could not be decoded.",
-                        )
+                        ) }
                     }
                     gate.cancel()
                 }
@@ -3803,10 +3986,10 @@ init {
                 .collect { (status, reason) ->
                     if (status == SignalStatus.failed || status == SignalStatus.expired) {
                         if (_ui.value.isRequestingNotif) {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 isRequestingNotif = false, isError = true,
                                 resultText = notifFailureText(reason),
-                            )
+                            ) }
                         }
                         gate.cancel()
                     }
@@ -3814,24 +3997,24 @@ init {
         }
         // v1.10.7 honest waiting (see observeUsageResult).
         viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(60_000L)
+            kotlinx.coroutines.delay(REPORT_HINT_MS)
             if (_ui.value.isRequestingNotif) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     resultText = "Still waiting — the other phone has not picked this " +
                         "up yet (offline, dozing, or its push was missed). It lands " +
                         "when that phone wakes; worst case ~15 min.",
-                )
+                ) }
             }
         }
         viewModelScope.launch(gate) {
             kotlinx.coroutines.delay(10 * 60_000L)
             if (_ui.value.isRequestingNotif) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     sending = false, isRequestingNotif = false,
                     resultText = "No pickup after 10 min — the other phone is offline " +
                         "right now. The report will be recovered automatically the " +
                         "next time you tap this button.",
-                )
+                ) }
             }
         }
     }
@@ -3877,12 +4060,12 @@ init {
         filesJob = gate
 
         viewModelScope.launch(gate) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 files = _ui.value.files.copy(
                     active = true, requesting = true, isError = false,
                     statusText = "Sending the folder request…",
                 ),
-            )
+            ) }
             var sentAny = false
             // v1.13.0 COLD-WAKE: a frozen kid phone can hold the first push
             // for minutes; re-send (light budget) while nobody answered.
@@ -3899,7 +4082,7 @@ init {
 
                 result.onSuccess { signalId ->
                     sentAny = true
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         files = _ui.value.files.copy(
                             requesting = true,
                             statusText = if (push == 1)
@@ -3908,16 +4091,16 @@ init {
                                 "Still waking the phone — push $push/" +
                                     "${Constants.FILES_WAKE_MAX_PUSHES} sent…",
                         ),
-                    )
+                    ) }
                     observeFileListing(signalId, gate)
                 }.onFailure { t ->
                     if (!sentAny) {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             files = _ui.value.files.copy(
                                 requesting = false, isError = true,
                                 statusText = "Failed to send: ${t.message}",
                             ),
-                        )
+                        ) }
                         return@launch
                     }
                 }
@@ -3951,19 +4134,19 @@ init {
     fun setFileSort(mode: FileSortMode) {
         val f = _ui.value.files
         if (f.sortMode == mode) return
-        _ui.value = _ui.value.copy(
+        _ui.update { it.copy(
             files = f.copy(
                 sortMode = mode,
                 entries = sortFileEntries(f.entries, mode),
             ),
-        )
+        ) }
     }
 
     /** Close the file manager (listeners die with the gate in onCleared). */
     fun closeFileManager() {
         filesJob?.cancel()
         filesJob = null
-        _ui.value = _ui.value.copy(files = FileBrowserUiState())
+        _ui.update { it.copy(files = FileBrowserUiState()) }
     }
 
     /** Watch one file_browse signal for its listing / failure. [gate] is
@@ -3976,7 +4159,7 @@ init {
                         decodeFileList(payload)
                     }
                     if (listing != null) {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             files = _ui.value.files.copy(
                                 active = true, requesting = false, isError = false,
                                 path = listing.path,
@@ -3991,14 +4174,14 @@ init {
                                 truncated = listing.truncated,
                                 statusText = "",
                             ),
-                        )
+                        ) }
                     } else {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             files = _ui.value.files.copy(
                                 requesting = false, isError = true,
                                 statusText = "Listing received but could not be decoded.",
                             ),
-                        )
+                        ) }
                     }
                     // Privacy: wipe the encrypted listing from the cloud the
                     // moment it is on screen (same contract as every report).
@@ -4014,12 +4197,12 @@ init {
                 .collect { (status, reason) ->
                     if (status == SignalStatus.failed || status == SignalStatus.expired) {
                         if (_ui.value.files.requesting) {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 files = _ui.value.files.copy(
                                     requesting = false, isError = true,
                                     statusText = fileFailureText(reason),
                                 ),
-                            )
+                            ) }
                         }
                         gate.cancel()
                     }
@@ -4027,27 +4210,27 @@ init {
         }
         // Honest waiting hints (same pacing as the reports).
         viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(60_000L)
+            kotlinx.coroutines.delay(REPORT_HINT_MS)
             if (_ui.value.files.requesting && gate.isActive) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     files = _ui.value.files.copy(
                         statusText = "Still waiting — the other phone has not picked " +
                             "this up yet (offline, dozing, or its push was missed). " +
                             "It lands when that phone wakes; worst case ~15 min.",
                     ),
-                )
+                ) }
             }
         }
         viewModelScope.launch(gate) {
             kotlinx.coroutines.delay(10 * 60_000L)
             if (_ui.value.files.requesting && gate.isActive) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     files = _ui.value.files.copy(
                         requesting = false, isError = true,
                         statusText = "No pickup after 10 min — the other phone is " +
                             "offline right now.",
                     ),
-                )
+                ) }
             }
         }
     }
@@ -4065,7 +4248,7 @@ init {
         fileDownloadJob = gate
 
         viewModelScope.launch(gate) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 fileDownload = FileDownloadUiState(
                     active = true,
                     name = entry.name,
@@ -4073,7 +4256,7 @@ init {
                     totalBytes = entry.size,
                     statusText = "Sending the download command…",
                 ),
-            )
+            ) }
             var sentAny = false
             // v1.13.0 COLD-WAKE: same light retry as the folder listing —
             // re-send the download command while the phone has not picked
@@ -4092,7 +4275,7 @@ init {
 
                 result.onSuccess { signalId ->
                     sentAny = true
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         fileDownload = _ui.value.fileDownload.copy(
                             statusText = if (push == 1)
                                 "Command sent — waiting for the other phone…"
@@ -4100,16 +4283,16 @@ init {
                                 "Still waking the phone — push $push/" +
                                     "${Constants.FILES_WAKE_MAX_PUSHES} sent…",
                         ),
-                    )
+                    ) }
                     collectFileChunks(signalId, gate)
                 }.onFailure { t ->
                     if (!sentAny) {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             fileDownload = _ui.value.fileDownload.copy(
                                 isError = true,
                                 statusText = "Failed to send: ${t.message}",
                             ),
-                        )
+                        ) }
                         return@launch
                     }
                 }
@@ -4150,12 +4333,12 @@ init {
                     else { chunks[msg.first] = plain; false }
                 }
                 if (dup) continue
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     fileDownload = _ui.value.fileDownload.copy(
                         bytesReceived = _ui.value.fileDownload.bytesReceived + plain.size,
                         statusText = "Streaming…",
                     ),
-                )
+                ) }
                 // Consume server-side (keeps Firestore storage clean).
                 app.firestoreRepository.deleteLiveChunk(signalId, msg.first)
             }
@@ -4229,7 +4412,7 @@ init {
                         } else null
                     }
                 }
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     fileDownload = _ui.value.fileDownload.copy(
                         active = false,
                         isError = saved == null,
@@ -4240,7 +4423,7 @@ init {
                             "Chunks were lost in transit (received " +
                                 "${synchronized(fileLock) { chunks.size }}/$chunkCount). Try again.",
                     ),
-                )
+                ) }
                 // Cleanup: sweep any leftover chunk docs + wipe the marker.
                 wipeCloudPayload {
                     app.firestoreRepository.clearSignalFileDoneField(signalId)
@@ -4255,12 +4438,12 @@ init {
                 .collect { (status, reason) ->
                     if (status == SignalStatus.failed || status == SignalStatus.expired) {
                         if (_ui.value.fileDownload.active) {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 fileDownload = _ui.value.fileDownload.copy(
                                     active = false, isError = true,
                                     statusText = fileFailureText(reason),
                                 ),
-                            )
+                            ) }
                         }
                         gate.cancel()
                     }
@@ -4271,13 +4454,13 @@ init {
         viewModelScope.launch(gate) {
             kotlinx.coroutines.delay(20 * 60_000L)
             if (_ui.value.fileDownload.active && gate.isActive) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     fileDownload = _ui.value.fileDownload.copy(
                         active = false, isError = true,
                         statusText = "Download timed out (partial: " +
                             "${_ui.value.fileDownload.bytesReceived} bytes). Try again.",
                     ),
-                )
+                ) }
             }
         }
     }
@@ -4286,12 +4469,12 @@ init {
     fun cancelFileDownload() {
         fileDownloadJob?.cancel()
         fileDownloadJob = null
-        _ui.value = _ui.value.copy(fileDownload = FileDownloadUiState())
+        _ui.update { it.copy(fileDownload = FileDownloadUiState()) }
     }
 
     /** Dismiss the finished-download banner. */
     fun clearFileDownloadBanner() {
-        _ui.value = _ui.value.copy(fileDownload = FileDownloadUiState())
+        _ui.update { it.copy(fileDownload = FileDownloadUiState()) }
     }
 
     // ------------------------------------------------------------ photo peek
@@ -4321,7 +4504,7 @@ init {
         filePeekJob = gate
 
         viewModelScope.launch(gate) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 filePeek = FilePeekUiState(
                     active = true,
                     name = entry.name,
@@ -4332,7 +4515,7 @@ init {
                         else -> "Opening from the other phone…"
                     },
                 ),
-            )
+            ) }
             var sentAny = false
             for (push in 1..Constants.FILES_WAKE_MAX_PUSHES) {
                 if (!isActive) return@launch
@@ -4347,7 +4530,7 @@ init {
 
                 result.onSuccess { signalId ->
                     sentAny = true
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         filePeek = _ui.value.filePeek.copy(
                             statusText = if (push == 1)
                                 "Opening from the other phone…"
@@ -4355,16 +4538,16 @@ init {
                                 "Still waking the phone — push $push/" +
                                     "${Constants.FILES_WAKE_MAX_PUSHES} sent…",
                         ),
-                    )
+                    ) }
                     collectPeekChunks(signalId, gate)
                 }.onFailure { t ->
                     if (!sentAny) {
-                        _ui.value = _ui.value.copy(
+                        _ui.update { it.copy(
                             filePeek = _ui.value.filePeek.copy(
                                 active = false, isError = true,
                                 statusText = "Failed to send: ${t.message}",
                             ),
-                        )
+                        ) }
                         return@launch
                     }
                 }
@@ -4396,11 +4579,11 @@ init {
                     else { chunks[msg.first] = plain; false }
                 }
                 if (dup) continue
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     filePeek = _ui.value.filePeek.copy(
                         statusText = "Streaming…",
                     ),
-                )
+                ) }
                 app.firestoreRepository.deleteLiveChunk(signalId, msg.first)
             }
         }
@@ -4447,7 +4630,7 @@ init {
                 // or a video whose codec gave no frame) sends ZERO chunks by
                 // design — complete immediately with the facts and no image.
                 if (done.chunks == 0) {
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         filePeek = _ui.value.filePeek.copy(
                             active = false, isError = false,
                             photoBase64 = null,
@@ -4459,7 +4642,7 @@ init {
                             posMs = done.posMs,
                             statusText = "",
                         ),
-                    )
+                    ) }
                     wipeCloudPayload {
                         app.firestoreRepository.clearSignalFileDoneField(signalId)
                         runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
@@ -4495,7 +4678,7 @@ init {
 
                 if (assembled != null && done.size in 1..assembled.size.toLong() * 2) {
                     val b64 = android.util.Base64.encodeToString(assembled, android.util.Base64.NO_WRAP)
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         filePeek = _ui.value.filePeek.copy(
                             active = false, isError = false,
                             photoBase64 = b64,
@@ -4507,14 +4690,14 @@ init {
                             posMs = done.posMs,
                             statusText = "",
                         ),
-                    )
+                    ) }
                 } else {
-                    _ui.value = _ui.value.copy(
+                    _ui.update { it.copy(
                         filePeek = _ui.value.filePeek.copy(
                             active = false, isError = true,
                             statusText = "The preview was lost in transit. Try again.",
                         ),
-                    )
+                    ) }
                 }
                 wipeCloudPayload {
                     app.firestoreRepository.clearSignalFileDoneField(signalId)
@@ -4529,12 +4712,12 @@ init {
                 .collect { (status, reason) ->
                     if (status == SignalStatus.failed || status == SignalStatus.expired) {
                         if (_ui.value.filePeek.active) {
-                            _ui.value = _ui.value.copy(
+                            _ui.update { it.copy(
                                 filePeek = _ui.value.filePeek.copy(
                                     active = false, isError = true,
                                     statusText = fileFailureText(reason),
                                 ),
-                            )
+                            ) }
                         }
                         gate.cancel()
                     }
@@ -4546,12 +4729,12 @@ init {
         viewModelScope.launch(gate) {
             kotlinx.coroutines.delay(90_000L)
             if (_ui.value.filePeek.active && gate.isActive) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     filePeek = _ui.value.filePeek.copy(
                         active = false, isError = true,
                         statusText = "Preview timed out. Try again (or use DOWNLOAD).",
                     ),
-                )
+                ) }
             }
         }
     }
@@ -4560,12 +4743,12 @@ init {
     fun cancelFilePeek() {
         filePeekJob?.cancel()
         filePeekJob = null
-        _ui.value = _ui.value.copy(filePeek = FilePeekUiState())
+        _ui.update { it.copy(filePeek = FilePeekUiState()) }
     }
 
     /** Dismiss the arrived preview / close the viewer. */
     fun clearFilePeekViewer() {
-        _ui.value = _ui.value.copy(filePeek = FilePeekUiState())
+        _ui.update { it.copy(filePeek = FilePeekUiState()) }
     }
 
     /** "SAVE FULL COPY" in the viewer — a normal download of the ORIGINAL
@@ -4603,12 +4786,23 @@ init {
                 val resolver = app.contentResolver
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                     ?: return null
-                resolver.openOutputStream(uri)?.use { it.write(bytes) }
-                    ?: return null
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-                "Downloads/$safeName"
+                try {
+                    val os = resolver.openOutputStream(uri)
+                        ?: error("openOutputStream returned null")
+                    os.use { it.write(bytes) }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    "Downloads/$safeName"
+                } catch (t: Exception) {
+                    // v1.23.33 (audit L-18): the IS_PENDING row used to stay
+                    // orphaned in MediaStore on every write failure (and on a
+                    // null stream) — invisible to the user, lingering for
+                    // days. Delete it; the caller reports the miss honestly.
+                    runCatching { resolver.delete(uri, null, null) }
+                    android.util.Log.w("SenderVM", "download save failed: ${t.message}")
+                    null
+                }
             } else {
                 @Suppress("DEPRECATION")
                 val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
@@ -4635,7 +4829,7 @@ init {
     fun rtStop() {
         rtClient?.stop(byOwner = true)
         rtClient = null
-        _ui.value = _ui.value.copy(rt = RtUiState(checkOk = _ui.value.rt.checkOk, checkText = _ui.value.rt.checkText))
+        _ui.update { it.copy(rt = RtUiState(checkOk = _ui.value.rt.checkOk, checkText = _ui.value.rt.checkText)) }
     }
 
     /** Fresh short session id — v1.22.7: moved to SenderVmDecoders.kt
@@ -4772,11 +4966,11 @@ init {
                 }
                 // v1.10.0: "expired" is a FAILURE for the owner (nothing
                 // happened) — it used to render in the success-green card.
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     resultText = newText,
                     isError = status == com.signal.receiver.model.SignalStatus.failed ||
                         status == com.signal.receiver.model.SignalStatus.expired,
-                )
+                ) }
                 // v1.22.14: "delivered" is terminal for the types that
                 // actually flow through observeStatus (alarm / stop /
                 // message / location_*): nothing ever writes that signal

@@ -270,6 +270,25 @@ internal data class DecodedListing(
     val entries: List<FileEntry>,
 )
 
+/**
+ * v1.23.33 (audit L-15): one boundary for remote listing names — path
+ * separators and parent hops become spaces, control characters are
+ * stripped, over-long names are cut. Returns null when nothing safe
+ * remains.
+ */
+internal fun sanitizeEntryName(raw: String): String? {
+    val cleaned = raw
+        .replace("/", " ")
+        .replace("\\", " ")
+        .replace(Regex("[\\u0000-\\u001f]"), "")
+        .trim()
+        .replace(Regex("\\s+"), " ")
+    // "." / ".." as a WHOLE name are parent hops, not names — dots inside a
+    // real filename ("photo.jpg") are kept.
+    if (cleaned.isBlank() || cleaned == "." || cleaned == "..") return null
+    return cleaned.take(255)
+}
+
 internal fun decodeFileList(payload: String): DecodedListing? = runCatching {
     val bytes = PayloadCrypto.decodePayload(payload) ?: return null
     val o = org.json.JSONObject(String(bytes, Charsets.UTF_8))
@@ -278,8 +297,12 @@ internal fun decodeFileList(payload: String): DecodedListing? = runCatching {
     val dirPath = o.optString("path")
     for (i in 0 until arr.length()) {
         val e = arr.getJSONObject(i)
-        val name = e.optString("n")
-        if (name.isBlank()) continue
+        // v1.23.33 (audit L-15): a remote listing name used to be joined
+        // into a navigation path UNVALIDATED — "../..", a leading "/" or
+        // control chars from a hostile/buggy kid could steer the file
+        // browser. The kid-side jail still stops actual reads; this stops
+        // the SPOOF at the decode boundary. Display name only, never a path.
+        val name = sanitizeEntryName(e.optString("n")) ?: continue
         entries.add(
             FileEntry(
                 name = name,

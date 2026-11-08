@@ -9,6 +9,7 @@ import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.cancel
@@ -49,11 +50,11 @@ class PowerViewModel(
     init {
         viewModelScope.launch {
             val s = app.settingsStore.data.first()
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 targetDeviceId = s.deviceId,
                 ownDeviceId = s.deviceId,
                 loadingDevices = true,
-            )
+            ) }
             loadDevices()
         }
         viewModelScope.launch {
@@ -73,22 +74,22 @@ class PowerViewModel(
     /** The keep-alive grants of THIS phone (the local Power group). */
     private fun refreshLocalGrants() {
         val pm = app.permissionManager
-        _ui.value = _ui.value.copy(
+        _ui.update { it.copy(
             permBattery = pm.isBatteryOptimizationExempt(),
             permExactAlarms = pm.canScheduleExactAlarms(),
             permDataSaver = pm.isDataSaverExempt(),
-        )
+        ) }
     }
 
     private fun loadDevices(quiet: Boolean = false) {
-        if (!quiet) _ui.value = _ui.value.copy(loadingDevices = true)
+        if (!quiet) _ui.update { it.copy(loadingDevices = true) }
         viewModelScope.launch {
             refreshLocalGrants()
             val devsResult = withTimeoutOrNull(10_000L) { app.firestoreRepository.getDevices() }
             when {
-                devsResult == null -> if (!quiet) _ui.value = _ui.value.copy(loadingDevices = false)
+                devsResult == null -> if (!quiet) _ui.update { it.copy(loadingDevices = false) }
                 devsResult.isSuccess -> applyDevices(devsResult.getOrDefault(emptyList()))
-                else -> if (!quiet) _ui.value = _ui.value.copy(loadingDevices = false)
+                else -> if (!quiet) _ui.update { it.copy(loadingDevices = false) }
             }
         }
     }
@@ -117,7 +118,7 @@ class PowerViewModel(
 
     fun select(deviceId: String) {
         userPickedTarget = true
-        _ui.value = _ui.value.copy(targetDeviceId = deviceId, isError = false, resultText = "")
+        _ui.update { it.copy(targetDeviceId = deviceId, isError = false, resultText = "") }
     }
 
     /** The currently selected OTHER phone (null = own phone / none). */
@@ -144,15 +145,15 @@ class PowerViewModel(
      */
     fun sendPower(key: String, value: Long, successText: String) {
         val dev = selectedDevice() ?: run {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 isError = true,
                 resultText = "Pick the other phone first (top of this screen).",
-            )
+            ) }
             return
         }
         if (_ui.value.busy) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(busy = true, isError = false, isWarning = false, resultText = "")
+            _ui.update { it.copy(busy = true, isError = false, isWarning = false, resultText = "") }
             val newCfg = AdminPowers.merge(dev.powerCfg, key, value)
             val fieldOk = runCatching {
                 withTimeoutOrNull(10_000L) {
@@ -174,7 +175,7 @@ class PowerViewModel(
                 // durable source of truth — if THAT went through, the power
                 // still applies at the phone's next check-in (amber, never a
                 // lying green; red only when both writes failed).
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     busy = false,
                     resultText = when {
                         fieldOk -> "Saved, but the phone is unreachable right now — it " +
@@ -184,15 +185,15 @@ class PowerViewModel(
                     },
                     isError = !fieldOk,
                     isWarning = fieldOk,
-                )
+                ) }
                 loadDevices(quiet = true)
                 return@launch
             }
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 busy = false,
                 resultText = "Sent — waiting for that phone to confirm…",
                 isWarning = false,
-            )
+            ) }
             observeSignal(
                 signalId,
                 successText,
@@ -213,7 +214,7 @@ class PowerViewModel(
         val dev = selectedDevice() ?: return tellPickTarget()
         if (_ui.value.busy) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(busy = true, isError = false, isWarning = false, resultText = "")
+            _ui.update { it.copy(busy = true, isError = false, isWarning = false, resultText = "") }
             val result = withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Remote lock",
@@ -223,16 +224,16 @@ class PowerViewModel(
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             result.onSuccess { id ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     busy = false,
                     resultText = "Lock command sent — the screen goes dark the moment it arrives.",
-                )
+                ) }
                 observeSignal(id, "Locked.", "Lock failed: ", "Lock command expired (phone unreachable).")
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     busy = false, isError = true,
                     resultText = "Failed to send: ${t.message}",
-                )
+                ) }
             }
         }
     }
@@ -241,16 +242,16 @@ class PowerViewModel(
      *  v1.23.23: refusal reasons are translated ([powerReasonText]). */
     fun setPin(pin: String) {
         if (!com.signal.receiver.admin.SecurityAdmin.isValidUnlockPin(pin)) {
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 isError = true,
                 resultText = "PIN must be 4-16 letters/digits, no spaces.",
-            )
+            ) }
             return
         }
         val dev = selectedDevice() ?: return tellPickTarget()
         if (_ui.value.busy) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(busy = true, isError = false, isWarning = false, resultText = "")
+            _ui.update { it.copy(busy = true, isError = false, isWarning = false, resultText = "") }
             val result = withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Remote password change",
@@ -260,10 +261,10 @@ class PowerViewModel(
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             result.onSuccess { id ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     busy = false,
                     resultText = "PIN command sent — waiting for the other phone…",
-                )
+                ) }
                 observeSignal(
                     id,
                     "New PIN applied on that phone. The old PIN/pattern no longer works.",
@@ -271,10 +272,10 @@ class PowerViewModel(
                     "PIN command expired (phone unreachable).",
                 )
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     busy = false, isError = true,
                     resultText = "Failed to send: ${t.message}",
-                )
+                ) }
             }
         }
     }
@@ -286,7 +287,7 @@ class PowerViewModel(
         val dev = selectedDevice() ?: return tellPickTarget()
         if (_ui.value.busy) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(busy = true, isError = false, isWarning = false, resultText = "")
+            _ui.update { it.copy(busy = true, isError = false, isWarning = false, resultText = "") }
             val result = withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Remote wipe",
@@ -296,10 +297,10 @@ class PowerViewModel(
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             result.onSuccess { id ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     busy = false,
                     resultText = "Wipe command sent — waiting for the other phone…",
-                )
+                ) }
                 observeSignal(
                     id,
                     "💥 Factory reset STARTED on that phone — it reboots empty within a few minutes. " +
@@ -308,10 +309,10 @@ class PowerViewModel(
                     "Wipe command expired (phone unreachable).",
                 )
             }.onFailure { t ->
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     busy = false, isError = true,
                     resultText = "Failed to send: ${t.message}",
-                )
+                ) }
             }
         }
     }
@@ -325,7 +326,7 @@ class PowerViewModel(
         val dev = selectedDevice() ?: return tellPickTarget()
         if (_ui.value.busy) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(busy = true, isError = false, isWarning = false, resultText = "")
+            _ui.update { it.copy(busy = true, isError = false, isWarning = false, resultText = "") }
             val fieldOk = runCatching {
                 withTimeoutOrNull(10_000L) {
                     app.firestoreRepository.setDeviceCamBlockedOn(dev.deviceId, on)
@@ -342,7 +343,7 @@ class PowerViewModel(
                 }
             }.getOrNull()?.getOrNull()
             if (signalId == null) {
-                _ui.value = _ui.value.copy(
+                _ui.update { it.copy(
                     busy = false,
                     resultText = when {
                         fieldOk -> "Saved, but the phone is unreachable right now — the camera " +
@@ -352,15 +353,15 @@ class PowerViewModel(
                     },
                     isError = !fieldOk,
                     isWarning = fieldOk,
-                )
+                ) }
                 loadDevices(quiet = true)
                 return@launch
             }
-            _ui.value = _ui.value.copy(
+            _ui.update { it.copy(
                 busy = false,
                 resultText = "Sent — waiting for that phone to confirm…",
                 isWarning = false,
-            )
+            ) }
             observeSignal(
                 signalId,
                 if (on) "Camera BLOCKED on that phone — every camera app there now shows " +
@@ -378,10 +379,10 @@ class PowerViewModel(
     // ------------------------------------------------------ helpers
 
     private fun tellPickTarget() {
-        _ui.value = _ui.value.copy(
+        _ui.update { it.copy(
             isError = true,
             resultText = "Pick the other phone first (top of this screen).",
-        )
+        ) }
     }
 
     /** Light ack-follow for every power command (delivered / failed /
@@ -402,23 +403,23 @@ class PowerViewModel(
                     .collect { (status, reason) ->
                         when (status) {
                             SignalStatus.delivered -> {
-                                _ui.value = _ui.value.copy(
+                                _ui.update { it.copy(
                                     resultText = deliveredText, isError = false, isWarning = false,
-                                )
+                                ) }
                                 this@withTimeoutOrNull.cancel()
                             }
                             SignalStatus.failed -> {
-                                _ui.value = _ui.value.copy(
+                                _ui.update { it.copy(
                                     resultText = failedPrefix + powerReasonText(reason),
                                     isError = true,
                                     isWarning = false,
-                                )
+                                ) }
                                 this@withTimeoutOrNull.cancel()
                             }
                             SignalStatus.expired -> {
-                                _ui.value = _ui.value.copy(
+                                _ui.update { it.copy(
                                     resultText = expiredText, isError = false, isWarning = true,
-                                )
+                                ) }
                                 this@withTimeoutOrNull.cancel()
                             }
                             else -> Unit

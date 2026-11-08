@@ -201,11 +201,21 @@ object OwnerCallRecStore {
                 val resolver = ctx.contentResolver
                 val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
                     ?: return null
-                resolver.openOutputStream(uri)?.use { os -> os.write(bytes) }
-                values.clear()
-                values.put(MediaStore.Audio.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-                uri
+                try {
+                    val os = resolver.openOutputStream(uri)
+                        ?: error("openOutputStream returned null")
+                    os.use { it.write(bytes) }
+                    values.clear()
+                    values.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    uri
+                } catch (t: Exception) {
+                    // v1.23.33 (audit L-58): a null stream used to commit an
+                    // EMPTY file as success, and a write throw left the
+                    // IS_PENDING row orphaned. Delete + rethrow-to-null now.
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw t
+                }
             } else {
                 @Suppress("DEPRECATION")
                 val musicDir = File(

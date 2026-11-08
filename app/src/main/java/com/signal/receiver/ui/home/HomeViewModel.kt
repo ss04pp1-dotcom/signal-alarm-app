@@ -8,6 +8,7 @@ import com.signal.receiver.storage.AppSettings
 import com.signal.receiver.util.AppMode
 import com.signal.receiver.util.Extensions
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -151,7 +152,7 @@ class HomeViewModel(
      * Touches nothing else: FCM/history/online-flag semantics unchanged.
      */
     fun refreshPermissions() {
-        _ui.value = _ui.value.copy(
+        _ui.update { it.copy(
             permNotifications = app.permissionManager.hasNotificationPermission(),
             permLocation = app.permissionManager.hasLocationPermission(),
             permMicrophone = app.permissionManager.hasMicrophonePermission(),
@@ -169,7 +170,7 @@ class HomeViewModel(
             permLocalNetwork = app.permissionManager.hasLocalNetworkPermission(),
             loaded = true,
             online = Extensions.isOnline(app),
-        )
+        ) }
     }
 
     fun refresh() {
