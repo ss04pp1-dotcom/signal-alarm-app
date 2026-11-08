@@ -692,8 +692,42 @@ android {
         //      shipped in v1.23.27), ZERO kid change, zero manifest /
         //      rules / backend change — owner-side only, so only the
         //      owner's phone needs this update (kid stays on v1.23.27).
-        versionCode = 144
-        versionName = "1.23.28"
+        //
+        // v1.23.29 KID-SIDE PATTERN CAPTURE (owner asked to research
+        //      whether patterns could be recorded like PINs: "ektu
+        //      gobeshona kore try koro… touch detect korte parbe amader
+        //      app"): YES — verified against the AOSP android-10
+        //      LockPatternView source, the pattern pad leaks its draw
+        //      through its own accessibility surface. The pad is an
+        //      ExploreByTouchHelper host: while the holder's finger is
+        //      down its 9 dots exist as virtual child nodes carrying
+        //      their REAL hit-rect bounds; a dot's ACTION_CLICK
+        //      disappears the moment the pattern uses it
+        //      (isClickable = !mPatternDrawLookup), and every dot added
+        //      fires a TYPE_WINDOW_CONTENT_CHANGED (notifyCellAdded ->
+        //      invalidateRoot). PatternRecorder (new, pure Kotlin, 20
+        //      tests) turns snapshot-diffs into the drawn sequence and
+        //      builds the SAME one-stroke "path" step the owner records
+        //      by hand in DRAW mode — so replay / pull / PULL UNLOCK all
+        //      work with ZERO wire change. HONESTY: a snapshot with 2+
+        //      new dots (missed events) or a mid-draw join POISONS the
+        //      trail (evidence only, never replayed — a wrong replay
+        //      costs a failed attempt); <4 dots (Android's own minimum)
+        //      builds no step; the replay polyline DETOURS around every
+        //      skipped intermediate dot (0.85 cells off its center,
+        //      outside AOSP's 0.6-cell hit extent) so a 1->3 that curved
+        //      around 2 does not straight-line through it; while a
+        //      control session is live everything is discarded (the
+        //      owner's own replayed stroke must never re-record). Kid
+        //      config adds typeWindowContentChanged (code-filtered to
+        //      pattern views on a LOCKED keyguard). Owner side:
+        //      bestUnlockTrail now promotes ANY proven "unlocked" trail
+        //      (a working pattern must outrank a wrong-PIN try); the
+        //      zero-trails verdicts explain both PIN and pattern
+        //      capture. Trails are named "HH:MM pattern 1-5-8-2
+        //      unlocked" / "… wrong". Both phones should update.
+        versionCode = 145
+        versionName = "1.23.29"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

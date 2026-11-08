@@ -347,8 +347,9 @@ fun UnlockReplayScreen(
                             "• PULL works on phones running this app's v1.23.27 or newer " +
                             "(older versions simply never answer the ask — the pull ends " +
                             "with a clear failure, nothing breaks). A pulled trail only " +
-                            "exists when that phone's holder unlocked with a PIN at least " +
-                            "once — pattern unlocks leave no recordable trail.\n" +
+                            "exists when that phone's holder unlocked it at least once — " +
+                            "PINs record on v1.23.27+; PATTERNs record on v1.23.29+ " +
+                            "(AOSP-style pads only — some maker pads stay silent).\n" +
                             "• Recordings are stored ONLY on this phone (never uploaded); " +
                             "a PULL copies them phone-to-phone over the same direct " +
                             "encrypted session, never through any server.",

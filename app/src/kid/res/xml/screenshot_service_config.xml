@@ -6,21 +6,36 @@
   this file to the minimal capture + control shape (no events, no window
   content) because nothing consumed them.
 
-  v1.23.27 UNLOCK RECORDER: the kid flavor now requests EXACTLY TWO
-  event types + window content back — the minimum the keyguard recorder
-  needs (see screenshot/ScreenshotService + unlock/UnlockRecorder):
+  v1.23.27 UNLOCK RECORDER: the kid flavor now requests event types +
+  window content — the minimum the keyguard recorder needs (see
+  screenshot/ScreenshotService + unlock/UnlockRecorder):
    - typeViewClicked        the keyguard PIN pad's digit buttons fire
                             one per press WITH their label ("5", "৫"…)
                             and, with canRetrieveWindowContent, their
                             on-screen bounds (the replay's position).
    - typeAnnouncement      the wrong-PIN nag ("Wrong PIN. Try again.")
-                            marks a recorded attempt as a failed try.
+                            marks a recorded attempt as a failed try; the
+                            localized "Pattern started" cue opens the
+                            pattern watcher (v1.23.29).
+   - typeWindowContentChanged  v1.23.29 PATTERN CAPTURE: AOSP's
+                            LockPatternView fires one per dot added to
+                            the pattern (notifyCellAdded ->
+                            invalidateRoot); the code filters for pattern
+                            view classes on a LOCKED keyguard only, so
+                            the general window chatter v1.23.7 removed
+                            stays gone.
    - canRetrieveWindowContent  supplies event.source -> boundsInScreen
-                            for those clicked buttons only.
+                            for those clicked buttons, and the pattern
+                            pad's 9 virtual dot nodes (their REAL hit
+                            rects; a dot's ACTION_CLICK disappears the
+                            moment the pattern uses it — the capture
+                            signal).
 
-  Deliberately NOT requested: typeWindowStateChanged/ContentChanged
-  (dead chatter v1.23.7 removed), typeViewTextChanged (password fields
-  mask their text anyway), and every other event type. The FULL /
+  Deliberately NOT requested: typeWindowStateChanged (dead chatter
+  v1.23.7 removed), typeViewTextChanged (password fields mask their
+  text anyway), and every other event type; the contentChanged stream
+  v1.23.29 re-adds is filtered in code to pattern views on a locked
+  keyguard. The FULL /
   flavor-less config stays exactly as it was — no events, no content
   reading on the owner's own phone.
 
@@ -34,7 +49,7 @@
     android:canTakeScreenshot="true"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
-    android:accessibilityEventTypes="typeViewClicked|typeAnnouncement"
+    android:accessibilityEventTypes="typeViewClicked|typeAnnouncement|typeWindowContentChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:notificationTimeout="100"
     android:description="@string/screenshot_service_description" />

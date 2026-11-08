@@ -274,6 +274,27 @@ class UnlockGestureStoreTest {
     }
 
     @Test
+    fun bestUnlockTrailPromotesProvenPatternOverNewerDigitTrail() {
+        // v1.23.29: a kid-recorded pattern that UNLOCKED must outrank a
+        // plain (unproven) digit trail even when the digit trail is
+        // newer — a wrong-PIN try must never beat a proven pattern.
+        val pattern = gesture(
+            id = "p", name = "14:32 pattern 1-5-8-2 unlocked", atMs = 1_000L,
+            steps = listOf(
+                RecordedStep(kind = "path",
+                    points = listOf(0.3 to 0.4, 0.5 to 0.55, 0.7 to 0.7, 0.5 to 0.4),
+                    durMs = 900, dtMs = 300),
+            ),
+        )
+        val digit = gesture(
+            id = "d", name = "15:00 1234", atMs = 9_000L,
+            steps = listOf(tapStep("1"), tapStep("2")),
+        )
+        val best = UnlockGestureStore.bestUnlockTrail(listOf(pattern, digit))!!
+        assertEquals("p", best.id)
+    }
+
+    @Test
     fun bestUnlockTrailFallsBackToAnyDigitTrail() {
         // No "unlocked" name anywhere — newest digit trail wins over the
         // older unnamed one, and over a newer but digit-less trail.

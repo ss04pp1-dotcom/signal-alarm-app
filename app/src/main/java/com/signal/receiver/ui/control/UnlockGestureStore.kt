@@ -265,23 +265,25 @@ object UnlockGestureStore {
     /**
      * v1.23.28: the trail a one-press PULL UNLOCK should replay for one
      * phone. Preference order (the kid names its trails "HH:MM 4279
-     * unlocked" / "… wrong"):
-     *   1. digit-annotated trails whose name says they UNLOCKED — newest
-     *      first (that is the holder's proven working PIN);
+     * unlocked" / "HH:MM pattern 1-5-8 unlocked" / "… wrong"):
+     *   1. any trail whose name says it UNLOCKED — newest first (the
+     *      holder's proven working PIN or PATTERN — v1.23.29 promotes
+     *      pattern trails here: a phone locked by pattern has no digit
+     *      trails at all, and a wrong-PIN try must never outrank a
+     *      proven pattern);
      *   2. any digit-annotated trail, newest first;
      *   3. newest trail of any shape (an owner-recorded pattern / PIN).
      * Null when the phone has nothing saved at all.
      */
     fun bestUnlockTrail(gestures: List<UnlockGesture>): UnlockGesture? {
         if (gestures.isEmpty()) return null
+        val proven = gestures.filter { it.name.contains("unlocked", ignoreCase = true) }
+        if (proven.isNotEmpty()) return proven.maxByOrNull { it.createdAtMs }
         val withDigits = gestures.filter { g -> g.steps.any { it.digit.length == 1 } }
         if (withDigits.isEmpty()) {
             return gestures.maxByOrNull { it.createdAtMs }
         }
-        val unlocked = withDigits
-            .filter { it.name.contains("unlocked", ignoreCase = true) }
-        val pool = if (unlocked.isNotEmpty()) unlocked else withDigits
-        return pool.maxByOrNull { it.createdAtMs }
+        return withDigits.maxByOrNull { it.createdAtMs }
     }
 
     // ------------------------------------------------------------ v1.23.27 wire

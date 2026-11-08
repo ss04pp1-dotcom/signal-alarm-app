@@ -531,7 +531,9 @@ class ScreenControlViewModel(
                         it.copy(
                             pullStatus = "That phone has no recorded unlock trails yet — nothing " +
                                 "to replay. It records them automatically whenever its holder " +
-                                "unlocks with a PIN; a pattern unlock leaves no trail.",
+                                "unlocks with a PIN (v1.23.27+) or a pattern (v1.23.29+, " +
+                                "AOSP-style pads); update that phone and let its holder unlock " +
+                                "once.",
                         )
                     }
                     return@launch

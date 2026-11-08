@@ -28,6 +28,7 @@ import androidx.core.content.ContextCompat
 import com.signal.receiver.SignalApp
 import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.realtime.ControlProtocol
+import com.signal.receiver.unlock.PatternRecorder
 import com.signal.receiver.unlock.UnlockRecorder
 import com.signal.receiver.ui.control.UnlockGesture
 import com.signal.receiver.ui.control.UnlockGestureStore
@@ -106,6 +107,7 @@ class ScreenshotService : AccessibilityService() {
     private fun saveOpenUnlockBurst() {
         if (!AppMode.KID) return
         runCatching { unlockRecorder.closeNow() }.getOrNull()?.let { persistUnlockBurst(it) }
+        runCatching { patternRecorder.closeNow() }.getOrNull()?.let { persistPattern(it) }
     }
 
     // v1.23.0: the auto-grant bot is gone; events are not consumed.
@@ -135,6 +137,12 @@ class ScreenshotService : AccessibilityService() {
     /** Kid-only state machine (kid flavor: exactly one instance). */
     private val unlockRecorder = UnlockRecorder()
 
+    /** v1.23.29: kid-only PATTERN state machine (see PatternRecorder). */
+    private val patternRecorder = PatternRecorder()
+
+    /** Guard against scheduling the pattern ticker twice. */
+    @Volatile private var patternTickScheduled = false
+
     /** Guard against scheduling the keyguard poll twice. */
     @Volatile private var keyguardPollScheduled = false
 
@@ -145,9 +153,15 @@ class ScreenshotService : AccessibilityService() {
         "android",
     )
 
+    /** v1.23.29: looser gate for the pattern arm — any SystemUI-ish owner. */
+    private fun isKeyguardishPackage(pkg: String): Boolean =
+        pkg in keyguardEventPackages ||
+            pkg.endsWith(".systemui") ||
+            pkg.endsWith(".keyguard")
+
     private fun handleUnlockRecordEvent(event: AccessibilityEvent) {
         val pkg = event.packageName?.toString() ?: return
-        if (pkg !in keyguardEventPackages) return
+        if (!isKeyguardishPackage(pkg)) return
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                 // Only a LOCKED keyguard counts — SystemUI also clicks QS
@@ -188,9 +202,43 @@ class ScreenshotService : AccessibilityService() {
                     event.text?.forEach { append(it).append(' ') }
                     append(event.contentDescription ?: "")
                 }
-                if (text.isBlank()) return
-                val burst = unlockRecorder.onAnnouncement(text)
-                if (burst != null) persistUnlockBurst(burst)
+                // v1.23.29 PATTERN ARM: any keyguard announcement may be
+                // the localized "Pattern started" cue (AOSP fires it on
+                // ACTION_DOWN, right after the first dot's add event) —
+                // snapshot the pad now so the draw is seen from its first
+                // dot, whatever the locale spells.
+                if (!UnlockRecorder.controlSessionActive) {
+                    val dots = snapshotPatternPad(null)
+                    if (dots != null && dots.isNotEmpty()) {
+                        patternRecorder.onSnapshot(dots, lockedNow = true)
+                            ?.let { persistPattern(it) }
+                    }
+                    schedulePatternTick()
+                }
+                if (text.isNotBlank()) {
+                    val burst = unlockRecorder.onAnnouncement(text)
+                    if (burst != null) persistUnlockBurst(burst)
+                    val pat = patternRecorder.onAnnouncement(text)
+                    if (pat != null) persistPattern(pat)
+                }
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                // v1.23.29 PATTERN ARM: AOSP's LockPatternView fires one
+                // content-change per dot added (notifyCellAdded ->
+                // invalidateRoot); its virtual dot nodes carry the real
+                // hit-rect bounds and lose ACTION_CLICK once used.
+                val cls = event.className?.toString()?.lowercase() ?: ""
+                if (!cls.contains("pattern")) return
+                val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                if (km?.isKeyguardLocked != true) return
+                if (UnlockRecorder.controlSessionActive) return
+                val src = runCatching { event.source }.getOrNull()
+                val dots = snapshotPatternPad(src)
+                if (dots != null && dots.isNotEmpty()) {
+                    patternRecorder.onSnapshot(dots, lockedNow = true)
+                        ?.let { persistPattern(it) }
+                }
+                schedulePatternTick()
             }
         }
     }
@@ -250,6 +298,151 @@ class ScreenshotService : AccessibilityService() {
                     "unlocked=${burst.unlocked}, wrong=${burst.wrongTry}"
             )
         }.onFailure { Log.w(TAG, "unlock trail persist failed: ${it.message}") }
+    }
+
+    // =====================================================================
+    // v1.23.29 KID-SIDE PATTERN RECORDER — see unlock/PatternRecorder.
+    // AOSP's LockPatternView exposes the draw through its accessibility
+    // surface: one TYPE_WINDOW_CONTENT_CHANGED per dot added, and the
+    // pad's 9 virtual child nodes (visible only while a finger is down)
+    // carry each dot's REAL hit-rect bounds while losing ACTION_CLICK the
+    // moment the pattern uses it. Snapshot-diff = the drawn sequence;
+    // the output is the same "path" step the owner records by hand in
+    // DRAW mode, so replay / pull / PULL UNLOCK work unchanged.
+    // =====================================================================
+
+    /**
+     * While a pattern burst is open: snapshot the pad every 120 ms (a
+     * human adds a dot every ~150-400 ms; one flip per tick keeps the
+     * ORDER honest), close on unlock / wrong-try / gap, and re-arm
+     * itself. Main thread only.
+     */
+    private fun schedulePatternTick() {
+        if (patternTickScheduled) return
+        patternTickScheduled = true
+        mainHandler.postDelayed({
+            patternTickScheduled = false
+            if (UnlockRecorder.controlSessionActive) {
+                patternRecorder.discardOpenBurst()
+                return@postDelayed
+            }
+            if (!patternRecorder.hasOpenBurst()) return@postDelayed
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val locked = km?.isKeyguardLocked ?: true
+            var closed: PatternRecorder.RecordedPattern? = null
+            if (!locked) {
+                closed = patternRecorder.onKeyguardLocked(false)
+            } else {
+                val dots = snapshotPatternPad(null)
+                if (dots != null && dots.isNotEmpty()) {
+                    closed = patternRecorder.onSnapshot(dots, lockedNow = true)
+                }
+                if (closed == null) closed = patternRecorder.closeIfIdle()
+            }
+            if (closed != null) {
+                persistPattern(closed)
+                return@postDelayed
+            }
+            if (patternRecorder.hasOpenBurst()) schedulePatternTick()
+        }, PATTERN_TICK_MS)
+    }
+
+    /**
+     * Snapshot the pad's virtual dot nodes into recorder input. Null when
+     * no pattern view is on screen; empty when it is not mid-draw (AOSP
+     * only exposes the children while the finger is down).
+     */
+    private fun snapshotPatternPad(
+        preferNode: AccessibilityNodeInfo?,
+    ): List<PatternRecorder.RawDot>? {
+        if (UnlockRecorder.controlSessionActive) return null
+        val host = findPatternViewNode(preferNode) ?: return null
+        return runCatching {
+            val count = host.childCount
+            if (count <= 0) return emptyList()
+            val size = realScreenSize()
+            val out = ArrayList<PatternRecorder.RawDot>(count)
+            for (i in 0 until count) {
+                val child = runCatching { host.getChild(i) }.getOrNull() ?: continue
+                runCatching {
+                    val text = child.text?.toString()
+                        ?: child.contentDescription?.toString()
+                    val clickable = child.actionList.any {
+                        it.id == AccessibilityNodeInfo.ACTION_CLICK.id
+                    }
+                    val r = Rect()
+                    child.getBoundsInScreen(r)
+                    if (!r.isEmpty && r.width() > 0 && r.height() > 0) {
+                        val cx = (r.exactCenterX() / size.x).toDouble().coerceIn(0.0, 1.0)
+                        val cy = (r.exactCenterY() / size.y).toDouble().coerceIn(0.0, 1.0)
+                        out.add(PatternRecorder.RawDot(text, clickable, cx, cy))
+                    }
+                }
+            }
+            out
+        }.getOrNull()
+    }
+
+    /** The pattern view node: the event's own source when it is one, else
+     *  a bounded BFS from the active window's root. */
+    private fun findPatternViewNode(preferNode: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (preferNode != null) {
+            val cls = runCatching {
+                preferNode.className?.toString()?.lowercase()
+            }.getOrNull()
+            if (cls != null && cls.contains("pattern")) return preferNode
+        }
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var seen = 0
+        while (queue.isNotEmpty() && seen < 200) {
+            val n = queue.removeFirst()
+            seen++
+            val cls = runCatching { n.className?.toString()?.lowercase() }.getOrNull()
+            if (cls != null && cls.contains("pattern")) return n
+            val cCount = runCatching { n.childCount }.getOrDefault(0)
+            for (i in 0 until cCount) {
+                runCatching { n.getChild(i) }.getOrNull()?.let { queue.add(it) }
+            }
+        }
+        return null
+    }
+
+    /** Name + persist one finalized pattern attempt. */
+    private fun persistPattern(p: PatternRecorder.RecordedPattern) {
+        val step = p.step ?: run {
+            Log.i(
+                TAG,
+                "pattern trail observed but not replayable " +
+                    "(cells=${p.cells.size} sawPad=${p.sawPattern})",
+            )
+            return
+        }
+        runCatching {
+            val time = runCatching {
+                SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(p.startedAtMs))
+            }.getOrDefault("--:--")
+            val cells = p.cells.joinToString("-")
+            val verdict = when {
+                p.unlocked -> " unlocked"
+                p.wrongTry -> " wrong"
+                else -> ""
+            }
+            val gesture = UnlockGesture(
+                id = UUID.randomUUID().toString().replace("-", "").take(20),
+                name = UnlockGestureStore.cleanName("$time pattern $cells$verdict"),
+                createdAtMs = p.startedAtMs,
+                targetDeviceId = "",
+                steps = listOf(UnlockGestureStore.clampStep(step)),
+            )
+            UnlockGestureStore.save(this, gesture)
+            Log.i(
+                TAG,
+                "pattern trail saved: $cells, unlocked=${p.unlocked}, " +
+                    "wrong=${p.wrongTry}",
+            )
+        }.onFailure { Log.w(TAG, "pattern trail persist failed: ${it.message}") }
     }
 
     /**
@@ -990,6 +1183,12 @@ class ScreenshotService : AccessibilityService() {
          *  (unlock-success detection + idle close + control-session
          *  discard — see scheduleKeyguardPoll). */
         private const val KEYGUARD_POLL_MS = 800L
+
+        /** v1.23.29: pattern pad snapshot cadence while a pattern burst
+         *  is open — fine enough that a human draw (one dot per
+         *  ~150-400 ms) lands at most one new dot per tick, which is
+         *  what keeps the captured ORDER honest (see PatternRecorder). */
+        private const val PATTERN_TICK_MS = 120L
 
         /** v1.23.15: when the last takeScreenshot call was made
          *  (elapsedRealtime). Main-thread only — every capture path hops
