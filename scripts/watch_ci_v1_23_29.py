@@ -2,6 +2,7 @@
 """watch_ci_v1_23_29.py — poll the v1.23.29 CI run until it ends; print the
 conclusion + the release the workflow auto-creates."""
 import json
+import os
 import subprocess
 import sys
 import time
@@ -12,6 +13,11 @@ SHA = "888e083"  # the v1.23.29 release commit itself (docstring checked: no dri
 
 
 def token():
+    # v1.23.33 (audit M-69): GH_TOKEN env first — the remote-URL parse below
+    # is only the fallback (machine-bound + accidental-leak pattern).
+    env = os.environ.get("GH_TOKEN")
+    if env:
+        return env
     url = subprocess.check_output(
         ["git", "remote", "get-url", "origin"], cwd="/home/z/my-project/signal-alarm-app"
     ).decode().strip()

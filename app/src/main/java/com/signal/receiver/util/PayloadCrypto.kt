@@ -114,6 +114,7 @@ object PayloadCrypto {
         primaryServerKey = null
         serverKeys.clear()
         derivedKey = null
+        legacyDerivedKey = null
     }
 
     // ------------------------------------------------------------------
@@ -123,6 +124,11 @@ object PayloadCrypto {
     @Volatile
     private var derivedKey: SecretKeySpec? = null
 
+    // v1.23.33 (audit L-90): the legacy constant-salt derived key (decode
+    // fallback for enc2 blobs written before the account-bound salt).
+    @Volatile
+    private var legacyDerivedKey: SecretKeySpec? = null
+
     // v1.23.12 (audit 12): visibility for the last-resort enc1 write path
     // (see encryptToPayload). JUL, not android.util.Log — this object is
     // deliberately pure-JVM so the unit tests run without Robolectric.
@@ -130,13 +136,32 @@ object PayloadCrypto {
     @Volatile private var lastEnc1LogAt = 0L
 
     private const val PBKDF2_ITERATIONS = 120_000
-    private const val PBKDF2_SALT = "signal-alarm::media::v2::kdf::salt::2026"
+
+    // v1.23.33 (audit L-90): the salt is ACCOUNT-BOUND now — the shared
+    // account's email rides the KDF input. The v1.18.0 CONSTANT salt let
+    // anyone holding the APK precompute ONE password→key table that served
+    // every installation; per-account salts force the table to be rebuilt
+    // per victim. The constant stays ONLY as the legacy decode derivation
+    // (old enc2 blobs must stay readable — the twin key is derived at
+    // sign-in and persisted for exactly that).
+    private const val PBKDF2_SALT_PREFIX = "signal-alarm::media::v2::kdf::salt::"
+    private const val LEGACY_PBKDF2_SALT = "signal-alarm::media::v2::kdf::salt::2026"
     private const val KEY_BITS = 256
 
-    fun deriveKeyFromPassword(password: String): ByteArray {
+    /**
+     * Derive the enc2 media key from the shared account password.
+     * [accountEmail] binds the salt to the account (L-90); null/blank keeps
+     * the legacy constant-salt derivation (decode-compat twin + the
+     * pre-L-90 unit tests).
+     */
+    fun deriveKeyFromPassword(password: String, accountEmail: String? = null): ByteArray {
+        val salt = (
+            if (accountEmail.isNullOrBlank()) LEGACY_PBKDF2_SALT
+            else PBKDF2_SALT_PREFIX + accountEmail.trim().lowercase()
+        ).toByteArray(Charsets.UTF_8)
         val spec = PBEKeySpec(
             password.toCharArray(),
-            PBKDF2_SALT.toByteArray(Charsets.UTF_8),
+            salt,
             PBKDF2_ITERATIONS,
             KEY_BITS,
         )
@@ -146,6 +171,18 @@ object PayloadCrypto {
 
     fun setDerivedKey(keyBytes: ByteArray?) {
         derivedKey = if (keyBytes != null && keyBytes.size == 32) {
+            SecretKeySpec(keyBytes, "AES")
+        } else null
+    }
+
+    /**
+     * v1.23.33 (audit L-90): the LEGACY constant-salt twin of the primary
+     * derived key — decode-compat ONLY (old enc2 blobs predate the
+     * account-bound salt). Set alongside [setDerivedKey] at sign-in and
+     * restored from SettingsStore at startup; never used to ENCRYPT.
+     */
+    fun setLegacyDerivedKey(keyBytes: ByteArray?) {
+        legacyDerivedKey = if (keyBytes != null && keyBytes.size == 32) {
             SecretKeySpec(keyBytes, "AES")
         } else null
     }
@@ -222,9 +259,15 @@ object PayloadCrypto {
     // --- enc2: derived key — FIX 4 removal block #2 -----------------------
 
     private fun decodeV2(raw: String): ByteArray? {
-        val key = derivedKey ?: return null
-        return runCatching { decryptWith(key, raw.removePrefix(V2_PREFIX)) }.getOrNull()
-            ?: runCatching { decryptWith(legacyKey(), raw.removePrefix(V2_PREFIX)) }.getOrNull()
+        // v1.23.33 (audit L-90): primary (account-bound salt) -> legacy
+        // constant-salt twin -> the enc1 static key. Old blobs keep decoding
+        // across the salt change.
+        val body = raw.removePrefix(V2_PREFIX)
+        val candidates = listOfNotNull(derivedKey, legacyDerivedKey, legacyKey())
+        for (key in candidates) {
+            runCatching { decryptWith(key, body) }.getOrNull()?.let { return it }
+        }
+        return null
     }
 
     // --- enc1: static key — FIX 4 removal block #3 ------------------------

@@ -788,28 +788,24 @@ class ScreenControlViewModel(
     private fun newRtSessionId(): String =
         java.util.UUID.randomUUID().toString().replace("-", "").take(20)
 
-    /** Create the signaling doc + wake the kid. False = cannot even start. */
-    private suspend fun rtSetupOk(sessionId: String): Boolean {
-        // v1.22.3 (audit H1): the session doc records its TARGET device so
-        // the rules can bind kid access to exactly that phone.
-        val target = _ui.value.targetDeviceId
-        if (RealtimeSignaling.createSession(sessionId, RealtimeService.KIND_CONTROL, target).isFailure) {
-            return false
-        }
-        val sent = withTimeoutOrNull(10_000L) {
+    /** Create the signaling doc + wake the kid. False = cannot even start.
+     *  v1.23.33 (audit M-27): the shared RealtimeSignaling.setupWake —
+     *  this used to be a private drift-prone copy of the Sender's. */
+    private suspend fun rtSetupOk(sessionId: String): Boolean =
+        RealtimeSignaling.setupWake(
+            sessionId = sessionId,
+            kind = RealtimeService.KIND_CONTROL,
+            targetDeviceId = _ui.value.targetDeviceId,
+            wakeTitle = "Screen control session",
+            wakeType = SignalType.rt_control,
+        ) { title, message, type, target ->
             app.firestoreRepository.sendSignal(
-                title = "Screen control session",
-                message = sessionId,
-                type = SignalType.rt_control,
-                targetDeviceId = _ui.value.targetDeviceId,
+                title = title,
+                message = message,
+                type = type,
+                targetDeviceId = target,
             )
         }
-        if (sent == null || sent.isFailure) {
-            runCatching { RealtimeSignaling.deleteSession(sessionId) }
-            return false
-        }
-        return true
-    }
 
     /**
      * v1.23.33 (audit L-32): the wake loop's OWN session token. The loop used

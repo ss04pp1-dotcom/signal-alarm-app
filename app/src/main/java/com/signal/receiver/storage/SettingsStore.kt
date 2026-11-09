@@ -42,6 +42,11 @@ class SettingsStore(private val context: Context) {
         // ONLY in the app's private DataStore — never in Firestore, never in
         // the APK. Written at account sign-in; empty until then.
         val MEDIA_KEY = stringPreferencesKey("media_key_b64")
+        // v1.23.33 (audit L-90): the LEGACY constant-salt twin of the media
+        // key — decode-compat only (enc2 blobs written before the
+        // account-bound salt). Same private-DataStore at-rest caveat as
+        // MEDIA_KEY (see the M-58 warn).
+        val MEDIA_KEY_LEGACY = stringPreferencesKey("media_key_legacy_b64")
         // v1.18.0: the account email this phone is signed in with (shared
         // owner account on both phones) — shown on the Account screen.
         val ACCOUNT_EMAIL = stringPreferencesKey("account_email")
@@ -96,6 +101,7 @@ class SettingsStore(private val context: Context) {
             fcmError = p[Keys.FCM_ERROR] ?: "",
             ownerUid = p[Keys.OWNER_UID],
             mediaKeyB64 = p[Keys.MEDIA_KEY] ?: "",
+            mediaKeyLegacyB64 = p[Keys.MEDIA_KEY_LEGACY] ?: "",
             accountEmail = p[Keys.ACCOUNT_EMAIL] ?: "",
             paired = p[Keys.PAIRED] ?: false,
             alarmSoundUri = p[Keys.ALARM_SOUND_URI] ?: "", // "" = system default
@@ -143,6 +149,17 @@ class SettingsStore(private val context: Context) {
                         "(enc2 at-rest limitation — audit M-58)"
                 )
             }
+        }
+    }
+
+    /**
+     * v1.23.33 (audit L-90): persist the LEGACY constant-salt twin (decode
+     * compat for enc2 blobs written before the account-bound salt). Same
+     * unwrapped-at-rest caveat as [setMediaKeyB64] — see the M-58 warn.
+     */
+    suspend fun setMediaKeyLegacyB64(b64: String) = context.dataStore.edit {
+        if (b64.isBlank()) it.remove(Keys.MEDIA_KEY_LEGACY) else {
+            it[Keys.MEDIA_KEY_LEGACY] = b64
         }
     }
 
@@ -257,6 +274,7 @@ data class AppSettings(
     val defaultBehavior: SignalType,
     val onboardingDone: Boolean,
     val mediaKeyB64: String = "",
+    val mediaKeyLegacyB64: String = "",
     val accountEmail: String = "",
     /** v1.21.0: true once this kid phone swapped its session for the
      *  paired custom token (role:"kid"). Survives restarts; cleared with

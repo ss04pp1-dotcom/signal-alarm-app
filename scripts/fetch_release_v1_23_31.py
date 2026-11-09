@@ -6,11 +6,13 @@ import subprocess
 import sys
 import urllib.request
 import zipfile
+import os
+import pathlib
 
 REMOTE = subprocess.run(
     ["git", "-C", "/home/z/my-project/signal-alarm-app", "remote", "get-url", "origin"],
     capture_output=True, text=True).stdout.strip()
-TOKEN = REMOTE.split("https://")[1].split("@", 1)[0]
+TOKEN = os.environ.get("GH_TOKEN") or (REMOTE.split("https://")[1].split("@", 1)[0])
 REPO = "ss04pp1-dotcom/signal-alarm-app"
 
 
@@ -38,7 +40,7 @@ for a in v["assets"]:
         continue
     print(f"  asset: {a['name']}  {a['size']/1048576:.2f} MB")
     data = api(a["url"], accept="application/octet-stream")
-    path = f"/home/z/my-project/download/{a['name']}"
+    path = str(pathlib.Path(__file__).resolve().parent.parent / "download" / a['name'])
     with open(path, "wb") as f:
         f.write(data)
     z = zipfile.ZipFile(path)

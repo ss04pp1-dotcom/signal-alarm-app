@@ -182,4 +182,65 @@ class PayloadCryptoTest {
         assertNull(PayloadCrypto.decodePayload("enc3:$kidKeyId:!!!not-base64!!!"))
         assertNull(PayloadCrypto.decodePayload("enc3:$kidKeyId:" + Base64.getEncoder().encodeToString(ByteArray(3))))
     }
+
+    // ------------------------------------------------------------------
+    // v1.23.33 (audit L-90): the account-bound enc2 salt. The primary key
+    // binds the KDF salt to the account email (one precomputed table can no
+    // longer serve every APK holder); the legacy constant-salt twin stays
+    // decode-only so old blobs keep reading.
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `L-90 account-bound salt differs from the legacy constant salt`() {
+        val legacy = PayloadCrypto.deriveKeyFromPassword("alpha-pass-123")
+        val bound = PayloadCrypto.deriveKeyFromPassword("alpha-pass-123", "owner@account.test")
+        assertFalse(java.util.Arrays.equals(legacy, bound))
+        assertEquals(32, bound.size)
+    }
+
+    @Test
+    fun `L-90 different accounts derive different keys`() {
+        val a = PayloadCrypto.deriveKeyFromPassword("alpha-pass-123", "one@account.test")
+        val b = PayloadCrypto.deriveKeyFromPassword("alpha-pass-123", "two@account.test")
+        assertFalse(java.util.Arrays.equals(a, b))
+    }
+
+    @Test
+    fun `L-90 email normalization - case and surrounding spaces do not matter`() {
+        val a = PayloadCrypto.deriveKeyFromPassword("alpha-pass-123", "Owner@Account.Test")
+        val b = PayloadCrypto.deriveKeyFromPassword("alpha-pass-123", "  owner@account.test  ")
+        assertTrue(java.util.Arrays.equals(a, b))
+    }
+
+    @Test
+    fun `L-90 old enc2 blobs still decode via the legacy twin after the salt change`() {
+        PayloadCrypto.resetForTest()
+        // A pre-L-90 phone derived with the CONSTANT salt and wrote a blob...
+        val legacyKey = PayloadCrypto.deriveKeyFromPassword("correct horse battery staple")
+        PayloadCrypto.setDerivedKey(legacyKey)
+        val plain = "pre-L-90 photo".toByteArray()
+        val oldPayload = PayloadCrypto.encryptToPayload(plain)
+        assertTrue(oldPayload.startsWith("enc2:"))
+        // ...this phone re-signed-in after L-90: primary is the account-bound
+        // key, the constant-salt twin rides along for decode only.
+        val boundKey = PayloadCrypto.deriveKeyFromPassword("correct horse battery staple", "owner@account.test")
+        PayloadCrypto.setDerivedKey(boundKey)
+        PayloadCrypto.setLegacyDerivedKey(legacyKey)
+        val back = PayloadCrypto.decodePayload(oldPayload)
+        assertNotNull("old blob must still decode through the legacy twin", back)
+        assertTrue(java.util.Arrays.equals(plain, back))
+        PayloadCrypto.resetForTest()
+    }
+
+    @Test
+    fun `L-90 new-salt blobs decode with the primary key`() {
+        PayloadCrypto.resetForTest()
+        val boundKey = PayloadCrypto.deriveKeyFromPassword("correct horse battery staple", "owner@account.test")
+        PayloadCrypto.setDerivedKey(boundKey)
+        val plain = "post-L-90 photo".toByteArray()
+        val payload = PayloadCrypto.encryptToPayload(plain)
+        assertTrue(payload.startsWith("enc2:"))
+        assertTrue(java.util.Arrays.equals(plain, PayloadCrypto.decodePayload(payload)))
+        PayloadCrypto.resetForTest()
+    }
 }

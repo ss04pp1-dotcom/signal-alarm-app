@@ -299,6 +299,14 @@ class SignalApp : Application(), Configuration.Provider {
                 com.signal.receiver.util.PayloadCrypto.setDerivedKey(bytes)
             }.onFailure { Log.w(TAG, "Media key restore failed: ${it.message}") }
         }
+        // v1.23.33 (audit L-90): the legacy constant-salt twin (decode
+        // compat for enc2 blobs written before the account-bound salt).
+        if (s0.mediaKeyLegacyB64.isNotBlank()) {
+            runCatching {
+                val bytes = java.util.Base64.getDecoder().decode(s0.mediaKeyLegacyB64)
+                com.signal.receiver.util.PayloadCrypto.setLegacyDerivedKey(bytes)
+            }.onFailure { Log.w(TAG, "Legacy media key restore failed: ${it.message}") }
+        }
 
         // (3) v1.22.23 (audit): registration FIRST — ensureRegistered is
         // what CREATES this install's deviceId (ensureDeviceId inside), so

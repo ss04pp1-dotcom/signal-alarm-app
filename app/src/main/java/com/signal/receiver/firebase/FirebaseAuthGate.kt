@@ -36,6 +36,23 @@ class FirebaseAuthGate(
     private val auth: FirebaseAuth by lazy { FirebaseAuth.getInstance() }
 
     /**
+     * v1.23.33 (audit L-90): ONE place derives + persists the media keys.
+     * The PRIMARY enc2 key now uses the ACCOUNT-BOUND salt (the email rides
+     * the KDF input — the old constant salt let one precomputed
+     * password→key table serve every APK holder); the LEGACY constant-salt
+     * twin is derived alongside and persisted purely so old enc2 blobs keep
+     * decoding (it never encrypts anything new).
+     */
+    private suspend fun deriveAndPersistMediaKeys(password: String, email: String) {
+        val keyBytes = PayloadCrypto.deriveKeyFromPassword(password, email)
+        PayloadCrypto.setDerivedKey(keyBytes)
+        settingsStore.setMediaKeyB64(Base64.getEncoder().encodeToString(keyBytes))
+        val legacyBytes = PayloadCrypto.deriveKeyFromPassword(password)
+        PayloadCrypto.setLegacyDerivedKey(legacyBytes)
+        settingsStore.setMediaKeyLegacyB64(Base64.getEncoder().encodeToString(legacyBytes))
+    }
+
+    /**
      * v1.18.0: the user this phone must be signed in as for the locked
      * rules / backends to accept its writes: a NON-anonymous (email) user.
      * Null → the app must show the Account screen before anything else.
@@ -142,9 +159,7 @@ class FirebaseAuthGate(
         withContext(NonCancellable) {
             settingsStore.setOwnerUid(account.uid)
             settingsStore.setAccountEmail(trimmedEmail)
-            val keyBytes = PayloadCrypto.deriveKeyFromPassword(password)
-            PayloadCrypto.setDerivedKey(keyBytes)
-            settingsStore.setMediaKeyB64(Base64.getEncoder().encodeToString(keyBytes))
+            deriveAndPersistMediaKeys(password, trimmedEmail)
         }
         account
     }
@@ -232,9 +247,7 @@ class FirebaseAuthGate(
             withContext(NonCancellable) {
                 settingsStore.setOwnerUid(account.uid)
                 settingsStore.setAccountEmail(email.trim())
-                val keyBytes = PayloadCrypto.deriveKeyFromPassword(password)
-                PayloadCrypto.setDerivedKey(keyBytes)
-                settingsStore.setMediaKeyB64(Base64.getEncoder().encodeToString(keyBytes))
+                deriveAndPersistMediaKeys(password, email.trim())
             }
             account
         }

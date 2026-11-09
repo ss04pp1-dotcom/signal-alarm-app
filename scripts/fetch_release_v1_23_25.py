@@ -3,12 +3,13 @@
 import json
 import subprocess
 import sys
+import os
 import urllib.request
 
 REMOTE = subprocess.run(
     ["git", "-C", "/home/z/my-project/signal-alarm-app", "remote", "get-url", "origin"],
     capture_output=True, text=True).stdout.strip()
-TOKEN = REMOTE.split("https://")[1].split("@")[0]
+TOKEN = os.environ.get("GH_TOKEN") or (REMOTE.split("https://")[1].split("@")[0])
 REPO = "ss04pp1-dotcom/signal-alarm-app"
 
 def api(url, accept="application/vnd.github+json"):

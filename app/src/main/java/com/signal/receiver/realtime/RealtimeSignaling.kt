@@ -72,6 +72,47 @@ object RealtimeSignaling {
     private fun doc(sessionId: String) =
         FirebaseFirestore.getInstance().collection(COL).document(sessionId)
 
+    /**
+     * v1.23.33 (audit M-27): THE shared setup+wake path. The exact same
+     * ~40-line dance (create the session doc, push the wake signal with a
+     * 10 s timeout, delete the doc again when the wake could not be sent —
+     * never-started sessions used to linger for the TTL cron) existed as
+     * two drifting private copies in SenderViewModel and
+     * ScreenControlViewModel; their divergence was the birth of M-20's
+     * wake-retry bugs. One implementation now; both VMs call it with their
+     * kind/type/title. [sendWake] is a lambda so this object keeps its
+     * Firestore-only dependencies (no FirestoreRepository coupling).
+     */
+    suspend fun setupWake(
+        sessionId: String,
+        kind: String,
+        targetDeviceId: String,
+        wakeTitle: String,
+        wakeType: com.signal.receiver.model.SignalType,
+        sendWake: suspend (
+            title: String,
+            message: String,
+            type: com.signal.receiver.model.SignalType,
+            targetDeviceId: String,
+        ) -> Result<String>,
+    ): Boolean {
+        // v1.22.3 (audit H1): the session doc records its TARGET device so
+        // the rules can bind kid access to exactly that phone.
+        if (createSession(sessionId, kind, targetDeviceId).isFailure) return false
+        val sent = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+            sendWake(wakeTitle, sessionId, wakeType, targetDeviceId)
+        }
+        if (sent == null || sent.isFailure) {
+            // v1.21.4 (audit): the wake send failed — the kid will NEVER
+            // answer, so the freshly-created session doc is garbage. The
+            // TTL cron sweeps signals and LIVE sessions but never-started
+            // rt_sessions docs used to linger for 2 h. Delete it now.
+            runCatching { deleteSession(sessionId) }
+            return false
+        }
+        return true
+    }
+
     /** Owner creates the session doc BEFORE sending the wake signal.
      *
      *  v1.22.3 (audit H1): the doc now records WHICH kid device the

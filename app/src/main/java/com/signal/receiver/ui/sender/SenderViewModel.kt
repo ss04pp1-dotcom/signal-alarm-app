@@ -4842,29 +4842,24 @@ init {
      *  (pure). */
 
     /** Create the signaling doc + wake the kid. False = cannot even start. */
-    private suspend fun rtSetupOk(sessionId: String, kind: String, type: SignalType): Boolean {
-        // v1.22.3 (audit H1): the session doc records its TARGET device so
-        // the rules can bind kid access to exactly that phone.
-        val target = _ui.value.targetDeviceId
-        if (RealtimeSignaling.createSession(sessionId, kind, target).isFailure) return false
-        val sent = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+    private suspend fun rtSetupOk(sessionId: String, kind: String, type: SignalType): Boolean =
+        // v1.23.33 (audit M-27): the shared RealtimeSignaling.setupWake —
+        // this used to be a private drift-prone twin of the Control VM's
+        // (their divergence birthed M-20's wake-retry bugs).
+        RealtimeSignaling.setupWake(
+            sessionId = sessionId,
+            kind = kind,
+            targetDeviceId = _ui.value.targetDeviceId,
+            wakeTitle = "Realtime session",
+            wakeType = type,
+        ) { title, message, t, target ->
             app.firestoreRepository.sendSignal(
-                title = "Realtime session",
-                message = sessionId,
-                type = type,
-                targetDeviceId = _ui.value.targetDeviceId,
+                title = title,
+                message = message,
+                type = t,
+                targetDeviceId = target,
             )
         }
-        if (sent == null || sent.isFailure) {
-            // v1.21.4 (audit): the wake send failed — the kid will NEVER
-            // answer, so the freshly-created session doc is garbage. The
-            // TTL cron sweeps signals and LIVE sessions but never-started
-            // rt_sessions docs used to linger for 2 h. Delete it now.
-            runCatching { RealtimeSignaling.deleteSession(sessionId) }
-            return false
-        }
-        return true
-    }
 
     override fun onCleared() {
         // Release the live player; the receiver's stream self-caps safely.
