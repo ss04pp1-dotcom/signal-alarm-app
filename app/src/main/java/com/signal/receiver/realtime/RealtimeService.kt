@@ -774,6 +774,14 @@ class RealtimeService : LifecycleService() {
                                     "offer publish failed " +
                                         "(${res.exceptionOrNull()?.message}) — one retry"
                                 )
+                                // v1.23.34: a deadline TIMEOUT (not a fast
+                                // Firestore error) means the channel is
+                                // silently stalled — kick it so the retry
+                                // rides a fresh connection instead of
+                                // hanging the same way.
+                                if (RealtimeSignaling.isRpcTimeout(res)) {
+                                    runCatching { RealtimeSignaling.kickChannel() }
+                                }
                                 delay(1_500L)
                                 if (RealtimeSignaling.publishOffer(sessionId, sdp).isFailure) {
                                     diag(
@@ -1270,13 +1278,49 @@ class RealtimeService : LifecycleService() {
             //     STOP, which previously lingered to the 10-min cap).
             //     Cost: ~8 small reads during negotiation, then ~40 over a
             //     full 10-min session on a doc of a few tens of KB.
+            //
+            //     v1.23.34 — THE STALL ITSELF IS NOW TREATED. readSession is
+            //     deadline-bounded (8 s — see RealtimeSignaling.RPC_BOUND_MS),
+            //     so one hung get() can no longer wedge this loop forever:
+            //     the timeout counts into readStreak, and while the answer is
+            //     still outstanding TWO consecutive dead reads trigger ONE
+            //     channel KICK (disableNetwork/enableNetwork — forces the
+            //     silently-stalled gRPC channel to re-dial) plus a kidDiag
+            //     line. That converts the 40 s fake-failure into either a
+            //     late-but-working connect or an honest report.
+            val readStallKicked = java.util.concurrent.atomic.AtomicBoolean(false)
             launch {
+                var readStreak = 0
                 while (true) {
                     delay(if (lastAppliedAnswer.get() == null) 5_000L else 15_000L)
                     if (!isActive) return@launch
                     val snap = runCatching {
                         RealtimeSignaling.readSession(sessionId)
-                    }.getOrNull() ?: continue
+                    }.getOrNull()
+                    if (snap == null) {
+                        readStreak++
+                        val answerOutstanding = lastAppliedAnswer.get() == null
+                        Log.w(
+                            TAG,
+                            "A3 poll #" + readStreak + " read nothing (doc gone, offline, " +
+                                "or channel stalled)"
+                        )
+                        if (answerOutstanding && readStreak >= 2 &&
+                            readStallKicked.compareAndSet(false, true)
+                        ) {
+                            diag(
+                                "session-doc reads are timing out on this phone — " +
+                                    "the cloud link stalled; forcing a reconnect (the " +
+                                    "owner's answer may already be waiting)"
+                            )
+                            runCatching { RealtimeSignaling.kickChannel() }
+                                .onFailure {
+                                    Log.w(TAG, "channel kick failed: ${it.message}")
+                                }
+                        }
+                        continue
+                    }
+                    readStreak = 0
                     consumeSessionSnapshot(snap)
                 }
             }
@@ -1484,7 +1528,26 @@ class RealtimeService : LifecycleService() {
             //    offer (offerPublishedAt is zeroed on every swap, so a
             //    mid-build engine is never judged against its predecessor's
             //    clock).
+            //
+            //    v1.23.34 — no more SILENT failure + one LAST-CHANCE read.
+            //    This used to be the only terminal write with NO kidDiag
+            //    line, so the owner's report showed kidDiag frozen at its
+            //    first ("turn: available") line and blamed the network while
+            //    the real cause was a stalled cloud link on one of the two
+            //    phones. Now: (a) one final deadline-bounded doc read — if
+            //    the owner's answer IS on the doc (our listener AND every
+            //    poll were starved by the stall), consume it through the
+            //    normal idempotent path and let the session LIVE instead of
+            //    failing a session that was about to connect; (b) if it
+            //    truly is not there, write the honest diag line first so
+            //    the owner's failure report names the real situation.
             launch {
+                // v1.23.34: bounded post-expiry grace — how many extra 1 s
+                // rounds the watchdog grants after the 40 s budget expires
+                // (last-chance reads + slow owner writes), before the honest
+                // terminal. Keeps the session BOUNDED: the grace can never
+                // turn a dead owner into an endless "connecting".
+                var expiryRounds = 0
                 while (isActive) {
                     delay(1_000L)
                     val eng = currentEngine.get() ?: continue
@@ -1495,10 +1558,45 @@ class RealtimeService : LifecycleService() {
                     if (SystemClock.elapsedRealtime() - offeredAt <
                         Realtime.RT_ANSWER_TIMEOUT_MS
                     ) continue
-                    runCatching {
-                        RealtimeSignaling.setStatus(sessionId, "failed")
+                    if (expiryRounds >= 5) {
+                        // (b) honest terminal: the budget AND the grace are
+                        // spent and no answer was ever applied.
+                        diag(
+                            "no answer read from the session doc within " +
+                                (Realtime.RT_ANSWER_TIMEOUT_MS / 1000) + " s of publishing " +
+                                "the offer — either the owner phone has not answered " +
+                                "or this phone's cloud connection is stalled"
+                        )
+                        runCatching {
+                            RealtimeSignaling.setStatus(sessionId, "failed")
+                        }
+                        this@coroutineScope.cancel("no answer from owner (current engine)")
+                        return@launch
                     }
-                    this@coroutineScope.cancel("no answer from owner (current engine)")
+                    expiryRounds++
+                    // (a) last-chance read: the answer may have landed while
+                    // every delivery path here was stalled. The consume is
+                    // fully idempotent — an answer is applied (the next
+                    // tick's answeredEngine check retires this watchdog), a
+                    // terminal owner status tears the session down through
+                    // the normal path, anything else is a no-op.
+                    val lastChance = runCatching {
+                        RealtimeSignaling.readSession(sessionId, timeoutMs = 5_000L)
+                    }.getOrNull() ?: continue
+                    if (lastChance.answerSdp != null &&
+                        lastAppliedAnswer.get() != lastChance.answerSdp
+                    ) {
+                        Log.i(
+                            TAG,
+                            "answer watchdog: answer found on the doc at the " +
+                                "last moment — applying instead of failing"
+                        )
+                        diag(
+                            "answer arrived late (cloud link had stalled) — " +
+                                "negotiating ICE now"
+                        )
+                    }
+                    consumeSessionSnapshot(lastChance)
                 }
             }
 

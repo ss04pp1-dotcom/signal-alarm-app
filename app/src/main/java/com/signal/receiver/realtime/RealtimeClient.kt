@@ -923,26 +923,62 @@ class RealtimeClient(private val context: Context) {
                                                                 // candidate-flush shape), then the
                                                                 // honest failure naming THIS phone's
                                                                 // write as the broken link.
-                                                                val res = RealtimeSignaling.publishAnswer(
-                                                                    sessionId, desc.description
-                                                                )
-                                                                if (res.isFailure) {
+                                                                //
+                                                                // v1.23.34: the same ladder as the
+                                                                // candidate flush (3 attempts, 2 s /
+                                                                // 4 s backoff) PLUS a channel KICK
+                                                                // after a deadline TIMEOUT. WHY:
+                                                                // the 2026-11-07/09 field failures —
+                                                                // a silently-stalled Firestore gRPC
+                                                                // channel made the FIRST publishAnswer
+                                                                // hang forever, so this "retry then
+                                                                // fail" NEVER RAN (the coroutine was
+                                                                // parked inside .await()); the kid's
+                                                                // 40 s watchdog then failed the
+                                                                // session as "The other phone could
+                                                                // not start the connection" while it
+                                                                // was THIS phone's stalled write.
+                                                                // publishAnswer is deadline-bounded
+                                                                // now (8 s), and after a timeout the
+                                                                // kick forces the channel to re-dial
+                                                                // so the next attempt rides a fresh
+                                                                // connection. Worst ladder: 8+2+8+4+8
+                                                                // = 30 s, inside the kid's 40 s.
+                                                                var sent = false
+                                                                var attempt = 0
+                                                                while (!sent && attempt < 3) {
+                                                                    val res = RealtimeSignaling.publishAnswer(
+                                                                        sessionId, desc.description
+                                                                    )
+                                                                    sent = res.isSuccess
+                                                                    if (sent) break
+                                                                    attempt++
                                                                     Log.w(
                                                                         TAG,
-                                                                        "answer publish failed " +
-                                                                            "(${res.exceptionOrNull()?.message}) — one retry"
+                                                                        "answer publish attempt " +
+                                                                            "$attempt/3 failed: " +
+                                                                            "${res.exceptionOrNull()?.message}"
                                                                     )
-                                                                    delay(1_500L)
-                                                                    if (RealtimeSignaling.publishAnswer(
-                                                                            sessionId, desc.description
-                                                                        ).isFailure && !stopped
-                                                                    ) {
-                                                                        fail(
-                                                                            "Could not deliver the connection " +
-                                                                                "answer to the other phone — a network " +
-                                                                                "problem on THIS phone. Try again."
+                                                                    if (attempt >= 3) break
+                                                                    if (RealtimeSignaling.isRpcTimeout(res)) {
+                                                                        Log.w(
+                                                                            TAG,
+                                                                            "signaling write timed out — " +
+                                                                                "kicking the Firestore channel " +
+                                                                                "before the retry"
                                                                         )
+                                                                        runCatching {
+                                                                            RealtimeSignaling.kickChannel()
+                                                                        }
                                                                     }
+                                                                    delay(2_000L * attempt)
+                                                                }
+                                                                if (!sent && !stopped) {
+                                                                    fail(
+                                                                        "Could not deliver the connection " +
+                                                                            "answer to the other phone — a network " +
+                                                                            "problem on THIS phone. Try again."
+                                                                    )
                                                                 }
                                                             }
                                                         }

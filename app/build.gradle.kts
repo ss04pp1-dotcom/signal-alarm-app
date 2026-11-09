@@ -794,8 +794,28 @@ android {
         // upload worker streamed + time-budgeted (was whole-file-in-RAM),
         // FileService wake lock 5 -> 50 min (legal worst case), the location
         // per-fix coroutine -> IO. Zero behavior change.
-        versionCode = 153
-        versionName = "1.23.35"
+        // v1.23.36 — the silent-stall train (post-mortem of the 2026-11-07/09
+        // CLK-LX2 field failures on BOTH sides running v1.23.33):
+        //  (1) every one-shot rt_sessions signaling RPC is now
+        //      deadline-bounded (8 s) — a silently-stalled Firestore gRPC
+        //      channel used to wedge the kid's A3 answer poll AND the owner's
+        //      answer-publish retry forever, so the 40 s watchdog failed
+        //      healthy-relay sessions as "could not start the connection";
+        //  (2) the kid's A3 poll detects consecutive dead reads and KICKS
+        //      the Firestore channel (disableNetwork/enableNetwork) once
+        //      while the answer is outstanding;
+        //  (3) the kid's answer watchdog does a last-chance bounded doc read
+        //      (apply a late answer instead of failing) and writes an honest
+        //      kidDiag line before its terminal;
+        //  (4) the owner's answer publish climbs the 3-attempt ladder with a
+        //      channel kick after a timeout;
+        //  (5) SignalHandler's dispatch is crash-guarded — a mid-chain
+        //      throw used to leave admin command docs ("sent — waiting for
+        //      confirm") non-terminal forever; now the honest failed +
+        //      handler_crashed:<type> lands, and the local history append is
+        //      best-effort so it can no longer kill a dispatch.
+        versionCode = 154
+        versionName = "1.23.36"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -171,18 +171,26 @@ object SignalHandler {
     suspend fun handle(context: Context, signal: Signal) {
         val app = SignalApp.get(context)
         val processed: ProcessedSignalsStore = app.processedStore
-        val history: SignalHistoryStore = app.historyStore
-        val notification: NotificationHelper = app.notificationHelper
-        val engine = app.alarmEngine
 
-        // 1. De-duplicate.
+        // 1. De-duplicate. NOTE (v1.23.34): this and the history write below
+        // are deliberately OUTSIDE the crash guard — if the DEDUPE itself
+        // throws (disk full during persist, DataStore corruption) the id was
+        // NOT durably consumed, so the wake-path catch-up gets to retry the
+        // signal later. The exception propagates to the caller's runCatching
+        // exactly as before.
         val isNew = processed.markProcessed(signal.signalId)
         if (!isNew) {
             Log.i(TAG, "Duplicate signal ${signal.signalId} — ignoring.")
             return
         }
 
-        // 2. Persist locally.
+        // 2. Persist locally — BEST-EFFORT (v1.23.34): history is a local
+        //    diagnostic; a failing append (disk pressure etc.) used to crash
+        //    the WHOLE dispatch out from under the dedupe id, leaving the
+        //    cloud doc non-terminal forever (the exact "sent — waiting for
+        //    confirm" trap: dedupe consumed the id, catch-up would never
+        //    re-run it, no failed write ever landed). A dropped history row
+        //    costs nothing; a dropped command costs everything.
         // v1.23.33 (audit M-50): set_password/account_link carry their
         // SECRET in `message` (the new PIN itself). The cloud copy of the
         // field is wiped when the handler consumes it, but the LOCAL
@@ -192,10 +200,52 @@ object SignalHandler {
             signal.type == SignalType.set_password ||
             signal.type == SignalType.account_link
         ) signal.copy(message = "") else signal
-        history.append(historySafe.copy(status = SignalStatus.received))
+        runCatching { app.historyStore.append(historySafe.copy(status = SignalStatus.received)) }
+            .onFailure { Log.w(TAG, "history append failed (continuing): ${it.message}") }
 
-        // 3. Route. `failed` suppresses the "delivered" write below so a
-        //    permission failure is reported as failed (not overwritten).
+        // 3. Route — CRASH-GUARDED (v1.23.34). Before this, ANY unexpected
+        //    throw inside the dispatch (an unguarded DPM/ROM call, a
+        //    NotificationHelper blow-up, an OEM-specific system service
+        //    refusal that was not one of the runCatching'd ones) escaped to
+        //    FcmService / SignalsListener's runCatching and died as a LOG
+        //    LINE: the signal doc stayed "sent" forever (the dedupe ring
+        //    blocks re-dispatch for 30 min, then catch-up SKIPS it because
+        //    the doc never turned terminal — only the 24 h TTL cron buried
+        //    it). The admin commands (camera_block / set_password /
+        //    admin_power / wipe_now) were the field reports: lock_now's
+        //    handler is a single guarded DPM call, while the long chains
+        //    had many more unguarded steps to trip on. Now the honest
+        //    terminal always lands; the owner's screen shows the exact
+        //    failure reason instead of an eternal "waiting for confirm".
+        try {
+            dispatchSignal(app, context, signal)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.e(
+                TAG,
+                "Signal ${signal.signalId} (${signal.type}) dispatch CRASHED: " +
+                    "${t.javaClass.simpleName}: ${t.message}"
+            )
+            runCatching {
+                app.firestoreRepository.markSignalFailed(
+                    signal.signalId,
+                    "handler_crashed:" + t.javaClass.simpleName
+                )
+            }.onFailure {
+                Log.w(TAG, "crash-terminal write also failed: ${it.message}")
+            }
+        }
+    }
+
+    /** v1.23.34: the dispatch body of the old [handle] — dedupe and history
+     *  now live in the guarded wrapper above. */
+    private suspend fun dispatchSignal(app: SignalApp, context: Context, signal: Signal) {
+        val notification: NotificationHelper = app.notificationHelper
+        val engine = app.alarmEngine
+
+        // Route. `failed` suppresses the "delivered" write below so a
+        // permission failure is reported as failed (not overwritten).
         var failed = false
         // v1.19.0: account_link deletes its own doc when consumed — skip the
         // tail's "delivered" status write for it (it would target a ghost).

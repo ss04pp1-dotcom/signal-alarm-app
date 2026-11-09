@@ -5,9 +5,12 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.TimeoutException
 
 /**
  * v1.7.0 REALTIME — Firestore signaling for WebRTC P2P sessions.
@@ -69,6 +72,82 @@ object RealtimeSignaling {
 
     private const val COL = "rt_sessions"
 
+    /**
+     * v1.23.34 (post-mortem of the 2026-11-07/09 CLK-LX2 "could not start
+     * the connection" failures): EVERY one-shot signaling read/write is
+     * bounded by this deadline. WHY: a Firestore gRPC channel can stall
+     * SILENTLY (aggressive carrier/Wi-Fi NAT — the stream stays
+     * "established", no error ever fires, yet RPCs never complete). The
+     * v1.23.26 polling safety nets were built for exactly that network
+     * class, but they called these functions with NO deadline — so the
+     * FIRST hung get() froze the kid's 5 s answer poll forever, and a hung
+     * publishAnswer() meant the owner's "one retry then honest fail"
+     * NEVER ran (the first write simply never returned). The kid's 40 s
+     * answer watchdog then fired with kidDiag frozen at its first line —
+     * the misleading "The other phone could not start the connection"
+     * while both sides held healthy TURN relays. A bounded call surfaces
+     * the stall as an ordinary [Result.failure] / null, so every existing
+     * retry ladder finally gets to run. The zombie Firestore task behind
+     * a timed-out call may still commit late — harmless: a late answer
+     * beats no answer, and terminal statuses are single-field writes.
+     */
+    private const val RPC_BOUND_MS = 8_000L
+
+    /** v1.23.34: the deadline class every bounded wrapper reports. */
+    private fun rpcTimeout(): TimeoutException =
+        TimeoutException("signaling rpc timed out (Firestore channel stalled?)")
+
+    /** v1.23.34: run one signaling WRITE with a hard deadline. */
+    private suspend fun runBounded(
+        ms: Long = RPC_BOUND_MS,
+        block: suspend () -> Unit,
+    ): Result<Unit> = try {
+        withTimeoutOrNull(ms) { block() }
+            ?.let { Result.success(Unit) }
+            ?: Result.failure(rpcTimeout())
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+    /** v1.23.34: run one signaling READ with a hard deadline (null = no
+     *  answer in time / read failed / doc gone — callers already treat
+     *  all three as "nothing new"). */
+    private suspend fun <T> readBounded(
+        ms: Long = RPC_BOUND_MS,
+        block: suspend () -> T?,
+    ): T? = try {
+        withTimeoutOrNull(ms) { block() }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * v1.23.34: force the Firestore gRPC channel to reconnect — the
+     * channel-level medicine for a SILENT stall. `disableNetwork()` /
+     * `enableNetwork()` are LOCAL SDK operations (they complete without
+     * touching the network): together they tear down every socket, listen
+     * stream and pending RPC of this Firestore instance and re-dial from
+     * scratch. Called by the kid's A3 poll when consecutive bounded reads
+     * time out while the owner's answer is still outstanding, and by the
+     * offer/answer publish ladders after a timeout (not a fast failure):
+     * a plain retry over the SAME dead channel would hang the same way,
+     * but the retry AFTER this kick rides a fresh connection. Listeners
+     * (signals + session observers) resume automatically when the network
+     * comes back; queued writes flush on the new channel.
+     */
+    suspend fun kickChannel(): Boolean = runCatching {
+        val fs = FirebaseFirestore.getInstance()
+        fs.disableNetwork().await()
+        delay(400)
+        fs.enableNetwork().await()
+    }.isSuccess
+
+    /** v1.23.34: was this failure the bounded-wrapper deadline (vs. a
+     *  fast Firestore error)? Retry ladders use it to decide whether a
+     *  [kickChannel] before the next attempt can help. */
+    fun isRpcTimeout(res: Result<*>): Boolean =
+        res.exceptionOrNull() is TimeoutException
+
     private fun doc(sessionId: String) =
         FirebaseFirestore.getInstance().collection(COL).document(sessionId)
 
@@ -129,7 +208,7 @@ object RealtimeSignaling {
         sessionId: String,
         kind: String,
         targetDid: String,
-    ): Result<Unit> = runCatching {
+    ): Result<Unit> = runBounded {
         doc(sessionId).set(
             mapOf(
                 "kind" to kind,
@@ -140,21 +219,17 @@ object RealtimeSignaling {
         ).await()
     }
 
-    suspend fun publishOffer(sessionId: String, sdp: String): Result<Unit> = runCatching {
-        doc(sessionId).update(mapOf("offerSdp" to sdp)).await()
-    }
+    suspend fun publishOffer(sessionId: String, sdp: String): Result<Unit> =
+        runBounded { doc(sessionId).update(mapOf("offerSdp" to sdp)).await() }
 
-    suspend fun publishAnswer(sessionId: String, sdp: String): Result<Unit> = runCatching {
-        doc(sessionId).update(mapOf("answerSdp" to sdp)).await()
-    }
+    suspend fun publishAnswer(sessionId: String, sdp: String): Result<Unit> =
+        runBounded { doc(sessionId).update(mapOf("answerSdp" to sdp)).await() }
 
-    suspend fun addKidCandidate(sessionId: String, candidate: String): Result<Unit> = runCatching {
-        doc(sessionId).update("kidCandidates", FieldValue.arrayUnion(candidate)).await()
-    }
+    suspend fun addKidCandidate(sessionId: String, candidate: String): Result<Unit> =
+        runBounded { doc(sessionId).update("kidCandidates", FieldValue.arrayUnion(candidate)).await() }
 
-    suspend fun addOwnerCandidate(sessionId: String, candidate: String): Result<Unit> = runCatching {
-        doc(sessionId).update("ownerCandidates", FieldValue.arrayUnion(candidate)).await()
-    }
+    suspend fun addOwnerCandidate(sessionId: String, candidate: String): Result<Unit> =
+        runBounded { doc(sessionId).update("ownerCandidates", FieldValue.arrayUnion(candidate)).await() }
 
     /**
      * v1.21.10 (audit E): BATCHED candidate write — one arrayUnion carrying
@@ -166,24 +241,25 @@ object RealtimeSignaling {
      * through here, cutting the write rate on the session doc by ~5-10x.
      * arrayUnion dedupes server-side, so a re-flushed batch is harmless.
      */
-    suspend fun addKidCandidates(sessionId: String, candidates: List<String>): Result<Unit> = runCatching {
-        if (candidates.isEmpty()) return@runCatching
-        doc(sessionId)
-            .update("kidCandidates", FieldValue.arrayUnion(*candidates.toTypedArray()))
-            .await()
-    }
+    suspend fun addKidCandidates(sessionId: String, candidates: List<String>): Result<Unit> =
+        runBounded {
+            if (candidates.isEmpty()) return@runBounded
+            doc(sessionId)
+                .update("kidCandidates", FieldValue.arrayUnion(*candidates.toTypedArray()))
+                .await()
+        }
 
-    suspend fun addOwnerCandidates(sessionId: String, candidates: List<String>): Result<Unit> = runCatching {
-        if (candidates.isEmpty()) return@runCatching
-        doc(sessionId)
-            .update("ownerCandidates", FieldValue.arrayUnion(*candidates.toTypedArray()))
-            .await()
-    }
+    suspend fun addOwnerCandidates(sessionId: String, candidates: List<String>): Result<Unit> =
+        runBounded {
+            if (candidates.isEmpty()) return@runBounded
+            doc(sessionId)
+                .update("ownerCandidates", FieldValue.arrayUnion(*candidates.toTypedArray()))
+                .await()
+        }
 
     /** Best-effort status write used by BOTH sides (live / stop / failed). */
-    suspend fun setStatus(sessionId: String, status: String): Result<Unit> = runCatching {
-        doc(sessionId).update(mapOf("status" to status)).await()
-    }
+    suspend fun setStatus(sessionId: String, status: String): Result<Unit> =
+        runBounded { doc(sessionId).update(mapOf("status" to status)).await() }
 
     /**
      * v1.23.6: end a session with its HONEST reason, in ONE Firestore write
@@ -196,7 +272,7 @@ object RealtimeSignaling {
         sessionId: String,
         status: String,
         stopReason: String?,
-    ): Result<Unit> = runCatching {
+    ): Result<Unit> = runBounded {
         val updates = if (stopReason.isNullOrBlank()) {
             mapOf("status" to status)
         } else {
@@ -213,9 +289,8 @@ object RealtimeSignaling {
      * every key moment (credentials resolved, attempt dead, retry started,
      * connected) so the LAST value is always the freshest diagnosis.
      */
-    suspend fun setKidDiag(sessionId: String, text: String): Result<Unit> = runCatching {
-        doc(sessionId).update(mapOf("kidDiag" to text)).await()
-    }
+    suspend fun setKidDiag(sessionId: String, text: String): Result<Unit> =
+        runBounded { doc(sessionId).update(mapOf("kidDiag" to text)).await() }
 
     /**
      * v1.15.1: the owner publishes its TURN credential JSON so the kid can
@@ -223,9 +298,8 @@ object RealtimeSignaling {
      * the workers.dev endpoint is one of the two possible relay=0 causes —
      * the 2026-10-18 23:49 failure showed exactly that signature).
      */
-    suspend fun setOwnerIce(sessionId: String, json: String): Result<Unit> = runCatching {
-        doc(sessionId).update(mapOf("ownerIce" to json)).await()
-    }
+    suspend fun setOwnerIce(sessionId: String, json: String): Result<Unit> =
+        runBounded { doc(sessionId).update(mapOf("ownerIce" to json)).await() }
 
     /**
      * v1.21.11 (connection audit): the kid publishes ITS TURN credential
@@ -237,14 +311,13 @@ object RealtimeSignaling {
      * the owner's side. Only published when the kid's OWN fetch succeeded
      * (a kid that got its creds FROM the owner has nothing new to share).
      */
-    suspend fun setKidIce(sessionId: String, json: String): Result<Unit> = runCatching {
-        doc(sessionId).update(mapOf("kidIce" to json)).await()
-    }
+    suspend fun setKidIce(sessionId: String, json: String): Result<Unit> =
+        runBounded { doc(sessionId).update(mapOf("kidIce" to json)).await() }
 
     /** v1.15.1: one-shot read of the owner-shared credential JSON. */
-    suspend fun getOwnerIce(sessionId: String): String? = runCatching {
+    suspend fun getOwnerIce(sessionId: String): String? = readBounded {
         doc(sessionId).get().await().getString("ownerIce")
-    }.getOrNull()
+    }
 
     /**
      * v1.19.3: one-shot status read for the CLOCK-FREE realtime staleness
@@ -276,7 +349,8 @@ object RealtimeSignaling {
     }
 
     suspend fun readSessionDocStatus(sessionId: String): SessionDocStatus = try {
-        val snap = doc(sessionId).get().await()
+        val snap = readBounded { doc(sessionId).get().await() }
+            ?: return SessionDocStatus.Unknown
         if (snap.exists()) SessionDocStatus.Found(snap.getString("status"))
         else SessionDocStatus.Missing
     } catch (t: Exception) {
@@ -290,9 +364,8 @@ object RealtimeSignaling {
      * observer treats a vanished doc as a no-op (snapshot == null branch),
      * so deleting at session end is invisible to a live listener.
      */
-    suspend fun deleteSession(sessionId: String): Result<Unit> = runCatching {
-        doc(sessionId).delete().await()
-    }
+    suspend fun deleteSession(sessionId: String): Result<Unit> =
+        runBounded { doc(sessionId).delete().await() }
 
     /** Live session view. Emits the CURRENT doc immediately, then on change. */
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -352,9 +425,14 @@ object RealtimeSignaling {
      *
      * Null = unreadable right now (offline, transient) OR the doc is gone
      * (session ended + deleted) — callers treat both as "nothing new".
+     *
+     * v1.23.34: [timeoutMs] is a hard deadline (see [RPC_BOUND_MS]) — a
+     * silently-stalled channel can no longer wedge the poll loop; the
+     * 40 s answer watchdog's final pre-fail read uses a tighter 5 s.
      */
-    suspend fun readSession(sessionId: String): RtSession? = runCatching {
-        val snap = doc(sessionId).get().await()
-        if (snap.exists()) snap.toRtSession() else null
-    }.getOrNull()
+    suspend fun readSession(sessionId: String, timeoutMs: Long = RPC_BOUND_MS): RtSession? =
+        readBounded(timeoutMs) {
+            val snap = doc(sessionId).get().await()
+            if (snap.exists()) snap.toRtSession() else null
+        }
 }
