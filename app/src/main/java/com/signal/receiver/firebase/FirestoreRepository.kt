@@ -87,13 +87,8 @@ class FirestoreRepository(
     // connection. A fast Firestore error does NOT kick: the server answered,
     // the channel is alive. The zombie Task behind a timed-out write may
     // still commit after the kick — harmless (same payload, same doc).
+    // (SIGNAL_RPC_BOUND_MS lives in the class's companion object below.)
     // ---------------------------------------------------------------------
-    private companion object {
-        /** v1.23.37: deadline for one /signals command-path write. Chosen to
-         *  fit inside EVERY existing caller budget (the capture/reports/
-         *  realtime wake paths all wrap sendSignal in 10 s). */
-        const val SIGNAL_RPC_BOUND_MS = 8_000L
-    }
 
     /** v1.23.37: run one /signals write with a hard deadline. */
     private suspend fun boundedSignalWrite(
@@ -1891,5 +1886,12 @@ class FirestoreRepository(
          *  taken by a clearPrevious* sweep — the kid's two-step photo upload
          *  (front, then back) needs the window. */
         private const val CAPTURE_SWEEP_GRACE_MS = 3 * 60_000L
+
+        /** v1.23.37 (signals-path stall train): deadline for one /signals
+         *  command-path write — chosen to fit inside EVERY existing caller
+         *  budget (the capture/reports/realtime wake paths all wrap
+         *  sendSignal in 10 s). See the stall-guard block near the top of
+         *  this class for the why. */
+        private const val SIGNAL_RPC_BOUND_MS = 8_000L
     }
 }
