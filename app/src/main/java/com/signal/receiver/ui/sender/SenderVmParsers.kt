@@ -5,8 +5,9 @@ package com.signal.receiver.ui.sender
 // human-text mappers (no state, no coroutines, no Firebase — pure `when`
 // tables) moved out of the 4 390-line SenderViewModel.kt as top-level
 // functions. Call sites inside the ViewModel are unchanged (same package).
-// NOTE: wavToPcm and unlinkedTargetNote stay IN the class — the former
-// writes liveSampleRate, the latter reads _ui state; neither is pure.
+// NOTE: unlinkedTargetNote stays IN the class (reads _ui state — not
+// pure). wavToPcm moved on: v1.23.33 (H-21 phase 1) it left with the whole
+// live-audio engine for SenderLiveAudioEngine.kt.
 // =============================================================================
 
 /** Kid-side failure reasons → owner-facing snapshot/photo failure text. */

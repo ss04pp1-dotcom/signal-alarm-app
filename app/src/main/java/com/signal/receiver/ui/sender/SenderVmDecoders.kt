@@ -11,9 +11,11 @@ import com.signal.receiver.util.PayloadCrypto
 // VERBATIM moves; only the visibility changed from private-member to
 // internal-top-level so the same-package call sites in SenderViewModel
 // resolve unchanged (same technique as SenderVmParsers.kt in v1.22.5).
-// Still IN the class on purpose: wavToPcm (writes liveSampleRate),
-// saveDownloadedFile (uses app.contentResolver), unlinkedTargetNote and
-// every observer/collector coroutine (they read/write ViewModel state).
+// Still IN the class on purpose: saveDownloadedFile (uses
+// app.contentResolver), unlinkedTargetNote and every observer/collector
+// coroutine (they read/write ViewModel state). wavToPcm moved on:
+// v1.23.33 (H-21 phase 1) it left with the live-audio engine for
+// SenderLiveAudioEngine.kt.
 // =============================================================================
 
 /**

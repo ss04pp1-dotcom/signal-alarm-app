@@ -71,12 +71,9 @@ private const val PHOTO_GRACE_MS = 30_000L
 private const val STATUS_PROBE_MS = 25_000L
 private const val LIVE_STALL_HINT_MS = 20_000L
 
-/** v1.23.33 (audit M-08): owner-side live-audio RAM ceiling — ~60 s of
- *  8 kHz 16-bit mono PCM. Overflow drops the oldest audio (live wants the
- *  recent end) and reports the loss honestly instead of OOM-ing the app. */
-private const val LIVE_PCM_MAX_BYTES = 960_000L
-/** Re-notify the owner only after another ~5 s of dropped audio. */
-private const val LIVE_PCM_DROP_NOTICE_BYTES = 80_000L
+// v1.23.33 (audit H-21 phase 1): the live-PCM ceiling consts moved WITH
+// the playback engine to SenderLiveAudioEngine.kt (they were file-private
+// here; the engine owns them now).
 
 /** v1.22.7 (audit H10 part 3): the thirteen UI-state data classes that
  *  used to sit here moved VERBATIM to SenderUiModels.kt (same package —
@@ -1744,12 +1741,23 @@ init {
     // --- live audio playback (v1.6.0: gapless AudioTrack) ---
     // v1.5.x created a MediaPlayer per 5 s chunk: every chunk boundary had
     // a prepare() gap (audible silence) and the whole chunk had to arrive
-    // first (~8-10 s behind live). Now a single streaming AudioTrack drains
-    // a PCM queue — zero gap between chunks, and 2 s chunks from the new
-    // receiver land ~3-4 s behind live.
-    private val livePcmQueue = CappedPcmQueue(
-        maxBytes = LIVE_PCM_MAX_BYTES,
-        dropNoticeBytes = LIVE_PCM_DROP_NOTICE_BYTES,
+    // first (~8-10 s behind live). Since v1.6.0 a single streaming
+    // AudioTrack drains a byte-capped PCM queue — zero gap between chunks,
+    // and 2 s chunks from the new receiver land ~3-4 s behind live.
+    // v1.23.33 (audit H-21 phase 1): the whole playback engine (queue,
+    // AudioTrack, burst pump, speaker routing) now lives in
+    // SenderLiveAudioEngine.kt — the FIRST controller out of this class.
+    // The VM keeps only the UI-visible state: the played-chunks counter
+    // (its own StateFlow, H-17) and the phase/statusText lines the chunk
+    // collector writes. Concurrency contract unchanged (M-10 monitor now
+    // inside the engine).
+    private val liveAudio = LiveAudioEngine(
+        scope = viewModelScope,
+        appContext = app,
+        isSessionActive = { _ui.value.live.active },
+        speakerOn = { _ui.value.speakerOn },
+        onChunkPlayed = { _liveAudioChunks.update { it + 1 } },
+        realtimeOwnsRoute = { rtClient != null },
     )
 
     // v1.23.33 (audit M-08): the queue drains at PLAYBACK rate (real time).
@@ -1766,12 +1774,11 @@ init {
     // and the Main thread (stop button / onCleared: cancels) used to
     // interleave freely — double-pumped AudioTracks and idle watchdogs that
     // nothing could ever cancel again.
+    // v1.23.33 (audit H-21 phase 1): the pump/sampleRate/track/routeApplied
+    // fields moved INTO LiveAudioEngine (its own monitor); the remaining
+    // liveLock below still guards THIS class's live-session fields
+    // (idle re-arm etc.).
     private val liveLock = Any()
-    @Volatile private var livePump: Job? = null
-    @Volatile private var liveSampleRate = 8000
-    @Volatile private var liveTrack: android.media.AudioTrack? = null
-    /** v1.14.0: route applied once per LIVE audio session (see pumpLiveAudio). */
-    private var liveRouteApplied = false
 
     /** Start a near-LIVE audio broadcast from the target phone. */
     fun startLiveAudio() {
@@ -1950,7 +1957,7 @@ init {
                 }
             }
         }
-        stopLiveAudio()
+        liveAudio.stop()
         // v1.19.10: `sending` MUST clear here. startLiveStream only clears
         // it after a SUCCESSFUL send — when every send failed on this
         // phone's own network (or the user STOPs mid-wake) it stayed true
@@ -2033,8 +2040,8 @@ init {
         // v1.23.12 (audit H1): STRAGGLER GUARD — a chunk decoded after the
         // session ended (the collector was cancelled but one chunk was
         // already inside the pipe) must not resurrect playback:
-        // stopLiveAudio() already released the AudioTrack and cleared the
-        // queue, and pumpLiveAudio would have built a fresh track to play
+        // liveAudio.stop() already released the AudioTrack and cleared the
+        // queue, and the engine's pump would have built a fresh track to play
         // one stale tail. Mirrors the idle-watchdog's st.active check.
         if (!_ui.value.live.active) return
         // v1.19.10 idle-finish watchdog: every landing chunk
@@ -2080,17 +2087,15 @@ init {
             // silently drop their changes.
             _ui.update { it.copy(live = it.live.copy(phase = "live", statusText = "")) }
         } else {
-            // WAV in, raw PCM out; playback stays gapless even
-            // against an older receiver that still sends 5 s chunks.
-            // (the chunk COUNT is bumped by pumpLiveAudio when the chunk is
-            // PLAYED, not when merely received — see _liveAudioChunks.)
-            val pcm = wavToPcm(plainBytes) ?: return
-            // v1.23.33 (audit M-13): the byte-cap + drop-oldest + honest
-            // loss-note policy is CappedPcmQueue's now (unit-tested there).
-            val overflowNote = livePcmQueue.offer(pcm)
-            pumpLiveAudio()
+            // v1.23.33 (audit H-21 phase 1): decode + cap + pump is the
+            // LiveAudioEngine's now. null = undecodable WAV: skip the UI
+            // update AND the chunk delete below, exactly like the old
+            // `wavToPcm(plainBytes) ?: return`. (the chunk COUNT is bumped
+            // by the engine when the chunk is PLAYED, not when merely
+            // received — see _liveAudioChunks.)
+            val overflowNote = liveAudio.offerWav(plainBytes) ?: return
             _ui.update {
-                it.copy(live = it.live.copy(phase = "live", statusText = overflowNote ?: ""))
+                it.copy(live = it.live.copy(phase = "live", statusText = overflowNote))
             }
         }
         // Consume server-side too (keeps Firestore storage clean).
@@ -2236,157 +2241,6 @@ init {
     /** v1.22.5: friendlyLiveFailure moved to SenderVmParsers.kt (pure when-map). */
 
     /**
-     * Parse a canonical WAV blob into raw PCM bytes (strips the RIFF
-     * header chunks) and remembers its sample rate for the AudioTrack.
-     * Returns null for anything that is not a WAV — the chunk is skipped.
-     */
-    private fun wavToPcm(bytes: ByteArray): ByteArray? {
-        if (bytes.size < 44) return null
-        fun ascii(off: Int, len: Int) = String(bytes, off, len, Charsets.US_ASCII)
-        fun le16(off: Int) = (bytes[off].toInt() and 0xff) or
-            ((bytes[off + 1].toInt() and 0xff) shl 8)
-        fun le32(off: Int) = (bytes[off].toInt() and 0xff) or
-            ((bytes[off + 1].toInt() and 0xff) shl 8) or
-            ((bytes[off + 2].toInt() and 0xff) shl 16) or
-            ((bytes[off + 3].toInt() and 0xff) shl 24)
-        if (ascii(0, 4) != "RIFF" || ascii(8, 4) != "WAVE") return null
-        var off = 12
-        var fmtOk = false
-        while (off + 8 <= bytes.size) {
-            val id = ascii(off, 4)
-            val len = le32(off + 4)
-            // v1.22.25 (audit 2.3): a corrupted chunk header can carry a
-            // negative length — `off += 8 + len + (len and 1)` then stalls
-            // (len == -8) or runs backwards, and the parser spins forever
-            // on the caller's thread. Bail to the graceful null path.
-            if (len < 0) return null
-            // Chunk DATA starts at off+8; fmt layout (16-byte PCM form):
-            // audioFormat@+0, channels@+2, sampleRate@+4, bitsPerSample@+14.
-            when (id) {
-                "fmt " -> if (len >= 16 && off + 24 <= bytes.size) {
-                    val d = off + 8
-                    if (le16(d) == 1 && le16(d + 2) == 1 && le16(d + 14) == 16) {
-                        le32(d + 4).takeIf { it in 4000..48000 }?.let {
-                            liveSampleRate = it
-                        }
-                        fmtOk = true
-                    } else {
-                        return null // non-PCM / stereo / non-16-bit — can't play
-                    }
-                }
-                "data" -> {
-                    if (!fmtOk) return null
-                    val from = off + 8
-                    val to = minOf(from + len, bytes.size)
-                    return if (to > from) bytes.copyOfRange(from, to) else null
-                }
-            }
-            off += 8 + len + (len and 1) // chunks are word-aligned
-        }
-        return null
-    }
-
-    /** Lazily create the single streaming AudioTrack for this session. */
-    private fun createLiveTrack(): android.media.AudioTrack? = runCatching {
-        val rate = liveSampleRate
-        val minBuf = android.media.AudioTrack.getMinBufferSize(
-            rate, android.media.AudioFormat.CHANNEL_OUT_MONO,
-            android.media.AudioFormat.ENCODING_PCM_16BIT,
-        )
-        android.media.AudioTrack.Builder()
-            .setAudioAttributes(
-                android.media.AudioAttributes.Builder()
-                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                android.media.AudioFormat.Builder()
-                    .setSampleRate(rate)
-                    .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setTransferMode(android.media.AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(maxOf(minBuf * 4, 8_192)) // low latency, underrun-safe
-            .build()
-    }.getOrNull()
-
-    /**
-     * Drain the PCM queue into the AudioTrack. One pump coroutine per burst:
-     * it exits when the queue runs dry and is restarted by the next chunk.
-     * Blocking write() gives natural backpressure — audio never skips ahead
-     * of what has arrived, and consecutive chunks are gapless.
-     */
-    private fun pumpLiveAudio() {
-        // v1.23.33 (audit M-10): check-then-launch and the stop-side cancel
-        // are now serialized on [liveLock] — a stop that raced the launch
-        // used to leave a SECOND, unstoppable pump holding a brand-new
-        // AudioTrack nobody could release.
-        synchronized(liveLock) {
-            if (livePump?.isActive == true) return
-            livePump = viewModelScope.launch(Dispatchers.IO) {
-            // v1.23.33 (M-10): the stop button may have won the race while
-            // this coroutine was queued — never start a dead session's pump.
-            if (!_ui.value.live.active) return@launch
-            val track = liveTrack ?: createLiveTrack()?.also { liveTrack = it } ?: return@launch
-            // v1.14.0: route the output BEFORE the first byte plays — the
-            // WebRTC/LIVE sound was earpiece-only because nothing ever chose
-            // a route; now the loud speaker is the default (toggle in the UI).
-            if (!liveRouteApplied) {
-                liveRouteApplied = true
-                RtAudioRoute.apply(app, _ui.value.speakerOn)
-            }
-            runCatching { track.play() }
-            try {
-                while (true) {
-                    val next = livePcmQueue.poll() ?: break
-                    var off = 0
-                    while (off < next.size) {
-                        // write() blocks when the track buffer is full (natural
-                        // backpressure) and can throw once the track is released
-                        // by stopLiveAudio() — both are normal, never crash.
-                        val written = runCatching {
-                            track.write(next, off, next.size - off)
-                        }.getOrDefault(-1)
-                        if (written <= 0) return@launch
-                        off += written
-                    }
-                    // v1.23.32 (audit H-17): the per-chunk counter rides its
-                    // own StateFlow — the old whole-UiState copy here
-                    // recomposed the entire SenderScreen at the audio chunk
-                    // cadence just to repaint one "chunks played" number.
-                    _liveAudioChunks.update { it + 1 }
-                }
-            } catch (_: Exception) {
-                // Track released mid-write (STOP LIVE) — quiet exit.
-            }
-            }
-        }
-    }
-
-    /** Stop live-audio playback and release the track (stream end / VM clear). */
-    private fun stopLiveAudio() {
-        // v1.23.33 (audit M-10): serialized with pumpLiveAudio's
-        // check-then-launch (see there).
-        synchronized(liveLock) {
-            livePump?.cancel()
-            livePump = null
-        }
-        livePcmQueue.clear()
-        runCatching { liveTrack?.pause() }
-        runCatching { liveTrack?.flush() }
-        runCatching { liveTrack?.release() }
-        liveTrack = null
-        // v1.14.0: hand the phone's audio back to normal — unless a REALTIME
-        // session still owns the route (its own teardown restores then).
-        if (liveRouteApplied) {
-            liveRouteApplied = false
-            if (rtClient == null) RtAudioRoute.restore(app)
-        }
-    }
-
-    /**
      * v1.14.0: SPEAKER / EARPIECE toggle for live sound sessions (REALTIME
      * audio/video-call/screen-cast + LIVE audio). Default: loud speaker.
      */
@@ -2395,7 +2249,7 @@ init {
         val client = rtClient
         if (client != null) {
             client.setLoudspeaker(speakerOn)
-        } else if (liveTrack != null) {
+        } else if (liveAudio.hasTrack) {
             RtAudioRoute.apply(app, speakerOn)
         }
     }
@@ -4847,7 +4701,7 @@ init {
 
     override fun onCleared() {
         // Release the live player; the receiver's stream self-caps safely.
-        stopLiveAudio()
+        liveAudio.stop()
         // v1.21.10 (audit A): end any REALTIME session BY OWNER. The old
         // byOwner=false tore down only OUR side — the kid's PeerConnection
         // saw CLOSED/FAILED late (or never), burned its relay retry, and
