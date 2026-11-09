@@ -785,7 +785,16 @@ android {
         // call-rec / realtime controllers leave the SenderViewModel
         // god-class — the last four of the audit's eight-controller sketch,
         // structure-only, zero behavior change, one plain update-over.
-        versionCode = 152
+        // v1.23.35 batch-11 (kid ANR report — "Google Play service isn't
+        // responding" on the kid phone is the KID APP ITSELF ANR-ing under
+        // its disguise label): the main-thread unload train — siren
+        // prepare/RingtoneManager -> IO, the screenshot hardware→software
+        // bitmap copy + the pattern-recorder BFS/store-write -> dedicated
+        // threads, CrashGuard startup archive -> daemon thread, the call-rec
+        // upload worker streamed + time-budgeted (was whole-file-in-RAM),
+        // FileService wake lock 5 -> 50 min (legal worst case), the location
+        // per-fix coroutine -> IO. Zero behavior change.
+        versionCode = 153
         versionName = "1.23.35"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

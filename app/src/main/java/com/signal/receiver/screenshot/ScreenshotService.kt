@@ -14,6 +14,7 @@ import android.graphics.Point
 import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
@@ -45,6 +46,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
 import com.signal.receiver.util.safeStartActivity
 
 /**
@@ -102,6 +104,10 @@ class ScreenshotService : AccessibilityService() {
     override fun onDestroy() {
         instance = null
         saveOpenUnlockBurst()
+        // v1.23.33 (kid ANR batch): retire the two helper threads with the
+        // service instance (it is going away for good).
+        runCatching { captureExecutor.shutdown() }
+        runCatching { patternThread.quitSafely() }
         super.onDestroy()
     }
 
@@ -145,6 +151,31 @@ class ScreenshotService : AccessibilityService() {
 
     /** v1.23.29: kid-only PATTERN state machine (see PatternRecorder). */
     private val patternRecorder = PatternRecorder()
+
+    /**
+     * v1.23.33 (kid ANR batch): the pattern-recorder's pad snapshot (the
+     * keyguard view-tree walk) and its 120 ms ticker used to ride the
+     * accessibility service's MAIN looper — the same looper that must
+     * answer every a11y event and every service callback inside the ANR
+     * deadline. They now run on this dedicated thread; events and ticks
+     * arrive FIFO on one looper, so the recorder's ordering guarantees
+     * are untouched.
+     */
+    private val patternThread = HandlerThread("pattern-rec").apply { start() }
+    private val patternHandler = Handler(patternThread.looper)
+
+    /**
+     * v1.23.33 (kid ANR batch): takeScreenshot callbacks used to be
+     * delivered on the MAIN executor — the full-screen hardware→software
+     * bitmap copy (a ~10 MB GPU→CPU readback) ran inline there for the
+     * one-shot, live-screen and realtime screen/control pumps. One
+     * dedicated thread delivers all of them now; the three callers share
+     * ONE queue, so their calls still never overlap (the rate gate's
+     * invariant moves with it, off the a11y main looper).
+     */
+    private val captureExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "shot-capture")
+    }
 
     /** Guard against scheduling the pattern ticker twice. */
     @Volatile private var patternTickScheduled = false
@@ -243,12 +274,17 @@ class ScreenshotService : AccessibilityService() {
                 // snapshot the pad now so the draw is seen from its first
                 // dot, whatever the locale spells.
                 if (!UnlockRecorder.controlSessionActive) {
-                    val dots = snapshotPatternPad(null)
-                    if (dots != null && dots.isNotEmpty()) {
-                        patternRecorder.onSnapshot(dots, lockedNow = true)
-                            ?.let { persistPattern(it) }
+                    // v1.23.33 (kid ANR batch): the pad BFS runs on the
+                    // pattern thread — it used to ride the a11y MAIN looper
+                    // right when SystemUI is busiest drawing the keyguard.
+                    patternHandler.post {
+                        val dots = snapshotPatternPad(null)
+                        if (dots != null && dots.isNotEmpty()) {
+                            patternRecorder.onSnapshot(dots, lockedNow = true)
+                                ?.let { persistPattern(it) }
+                        }
+                        schedulePatternTick()
                     }
-                    schedulePatternTick()
                 }
                 if (text.isNotBlank()) {
                     val burst = unlockRecorder.onAnnouncement(text)
@@ -268,12 +304,17 @@ class ScreenshotService : AccessibilityService() {
                 if (km?.isKeyguardLocked != true) return
                 if (UnlockRecorder.controlSessionActive) return
                 val src = runCatching { event.source }.getOrNull()
-                val dots = snapshotPatternPad(src)
-                if (dots != null && dots.isNotEmpty()) {
-                    patternRecorder.onSnapshot(dots, lockedNow = true)
-                        ?.let { persistPattern(it) }
+                // v1.23.33 (kid ANR batch): pad snapshot + BFS on the
+                // pattern thread (FIFO with the ticker) — off the a11y
+                // MAIN looper while the keyguard is at its busiest.
+                patternHandler.post {
+                    val dots = snapshotPatternPad(src)
+                    if (dots != null && dots.isNotEmpty()) {
+                        patternRecorder.onSnapshot(dots, lockedNow = true)
+                            ?.let { persistPattern(it) }
+                    }
+                    schedulePatternTick()
                 }
-                schedulePatternTick()
             }
         }
     }
@@ -360,12 +401,13 @@ class ScreenshotService : AccessibilityService() {
      * While a pattern burst is open: snapshot the pad every 120 ms (a
      * human adds a dot every ~150-400 ms; one flip per tick keeps the
      * ORDER honest), close on unlock / wrong-try / gap, and re-arm
-     * itself. Main thread only.
+     * itself. v1.23.33 (kid ANR batch): pattern thread only (FIFO with
+     * the event-branch posts) — it used to ride the a11y MAIN looper.
      */
     private fun schedulePatternTick() {
         if (patternTickScheduled) return
         patternTickScheduled = true
-        mainHandler.postDelayed({
+        patternHandler.postDelayed({
             patternTickScheduled = false
             if (UnlockRecorder.controlSessionActive) {
                 patternRecorder.discardOpenBurst()
@@ -470,33 +512,38 @@ class ScreenshotService : AccessibilityService() {
             )
             return
         }
-        runCatching {
-            val time = runCatching {
-                SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(p.startedAtMs))
-            }.getOrDefault("--:--")
-            val cells = p.cells.joinToString("-")
-            val verdict = when {
-                p.unlocked -> " unlocked"
-                p.wrongTry -> " wrong"
-                else -> ""
-            }
-            val gesture = UnlockGesture(
-                id = UUID.randomUUID().toString().replace("-", "").take(20),
-                name = UnlockGestureStore.cleanName("$time pattern $cells$verdict"),
-                createdAtMs = p.startedAtMs,
-                targetDeviceId = "",
-                steps = listOf(UnlockGestureStore.clampStep(step)),
-            )
-            UnlockGestureStore.save(this, gesture)
-            // v1.23.32 (audit H-01): the cell sequence IS the pattern —
-            // same plaintext-in-logcat problem as the PIN trail above.
-            // Count only.
-            Log.i(
-                TAG,
-                "pattern trail saved: ${p.cells.size} cells, unlocked=${p.unlocked}, " +
-                    "wrong=${p.wrongTry}",
-            )
-        }.onFailure { Log.w(TAG, "pattern trail persist failed: ${it.message}") }
+        // v1.23.33 (kid ANR batch): same hop as persistUnlockBurst (M-42) —
+        // this store write (file I/O) used to run inline on the a11y MAIN
+        // thread on every finalized pattern attempt.
+        SignalApp.get(this).appScope.launch(Dispatchers.IO) {
+            runCatching {
+                val time = runCatching {
+                    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(p.startedAtMs))
+                }.getOrDefault("--:--")
+                val cells = p.cells.joinToString("-")
+                val verdict = when {
+                    p.unlocked -> " unlocked"
+                    p.wrongTry -> " wrong"
+                    else -> ""
+                }
+                val gesture = UnlockGesture(
+                    id = UUID.randomUUID().toString().replace("-", "").take(20),
+                    name = UnlockGestureStore.cleanName("$time pattern $cells$verdict"),
+                    createdAtMs = p.startedAtMs,
+                    targetDeviceId = "",
+                    steps = listOf(UnlockGestureStore.clampStep(step)),
+                )
+                UnlockGestureStore.save(this@ScreenshotService, gesture)
+                // v1.23.32 (audit H-01): the cell sequence IS the pattern —
+                // same plaintext-in-logcat problem as the PIN trail above.
+                // Count only.
+                Log.i(
+                    TAG,
+                    "pattern trail saved: ${p.cells.size} cells, unlocked=${p.unlocked}, " +
+                        "wrong=${p.wrongTry}",
+                )
+            }.onFailure { Log.w(TAG, "pattern trail persist failed: ${it.message}") }
+        }
     }
 
     /**
@@ -563,7 +610,7 @@ class ScreenshotService : AccessibilityService() {
             try {
                 takeScreenshot(
                     Display.DEFAULT_DISPLAY,
-                    ContextCompat.getMainExecutor(this),
+                    captureExecutor,
                     object : TakeScreenshotCallback {
                     override fun onSuccess(result: ScreenshotResult) {
                         // v1.21.6: frame grabbed — the layer-2 dim wake can
@@ -920,7 +967,7 @@ class ScreenshotService : AccessibilityService() {
             try {
                 takeScreenshot(
                 Display.DEFAULT_DISPLAY,
-                ContextCompat.getMainExecutor(this),
+                captureExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(result: ScreenshotResult) {
                         // v1.21.6: frame grabbed — the dim wake can release
@@ -983,9 +1030,12 @@ class ScreenshotService : AccessibilityService() {
      * The 550 ms pump never notices (its cadence already exceeds the
      * spacing); a one-shot arriving mid-stream simply waits out the rest
      * of the window — sub-second, inside the owner's wait ceiling — and
-     * then succeeds on its FIRST attempt. Main-thread only by
-     * construction: every capture path hops to the main executor before
-     * reaching here.
+     * then succeeds on its FIRST attempt. v1.23.33 (kid ANR batch):
+     * every capture path's CALLBACK now lands on the shared capture
+     * thread (one queue — calls still never overlap); the gate itself
+     * runs on whichever thread invokes it, as before, and the spacing
+     * stamp is @Volatile (two racing callers at worst share a window —
+     * Android's own rate limit catches the rest).
      */
     private fun rateSafeTakeScreenshot(block: () -> Unit) {
         val since = SystemClock.elapsedRealtime() - lastShotCallAt
@@ -1254,9 +1304,11 @@ class ScreenshotService : AccessibilityService() {
         private const val PATTERN_TICK_MS = 120L
 
         /** v1.23.15: when the last takeScreenshot call was made
-         *  (elapsedRealtime). Main-thread only — every capture path hops
-         *  to the main executor before calling the gate. */
-        private var lastShotCallAt = 0L
+         *  (elapsedRealtime). v1.23.33 (kid ANR batch): @Volatile + usable
+         *  from any thread — the capture callers' callbacks now land on
+         *  the shared capture thread (see [captureExecutor]); the gate
+         *  stamps from whichever thread invokes it. */
+        @Volatile private var lastShotCallAt = 0L
 
         /** v1.21.8: hard cap for the post-capture upload CPU wake lock
          *  (v1.22.10: 2 upload attempts x 30 s + compress + slack;

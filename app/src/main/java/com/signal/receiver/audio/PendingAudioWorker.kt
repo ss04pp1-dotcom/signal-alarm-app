@@ -13,6 +13,8 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.AmbientAudio
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -34,11 +36,15 @@ class PendingAudioWorker(
     params: WorkerParameters,
 ) : CoroutineWorker(context, params) {
 
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        // v1.23.33 (kid ANR batch): no dispatcher hop existed — the Keystore
+        // decrypt + Base64 + AES re-encrypt ran on CoroutineWorker's default
+        // dispatcher; explicit IO now (the same hop CallRecUploadWorker has
+        // always had).
         val app = SignalApp.get(applicationContext)
         val dir = File(applicationContext.filesDir, AmbientAudio.DIR_PENDING_AUDIO)
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".b64") }
-        if (files.isNullOrEmpty()) return Result.success()
+        if (files.isNullOrEmpty()) return@withContext Result.success()
 
         var remaining = 0
         for (f in files) {
@@ -109,7 +115,7 @@ class PendingAudioWorker(
                 }
             }
         }
-        return if (remaining == 0) Result.success() else Result.retry()
+        return@withContext if (remaining == 0) Result.success() else Result.retry()
     }
 
     companion object {

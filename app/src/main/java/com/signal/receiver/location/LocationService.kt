@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
@@ -128,7 +129,13 @@ class LocationService : LifecycleService() {
             if (!shouldUpload(location)) return
             lastUploaded = location
             lastUploadAtMs = SystemClock.elapsedRealtime()
-            lifecycleScope.launch {
+            // v1.23.33 (kid ANR batch): this per-fix coroutine used to
+            // resume on the service's DEFAULT (Main) dispatcher — every
+            // 2-3 s fix for up to an hour re-ran the DataStore read, the
+            // Firestore write resume and the catch-up sweep on Main. IO
+            // now; the fused callback above stays on Main (cheap gate
+            // checks only).
+            lifecycleScope.launch(Dispatchers.IO) {
                 val app = (application as SignalApp)
                 val settings = app.settingsStore.data.first()
                 // v1.22.3 (audit H5 family): bounded write — offline this
@@ -355,7 +362,9 @@ class LocationService : LifecycleService() {
      * throws, never blocks the service, never touches the throttle state.
      */
     private fun seedFromLastLocation() {
-        lifecycleScope.launch {
+        // v1.23.33 (kid ANR batch): same IO hop as the per-fix coroutine
+        // (was the default Main dispatcher).
+        lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
                 val cached = fusedLocationClient.lastLocation.await()
                 if (cached == null) {

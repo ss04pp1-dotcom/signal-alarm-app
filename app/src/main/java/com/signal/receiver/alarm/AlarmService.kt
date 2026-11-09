@@ -27,11 +27,13 @@ import com.signal.receiver.ui.alarm.AlarmActivity
 import com.signal.receiver.util.AppMode
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.ForegroundGate
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Foreground service that drives the alarm while the user is being alerted.
@@ -337,7 +339,14 @@ class AlarmService : LifecycleService() {
             // v1.22.3 (audit correctness): the persisted Alarm Volume setting
             // is finally APPLIED (it used to be ignored — every alarm forced
             // MAX regardless of the Settings slider).
-            audio.start(settings.alarmSoundUri.ifBlank { null }, settings.alarmVolume)
+            // v1.23.33 (kid ANR batch): the siren ladder — the RingtoneManager
+            // provider query plus up to three SYNCHRONOUS MediaPlayer.prepare()
+            // candidates — used to run on this service's MAIN dispatcher (the
+            // classic frozen-siren ANR on a slow/cold provider). It runs on IO
+            // now; vibration stays inline (one binder call).
+            withContext(Dispatchers.IO) {
+                audio.start(settings.alarmSoundUri.ifBlank { null }, settings.alarmVolume)
+            }
             vibration.start(settings.vibrationEnabled)
         }
         _running.value = true

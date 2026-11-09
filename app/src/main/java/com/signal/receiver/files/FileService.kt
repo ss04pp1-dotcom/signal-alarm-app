@@ -632,11 +632,16 @@ class FileService : LifecycleService() {
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
         val pm = getSystemService<PowerManager>() ?: return
-        // 5 min covers the 20 MB cap at the slowest realistic pace.
+        // v1.23.33 (kid ANR batch): the lease used to be 5 min while the
+        // LEGAL worst case is 64 chunks x 45 s of slow-but-succeeding
+        // writes ≈ 48 min — the CPU lock lapsed mid-download on aggressive
+        // ROMs while the service stayed foreground. 50 min covers the worst
+        // case; a fast download still releases it early in the work
+        // finally (unchanged).
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::FileService",
-        ).apply { acquire(5 * 60_000L) }
+        ).apply { acquire(50 * 60_000L) }
     }
 
     private fun stopSelfClean() {
@@ -650,8 +655,9 @@ class FileService : LifecycleService() {
      * +5 min (v1.22.23 audit: was +60 s — a 20 MB download on a slow
      * network or a backgrounded owner app routinely outlived 60 s, and the
      * kid then deleted chunks the owner was STILL downloading, killing the
-     * transfer mid-flight; 5 min matches the wake-lock ceiling comment
-     * above) and the 4-minute grace warm-hold that keeps the process
+     * transfer mid-flight; the sweep is chunk-deletion timing, independent
+     * of the CPU lease — see acquireWakeLock) and the 4-minute grace warm-hold
+     * that keeps the process
      * responsive for the owner's NEXT command (the v1.10.9 restart fix,
      * applied to file browsing).
      */

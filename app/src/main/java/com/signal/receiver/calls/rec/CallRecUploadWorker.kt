@@ -1,6 +1,7 @@
 package com.signal.receiver.calls.rec
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
@@ -17,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.io.RandomAccessFile
 
 /**
  * v1.23.0 KID SIDE — the durable upload queue for call recordings.
@@ -47,6 +49,9 @@ class CallRecUploadWorker(
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val app = SignalApp.get(applicationContext)
+        // v1.23.33 (kid ANR batch): one doWork's soft time budget (see
+        // RUN_BUDGET_MS below).
+        val runStartMs = SystemClock.elapsedRealtime()
 
         // Dead-weight sweep first: audio orphaned by a mid-call process
         // death (no meta was ever written).
@@ -56,14 +61,26 @@ class CallRecUploadWorker(
         if (entries.isEmpty()) return@withContext Result.success()
 
         var remaining = 0
+        var budgetHit = false
         for ((entry, file) in entries) {
-            val bytes = runCatching { file.readBytes() }.getOrNull()
-            if (bytes == null || bytes.isEmpty()) {
+            if (budgetHit) break
+            // v1.23.33 (kid ANR batch — memory + budget): the whole
+            // recording used to be read into RAM (file.readBytes() — up
+            // to the 2 h cap's ~14 MB, cap-math 32 MB) and one doWork
+            // could legally run 64 chunk writes x 60 s ceilings = 64+
+            // minutes. Each chunk is now read from disk as its own
+            // <=512 KB slice (peak RAM = ONE chunk, exactly the old
+            // copyOfRange footprint), and the run stops at RUN_BUDGET_MS
+            // — the remainder waits for the worker's own retry/backoff;
+            // chunks are idempotent set()s, so a resumed run just
+            // re-pushes the same bytes.
+            val fLen = file.length()
+            if (fLen == 0L) {
                 // Empty/gone audio — drop the pair, never block the queue.
                 runCatching { CallRecStore.remove(applicationContext, entry.recId) }
                 continue
             }
-            if (entry.silent && bytes.size < 2048) {
+            if (entry.silent && fLen < 2048) {
                 // Under a second of digital silence — not worth a single
                 // write. Dropped locally, honestly.
                 runCatching { CallRecStore.remove(applicationContext, entry.recId) }
@@ -74,8 +91,8 @@ class CallRecUploadWorker(
             // (the 2 h recorder cap makes hitting it impossible in
             // practice; the cap exists so a corrupted giant file can
             // never loop the worker forever).
-            val needed = ((bytes.size + CallRec.CALLREC_CHUNK_BYTES - 1) /
-                CallRec.CALLREC_CHUNK_BYTES)
+            val needed = ((fLen + CallRec.CALLREC_CHUNK_BYTES - 1) /
+                CallRec.CALLREC_CHUNK_BYTES).toInt()
             // v1.23.33 (audit M-45): the cap no longer truncates SILENTLY.
             // The old code uploaded the first N chunks but wrote the FULL
             // byte count into the meta — the owner's byte-verify (new in
@@ -88,34 +105,71 @@ class CallRecUploadWorker(
                 Log.w(
                     TAG,
                     "recording ${entry.recId} exceeds the chunk cap " +
-                        "(${bytes.size} B) — uploading the first " +
+                        "($fLen B) — uploading the first " +
                         "${CallRec.CALLREC_MAX_CHUNKS} chunk(s) honestly"
                 )
             }
             val chunks = needed.coerceAtMost(CallRec.CALLREC_MAX_CHUNKS)
-            val sentBytes = if (capBitten) {
-                chunks * CallRec.CALLREC_CHUNK_BYTES
+            val sentBytes: Long = if (capBitten) {
+                chunks.toLong() * CallRec.CALLREC_CHUNK_BYTES
             } else {
-                bytes.size
+                fLen
             }
 
             var failed = false
-            for (seq in 0 until chunks) {
-                val from = seq * CallRec.CALLREC_CHUNK_BYTES
-                val to = minOf(from + CallRec.CALLREC_CHUNK_BYTES, bytes.size)
-                val payload = PayloadCrypto.encryptToPayload(bytes.copyOfRange(from, to))
-                val written = withTimeoutOrNull(60_000L) {
-                    app.firestoreRepository.writeCallRecChunk(entry.recId, seq, payload)
+            var dropped = false
+            val input = runCatching { RandomAccessFile(file, "r") }.getOrNull()
+            if (input == null) {
+                // Unreadable today — the old readBytes() failure dropped
+                // the pair the same way.
+                runCatching { CallRecStore.remove(applicationContext, entry.recId) }
+                continue
+            }
+            try {
+                for (seq in 0 until chunks) {
+                    if (SystemClock.elapsedRealtime() - runStartMs > RUN_BUDGET_MS) {
+                        budgetHit = true
+                        Log.i(
+                            TAG,
+                            "run budget reached mid-queue (at ${entry.recId}) — " +
+                                "resuming on the next run"
+                        )
+                        break
+                    }
+                    val from = seq * CallRec.CALLREC_CHUNK_BYTES
+                    val to = minOf(from + CallRec.CALLREC_CHUNK_BYTES, fLen.toInt())
+                    val buf = ByteArray(to - from)
+                    var off = 0
+                    while (off < buf.size) {
+                        val n = input.read(buf, off, buf.size - off)
+                        if (n <= 0) break
+                        off += n
+                    }
+                    if (off < buf.size) {
+                        // The file shrank mid-read (corrupt/truncated) —
+                        // drop the pair, never retry forever.
+                        Log.w(TAG, "recording ${entry.recId} truncated mid-read — dropping")
+                        runCatching { CallRecStore.remove(applicationContext, entry.recId) }
+                        dropped = true
+                        break
+                    }
+                    val payload = PayloadCrypto.encryptToPayload(buf)
+                    val written = withTimeoutOrNull(60_000L) {
+                        app.firestoreRepository.writeCallRecChunk(entry.recId, seq, payload)
+                    }
+                    if (written == null || written.isFailure) {
+                        failed = true
+                        break
+                    }
                 }
-                if (written == null || written.isFailure) {
-                    failed = true
-                    break
-                }
+            } finally {
+                runCatching { input.close() }
             }
 
-            if (failed) {
+            if (dropped) continue
+            if (failed || budgetHit) {
                 remaining++
-                Log.w(TAG, "chunk upload failed for ${entry.recId} — will retry")
+                Log.w(TAG, "chunk upload not complete for ${entry.recId} — will retry")
                 continue
             }
 
@@ -129,7 +183,7 @@ class CallRecUploadWorker(
                 name = entry.name,
                 dir = entry.dir,
                 durSec = entry.durSec,
-                bytes = sentBytes.toLong(),
+                bytes = sentBytes,
                 chunkCount = chunks,
                 format = entry.format,
                 silent = entry.silent,
@@ -153,6 +207,15 @@ class CallRecUploadWorker(
 
     companion object {
         private const val TAG = "CallRecUploadWorker"
+
+        /**
+         * v1.23.33 (kid ANR batch): one doWork's soft time budget. The old
+         * whole-file loop could legally run 64 chunk writes x 60 s
+         * ceilings — over an hour in one worker invocation. Past the
+         * budget the run returns retry(); the next run re-lists the queue
+         * and re-pushes the same idempotent chunk docs.
+         */
+        private const val RUN_BUDGET_MS = 8 * 60_000L
 
         /** Enqueue/refresh. Safe to call repeatedly (REPLACE re-arms an
          *  old long-backoff schedule the same way PendingAudioWorker's

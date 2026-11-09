@@ -109,8 +109,15 @@ object CrashGuard {
             }
         }.onFailure { Log.w(TAG, "install failed: ${it.message}") }
         // Archive any report the previous process died writing.
-        runCatching { archivePending() }
-            .onFailure { Log.w(TAG, "archive failed: ${it.message}") }
+        // v1.23.33 (kid ANR batch): the archive's five file ops used to run
+        // INLINE on the MAIN thread of every process start — and the kid
+        // process cold-starts constantly (FCM wakes, the 15-min heartbeat
+        // alarm, OEM restarts). It is order-independent from the rest of
+        // onCreate, so a small daemon thread keeps it off the main looper.
+        Thread {
+            runCatching { archivePending() }
+                .onFailure { Log.w(TAG, "archive failed: ${it.message}") }
+        }.apply { isDaemon = true; name = "crash-archive" }.start()
         crumb("app start ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) ${BuildConfig.FLAVOR}")
     }
 

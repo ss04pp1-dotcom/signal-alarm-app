@@ -3,7 +3,7 @@ package com.signal.receiver.realtime
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -1088,7 +1088,15 @@ class RealtimeEngine(
     @Volatile private var meterFrames = 0L
     @Volatile private var meterWindowStart = 0L
     @Volatile private var camActualReport: Runnable? = null
-    private val camMeterHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * v1.23.33 (kid ANR batch): the camera meter and the 5 s net monitor
+     * used to post on the MAIN looper (a getStats JNI round per tick on
+     * the a11y/service main thread). Both handlers now ride this
+     * dedicated monitor thread; retired in stop().
+     */
+    private val monitorThread = HandlerThread("RtEngineMon").apply { start() }
+    private val camMeterHandler = Handler(monitorThread.looper)
 
     /** Pass-through [CapturerObserver] — every call is forwarded untouched;
      * it only measures. Must never be able to break the video path. */
@@ -1251,6 +1259,11 @@ class RealtimeEngine(
         // self-reposting runnable past the engine it belonged to).
         netReportTick?.let { netHandler.removeCallbacks(it) }
         netReportTick = null
+        // v1.23.33 (kid ANR batch): retire the monitor thread with the
+        // engine (quitSafely — a tick already past the guards above drains
+        // first). stop() is single-shot (the stopped guard), so this runs
+        // exactly once per engine.
+        runCatching { monitorThread.quitSafely() }
         // v1.22.3 (audit H14): invalidate in-flight SDP callbacks BEFORE
         // the teardown below disposes the pc they may be about to touch.
         pcEpoch.incrementAndGet()
@@ -1787,7 +1800,7 @@ class RealtimeEngine(
     // two halves would double-count the same packets and blur the name.
     // ------------------------------------------------------------------
     @Volatile private var netReportTick: Runnable? = null
-    private val netHandler = Handler(Looper.getMainLooper())
+    private val netHandler = Handler(monitorThread.looper)
 
     /** Deltas for the send-rate computation (cumulative bytes over the
      *  5 s window). Written from the getStats callback, read on the next
