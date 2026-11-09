@@ -43,6 +43,12 @@ for a in v["assets"]:
         f.write(data)
     z = zipfile.ZipFile(path)
     bad = z.testzip()
+    # v1.23.33 (audit L-83): a CORRUPT zip used to print "CORRUPT" and still
+    # exit 0 — the red state was painted green and a broken artifact could
+    # ride downstream as a verified release.
+    if bad is not None:
+        print(f"FATAL: corrupt zip entry {bad} — refusing to verify a broken artifact")
+        sys.exit(1)
     mf = z.read("AndroidManifest.xml")
     print(f"    saved -> {path} ({len(data)} bytes)")
-    print(f"    zip: {'OK' if bad is None else 'CORRUPT ' + bad} | manifest carries 1.23.31: {b'1.23.31' in mf}")
+    print(f"    zip: OK | manifest carries 1.23.31: {b'1.23.31' in mf}")

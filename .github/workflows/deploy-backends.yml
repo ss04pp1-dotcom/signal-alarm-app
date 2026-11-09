@@ -87,8 +87,8 @@ jobs:
       vercel: ${{ steps.filter.outputs.vercel }}
       rules: ${{ steps.filter.outputs.rules }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: filter
         with:
           filters: |
@@ -109,10 +109,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: '20' }
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with: { distribution: 'temurin', java-version: '17' }
       - name: Rules version gate (audit R4)
         run: |
@@ -122,8 +122,8 @@ jobs:
       - name: Run rules unit tests (Firestore emulator)
         working-directory: firestore-rules/tests
         run: |
-          npm install --no-fund --no-audit
-          npm i -g firebase-tools@13
+          npm ci --no-fund --no-audit
+          npm i -g firebase-tools@13.35.1  # M-67: exact pin (major-only floated)
           npm test
       - name: Summary
         run: |
@@ -139,8 +139,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Check required secrets
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -156,7 +155,7 @@ jobs:
 
       # v1.21.1: Node 22 — wrangler 4.x (pinned by the committed lockfile)
       # requires >=22; on Node 20 every deploy/secret-put refuses to run.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: '22' }
 
       # v1.23.32 (audit H-19): the Worker used to auto-deploy with ZERO
@@ -231,7 +230,7 @@ jobs:
           # step got this fix in v1.22.10; the worker + vercel steps now
           # match it.
           set -o pipefail
-          npm install
+          npm ci
           npx wrangler deploy | tee /tmp/deploy.log
           URL="$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' /tmp/deploy.log | head -1 || true)"
           if [ -n "$URL" ]; then
@@ -396,8 +395,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: '20' }
       - name: Check Vercel secrets
         id: vcheck
@@ -430,13 +429,13 @@ jobs:
             echo "::error::OWNER_EMAIL secret not set — the Vercel function fails closed without it (v1.19.11). Set it to the shared account's email and re-run."
             exit 1
           fi
-          npx vercel@latest env rm OWNER_EMAIL production -y --token "$VERCEL_TOKEN" >/dev/null 2>&1 || true
-          printf '%s' "$OWNER_EMAIL" | npx vercel@latest env add OWNER_EMAIL production --token "$VERCEL_TOKEN"
-          npx vercel@latest pull --yes --environment=production --token "$VERCEL_TOKEN" >/dev/null
-          npx vercel@latest build --prod --token "$VERCEL_TOKEN" >/dev/null
+          npx vercel@65.12.1 env rm OWNER_EMAIL production -y --token "$VERCEL_TOKEN" >/dev/null 2>&1 || true
+          printf '%s' "$OWNER_EMAIL" | npx vercel@65.12.1 env add OWNER_EMAIL production --token "$VERCEL_TOKEN"
+          npx vercel@65.12.1 pull --yes --environment=production --token "$VERCEL_TOKEN" >/dev/null
+          npx vercel@65.12.1 build --prod --token "$VERCEL_TOKEN" >/dev/null
           # v1.22.14 (audit C1): pipefail — see the Deploy Worker step.
           set -o pipefail
-          npx vercel@latest deploy --prebuilt --prod --token "$VERCEL_TOKEN" | tee /tmp/vercel.log
+          npx vercel@65.12.1 deploy --prebuilt --prod --token "$VERCEL_TOKEN" | tee /tmp/vercel.log
           URL="$(grep -oE 'https://[a-z0-9.-]+\.vercel\.app' /tmp/vercel.log | head -1 || true)"
           echo "VERCEL_URL=$URL" >> "$GITHUB_ENV"
       - name: Smoke-test the deployment (B6)
@@ -461,10 +460,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: '20' }
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with: { distribution: 'temurin', java-version: '17' }
 
       - name: Prepare service account + project id
@@ -518,7 +517,7 @@ jobs:
         env:
           GOOGLE_APPLICATION_CREDENTIALS: /tmp/sa.json
         run: |
-          npm i -g firebase-tools@13
+          npm i -g firebase-tools@13.35.1  # M-67: exact pin (major-only floated)
           # A direct delete builds no container -> no Artifact Registry / no
           # billing. If the SA lacks permission this fails softly and the
           # receiver-side signalId dedup keeps hiding the duplicate pushes.
@@ -536,7 +535,7 @@ jobs:
         env:
           GOOGLE_APPLICATION_CREDENTIALS: /tmp/sa.json
         run: |
-          npm i -g firebase-tools@13
+          npm i -g firebase-tools@13.35.1  # M-67: exact pin (major-only floated)
           # v1.22.10: the old check grepped for the word "error" ANYWHERE in
           # the log — firebase-tools' own informational line "checking
           # firestore.rules for compilation errors..." contains "errors", so

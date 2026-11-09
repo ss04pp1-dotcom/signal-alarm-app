@@ -97,8 +97,10 @@ check("owner text maps keyguard_biometrics_refused",
 
 print("== 5. AUTO-UNLOCK (owner point 4) ==")
 cp = read(f"{APP}/realtime/ControlProtocol.kt")
+# v1.23.33 (audit L-84): the first conjunct was a TAUTOLOGY — a constant
+# .replace() of itself always compared '' == '' and always passed; the
+# regex below was the only real check. The masquerade is gone.
 check('KEYS carries "bright"',
-      '"bright" in ControlProtocol.KEYS'.replace('"bright" in ControlProtocol.KEYS', '') == '' and
       re.search(r'val KEYS = setOf\([^)]*"bright"', cp) is not None)
 rt = read(f"{APP}/realtime/RealtimeService.kt")
 check("brightenControlDisplay swaps the dim layers",

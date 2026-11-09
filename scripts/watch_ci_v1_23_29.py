@@ -8,7 +8,7 @@ import time
 import urllib.request
 
 REPO = "ss04pp1-dotcom/signal-alarm-app"
-SHA = "888e083"
+SHA = "888e083"  # the v1.23.29 release commit itself (docstring checked: no drift)
 
 
 def token():
@@ -53,13 +53,19 @@ def main():
         print("NO RUN FOUND for", SHA)
         sys.exit(1)
     print(f"run {run['id']} ({run['name']}) status={run['status']}")
-    while True:
+    # v1.23.33 (audit L-83): the poll was UNBOUNDED — a wedged run kept this
+    # watcher alive forever. 4 h is generous (the longest green build on
+    # record is well under 30 min); past it the watcher exits red.
+    deadline = time.time() + 4 * 3600
+    while time.time() < deadline:
         time.sleep(30)
         r = api(f"actions/runs/{run['id']}")
         if r["status"] == "completed":
             print(f"COMPLETED: {r['conclusion']}")
             sys.exit(0 if r["conclusion"] == "success" else 2)
         print(f"  …{r['status']} ({r['run_started_at']})")
+    print("TIMEOUT after 4h — run never completed")
+    sys.exit(3)
 
 
 if __name__ == "__main__":
