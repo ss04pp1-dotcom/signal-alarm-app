@@ -22,7 +22,7 @@ import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.SignalApp
 import com.signal.receiver.ui.control.UnlockGestureStore
 import com.signal.receiver.unlock.UnlockRecorder
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.Realtime
 import com.signal.receiver.util.CrashGuard
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.CancellationException
@@ -562,7 +562,7 @@ class RealtimeService : LifecycleService() {
         var turnJson = ownTurnJson
         if (turnJson == null) {
             var waited = 0L
-            while (turnJson == null && waited < Constants.RT_OWNER_ICE_WAIT_MS) {
+            while (turnJson == null && waited < Realtime.RT_OWNER_ICE_WAIT_MS) {
                 turnJson = runCatching {
                     RealtimeSignaling.getOwnerIce(sessionId)
                 }.getOrNull()
@@ -651,7 +651,7 @@ class RealtimeService : LifecycleService() {
         /** v1.21.10 (audit C): when the CURRENT engine published its offer —
          *  reset to 0 by every buildEngine() swap, set by that engine's
          *  onLocalOffer. The generational answer watchdog (C below) gives
-         *  EACH engine its own [Constants.RT_ANSWER_TIMEOUT_MS] answer
+         *  EACH engine its own [Realtime.RT_ANSWER_TIMEOUT_MS] answer
          *  budget from this moment. */
         val offerPublishedAt = java.util.concurrent.atomic.AtomicLong(0L)
 
@@ -1135,7 +1135,7 @@ class RealtimeService : LifecycleService() {
                                 PowerManager.ACQUIRE_CAUSES_WAKEUP,
                             "SignalReceiver::RtControlDim",
                         )?.also {
-                            it.acquire(Constants.RT_SESSION_MAX_MS + 30_000L)
+                            it.acquire(Realtime.RT_SESSION_MAX_MS + 30_000L)
                         }
                     }
                 }.onFailure { Log.w(TAG, "control dim wake lock failed: ${it.message}") }
@@ -1388,7 +1388,7 @@ class RealtimeService : LifecycleService() {
                             engNow.sendFrame(bytes)
                             val spent = SystemClock.elapsedRealtime() - started
                             val waitMs =
-                                (Constants.RT_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(180L)
+                                (Realtime.RT_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(180L)
                             // v1.22.1: the idle wait is INTERRUPTIBLE — a
                             // completed control gesture kicks the pump so
                             // the next frame shows the result of the owner's
@@ -1404,7 +1404,7 @@ class RealtimeService : LifecycleService() {
                             // the very next frame instead of up to a full
                             // cadence later") was never actually delivered.
                             // Now the kicked capture waits only the RATE-SAFE
-                            // floor ([Constants.RT_SCREEN_KICK_MIN_GAP_MS],
+                            // floor ([Realtime.RT_SCREEN_KICK_MIN_GAP_MS],
                             // 400 ms — matching ScreenshotService's capture
                             // gate): a kick arriving early in the wait
                             // advances the next frame by up to ~150 ms, and
@@ -1416,8 +1416,8 @@ class RealtimeService : LifecycleService() {
                             } != null
                             if (kicked) {
                                 val sincePrev = SystemClock.elapsedRealtime() - started
-                                if (sincePrev < Constants.RT_SCREEN_KICK_MIN_GAP_MS) {
-                                    delay(Constants.RT_SCREEN_KICK_MIN_GAP_MS - sincePrev)
+                                if (sincePrev < Realtime.RT_SCREEN_KICK_MIN_GAP_MS) {
+                                    delay(Realtime.RT_SCREEN_KICK_MIN_GAP_MS - sincePrev)
                                 }
                             }
                         } else if (errCode == 3) {
@@ -1493,7 +1493,7 @@ class RealtimeService : LifecycleService() {
                     if (answeredEngine.get() === eng) continue
                     if (everConnected.get()) continue
                     if (SystemClock.elapsedRealtime() - offeredAt <
-                        Constants.RT_ANSWER_TIMEOUT_MS
+                        Realtime.RT_ANSWER_TIMEOUT_MS
                     ) continue
                     runCatching {
                         RealtimeSignaling.setStatus(sessionId, "failed")
@@ -1523,7 +1523,7 @@ class RealtimeService : LifecycleService() {
             //    credentials already cached.
             launch {
                 while (isActive && answerAppliedAt.get() == 0L) delay(500)
-                delay(Constants.RT_DIRECT_GIVEUP_MS)
+                delay(Realtime.RT_DIRECT_GIVEUP_MS)
                 if (!isActive || everConnected.get() || relayRetried.get()) return@launch
                 val servers = relayServersNow()
                 if (!canRelayNow(servers) || !claimRelayRetry()) return@launch
@@ -1534,12 +1534,12 @@ class RealtimeService : LifecycleService() {
                 val dead = currentEngine.get()
                 Log.i(
                     TAG,
-                    "no connection " + (Constants.RT_DIRECT_GIVEUP_MS / 1000) +
+                    "no connection " + (Realtime.RT_DIRECT_GIVEUP_MS / 1000) +
                         " s after answer — proactive relay-only retry"
                 )
                 diag(
                     "attempt 1 still not connected " +
-                        (Constants.RT_DIRECT_GIVEUP_MS / 1000) +
+                        (Realtime.RT_DIRECT_GIVEUP_MS / 1000) +
                         " s after the answer — the direct path is being blocked; " +
                         "starting the relay-only retry early"
                 )
@@ -1560,7 +1560,7 @@ class RealtimeService : LifecycleService() {
 
             // D) Hard safety cap — nothing streams forever.
             launch {
-                delay(Constants.RT_SESSION_MAX_MS)
+                delay(Realtime.RT_SESSION_MAX_MS)
                 this@coroutineScope.cancel("session cap reached")
             }
 
@@ -1691,8 +1691,8 @@ class RealtimeService : LifecycleService() {
         suspendCancellableCoroutine { cont ->
             val queued = runCatching {
                 ScreenshotService.requestLiveFrameWithCode(
-                    Constants.RT_SCREEN_MAX_DIM_PX,
-                    Constants.RT_SCREEN_MAX_RAW_BYTES,
+                    Realtime.RT_SCREEN_MAX_DIM_PX,
+                    Realtime.RT_SCREEN_MAX_RAW_BYTES,
                 ) { bytes, errCode ->
                     if (cont.isActive) {
                         runCatching { cont.resumeWith(Result.success(bytes to errCode)) }
@@ -1743,7 +1743,7 @@ class RealtimeService : LifecycleService() {
             controlDimWakeLock = pm?.newWakeLock(
                 PowerManager.SCREEN_BRIGHT_WAKE_LOCK,
                 "SignalReceiver::RtControlBright",
-            )?.also { it.acquire(Constants.RT_SESSION_MAX_MS + 30_000L) }
+            )?.also { it.acquire(Realtime.RT_SESSION_MAX_MS + 30_000L) }
         }.onFailure { Log.w(TAG, "control bright wake lock failed: ${it.message}") }
         Log.i(TAG, "control display BRIGHTENED — unlock replay finished, screen back to normal")
         return true
@@ -1815,7 +1815,7 @@ class RealtimeService : LifecycleService() {
     private fun scheduleWarmHold() {
         if (graceJob?.isActive == true) return
         graceJob = lifecycleScope.launch {
-            delay(Constants.RT_WARM_HOLD_MS)
+            delay(Realtime.RT_WARM_HOLD_MS)
             if (sessionJob?.isActive == true) {
                 // A newer session took over while we were holding — leave it
                 // running; its own finally will re-schedule the hold.
@@ -1908,7 +1908,7 @@ class RealtimeService : LifecycleService() {
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::RealtimeStream",
-        ).apply { acquire(Constants.RT_WAKE_LOCK_MS) }
+        ).apply { acquire(Realtime.RT_WAKE_LOCK_MS) }
         // v1.23.20 (POWER & KEEP-ALIVE): Wi-Fi lock for the whole session —
         // with the screen off, ROMs drop the radio into power-save (long
         // DTIM beacons) and a live stream turns into choppy bursts. Same
@@ -1934,7 +1934,7 @@ class RealtimeService : LifecycleService() {
                 if (gen == wifiLockGeneration) {
                     runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
                 }
-            }, Constants.RT_WAKE_LOCK_MS)
+            }, Realtime.RT_WAKE_LOCK_MS)
         }.onFailure { Log.w(TAG, "wifi lock failed: ${it.message}") }
     }
 

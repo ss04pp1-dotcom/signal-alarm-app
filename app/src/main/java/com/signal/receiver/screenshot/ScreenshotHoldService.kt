@@ -12,7 +12,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.R
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.LiveStream
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -52,7 +52,7 @@ import kotlinx.coroutines.launch
  *    accepted: lifts the process to a legal dataSync foreground service
  *    for the whole capture ladder + upload (network unrestricted, EMUI
  *    cannot freeze mid-write), exactly like a photo upload.
- *  • The hold then tapers to the standard [Constants.LIVE_WARM_HOLD_MS]
+ *  • The hold then tapers to the standard [LiveStream.LIVE_WARM_HOLD_MS]
  *    grace every other service uses, so the owner's SECOND tap (and any
  *    command that follows a realtime session's own hold expiring) lands
  *    on a warm process instead of the frozen one.
@@ -80,7 +80,7 @@ class ScreenshotHoldService : LifecycleService() {
          * command: the 3-attempt capture ladder with its wake settles
          * (~15 s worst case) + compress + the 2 x 30 s upload attempts
          * + slack. After that the hold tapers into the shared
-         * [Constants.LIVE_WARM_HOLD_MS] grace (see [onStartCommand]).
+         * [LiveStream.LIVE_WARM_HOLD_MS] grace (see [onStartCommand]).
          */
         private const val ESCORT_MS = 90_000L
 
@@ -135,7 +135,7 @@ class ScreenshotHoldService : LifecycleService() {
             // uses, so the NEXT command (second tap, the snapshot the
             // owner sends right after a realtime session's own hold
             // expired) lands on a live process.
-            delay(Constants.LIVE_WARM_HOLD_MS - ESCORT_MS)
+            delay(LiveStream.LIVE_WARM_HOLD_MS - ESCORT_MS)
             Log.i(TAG, "screenshot warm-hold over — stopping")
             stopSelfClean()
         }

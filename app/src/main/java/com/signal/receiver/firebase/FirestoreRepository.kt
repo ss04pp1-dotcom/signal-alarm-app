@@ -25,6 +25,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import org.json.JSONObject
 import kotlinx.coroutines.flow.first
+import com.signal.receiver.util.CallRec
+import com.signal.receiver.util.LiveStream
 
 /**
  * Thin async wrapper around FirebaseFirestore. All network operations are
@@ -1003,7 +1005,7 @@ class FirestoreRepository(
                     "status" to "chunk",
                     // Chunk-shape fields (pass the fixed v1.19.3+ rules and
                     // drive the owner's liveStreamId equality query).
-                    Constants.LIVE_FIELD_STREAM_ID to streamSignalId,
+                    LiveStream.LIVE_FIELD_STREAM_ID to streamSignalId,
                     "seq" to seq,
                     "kind" to kind,
                     "did" to myDid,
@@ -1022,7 +1024,7 @@ class FirestoreRepository(
         onError: (Throwable) -> Unit = {},
     ): kotlinx.coroutines.flow.Flow<Nothing?> = kotlinx.coroutines.flow.callbackFlow {
         val reg = fs.collection(Constants.FS_COLLECTION_SIGNALS)
-            .whereEqualTo(Constants.LIVE_FIELD_STREAM_ID, streamSignalId)
+            .whereEqualTo(LiveStream.LIVE_FIELD_STREAM_ID, streamSignalId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     onError(error)
@@ -1105,7 +1107,7 @@ class FirestoreRepository(
                 // the merged auto single-field indexes serve it (no
                 // composite index needed).
                 var q = fs.collection(Constants.FS_COLLECTION_SIGNALS)
-                    .whereEqualTo(Constants.LIVE_FIELD_STREAM_ID, streamSignalId)
+                    .whereEqualTo(LiveStream.LIVE_FIELD_STREAM_ID, streamSignalId)
                 if (AppMode.KID) {
                     val myDid = settingsStore.data.first().deviceId
                     if (myDid.isNotBlank()) {
@@ -1490,7 +1492,7 @@ class FirestoreRepository(
     )
 
     private fun callRecDocRef(recId: String): com.google.firebase.firestore.DocumentReference =
-        fs.collection(Constants.FS_COLLECTION_CALL_RECS).document(recId)
+        fs.collection(CallRec.FS_COLLECTION_CALL_RECS).document(recId)
 
     /**
      * Kid side: create (or idempotently overwrite) one recording's META doc.
@@ -1500,7 +1502,7 @@ class FirestoreRepository(
      */
     suspend fun createCallRecMeta(meta: CallRecMeta): Result<Unit> = runCatching {
         val myDid = settingsStore.data.first().deviceId
-        fs.collection(Constants.FS_COLLECTION_CALL_RECS)
+        fs.collection(CallRec.FS_COLLECTION_CALL_RECS)
             .document(meta.recId)
             .set(
                 mapOf(
@@ -1514,7 +1516,7 @@ class FirestoreRepository(
                     "dir" to if (meta.dir in listOf("in", "out", "unknown")) meta.dir else "unknown",
                     "durSec" to meta.durSec.coerceIn(0L, 14400L),
                     "bytes" to meta.bytes.coerceIn(0L, 67_108_864L),
-                    "chunkCount" to meta.chunkCount.coerceIn(0, Constants.CALLREC_MAX_CHUNKS),
+                    "chunkCount" to meta.chunkCount.coerceIn(0, CallRec.CALLREC_MAX_CHUNKS),
                     "format" to meta.format.take(7),
                     "silent" to meta.silent,
                     "src" to meta.src.take(31),
@@ -1531,7 +1533,7 @@ class FirestoreRepository(
      */
     suspend fun writeCallRecChunk(recId: String, seq: Int, dataPayload: String): Result<Unit> = runCatching {
         val myDid = settingsStore.data.first().deviceId
-        fs.collection(Constants.FS_COLLECTION_CALL_RECS)
+        fs.collection(CallRec.FS_COLLECTION_CALL_RECS)
             .document("${recId}__c$seq")
             .set(
                 mapOf(
@@ -1552,9 +1554,9 @@ class FirestoreRepository(
      */
     suspend fun listCallRecMetas(did: String? = null): Result<List<CallRecMeta>> = runCatching {
         val q = if (did.isNullOrBlank()) {
-            fs.collection(Constants.FS_COLLECTION_CALL_RECS)
+            fs.collection(CallRec.FS_COLLECTION_CALL_RECS)
         } else {
-            fs.collection(Constants.FS_COLLECTION_CALL_RECS).whereEqualTo("did", did)
+            fs.collection(CallRec.FS_COLLECTION_CALL_RECS).whereEqualTo("did", did)
         }
         q.get().await().documents.mapNotNull { doc ->
             val recId = doc.getString("recId") ?: doc.id
@@ -1601,7 +1603,7 @@ class FirestoreRepository(
      */
     suspend fun deleteCallRecDocs(recId: String, chunkCount: Int): Result<Unit> = runCatching {
         var allChunksDeleted = true
-        for (seq in 0 until chunkCount.coerceIn(0, Constants.CALLREC_MAX_CHUNKS)) {
+        for (seq in 0 until chunkCount.coerceIn(0, CallRec.CALLREC_MAX_CHUNKS)) {
             val res = runCatching { callRecDocRef("${recId}__c$seq").delete().await() }
             if (res.isFailure) {
                 allChunksDeleted = false

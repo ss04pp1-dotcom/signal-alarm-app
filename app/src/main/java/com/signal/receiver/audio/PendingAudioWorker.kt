@@ -12,7 +12,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.signal.receiver.SignalApp
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.AmbientAudio
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -36,7 +36,7 @@ class PendingAudioWorker(
 
     override suspend fun doWork(): Result {
         val app = SignalApp.get(applicationContext)
-        val dir = File(applicationContext.filesDir, Constants.DIR_PENDING_AUDIO)
+        val dir = File(applicationContext.filesDir, AmbientAudio.DIR_PENDING_AUDIO)
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".b64") }
         if (files.isNullOrEmpty()) return Result.success()
 
@@ -128,7 +128,7 @@ class PendingAudioWorker(
         fun enqueue(context: Context) {
             runCatching {
                 WorkManager.getInstance(context).enqueueUniqueWork(
-                    Constants.WORK_NAME_PENDING_AUDIO,
+                    AmbientAudio.WORK_NAME_PENDING_AUDIO,
                     ExistingWorkPolicy.REPLACE,
                     OneTimeWorkRequestBuilder<PendingAudioWorker>()
                         .setConstraints(

@@ -24,6 +24,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import com.signal.receiver.util.Presence
 
 /**
  * v1.7.3 — SECOND delivery path for incoming signals (FCM bypass).
@@ -298,7 +299,7 @@ object SignalsListener {
         if (deviceId.isBlank()) return
         // Throttle: alarm + FCM + resume can all fire within seconds.
         synchronized(this) {
-            if (now - lastCatchUpAt < Constants.CATCHUP_MIN_INTERVAL_MS) return
+            if (now - lastCatchUpAt < Presence.CATCHUP_MIN_INTERVAL_MS) return
             lastCatchUpAt = now
         }
         // v1.22.14 (audit B2): PAGINATED catch-up. The old single 15-doc
@@ -317,7 +318,7 @@ object SignalsListener {
                     .collection(Constants.FS_COLLECTION_SIGNALS)
                     .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, deviceId)
                     .orderBy(Constants.FS_FIELD_CREATED_AT, Query.Direction.DESCENDING)
-                    .limit(Constants.CATCHUP_QUERY_LIMIT)
+                    .limit(Presence.CATCHUP_QUERY_LIMIT)
                 lastDoc?.let { q = q.startAfter(it) }
                 q.get().await()
             }.getOrNull()
@@ -333,7 +334,7 @@ object SignalsListener {
                 break
             }
             allDocs.addAll(snap.documents)
-            if (snap.documents.size < Constants.CATCHUP_QUERY_LIMIT) break
+            if (snap.documents.size < Presence.CATCHUP_QUERY_LIMIT) break
             lastDoc = snap.documents.last()
         }
         for (doc in allDocs) {

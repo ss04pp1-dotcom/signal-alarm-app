@@ -2,7 +2,8 @@ package com.signal.receiver.ui.sender
 
 import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.model.SignalType
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.AmbientAudio
+import com.signal.receiver.util.Presence
 import org.webrtc.VideoTrack
 
 // =============================================================================
@@ -305,7 +306,7 @@ data class SenderUiState(
     val targetDeviceId: String = "",
     /** All devices, newest lastSeen first. */
     val devices: List<DeviceInfo> = emptyList(),
-    /** Devices seen within [Constants.DEVICE_STALE_MS] — shown in the picker. */
+    /** Devices seen within [Presence.DEVICE_STALE_MS] — shown in the picker. */
     val activeDevices: List<DeviceInfo> = emptyList(),
     /** Devices not seen for 7+ days — hidden from the picker, manageable in the dialog. */
     val staleDevices: List<DeviceInfo> = emptyList(),
@@ -353,7 +354,7 @@ data class SenderUiState(
     val trackingActive: Boolean = false,
     val connection: ConnectionUiState = ConnectionUiState(),
     /** Owner-chosen ambient-audio duration (s) — 5..300, default 10. */
-    val audioDurationSec: Int = Constants.AUDIO_DURATION_DEFAULT_SEC,
+    val audioDurationSec: Int = AmbientAudio.AUDIO_DURATION_DEFAULT_SEC,
     val live: LiveStreamUiState = LiveStreamUiState(),
     /** v1.7.0 REALTIME (direct P2P) state. */
     val rt: RtUiState = RtUiState(),

@@ -19,7 +19,7 @@ import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.R
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.AppMode
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.CallRec
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -291,7 +291,7 @@ class CallRecService : LifecycleService() {
                 finalizeEntry(
                     recId, startedAt,
                     elapsedMs = System.currentTimeMillis() - startedAt,
-                    silent = maxAmplitude < Constants.CALLREC_SILENT_AMPLITUDE,
+                    silent = maxAmplitude < CallRec.CALLREC_SILENT_AMPLITUDE,
                     stoppedCleanly = clean,
                 )
             }
@@ -309,15 +309,15 @@ class CallRecService : LifecycleService() {
         // live recording.
         samplerJob = lifecycleScope.launch(Dispatchers.IO) {
             while (isActive && isRecording) {
-                delay(Constants.CALLREC_AMPLITUDE_POLL_MS)
+                delay(CallRec.CALLREC_AMPLITUDE_POLL_MS)
                 val cur = recorder ?: break
                 runCatching {
                     val a = cur.maxAmplitude
                     if (a > maxAmplitude) maxAmplitude = a
                 }
                 val elapsed = System.currentTimeMillis() - currentStartedAt
-                if (elapsed >= Constants.CALLREC_MAX_DURATION_SEC * 1000L) {
-                    Log.i(TAG, "recording $recId hit the ${Constants.CALLREC_MAX_DURATION_SEC / 3600} h safety cap")
+                if (elapsed >= CallRec.CALLREC_MAX_DURATION_SEC * 1000L) {
+                    Log.i(TAG, "recording $recId hit the ${CallRec.CALLREC_MAX_DURATION_SEC / 3600} h safety cap")
                     stopRecordingAndFinalize()
                     break
                 }
@@ -329,9 +329,9 @@ class CallRecService : LifecycleService() {
                 // normal finalize with the previous (closed) partial —
                 // the honest-silent badge, never a silent drop.
                 if (rotationsLeft > 0 &&
-                    maxAmplitude < Constants.CALLREC_SILENT_AMPLITUDE &&
+                    maxAmplitude < CallRec.CALLREC_SILENT_AMPLITUDE &&
                     System.currentTimeMillis() - attemptStartedAt >=
-                        Constants.CALLREC_RESCUE_GRACE_MS
+                        CallRec.CALLREC_RESCUE_GRACE_MS
                 ) {
                     if (!rotateSourceInCall()) {
                         stopRecordingAndFinalize()
@@ -445,7 +445,7 @@ class CallRecService : LifecycleService() {
         }
         val startedAt = currentStartedAt
         val elapsedMs = System.currentTimeMillis() - startedAt
-        val silent = maxAmplitude < Constants.CALLREC_SILENT_AMPLITUDE
+        val silent = maxAmplitude < CallRec.CALLREC_SILENT_AMPLITUDE
         // v1.23.33 (audit L-57): the finalize (CallLog provider query +
         // Keystore-backed writes) moves OFF the main thread — the ACTION_STOP
         // path used to run it right here on Main (StrictMode/ANR territory).
@@ -603,7 +603,7 @@ class CallRecService : LifecycleService() {
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::CallRec",
         ).apply {
-            acquire(Constants.CALLREC_MAX_DURATION_SEC * 1000L + 300_000L)
+            acquire(CallRec.CALLREC_MAX_DURATION_SEC * 1000L + 300_000L)
         }
     }
 

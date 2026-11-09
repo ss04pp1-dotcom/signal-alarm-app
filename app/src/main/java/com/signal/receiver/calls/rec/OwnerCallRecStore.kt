@@ -8,7 +8,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import com.signal.receiver.firebase.FirestoreRepository
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.CallRec
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -50,7 +50,7 @@ object OwnerCallRecStore {
     )
 
     private fun dir(ctx: Context): File =
-        File(ctx.filesDir, Constants.DIR_CALLREC_OWNED).apply { mkdirs() }
+        File(ctx.filesDir, CallRec.DIR_CALLREC_OWNED).apply { mkdirs() }
 
     fun audioFile(ctx: Context, recId: String): File? {
         val f = File(dir(ctx), recId + AUDIO_EXT)

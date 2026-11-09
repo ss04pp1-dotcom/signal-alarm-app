@@ -6,7 +6,7 @@ import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.NotifBuffer
 import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.serialization.Serializable
@@ -56,8 +56,8 @@ class KidNotificationListener : NotificationListenerService() {
 
         val entry = Buffer.Entry(
             pkg = sbn.packageName,
-            title = (title ?: "").take(Constants.NOTIF_TITLE_MAX_CHARS),
-            text = (text ?: "").take(Constants.NOTIF_TEXT_MAX_CHARS),
+            title = (title ?: "").take(NotifBuffer.NOTIF_TITLE_MAX_CHARS),
+            text = (text ?: "").take(NotifBuffer.NOTIF_TEXT_MAX_CHARS),
             ts = sbn.postTime,
         )
         io.execute { runCatching { Buffer.append(this, entry) } }
@@ -121,7 +121,7 @@ class KidNotificationListener : NotificationListenerService() {
         )
 
         private fun file(context: Context): File =
-            File(context.applicationContext.filesDir, "${Constants.DIR_NOTIF_BUFFER}/${Constants.FILE_NOTIF_BUFFER}")
+            File(context.applicationContext.filesDir, "${NotifBuffer.DIR_NOTIF_BUFFER}/${NotifBuffer.FILE_NOTIF_BUFFER}")
                 .also { it.parentFile?.mkdirs() }
 
         // ------------------------------------------------------------------
@@ -158,10 +158,10 @@ class KidNotificationListener : NotificationListenerService() {
             synchronized(ioLock) {
                 val list = (cached ?: readLocked(appCtx)).toMutableList()
                 list.add(entry)
-                val cutoff = System.currentTimeMillis() - Constants.NOTIF_BUFFER_TTL_MS
+                val cutoff = System.currentTimeMillis() - NotifBuffer.NOTIF_BUFFER_TTL_MS
                 cached = list
                     .filter { it.ts >= cutoff }
-                    .takeLast(Constants.NOTIF_BUFFER_MAX)
+                    .takeLast(NotifBuffer.NOTIF_BUFFER_MAX)
                 dirty = true
             }
             scheduleFlush(appCtx)

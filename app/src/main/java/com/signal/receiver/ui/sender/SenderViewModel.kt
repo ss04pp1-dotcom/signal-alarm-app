@@ -1,13 +1,8 @@
 package com.signal.receiver.ui.sender
 
-import android.content.ContentValues
-import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.signal.receiver.SignalApp
-import com.signal.receiver.files.FileBrowser
 import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.storage.OwnerMediaStore
@@ -28,7 +23,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -38,6 +32,11 @@ import com.signal.receiver.realtime.RtAudioRoute
 import com.signal.receiver.realtime.RealtimeService
 import com.signal.receiver.realtime.RealtimeSignaling
 import org.webrtc.VideoTrack
+import com.signal.receiver.util.AmbientAudio
+import com.signal.receiver.util.FileTransfer
+import com.signal.receiver.util.LiveStream
+import com.signal.receiver.util.Presence
+import com.signal.receiver.util.Realtime
 
 /** v1.6.1: overall wait limit for a screenshot reply from the receiver
  *  (covers wake + up to 3 capture attempts + 2 upload attempts). */
@@ -64,11 +63,12 @@ private const val LINK_POLL_MS = 6_000L
  *  60 s = "still waiting" hint cadence for every report-style card
  *  (usage/calls/notif/files + the device-list refresh poll); 30 s = the
  *  second-photo grace timer (old kids never write the completion marker);
- *  25 s = the slow-send status probe; 20 s = the live command stall hint. */
+ *  20 s = the live command stall hint. (The 25 s slow-send status probe
+ *  moved with the tracking controller — SenderTrackingController.kt,
+ *  audit H-21 phase 2.) */
 private const val REPORT_HINT_MS = 60_000L
 private const val DEVICE_REFRESH_MS = 60_000L
 private const val PHOTO_GRACE_MS = 30_000L
-private const val STATUS_PROBE_MS = 25_000L
 private const val LIVE_STALL_HINT_MS = 20_000L
 
 // v1.23.33 (audit H-21 phase 1): the live-PCM ceiling consts moved WITH
@@ -212,8 +212,8 @@ init {
         val sorted = devs.sortedByDescending { it.lastSeen }
         val next = _ui.value.copy(
             devices = sorted,
-            activeDevices = sorted.filter { now - it.lastSeen < Constants.DEVICE_STALE_MS },
-            staleDevices = sorted.filter { now - it.lastSeen >= Constants.DEVICE_STALE_MS },
+            activeDevices = sorted.filter { now - it.lastSeen < Presence.DEVICE_STALE_MS },
+            staleDevices = sorted.filter { now - it.lastSeen >= Presence.DEVICE_STALE_MS },
             loadingDevices = false,
         )
         // v1.19.14 (audit M2): fresh installs defaulted the picker to the
@@ -298,7 +298,7 @@ init {
     /**
      * v1.19.12 IDENTIFY RING — the definitive answer to "which entry is
      * which phone?". Sends a plain ALARM to the given device, lets it ring
-     * for [Constants.IDENTIFY_RING_MS], then auto-sends STOP. Deliberately
+     * for [Presence.IDENTIFY_RING_MS], then auto-sends STOP. Deliberately
      * uses only `alarm` + `stop` — the two OLDEST signal types — so the
      * phone rings correctly even if it still runs a pre-identify app build
      * (both flavors: kid rings with its STOP notification, full rings with
@@ -322,7 +322,7 @@ init {
                 identifyBusyFor = deviceId,
                 isError = false,
                 resultText = "Identify ring sent — that phone will ring loudly for " +
-                    "${Constants.IDENTIFY_RING_MS / 1000} seconds, then stop by itself. " +
+                    "${Presence.IDENTIFY_RING_MS / 1000} seconds, then stop by itself. " +
                     "Whichever phone just rang is THIS entry.",
             ) }
             var ringId: String? = null
@@ -344,7 +344,7 @@ init {
                 return@launch
             }
             // Let it ring…
-            kotlinx.coroutines.delay(Constants.IDENTIFY_RING_MS)
+            kotlinx.coroutines.delay(Presence.IDENTIFY_RING_MS)
             // v1.22.14: cancel-before-pickup — a phone that has not picked
             // the ring up yet (frozen process, delayed FCM) must never ring
             // it LATE and orphaned past the 6 s promise. Mark the still-
@@ -378,7 +378,7 @@ init {
                 identifyBusyFor = null,
                 isError = !stopped,
                 resultText = if (stopped)
-                    "Identify ring finished (auto-stopped after ${Constants.IDENTIFY_RING_MS / 1000} s). " +
+                    "Identify ring finished (auto-stopped after ${Presence.IDENTIFY_RING_MS / 1000} s). " +
                         "The phone that just rang is the entry you selected."
                 else
                     "The ring was sent, but the auto-stop may have failed — if that phone " +
@@ -689,7 +689,7 @@ init {
     }
     fun setAudioDurationSec(v: Int) {
         _ui.update { it.copy(
-            audioDurationSec = v.coerceIn(Constants.AUDIO_DURATION_MIN_SEC, Constants.AUDIO_DURATION_MAX_SEC)
+            audioDurationSec = v.coerceIn(AmbientAudio.AUDIO_DURATION_MIN_SEC, AmbientAudio.AUDIO_DURATION_MAX_SEC)
         ) }
     }
 
@@ -1487,14 +1487,28 @@ init {
 
     /** v1.22.5: toPlainBase64 moved to SenderVmParsers.kt (pure Base64 helper). */
 
-    private var trackingJob: Job? = null
+    // v1.23.33 (audit H-21 phase 2): the GPS tracking feature area (the
+    // START/STOP command pair, the location listener, the v1.22.3
+    // no-orphan device bookkeeping and the v1.22.16 stuck-at-sent probe)
+    // now lives in SenderTrackingController.kt — the SECOND controller out
+    // of this class (phase 1 was the live audio engine). The VM keeps the
+    // tracking/map UI state (trackingActive / targetLat / targetLng /
+    // targetLocationUpdatedAt in SenderUiState) and the shared generic
+    // observeStatus machinery the probe still reads through its lambda.
+    private val tracking = SenderTrackingController(
+        scope = viewModelScope,
+        app = app,
+        readState = { _ui.value },
+        updateState = { mut -> _ui.update(mut) },
+        observeStatus = { id, type -> observeStatus(id, type) },
+        observedProbe = { observedSignalId to observedStatus },
+    )
 
-    /** v1.22.3 (audit correctness): the device the ACTIVE tracking session
-     *  started on. A target switch mid-tracking used to ORPHAN the old
-     *  phone — it kept streaming location (and with the v1.22.3 session cap,
-     *  burning GPS for a full hour) while the eventual location_stop went
-     *  to the NEW target, which was never streaming. */
-    private var trackingDeviceId: String? = null
+    /** Start GPS tracking on the target phone (v1.22.13 direct-send path). */
+    fun startTracking() = tracking.startTracking()
+
+    /** Stop the active tracking session on ITS device (v1.22.3 guarantee). */
+    fun stopTracking() = tracking.stopTracking()
 
     /** v1.22.14: recent alarm/both signal ids (bounded ring buffer) — the
      *  STOP REMOTE ALARM button and the identify-ring's auto-stop mark the
@@ -1513,185 +1527,16 @@ init {
     )
 
     /** v1.22.16: the signal observeStatus is CURRENTLY watching + its last
-     *  seen status. The location "stuck at Sent" watchdog reads these to
-     *  know whether its own signal was picked up while it was counting —
-     *  without them it would have to parse resultText strings. Written only
-     *  by observeStatus's collector (single coroutine), read by the watchdog
-     *  after its delay — the fields are @Volatile for the cross-coroutine
-     *  visibility; a stale read costs one unnecessary probe at worst. */
+     *  seen status. The location "stuck at Sent" watchdog (now inside the
+     *  tracking controller, reached through its observedProbe lambda) reads
+     *  these to know whether its own signal was picked up while it was
+     *  counting — without them it would have to parse resultText strings.
+     *  Written only by observeStatus's collector (single coroutine), read
+     *  by the watchdog after its delay — the fields are @Volatile for the
+     *  cross-coroutine visibility; a stale read costs one unnecessary
+     *  probe at worst. */
     @Volatile private var observedSignalId: String? = null
     @Volatile private var observedStatus: com.signal.receiver.model.SignalStatus? = null
-
-    fun startTracking() {
-        if (ui.value.targetDeviceId.isBlank()) return
-        // v1.22.13 (audit): the old path called send(), which silently
-        // no-ops while ANY other signal is in flight — but still flipped
-        // trackingActive=true and started the location listener, so the map
-        // showed a session the kid never started. Send the START directly
-        // and only claim "tracking" when the kid actually got the command;
-        // the re-entrancy guard covers the double-tap window.
-        if (ui.value.sending || ui.value.trackingActive) return
-        val target = ui.value.targetDeviceId
-        // v1.22.3: stop a previous session on ITS device before starting the
-        // new one — never orphan a streaming phone.
-        val previous = trackingDeviceId
-        if (previous != null && previous != target && ui.value.trackingActive) {
-            viewModelScope.launch {
-                runCatching {
-                    app.firestoreRepository.sendSignal(
-                        title = "Stop location tracking",
-                        message = "",
-                        type = com.signal.receiver.model.SignalType.location_stop,
-                        targetDeviceId = previous,
-                    )
-                }.onFailure {
-                    android.util.Log.w("SenderViewModel", "stop-previous-tracking send failed: ${it.message}")
-                }
-            }
-        }
-        trackingDeviceId = target
-        // Replace any previous location listener (no stacking).
-        trackingJob?.cancel()
-        trackingJob = viewModelScope.launch {
-            _ui.update { it.copy(sending = true, isError = false, resultText = "") }
-            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "Location tracking",
-                    message = "",
-                    type = SignalType.location_start,
-                    targetDeviceId = target,
-                )
-            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
-            result.onSuccess { signalId ->
-                _ui.update { it.copy(
-                    sending = false,
-                    resultText = "Signal sent — waiting for the first GPS fix…",
-                ) }
-                observeStatus(signalId, SignalType.location_start)
-                // v1.22.16 STUCK-AT-SENT DIAGNOSTIC. Field report: "Location
-                // start dile signal sent hishebe thakei… location ashse na.
-                // Network naki bug?" — the banner sat on "Sent — waiting…"
-                // with NO way to tell a slow pickup from a dead phone, while
-                // the map data itself proved the kid was streaming (its GPS
-                // writes kept landing). After 25 s of the signal still being
-                // "sent", probe the target's LAST heartbeat state and say
-                // WHICH it is: online-but-pushing-slow, offline, or (the
-                // exact reported case) already-tracking-while-the-status-
-                // text-lags. One-shot read, no listener; the observeStatus
-                // collector keeps owning every later status change.
-                viewModelScope.launch {
-                    kotlinx.coroutines.delay(STATUS_PROBE_MS)
-                    val stillWaiting = observedSignalId == signalId &&
-                        observedStatus == com.signal.receiver.model.SignalStatus.sent
-                    if (!stillWaiting || !_ui.value.trackingActive) return@launch
-                    val doc = runCatching {
-                        app.firestoreRepository.peekDeviceStatus(target)
-                    }.getOrNull()
-                    val lastSeenMs = (doc?.get("lastSeen")
-                        as? com.google.firebase.Timestamp)?.toDate()?.time ?: 0L
-                    val ageMin = if (lastSeenMs > 0L)
-                        ((System.currentTimeMillis() - lastSeenMs) / 60_000L).toInt() else null
-                    // Is the kid's GPS ALREADY streaming? A fresh
-                    // locationUpdatedAt while the START command sits unpicked
-                    // means an older session is still live — the map above is
-                    // real, only the status text is stuck.
-                    val locFresh = _ui.value.targetLocationUpdatedAt > 0L &&
-                        System.currentTimeMillis() - _ui.value.targetLocationUpdatedAt < 5 * 60_000L
-                    val net = (doc?.get("net") as? String)?.takeIf { it.isNotBlank() }
-                    val wifi = (doc?.get("wifi") as? String)?.takeIf { it.isNotBlank() }
-                    val conn = listOfNotNull(net, wifi?.let { "Wi-Fi $it" }).joinToString(", ")
-                        .ifBlank { "network unknown" }
-                    val text = when {
-                        locFresh ->
-                            "Still “Sent” — but the other phone's GPS is ALREADY streaming: " +
-                                "the map above is live (an older tracking session is running; " +
-                                "the new command is just not answered yet). No action needed."
-                        lastSeenMs <= 0L ->
-                            "Still waiting — no heartbeat from the other phone at all. " +
-                                "It may be off / out of network; the command is queued and " +
-                                "will start its GPS the moment it reconnects."
-                        ageMin != null && ageMin <= 2 ->
-                            "Still waiting — the other phone is ONLINE (heartbeat just now, " +
-                                "$conn) but has not picked the command up yet: its push " +
-                                "channel is delayed or the app is dozing. It will start " +
-                                "within a few minutes on its own."
-                        else ->
-                            "Still waiting — the other phone's last heartbeat was " +
-                                "${ageMin ?: "?"} min ago ($conn): it is asleep or has no " +
-                                "network. The command is queued; its GPS starts when it " +
-                                "wakes (up to ~15 min)."
-                    }
-                    // Only speak if nothing newer happened while we probed.
-                    if (observedSignalId == signalId &&
-                        observedStatus == com.signal.receiver.model.SignalStatus.sent
-                    ) {
-                        _ui.update { it.copy(resultText = text, isError = false) }
-                    }
-                }
-                _ui.update { it.copy(trackingActive = true) }
-                app.firestoreRepository.getDeviceLocation(target).collect { loc ->
-                    _ui.update { it.copy(
-                        targetLat = loc["lat"] as? Double,
-                        targetLng = loc["lng"] as? Double,
-                        targetLocationUpdatedAt = (loc["updatedAt"] as? Long) ?: 0L
-                    ) }
-                }
-            }.onFailure { t ->
-                trackingDeviceId = null
-                _ui.update { it.copy(
-                    sending = false, isError = true,
-                    resultText = "Failed to start tracking: ${t.message}",
-                ) }
-            }
-        }
-    }
-
-    fun stopTracking() {
-        // v1.22.13 (audit): the same-device branch used to route through
-        // send(), which silently no-ops while another signal is in flight —
-        // the STOP was dropped, the UI said "stopped", and the kid kept
-        // streaming GPS for up to its 60-minute session cap. Send the STOP
-        // DIRECTLY (never droppable) and only clear the local session when
-        // the kid actually got it; on failure the session stays up so the
-        // owner can simply tap STOP again.
-        val activeOn = trackingDeviceId
-        val current = ui.value.targetDeviceId
-        val stopTarget = activeOn ?: current.takeIf { it.isNotBlank() }
-        if (stopTarget == null) {
-            trackingDeviceId = null
-            trackingJob?.cancel()
-            trackingJob = null
-            _ui.update { it.copy(trackingActive = false, targetLat = null, targetLng = null) }
-            return
-        }
-        viewModelScope.launch {
-            _ui.update { it.copy(sending = true, isError = false, resultText = "Sending stop…") }
-            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "Stop location tracking",
-                    message = "",
-                    type = com.signal.receiver.model.SignalType.location_stop,
-                    targetDeviceId = stopTarget,
-                )
-            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
-            result.onSuccess {
-                trackingDeviceId = null
-                trackingJob?.cancel()
-                trackingJob = null
-                _ui.update { it.copy(
-                    sending = false, trackingActive = false,
-                    targetLat = null, targetLng = null,
-                    resultText = "Tracking stopped — the other phone ends its GPS session.",
-                ) }
-            }.onFailure { t ->
-                _ui.update { it.copy(
-                    sending = false, isError = true,
-                    resultText = "STOP failed to send (${t.message}) — the other phone may " +
-                        "still be streaming. Tap Stop again.",
-                ) }
-            }
-        }
-    }
 
     // ------------------------------------------------------------ LIVE broadcast
 
@@ -1724,19 +1569,22 @@ init {
      *  stream finished (max length) or the phone went offline. */
     @Volatile private var liveIdleJob: Job? = null
 
-    // v1.12.0 FILE MANAGER — one gate per browse so a new folder tap
-    // immediately replaces the previous request's listeners.
-    private var filesJob: Job? = null
-    // v1.12.0 FILE MANAGER — one gate for the active download (chunk
-    // collector + done-marker watcher + failure watcher).
-    private var fileDownloadJob: Job? = null
-
-    /** v1.16.0 PHOTO PEEK — the active preview request (if any). */
-    private var filePeekJob: Job? = null
-
-    /** The entry the current/last peek was for — "SAVE FULL COPY" uses it
-     *  to start a normal download of the ORIGINAL file afterwards. */
-    private var lastPeekedEntry: FileEntry? = null
+    // v1.23.33 (audit H-21 phase 2): the ENTIRE v1.12.0 file-manager
+    // feature area — remote browse, chunked download, photo/video/audio
+    // peek, their per-request gates, the last-peeked bookkeeping and the
+    // Downloads saver — now lives in SenderFileManager.kt (the THIRD
+    // controller out of this class). The VM keeps only the UI slices
+    // (files / fileDownload / filePeek in SenderUiState) and the shared
+    // gate factory + privacy wipe helper, both handed over as lambdas.
+    private val fileManager = SenderFileManager(
+        scope = viewModelScope,
+        app = app,
+        readState = { _ui.value },
+        updateState = { mut -> _ui.update(mut) },
+        newGate = { newGate() },
+        wipeCloudPayload = { wipe -> wipeCloudPayload(wipe) },
+        reportHintMs = REPORT_HINT_MS,
+    )
 
     // --- live audio playback (v1.6.0: gapless AudioTrack) ---
     // v1.5.x created a MediaPlayer per 5 s chunk: every chunk boundary had
@@ -1816,7 +1664,7 @@ init {
         // follows seamlessly). This is the user's manual "stop, tap again,
         // it works" workaround — automated.
         liveWakeJob = viewModelScope.launch {
-            for (push in 1..Constants.WAKE_RETRY_MAX_PUSHES) {
+            for (push in 1..FileTransfer.WAKE_RETRY_MAX_PUSHES) {
                 if (!isActive) return@launch
                 val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                     app.firestoreRepository.sendSignal(
@@ -1830,7 +1678,7 @@ init {
                 if (sid == null) {
                     // Own network hiccup — try the next push soon (the loop
                     // budget keeps this from spinning forever).
-                    if (push == Constants.WAKE_RETRY_MAX_PUSHES) break
+                    if (push == FileTransfer.WAKE_RETRY_MAX_PUSHES) break
                     kotlinx.coroutines.delay(2_000L)
                     continue
                 }
@@ -1848,12 +1696,12 @@ init {
                             "Command sent — waiting for the phone to pick it up..." + unlinkedTargetNote()
                         else
                             "Still waking the phone — wake push $push/" +
-                                "${Constants.WAKE_RETRY_MAX_PUSHES} sent (a deeply " +
+                                "${FileTransfer.WAKE_RETRY_MAX_PUSHES} sent (a deeply " +
                                 "sleeping phone can take a couple of minutes)…",
                     ),
                 ) }
-                if (push == Constants.WAKE_RETRY_MAX_PUSHES) break
-                kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
+                if (push == FileTransfer.WAKE_RETRY_MAX_PUSHES) break
+                kotlinx.coroutines.delay(FileTransfer.WAKE_RETRY_INTERVAL_MS)
                 // A signal was picked up (delivered/live) or the session
                 // ended — no more pushes needed.
                 val ph = _ui.value.live.phase
@@ -1867,7 +1715,7 @@ init {
             // collectors pick it up seamlessly. Also covers the case where
             // EVERY send failed on this phone's own network (phase never
             // left ""/sending never cleared).
-            kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
+            kotlinx.coroutines.delay(FileTransfer.WAKE_RETRY_INTERVAL_MS)
             if (isActive && _ui.value.live.active) {
                 val ph = _ui.value.live.phase
                 if (ph == "" || ph == "sent" || ph == "stalled") {
@@ -1875,7 +1723,7 @@ init {
                         sending = false,
                         live = _ui.value.live.copy(
                             statusText = "The phone did not pick up any of the " +
-                                "${Constants.WAKE_RETRY_MAX_PUSHES} wake commands — it is deeply " +
+                                "${FileTransfer.WAKE_RETRY_MAX_PUSHES} wake commands — it is deeply " +
                                 "frozen, offline, or was swiped away. If it wakes up late the " +
                                 "stream can still start on its own; otherwise open the app " +
                                 "once on that phone, tap STOP LIVE, and try again.",
@@ -2052,7 +1900,7 @@ init {
         synchronized(liveLock) {
             liveIdleJob?.cancel()
             liveIdleJob = viewModelScope.launch {
-            delay(Constants.LIVE_IDLE_FINISH_MS)
+            delay(LiveStream.LIVE_IDLE_FINISH_MS)
             val st = _ui.value.live
             if (st.active && st.phase == "live") {
                 _ui.update { it.copy(
@@ -2186,7 +2034,7 @@ init {
                                 // on "starting the stream..." forever. Child
                                 // of this watcher → cancelled with the session.
                                 launch {
-                                    delay(Constants.LIVE_DELIVERED_NO_DATA_MS)
+                                    delay(LiveStream.LIVE_DELIVERED_NO_DATA_MS)
                                     val st = _ui.value.live
                                     if (st.active && st.phase == "delivered" &&
                                         liveSeenDocs.isEmpty()
@@ -2268,7 +2116,7 @@ init {
      * THE CHECK BUTTON: proves whether a direct (realtime) connection is
      * possible RIGHT NOW, and reports the measured round-trip time.
      * v1.13.0: cold-wake retry — re-pushes the same session up to
-     * [Constants.WAKE_RETRY_MAX_PUSHES] times while still waiting, because
+     * [FileTransfer.WAKE_RETRY_MAX_PUSHES] times while still waiting, because
      * a deeply frozen kid phone delivers the FIRST push minutes late.
      */
     fun rtCheck() {
@@ -2280,7 +2128,7 @@ init {
         _ui.update { it.copy(
             rt = cur.copy(
                 checking = true, checkOk = null, checkText =
-                "Waking the other phone (push 1/${Constants.WAKE_RETRY_MAX_PUSHES})…",
+                "Waking the other phone (push 1/${FileTransfer.WAKE_RETRY_MAX_PUSHES})…",
             )
         ) }
         viewModelScope.launch {
@@ -2402,7 +2250,7 @@ init {
                     RealtimeService.KIND_BACK_CAMERA -> "back"
                     else -> ""
                 },
-                statusText = "Waking the other phone (push 1/${Constants.WAKE_RETRY_MAX_PUSHES}) " +
+                statusText = "Waking the other phone (push 1/${FileTransfer.WAKE_RETRY_MAX_PUSHES}) " +
                     "and connecting directly…")
         ) }
         viewModelScope.launch {
@@ -2936,7 +2784,7 @@ init {
 
     /**
      * v1.13.0 COLD-WAKE LOOP — shared by rtCheck and rtStart. Re-sends the
-     * wake signal for [sessionId] every [Constants.WAKE_RETRY_INTERVAL_MS]
+     * wake signal for [sessionId] every [FileTransfer.WAKE_RETRY_INTERVAL_MS]
      * until [answered]() turns true or the push budget is spent. Each send
      * is a fresh high-priority FCM push (dual backend): on a frozen kid
      * phone the first push can take 2-6 MINUTES, but any push that
@@ -2950,8 +2798,8 @@ init {
         answered: () -> Boolean,
     ) {
         var pushes = 1
-        while (pushes < Constants.WAKE_RETRY_MAX_PUSHES) {
-            kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
+        while (pushes < FileTransfer.WAKE_RETRY_MAX_PUSHES) {
+            kotlinx.coroutines.delay(FileTransfer.WAKE_RETRY_INTERVAL_MS)
             if (answered()) return
             // v1.22.25 (audit 2.2): the owner stopped the session while the
             // kid had not answered — keep pushing would wake the kid into a
@@ -2974,11 +2822,11 @@ init {
                 _ui.update { it.copy(
                     rt = if (r.active) r.copy(
                         statusText = "Still waking the other phone — push $pushes/" +
-                            "${Constants.WAKE_RETRY_MAX_PUSHES} sent (a deeply sleeping " +
+                            "${FileTransfer.WAKE_RETRY_MAX_PUSHES} sent (a deeply sleeping " +
                             "phone can take a couple of minutes; this keeps trying)…"
                     ) else r.copy(
                         checkText = "Still waking the other phone — push $pushes/" +
-                            "${Constants.WAKE_RETRY_MAX_PUSHES} sent…"
+                            "${FileTransfer.WAKE_RETRY_MAX_PUSHES} sent…"
                     )
                 ) }
             }
@@ -2987,8 +2835,8 @@ init {
 
     /** Total no-answer budget: last push + the standard response window. */
     private fun rtWakeBudgetMs(): Long =
-        (Constants.WAKE_RETRY_MAX_PUSHES - 1) * Constants.WAKE_RETRY_INTERVAL_MS +
-            Constants.RT_CHECK_TIMEOUT_MS
+        (FileTransfer.WAKE_RETRY_MAX_PUSHES - 1) * FileTransfer.WAKE_RETRY_INTERVAL_MS +
+            Realtime.RT_CHECK_TIMEOUT_MS
 
     /** v1.22.21 PATH VERDICT: pull the "via=" member out of either side's
      *  5 s report detail ("up=310|bw=350|…|via=relay"). Both halves of the
@@ -3868,806 +3716,55 @@ init {
 
     // =====================================================================
     // v1.12.0 FILE MANAGER — real-time remote browse + chunked download.
-    // No database anywhere: every listing is read fresh from the kid
-    // phone's storage at request time, arrives encrypted in the signal
-    // doc, and its cloud copy is wiped the moment it is displayed.
+    // v1.23.33 (audit H-21 phase 2): the feature area moved VERBATIM to
+    // SenderFileManager.kt (browse / download / peek + the Downloads
+    // saver). These delegates keep the public API — and therefore every
+    // SenderScreen call site — byte-identical.
     // =====================================================================
 
     /** Open the kid phone's storage root (first screen of the file manager). */
-    fun openFileManager() {
-        // Privacy sweep: a listing that landed while nobody was watching
-        // stays encrypted in its signal doc — wipe that field now (a fresh
-        // browse is about to be requested anyway; same self-healing
-        // contract as the usage/calls/notif reports).
-        viewModelScope.launch {
-            runCatching {
-                val previous = app.firestoreRepository.findRecentReportSignal(
-                    _ui.value.targetDeviceId, SignalType.file_browse, "fileList",
-                )
-                if (previous?.payload != null) {
-                    app.firestoreRepository.clearSignalFileListField(previous.signalId)
-                }
-            }
-        }
-        browseFiles(null)
-    }
+    fun openFileManager() = fileManager.open()
 
     /** Request a fresh listing of [path] (null / blank = storage root). */
-    fun browseFiles(path: String?) {
-        if (_ui.value.targetDeviceId.isBlank()) return
-        val wirePath = path?.trim()?.takeIf { it.isNotEmpty() } ?: "root"
-        // Rapid folder taps: the previous request's gate (send + observers)
-        // is cancelled as a WHOLE before a new one starts, so a slow old
-        // request can never overwrite a newer listing.
-        filesJob?.cancel()
-        val gate = newGate()
-        filesJob = gate
-
-        viewModelScope.launch(gate) {
-            _ui.update { it.copy(
-                files = _ui.value.files.copy(
-                    active = true, requesting = true, isError = false,
-                    statusText = "Sending the folder request…",
-                ),
-            ) }
-            var sentAny = false
-            // v1.13.0 COLD-WAKE: a frozen kid phone can hold the first push
-            // for minutes; re-send (light budget) while nobody answered.
-            for (push in 1..Constants.FILES_WAKE_MAX_PUSHES) {
-                if (!isActive) return@launch
-                val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                    app.firestoreRepository.sendSignal(
-                        title = "File browser",
-                        message = wirePath,
-                        type = SignalType.file_browse,
-                        targetDeviceId = _ui.value.targetDeviceId,
-                    )
-                } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
-
-                result.onSuccess { signalId ->
-                    sentAny = true
-                    _ui.update { it.copy(
-                        files = _ui.value.files.copy(
-                            requesting = true,
-                            statusText = if (push == 1)
-                                "Command sent — waiting for the other phone…"
-                            else
-                                "Still waking the phone — push $push/" +
-                                    "${Constants.FILES_WAKE_MAX_PUSHES} sent…",
-                        ),
-                    ) }
-                    observeFileListing(signalId, gate)
-                }.onFailure { t ->
-                    if (!sentAny) {
-                        _ui.update { it.copy(
-                            files = _ui.value.files.copy(
-                                requesting = false, isError = true,
-                                statusText = "Failed to send: ${t.message}",
-                            ),
-                        ) }
-                        return@launch
-                    }
-                }
-                if (push == Constants.FILES_WAKE_MAX_PUSHES) break
-                kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
-                // Listing arrived / error shown / user moved on → stop.
-                if (!_ui.value.files.requesting || !gate.isActive) break
-            }
-        }
-    }
+    fun browseFiles(path: String?) = fileManager.browse(path)
 
     /** Navigate one level up from the displayed folder (stops at the root). */
-    fun browseUp() {
-        val f = _ui.value.files
-        if (f.path.isBlank()) { browseFiles(null); return }
-        val root = f.root.ifBlank { "/storage/emulated/0" }
-        if (f.path == root) return          // already at the top
-        val parent = File(f.path).parent ?: root
-        browseFiles(parent)
-    }
+    fun browseUp() = fileManager.browseUp()
 
     /** Re-request the currently displayed folder (refresh button). */
-    fun refreshFiles() { browseFiles(_ui.value.files.path.ifBlank { null }) }
+    fun refreshFiles() = fileManager.refresh()
 
-    /**
-     * v1.23.4: flip the file browser's ordering (owner request: "notungulo
-     * prothome ashbe — erokom filter korar option rakho"). Purely LOCAL:
-     * the already-received listing is re-sorted instantly — no signal is
-     * sent, nothing is re-downloaded, the kid phone is not touched.
-     */
-    fun setFileSort(mode: FileSortMode) {
-        val f = _ui.value.files
-        if (f.sortMode == mode) return
-        _ui.update { it.copy(
-            files = f.copy(
-                sortMode = mode,
-                entries = sortFileEntries(f.entries, mode),
-            ),
-        ) }
-    }
+    /** v1.23.4: flip the file browser's ordering (purely LOCAL re-sort). */
+    fun setFileSort(mode: FileSortMode) = fileManager.setSort(mode)
 
     /** Close the file manager (listeners die with the gate in onCleared). */
-    fun closeFileManager() {
-        filesJob?.cancel()
-        filesJob = null
-        _ui.update { it.copy(files = FileBrowserUiState()) }
-    }
+    fun closeFileManager() = fileManager.close()
 
-    /** Watch one file_browse signal for its listing / failure. [gate] is
-     *  the browse's own job — cancelled wholesale by the next tap. */
-    private fun observeFileListing(signalId: String, gate: Job) {
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalFileList(signalId).collect { payload ->
-                if (payload != null) {
-                    val listing = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        decodeFileList(payload)
-                    }
-                    if (listing != null) {
-                        _ui.update { it.copy(
-                            files = _ui.value.files.copy(
-                                active = true, requesting = false, isError = false,
-                                path = listing.path,
-                                root = listing.root,
-                                // v1.23.4: sort into the owner's chosen
-                                // order (NEWEST by default) — the kid may be
-                                // an OLD app sending alphabetical order.
-                                entries = sortFileEntries(
-                                    listing.entries, _ui.value.files.sortMode,
-                                ),
-                                total = listing.total,
-                                truncated = listing.truncated,
-                                statusText = "",
-                            ),
-                        ) }
-                    } else {
-                        _ui.update { it.copy(
-                            files = _ui.value.files.copy(
-                                requesting = false, isError = true,
-                                statusText = "Listing received but could not be decoded.",
-                            ),
-                        ) }
-                    }
-                    // Privacy: wipe the encrypted listing from the cloud the
-                    // moment it is on screen (same contract as every report).
-                    wipeCloudPayload {
-                        app.firestoreRepository.clearSignalFileListField(signalId)
-                    }
-                    gate.cancel()
-                }
-            }
-        }
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalStatusWithReason(signalId)
-                .collect { (status, reason) ->
-                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
-                        if (_ui.value.files.requesting) {
-                            _ui.update { it.copy(
-                                files = _ui.value.files.copy(
-                                    requesting = false, isError = true,
-                                    statusText = fileFailureText(reason),
-                                ),
-                            ) }
-                        }
-                        gate.cancel()
-                    }
-                }
-        }
-        // Honest waiting hints (same pacing as the reports).
-        viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(REPORT_HINT_MS)
-            if (_ui.value.files.requesting && gate.isActive) {
-                _ui.update { it.copy(
-                    files = _ui.value.files.copy(
-                        statusText = "Still waiting — the other phone has not picked " +
-                            "this up yet (offline, dozing, or its push was missed). " +
-                            "It lands when that phone wakes; worst case ~15 min.",
-                    ),
-                ) }
-            }
-        }
-        viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(10 * 60_000L)
-            if (_ui.value.files.requesting && gate.isActive) {
-                _ui.update { it.copy(
-                    files = _ui.value.files.copy(
-                        requesting = false, isError = true,
-                        statusText = "No pickup after 10 min — the other phone is " +
-                            "offline right now.",
-                    ),
-                ) }
-            }
-        }
-    }
-
-    /**
-     * Download ONE file from the kid phone. The kid streams it back as
-     * encrypted chunk docs (kind = "file"); this collects the chunks as
-     * they arrive (deleting each consumed doc), then assembles + saves the
-     * file the moment the done-marker lands.
-     */
-    fun downloadFile(entry: FileEntry) {
-        if (_ui.value.targetDeviceId.isBlank() || entry.isDir) return
-        fileDownloadJob?.cancel()
-        val gate = newGate()
-        fileDownloadJob = gate
-
-        viewModelScope.launch(gate) {
-            _ui.update { it.copy(
-                fileDownload = FileDownloadUiState(
-                    active = true,
-                    name = entry.name,
-                    path = entry.path,
-                    totalBytes = entry.size,
-                    statusText = "Sending the download command…",
-                ),
-            ) }
-            var sentAny = false
-            // v1.13.0 COLD-WAKE: same light retry as the folder listing —
-            // re-send the download command while the phone has not picked
-            // any of them up (fresh pushes land ~2 s after the process
-            // wakes; the kid's file service is idempotent per signal doc).
-            for (push in 1..Constants.FILES_WAKE_MAX_PUSHES) {
-                if (!isActive) return@launch
-                val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                    app.firestoreRepository.sendSignal(
-                        title = "File download",
-                        message = entry.path,
-                        type = SignalType.file_download,
-                        targetDeviceId = _ui.value.targetDeviceId,
-                    )
-                } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
-
-                result.onSuccess { signalId ->
-                    sentAny = true
-                    _ui.update { it.copy(
-                        fileDownload = _ui.value.fileDownload.copy(
-                            statusText = if (push == 1)
-                                "Command sent — waiting for the other phone…"
-                            else
-                                "Still waking the phone — push $push/" +
-                                    "${Constants.FILES_WAKE_MAX_PUSHES} sent…",
-                        ),
-                    ) }
-                    collectFileChunks(signalId, gate)
-                }.onFailure { t ->
-                    if (!sentAny) {
-                        _ui.update { it.copy(
-                            fileDownload = _ui.value.fileDownload.copy(
-                                isError = true,
-                                statusText = "Failed to send: ${t.message}",
-                            ),
-                        ) }
-                        return@launch
-                    }
-                }
-                if (push == Constants.FILES_WAKE_MAX_PUSHES) break
-                kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
-                // Chunks started / error shown / user cancelled → stop.
-                if (_ui.value.fileDownload.bytesReceived > 0L ||
-                    _ui.value.fileDownload.isError || !gate.isActive
-                ) break
-            }
-        }
-    }
-
-    /** Collect the encrypted chunks of one download + react to done/failed.
-     *  [gate] is the download's own job — cancelled by cancelFileDownload. */
-    private fun collectFileChunks(signalId: String, gate: Job) {
-        // The chunk listener and the done-marker listener run on DIFFERENT
-        // Firestore callback threads — every touch of [chunks] is locked.
-        val fileLock = Any()
-        val chunks = sortedMapOf<Int, ByteArray>()
-
-        // v1.22.3 (audit H8): the decode used to runBlocking() INSIDE the
-        // Firestore event-thread callback — one slow decrypt stalled EVERY
-        // other snapshot delivery in the process (a big download on a slow
-        // phone = ANR territory). Raw chunks now ride a channel to a
-        // dedicated IO consumer; the Firestore thread only enqueues.
-        // UNLIMITED is bounded in practice by FILE_DOWNLOAD_MAX_CHUNKS — the
-        // same data the decoded map holds anyway.
-        val decodePipe = kotlinx.coroutines.channels.Channel<Pair<Int, String>>(
-            kotlinx.coroutines.channels.Channel.UNLIMITED
-        )
-        viewModelScope.launch(gate + Dispatchers.IO) {
-            for (msg in decodePipe) {
-                val plain = PayloadCrypto.decodePayload(msg.second)
-                if (plain == null) continue
-                val dup = synchronized(fileLock) {
-                    if (chunks.containsKey(msg.first)) true
-                    else { chunks[msg.first] = plain; false }
-                }
-                if (dup) continue
-                _ui.update { it.copy(
-                    fileDownload = _ui.value.fileDownload.copy(
-                        bytesReceived = _ui.value.fileDownload.bytesReceived + plain.size,
-                        statusText = "Streaming…",
-                    ),
-                ) }
-                // Consume server-side (keeps Firestore storage clean).
-                app.firestoreRepository.deleteLiveChunk(signalId, msg.first)
-            }
-        }
-
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeLiveChunks(
-                signalId,
-                onChunk = { seq, chunkKind, data ->
-                    if (chunkKind != "file") return@observeLiveChunks
-                    synchronized(fileLock) {
-                        if (chunks.containsKey(seq)) return@observeLiveChunks
-                    }
-                    decodePipe.trySend(seq to data)
-                },
-            ).collect { }
-        }
-
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalFileDone(signalId).collect { payload ->
-                if (payload == null) return@collect
-                val done = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                    runCatching {
-                        val bytes = PayloadCrypto.decodePayload(payload) ?: return@withContext null
-                        val o = org.json.JSONObject(String(bytes, Charsets.UTF_8))
-                        Triple(o.optString("name"), o.optLong("size"), o.optInt("chunks"))
-                    }.getOrNull()
-                }
-                if (done == null) return@collect
-                val (name, size, chunkCount) = done
-
-                // Firestore delivers the two listeners on different threads —
-                // the last chunk snapshot may still be in flight when the
-                // done-marker lands. Settle up to 15 s for the full set.
-                val settled = kotlinx.coroutines.withTimeoutOrNull(15_000L) {
-                    while (true) {
-                        val have = synchronized(fileLock) { chunks.size }
-                        if (have >= chunkCount) return@withTimeoutOrNull true
-                        delay(250L)
-                    }
-                    @Suppress("UNREACHABLE_CODE")
-                    false
-                } == true
-
-                // Assemble + save off the main thread.
-                val saved = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                    // v1.23.32 (audit H-05): build the expectation list ONLY
-                    // after the settle window proved the chunk count is real.
-                    // The old code ran (0 until chunkCount).map BEFORE the
-                    // settled check — a corrupt or hostile done-marker with a
-                    // huge "chunks" value allocated a multi-gigabyte list of
-                    // nulls and OOM-killed the owner app, even though the
-                    // settle loop had already rejected that count.
-                    if (!settled) return@withContext null
-                    val expected = synchronized(fileLock) {
-                        (0 until chunkCount).map { chunks[it] }
-                    }
-                    if (expected.any { it == null } || expected.isEmpty()) {
-                        null
-                    } else {
-                        // v1.22.3 (audit H9): the old reduce { acc + b } copied
-                        // the whole prefix once per chunk — a 20 MB / 40-chunk
-                        // download churned ~400 MB of allocations. Stream the
-                        // parts into ONE pre-sized buffer instead.
-                        val parts = expected.filterNotNull()
-                        val bos = java.io.ByteArrayOutputStream(parts.sumOf { it.size })
-                        for (b in parts) bos.write(b)
-                        val assembled = bos.toByteArray()
-                        if (size in 1..assembled.size.toLong() * 2) {
-                            saveDownloadedFile(name.ifBlank { "download" }, assembled)
-                        } else null
-                    }
-                }
-                _ui.update { it.copy(
-                    fileDownload = _ui.value.fileDownload.copy(
-                        active = false,
-                        isError = saved == null,
-                        savedTo = saved ?: "",
-                        statusText = if (saved != null)
-                            "Saved to $saved — cloud copies deleted."
-                        else
-                            "Chunks were lost in transit (received " +
-                                "${synchronized(fileLock) { chunks.size }}/$chunkCount). Try again.",
-                    ),
-                ) }
-                // Cleanup: sweep any leftover chunk docs + wipe the marker.
-                wipeCloudPayload {
-                    app.firestoreRepository.clearSignalFileDoneField(signalId)
-                    runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
-                }
-                gate.cancel()
-            }
-        }
-
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalStatusWithReason(signalId)
-                .collect { (status, reason) ->
-                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
-                        if (_ui.value.fileDownload.active) {
-                            _ui.update { it.copy(
-                                fileDownload = _ui.value.fileDownload.copy(
-                                    active = false, isError = true,
-                                    statusText = fileFailureText(reason),
-                                ),
-                            ) }
-                        }
-                        gate.cancel()
-                    }
-                }
-        }
-
-        // 20 min hard ceiling for the whole transfer.
-        viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(20 * 60_000L)
-            if (_ui.value.fileDownload.active && gate.isActive) {
-                _ui.update { it.copy(
-                    fileDownload = _ui.value.fileDownload.copy(
-                        active = false, isError = true,
-                        statusText = "Download timed out (partial: " +
-                            "${_ui.value.fileDownload.bytesReceived} bytes). Try again.",
-                    ),
-                ) }
-            }
-        }
-    }
+    /** Download ONE file from the kid phone (chunked, saved to Downloads). */
+    fun downloadFile(entry: FileEntry) = fileManager.download(entry)
 
     /** Cancel the active download (before or during the transfer). */
-    fun cancelFileDownload() {
-        fileDownloadJob?.cancel()
-        fileDownloadJob = null
-        _ui.update { it.copy(fileDownload = FileDownloadUiState()) }
-    }
+    fun cancelFileDownload() = fileManager.cancelDownload()
 
     /** Dismiss the finished-download banner. */
-    fun clearFileDownloadBanner() {
-        _ui.update { it.copy(fileDownload = FileDownloadUiState()) }
-    }
+    fun clearFileDownloadBanner() = fileManager.clearDownloadBanner()
 
-    // ------------------------------------------------------------ photo peek
-
-    /**
-     * v1.16.0 PHOTO PEEK — ask the kid for an in-app preview of ONE image.
-     * Same cold-wake pushes as a download (fresh pushes land ~2 s after the
-     * process wakes; the service is idempotent per signal doc), then collect
-     * the single preview chunk + done marker, decode it and show it inline.
-     *
-     * v1.17.0: [posMs] >= 0 asks for the VIDEO frame at that position (the
-     * scrub slider) — appended to the wire as "|pos=<ms>"; every other peek
-     * (photo / video opening thumb / audio) sends the plain path, exactly
-     * the v1.16.0 bytes, so an OLD kid still answers photo peeks.
-     */
-    fun peekFile(entry: FileEntry, posMs: Long = -1L) {
-        if (_ui.value.targetDeviceId.isBlank() || entry.isDir) return
-        val isImage = FileBrowser.isImageFileName(entry.name)
-        val isVideo = FileBrowser.isVideoFileName(entry.name)
-        val isAudio = FileBrowser.isAudioFileName(entry.name)
-        if (!isImage && !isVideo && !isAudio) return
-        // Only a VIDEO can be scrubbed — the slider only exists for videos.
-        val scrub = isVideo && posMs >= 0
-        filePeekJob?.cancel()
-        lastPeekedEntry = entry
-        val gate = newGate()
-        filePeekJob = gate
-
-        viewModelScope.launch(gate) {
-            _ui.update { it.copy(
-                filePeek = FilePeekUiState(
-                    active = true,
-                    name = entry.name,
-                    kind = when { isVideo -> "video"; isAudio -> "audio"; else -> "image" },
-                    fullSizeBytes = entry.size,
-                    statusText = when {
-                        scrub -> "Seeking to ${formatPosMs(posMs)}…"
-                        else -> "Opening from the other phone…"
-                    },
-                ),
-            ) }
-            var sentAny = false
-            for (push in 1..Constants.FILES_WAKE_MAX_PUSHES) {
-                if (!isActive) return@launch
-                val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                    app.firestoreRepository.sendSignal(
-                        title = when { isVideo -> "Video peek"; isAudio -> "Audio peek"; else -> "Photo peek" },
-                        message = if (scrub) "${entry.path}|pos=$posMs" else entry.path,
-                        type = SignalType.file_peek,
-                        targetDeviceId = _ui.value.targetDeviceId,
-                    )
-                } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
-
-                result.onSuccess { signalId ->
-                    sentAny = true
-                    _ui.update { it.copy(
-                        filePeek = _ui.value.filePeek.copy(
-                            statusText = if (push == 1)
-                                "Opening from the other phone…"
-                            else
-                                "Still waking the phone — push $push/" +
-                                    "${Constants.FILES_WAKE_MAX_PUSHES} sent…",
-                        ),
-                    ) }
-                    collectPeekChunks(signalId, gate)
-                }.onFailure { t ->
-                    if (!sentAny) {
-                        _ui.update { it.copy(
-                            filePeek = _ui.value.filePeek.copy(
-                                active = false, isError = true,
-                                statusText = "Failed to send: ${t.message}",
-                            ),
-                        ) }
-                        return@launch
-                    }
-                }
-                if (push == Constants.FILES_WAKE_MAX_PUSHES) break
-                kotlinx.coroutines.delay(Constants.WAKE_RETRY_INTERVAL_MS)
-                if (_ui.value.filePeek.photoBase64 != null ||
-                    _ui.value.filePeek.isError || !gate.isActive
-                ) break
-            }
-        }
-    }
-
-    /** Collect the preview chunks of one peek + react to done/failed. */
-    private fun collectPeekChunks(signalId: String, gate: Job) {
-        val peekLock = Any()
-        val chunks = sortedMapOf<Int, ByteArray>()
-
-        // v1.22.3 (audit H8): same channel hop as collectFileChunks — the
-        // decode must never runBlocking() the Firestore event thread.
-        val decodePipe = kotlinx.coroutines.channels.Channel<Pair<Int, String>>(
-            kotlinx.coroutines.channels.Channel.UNLIMITED
-        )
-        viewModelScope.launch(gate + Dispatchers.IO) {
-            for (msg in decodePipe) {
-                val plain = PayloadCrypto.decodePayload(msg.second)
-                if (plain == null) continue
-                val dup = synchronized(peekLock) {
-                    if (chunks.containsKey(msg.first)) true
-                    else { chunks[msg.first] = plain; false }
-                }
-                if (dup) continue
-                _ui.update { it.copy(
-                    filePeek = _ui.value.filePeek.copy(
-                        statusText = "Streaming…",
-                    ),
-                ) }
-                app.firestoreRepository.deleteLiveChunk(signalId, msg.first)
-            }
-        }
-
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeLiveChunks(
-                signalId,
-                onChunk = { seq, chunkKind, data ->
-                    if (chunkKind != "file") return@observeLiveChunks
-                    synchronized(peekLock) {
-                        if (chunks.containsKey(seq)) return@observeLiveChunks
-                    }
-                    decodePipe.trySend(seq to data)
-                },
-            ).collect { }
-        }
-
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalFileDone(signalId).collect { payload ->
-                if (payload == null) return@collect
-                // v1.17.0: the done marker now also carries the media facts
-                // (kind / durMs / w / h / posMs). Old kids send none of those
-                // — every read is opt* and falls back to image/0/0x0, so the
-                // v1.16.0 photo flow is byte-compatible.
-                val done = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                    runCatching {
-                        val bytes = PayloadCrypto.decodePayload(payload) ?: return@withContext null
-                        val o = org.json.JSONObject(String(bytes, Charsets.UTF_8))
-                        DoneMarker(
-                            name = o.optString("name"),
-                            size = o.optLong("size"),
-                            chunks = o.optInt("chunks"),
-                            kind = o.optString("kind", "image"),
-                            durMs = o.optLong("durMs", 0L),
-                            w = o.optInt("w", 0),
-                            h = o.optInt("h", 0),
-                            posMs = o.optLong("posMs", -1L),
-                        )
-                    }.getOrNull()
-                }
-                if (done == null) return@collect
-
-                // v1.17.0: a metadata-only answer (audio without album art,
-                // or a video whose codec gave no frame) sends ZERO chunks by
-                // design — complete immediately with the facts and no image.
-                if (done.chunks == 0) {
-                    _ui.update { it.copy(
-                        filePeek = _ui.value.filePeek.copy(
-                            active = false, isError = false,
-                            photoBase64 = null,
-                            previewBytes = 0,
-                            kind = done.kind,
-                            durationMs = done.durMs,
-                            width = done.w,
-                            height = done.h,
-                            posMs = done.posMs,
-                            statusText = "",
-                        ),
-                    ) }
-                    wipeCloudPayload {
-                        app.firestoreRepository.clearSignalFileDoneField(signalId)
-                        runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
-                    }
-                    gate.cancel()
-                    return@collect
-                }
-
-                val settled = kotlinx.coroutines.withTimeoutOrNull(15_000L) {
-                    while (true) {
-                        val have = synchronized(peekLock) { chunks.size }
-                        if (have >= done.chunks) return@withTimeoutOrNull true
-                        delay(250L)
-                    }
-                    @Suppress("UNREACHABLE_CODE")
-                    false
-                } == true
-
-                val assembled = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                    val expected = synchronized(peekLock) {
-                        (0 until done.chunks).map { chunks[it] }
-                    }
-                    if (!settled || expected.any { it == null } || expected.isEmpty()) null
-                    else {
-                        // v1.22.3 (audit H9): pre-sized ByteArrayOutputStream
-                        // instead of the O(n^2) reduce { acc + b }.
-                        val parts = expected.filterNotNull()
-                        val bos = java.io.ByteArrayOutputStream(parts.sumOf { it.size })
-                        for (b in parts) bos.write(b)
-                        bos.toByteArray()
-                    }
-                }
-
-                if (assembled != null && done.size in 1..assembled.size.toLong() * 2) {
-                    val b64 = android.util.Base64.encodeToString(assembled, android.util.Base64.NO_WRAP)
-                    _ui.update { it.copy(
-                        filePeek = _ui.value.filePeek.copy(
-                            active = false, isError = false,
-                            photoBase64 = b64,
-                            previewBytes = assembled.size.toLong(),
-                            kind = done.kind,
-                            durationMs = done.durMs,
-                            width = done.w,
-                            height = done.h,
-                            posMs = done.posMs,
-                            statusText = "",
-                        ),
-                    ) }
-                } else {
-                    _ui.update { it.copy(
-                        filePeek = _ui.value.filePeek.copy(
-                            active = false, isError = true,
-                            statusText = "The preview was lost in transit. Try again.",
-                        ),
-                    ) }
-                }
-                wipeCloudPayload {
-                    app.firestoreRepository.clearSignalFileDoneField(signalId)
-                    runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
-                }
-                gate.cancel()
-            }
-        }
-
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalStatusWithReason(signalId)
-                .collect { (status, reason) ->
-                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
-                        if (_ui.value.filePeek.active) {
-                            _ui.update { it.copy(
-                                filePeek = _ui.value.filePeek.copy(
-                                    active = false, isError = true,
-                                    statusText = fileFailureText(reason),
-                                ),
-                            ) }
-                        }
-                        gate.cancel()
-                    }
-                }
-        }
-
-        // Peek should be FAST — a stuck request must not linger like a big
-        // download can.
-        viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(90_000L)
-            if (_ui.value.filePeek.active && gate.isActive) {
-                _ui.update { it.copy(
-                    filePeek = _ui.value.filePeek.copy(
-                        active = false, isError = true,
-                        statusText = "Preview timed out. Try again (or use DOWNLOAD).",
-                    ),
-                ) }
-            }
-        }
-    }
+    /** v1.16.0 PHOTO PEEK — in-app preview of ONE image / video / audio. */
+    fun peekFile(entry: FileEntry, posMs: Long = -1L) = fileManager.peek(entry, posMs)
 
     /** Cancel the active peek (before or during the transfer). */
-    fun cancelFilePeek() {
-        filePeekJob?.cancel()
-        filePeekJob = null
-        _ui.update { it.copy(filePeek = FilePeekUiState()) }
-    }
+    fun cancelFilePeek() = fileManager.cancelPeek()
 
     /** Dismiss the arrived preview / close the viewer. */
-    fun clearFilePeekViewer() {
-        _ui.update { it.copy(filePeek = FilePeekUiState()) }
-    }
+    fun clearFilePeekViewer() = fileManager.clearPeekViewer()
 
     /** "SAVE FULL COPY" in the viewer — a normal download of the ORIGINAL
      *  file (full quality, saved to Downloads). */
-    fun downloadPeekedFile() {
-        lastPeekedEntry?.let { downloadFile(it) }
-    }
+    fun downloadPeekedFile() = fileManager.downloadPeeked()
 
-    /**
-     * v1.17.0: the video slider settled — re-peek the SAME file for the
-     * frame at [posMs]. Only valid for a video (the slider only exists
-     * there); guarded again inside so a stale call can never browse-spam.
-     */
-    fun scrubVideoPeek(posMs: Long) {
-        val entry = lastPeekedEntry ?: return
-        if (!FileBrowser.isVideoFileName(entry.name)) return
-        if (posMs < 0) return
-        peekFile(entry, posMs)
-    }
-
-    /** "1:23" / "0:07" + the peek done-marker/listing types + the file
-     *  decoders + mime guess — v1.22.7: all moved to SenderVmDecoders.kt
-     *  (pure). */
-
-    /** Save assembled bytes where the owner can find them (Downloads). */
-    private fun saveDownloadedFile(name: String, bytes: ByteArray): String? {
-        return try {
-            val safeName = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(120).ifBlank { "download" }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                    put(MediaStore.Downloads.MIME_TYPE, guessMimeType(safeName))
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val resolver = app.contentResolver
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: return null
-                try {
-                    val os = resolver.openOutputStream(uri)
-                        ?: error("openOutputStream returned null")
-                    os.use { it.write(bytes) }
-                    values.clear()
-                    values.put(MediaStore.Downloads.IS_PENDING, 0)
-                    resolver.update(uri, values, null, null)
-                    "Downloads/$safeName"
-                } catch (t: Exception) {
-                    // v1.23.33 (audit L-18): the IS_PENDING row used to stay
-                    // orphaned in MediaStore on every write failure (and on a
-                    // null stream) — invisible to the user, lingering for
-                    // days. Delete it; the caller reports the miss honestly.
-                    runCatching { resolver.delete(uri, null, null) }
-                    android.util.Log.w("SenderVM", "download save failed: ${t.message}")
-                    null
-                }
-            } else {
-                @Suppress("DEPRECATION")
-                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                dir.mkdirs()
-                var target = File(dir, safeName)
-                var i = 1
-                val base = File(safeName).nameWithoutExtension
-                val ext = File(safeName).extension
-                while (target.exists()) {
-                    target = if (ext.isNotBlank()) File(dir, "$base($i).$ext") else File(dir, "$base($i)")
-                    i++
-                }
-                target.writeBytes(bytes)
-                target.absolutePath
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    /** Rough mime guess — v1.22.7: moved to SenderVmDecoders.kt (pure). */
+    /** v1.17.0: the video slider settled — re-peek the SAME file for the
+     *  frame at [posMs]. */
+    fun scrubVideoPeek(posMs: Long) = fileManager.scrubVideoPeek(posMs)
 
     /** STOP button — tells the kid phone to end the session too. */
     fun rtStop() {
@@ -4714,8 +3811,8 @@ init {
         rtClient = null
         // v1.12.0 FILE MANAGER: drop browse + download listeners (chunk
         // docs left in the cloud are swept by the kid's late sweep).
-        filesJob?.cancel()
-        fileDownloadJob?.cancel()
+        // v1.23.33 (audit H-21 phase 2): the jobs live in the controller.
+        fileManager.cancelJobs()
         super.onCleared()
     }
 

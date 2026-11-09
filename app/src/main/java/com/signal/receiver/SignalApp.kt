@@ -35,7 +35,7 @@ import kotlinx.coroutines.sync.withLock
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import com.signal.receiver.firebase.HeartbeatWorker
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.Presence
 import java.util.concurrent.TimeUnit
 
 /**
@@ -230,10 +230,10 @@ class SignalApp : Application(), Configuration.Provider {
         // across process restarts. Completely invisible — no UI, no notification.
         runCatching {
             WorkManager.getInstance(this).enqueueUniquePeriodicWork(
-                Constants.WORK_NAME_HEARTBEAT,
+                Presence.WORK_NAME_HEARTBEAT,
                 ExistingPeriodicWorkPolicy.KEEP,
                 PeriodicWorkRequestBuilder<HeartbeatWorker>(
-                    Constants.HEARTBEAT_INTERVAL_MINUTES,
+                    Presence.HEARTBEAT_INTERVAL_MINUTES,
                     TimeUnit.MINUTES,
                 ).build(),
             )

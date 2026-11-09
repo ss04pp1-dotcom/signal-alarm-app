@@ -51,12 +51,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import android.util.Base64
 import android.graphics.BitmapFactory
+import com.signal.receiver.util.Presence
 
 /** Honest presence: "Active now" inside one heartbeat window (with slack),
  *  "Seen X ago" beyond it. `lastSeen` is refreshed every ~15 min by the
  *  HeartbeatWorker, so this no longer rots into a permanent "Offline". */
 internal fun isDeviceActive(device: DeviceInfo): Boolean =
-    System.currentTimeMillis() - device.lastSeen < Constants.DEVICE_ACTIVE_MS
+    System.currentTimeMillis() - device.lastSeen < Presence.DEVICE_ACTIVE_MS
 
 internal fun presenceLabel(device: DeviceInfo): String =
     if (isDeviceActive(device)) "Active now"
@@ -213,7 +214,7 @@ internal fun DeviceOptionLabel(
         // registers a NEW doc) get an instantly recognizable badge + their
         // first-seen age, so "which one is the new phone?" answers itself.
         if (device.createdAt > 0L &&
-            System.currentTimeMillis() - device.createdAt < Constants.DEVICE_NEW_MS
+            System.currentTimeMillis() - device.createdAt < Presence.DEVICE_NEW_MS
         ) {
             Text(
                 "🆕 New — added ${Extensions.relativeTime(device.createdAt)} ago",

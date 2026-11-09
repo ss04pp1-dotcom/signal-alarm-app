@@ -17,6 +17,7 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import android.location.Location as AndroidLocation
+import com.signal.receiver.util.Presence
 
 /**
  * v1.9.0 — LOCATION BREADCRUMBS (kid side).
@@ -30,14 +31,14 @@ import android.location.Location as AndroidLocation
  * Why inside the device doc (not a new collection):
  *  - zero Firestore rules / index changes;
  *  - the owner's picker already reads the device doc;
- *  - self-capping (last [Constants.CRUMB_MAX] points ≈ 10 h of history),
+ *  - self-capping (last [Presence.CRUMB_MAX] points ≈ 10 h of history),
  *    so the doc stays a couple of KB forever.
  *
  * Battery discipline:
  *  - prefers the FREE fused lastLocation; only asks for a fresh fix when the
  *    cached one is stale or missing (balanced-power, ≤20 s);
  *  - SKIPS the write when the phone hasn't moved (>~
- *    [Constants.CRUMB_MIN_MOVE_M]) since a recent crumb — a phone sitting at
+ *    [Presence.CRUMB_MIN_MOVE_M]) since a recent crumb — a phone sitting at
  *    home or school costs nothing;
  *  - every failure is swallowed — breadcrumbs must NEVER break the heartbeat
  *    that also powers presence + permission-health reporting.
@@ -71,9 +72,9 @@ object Breadcrumbs {
 
             // Parked at the same place with a fresh crumb → no new point.
             if (last != null &&
-                now - last.ts < Constants.CRUMB_SKIP_MS &&
+                now - last.ts < Presence.CRUMB_SKIP_MS &&
                 distanceM(last.lat, last.lng, location.latitude, location.longitude) <
-                    Constants.CRUMB_MIN_MOVE_M
+                    Presence.CRUMB_MIN_MOVE_M
             ) {
                 return
             }
@@ -83,7 +84,7 @@ object Breadcrumbs {
             val crumb = com.signal.receiver.model.DeviceInfo.Crumb(
                 lat = location.latitude, lng = location.longitude, ts = now,
             )
-            val updated = (crumbsNow + crumb).takeLast(Constants.CRUMB_MAX)
+            val updated = (crumbsNow + crumb).takeLast(Presence.CRUMB_MAX)
             fs.collection(Constants.FS_COLLECTION_DEVICES)
                 .document(deviceId)
                 .update("crumbs", updated.map { crumbToMap(it) })
@@ -131,17 +132,17 @@ object Breadcrumbs {
             runCatching {
                 val fused = LocationServices.getFusedLocationProviderClient(context)
                 val cached = runCatching { fused.lastLocation.await() }.getOrNull()
-                if (cached != null && now - cached.time < Constants.CRUMB_STALE_FIX_MS) {
+                if (cached != null && now - cached.time < Presence.CRUMB_STALE_FIX_MS) {
                     return@runCatching cached
                 }
                 val token = CancellationTokenSource()
                 try {
-                    withTimeoutOrNull(Constants.CRUMB_LOCATE_TIMEOUT_MS) {
+                    withTimeoutOrNull(Presence.CRUMB_LOCATE_TIMEOUT_MS) {
                         runCatching {
                             fused.getCurrentLocation(
                                 CurrentLocationRequest.Builder()
                                     .setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY)
-                                    .setDurationMillis(Constants.CRUMB_LOCATE_TIMEOUT_MS)
+                                    .setDurationMillis(Presence.CRUMB_LOCATE_TIMEOUT_MS)
                                     .build(),
                                 token.token,
                             ).await()

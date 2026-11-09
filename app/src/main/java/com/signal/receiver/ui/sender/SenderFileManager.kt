@@ -1,0 +1,867 @@
+package com.signal.receiver.ui.sender
+
+import android.content.ContentValues
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import com.signal.receiver.SignalApp
+import com.signal.receiver.files.FileBrowser
+import com.signal.receiver.model.SignalStatus
+import com.signal.receiver.model.SignalType
+import com.signal.receiver.util.FileTransfer
+import com.signal.receiver.util.PayloadCrypto
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
+
+/**
+ * =============================================================================
+ * v1.12.0 FILE MANAGER — real-time remote browse + chunked download.
+ * No database anywhere: every listing is read fresh from the kid
+ * phone's storage at request time, arrives encrypted in the signal
+ * doc, and its cloud copy is wiped the moment it is displayed.
+ *
+ * v1.23.33 (audit H-21, phase 2): the whole feature area moved out of the
+ * SenderViewModel god-class as its own CONTROLLER (phase 1 was the live
+ * audio engine; the tracking controller rides this same release). Bodies
+ * are verbatim moves — only `viewModelScope`→[scope], `ui.value`→[readState],
+ * `_ui.update{}`→[updateState] and the [newGate]/[wipeCloudPayload] hops
+ * changed. The concurrency contracts (one gate per browse / download /
+ * peek, the locked chunk maps, the decode-pipe hop off the Firestore
+ * event thread) moved WITH the code unchanged.
+ * =============================================================================
+ */
+internal class SenderFileManager(
+    private val scope: CoroutineScope,
+    private val app: SignalApp,
+    private val readState: () -> SenderUiState,
+    private val updateState: (((SenderUiState) -> SenderUiState) -> Unit),
+    private val newGate: () -> Job,
+    private val wipeCloudPayload: ((suspend () -> Result<Unit>) -> Unit),
+    /** 60 s "still waiting" hint cadence — shared value with the report
+     *  observers that stayed in the ViewModel (v1.23.33 audit L-16). */
+    private val reportHintMs: Long = 60_000L,
+) {
+    // v1.12.0 FILE MANAGER — one gate per browse so a new folder tap
+    // immediately replaces the previous request's listeners.
+    private var filesJob: Job? = null
+    // v1.12.0 FILE MANAGER — one gate for the active download (chunk
+    // collector + done-marker watcher + failure watcher).
+    private var fileDownloadJob: Job? = null
+
+    /** v1.16.0 PHOTO PEEK — the active preview request (if any). */
+    private var filePeekJob: Job? = null
+
+    /** The entry the current/last peek was for — "SAVE FULL COPY" uses it
+     *  to start a normal download of the ORIGINAL file afterwards. */
+    private var lastPeekedEntry: FileEntry? = null
+
+    /** Open the kid phone's storage root (first screen of the file manager). */
+    fun open() {
+        // Privacy sweep: a listing that landed while nobody was watching
+        // stays encrypted in its signal doc — wipe that field now (a fresh
+        // browse is about to be requested anyway; same self-healing
+        // contract as the usage/calls/notif reports).
+        scope.launch {
+            runCatching {
+                val previous = app.firestoreRepository.findRecentReportSignal(
+                    readState().targetDeviceId, SignalType.file_browse, "fileList",
+                )
+                if (previous?.payload != null) {
+                    app.firestoreRepository.clearSignalFileListField(previous.signalId)
+                }
+            }
+        }
+        browse(null)
+    }
+
+    /** Request a fresh listing of [path] (null / blank = storage root). */
+    fun browse(path: String?) {
+        if (readState().targetDeviceId.isBlank()) return
+        val wirePath = path?.trim()?.takeIf { it.isNotEmpty() } ?: "root"
+        // Rapid folder taps: the previous request's gate (send + observers)
+        // is cancelled as a WHOLE before a new one starts, so a slow old
+        // request can never overwrite a newer listing.
+        filesJob?.cancel()
+        val gate = newGate()
+        filesJob = gate
+
+        scope.launch(gate) {
+            updateState { it.copy(
+                files = readState().files.copy(
+                    active = true, requesting = true, isError = false,
+                    statusText = "Sending the folder request…",
+                ),
+            ) }
+            var sentAny = false
+            // v1.13.0 COLD-WAKE: a frozen kid phone can hold the first push
+            // for minutes; re-send (light budget) while nobody answered.
+            for (push in 1..FileTransfer.FILES_WAKE_MAX_PUSHES) {
+                if (!isActive) return@launch
+                val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    app.firestoreRepository.sendSignal(
+                        title = "File browser",
+                        message = wirePath,
+                        type = SignalType.file_browse,
+                        targetDeviceId = readState().targetDeviceId,
+                    )
+                } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+                result.onSuccess { signalId ->
+                    sentAny = true
+                    updateState { it.copy(
+                        files = readState().files.copy(
+                            requesting = true,
+                            statusText = if (push == 1)
+                                "Command sent — waiting for the other phone…"
+                            else
+                                "Still waking the phone — push $push/" +
+                                    "${FileTransfer.FILES_WAKE_MAX_PUSHES} sent…",
+                        ),
+                    ) }
+                    observeFileListing(signalId, gate)
+                }.onFailure { t ->
+                    if (!sentAny) {
+                        updateState { it.copy(
+                            files = readState().files.copy(
+                                requesting = false, isError = true,
+                                statusText = "Failed to send: ${t.message}",
+                            ),
+                        ) }
+                        return@launch
+                    }
+                }
+                if (push == FileTransfer.FILES_WAKE_MAX_PUSHES) break
+                kotlinx.coroutines.delay(FileTransfer.WAKE_RETRY_INTERVAL_MS)
+                // Listing arrived / error shown / user moved on → stop.
+                if (!readState().files.requesting || !gate.isActive) break
+            }
+        }
+    }
+
+    /** Navigate one level up from the displayed folder (stops at the root). */
+    fun browseUp() {
+        val f = readState().files
+        if (f.path.isBlank()) { browse(null); return }
+        val root = f.root.ifBlank { "/storage/emulated/0" }
+        if (f.path == root) return          // already at the top
+        val parent = File(f.path).parent ?: root
+        browse(parent)
+    }
+
+    /** Re-request the currently displayed folder (refresh button). */
+    fun refresh() { browse(readState().files.path.ifBlank { null }) }
+
+    /**
+     * v1.23.4: flip the file browser's ordering (owner request: "notungulo
+     * prothome ashbe — erokom filter korar option rakho"). Purely LOCAL:
+     * the already-received listing is re-sorted instantly — no signal is
+     * sent, nothing is re-downloaded, the kid phone is not touched.
+     */
+    fun setSort(mode: FileSortMode) {
+        val f = readState().files
+        if (f.sortMode == mode) return
+        updateState { it.copy(
+            files = f.copy(
+                sortMode = mode,
+                entries = sortFileEntries(f.entries, mode),
+            ),
+        ) }
+    }
+
+    /** Close the file manager (listeners die with the gate in onCleared). */
+    fun close() {
+        filesJob?.cancel()
+        filesJob = null
+        updateState { it.copy(files = FileBrowserUiState()) }
+    }
+
+    /** Watch one file_browse signal for its listing / failure. [gate] is
+     *  the browse's own job — cancelled wholesale by the next tap. */
+    private fun observeFileListing(signalId: String, gate: Job) {
+        scope.launch(gate) {
+            app.firestoreRepository.observeSignalFileList(signalId).collect { payload ->
+                if (payload != null) {
+                    val listing = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        decodeFileList(payload)
+                    }
+                    if (listing != null) {
+                        updateState { it.copy(
+                            files = readState().files.copy(
+                                active = true, requesting = false, isError = false,
+                                path = listing.path,
+                                root = listing.root,
+                                // v1.23.4: sort into the owner's chosen
+                                // order (NEWEST by default) — the kid may be
+                                // an OLD app sending alphabetical order.
+                                entries = sortFileEntries(
+                                    listing.entries, readState().files.sortMode,
+                                ),
+                                total = listing.total,
+                                truncated = listing.truncated,
+                                statusText = "",
+                            ),
+                        ) }
+                    } else {
+                        updateState { it.copy(
+                            files = readState().files.copy(
+                                requesting = false, isError = true,
+                                statusText = "Listing received but could not be decoded.",
+                            ),
+                        ) }
+                    }
+                    // Privacy: wipe the encrypted listing from the cloud the
+                    // moment it is on screen (same contract as every report).
+                    wipeCloudPayload {
+                        app.firestoreRepository.clearSignalFileListField(signalId)
+                    }
+                    gate.cancel()
+                }
+            }
+        }
+        scope.launch(gate) {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                        if (readState().files.requesting) {
+                            updateState { it.copy(
+                                files = readState().files.copy(
+                                    requesting = false, isError = true,
+                                    statusText = fileFailureText(reason),
+                                ),
+                            ) }
+                        }
+                        gate.cancel()
+                    }
+                }
+        }
+        // Honest waiting hints (same pacing as the reports).
+        scope.launch(gate) {
+            kotlinx.coroutines.delay(reportHintMs)
+            if (readState().files.requesting && gate.isActive) {
+                updateState { it.copy(
+                    files = readState().files.copy(
+                        statusText = "Still waiting — the other phone has not picked " +
+                            "this up yet (offline, dozing, or its push was missed). " +
+                            "It lands when that phone wakes; worst case ~15 min.",
+                    ),
+                ) }
+            }
+        }
+        scope.launch(gate) {
+            kotlinx.coroutines.delay(10 * 60_000L)
+            if (readState().files.requesting && gate.isActive) {
+                updateState { it.copy(
+                    files = readState().files.copy(
+                        requesting = false, isError = true,
+                        statusText = "No pickup after 10 min — the other phone is " +
+                            "offline right now.",
+                    ),
+                ) }
+            }
+        }
+    }
+
+    /**
+     * Download ONE file from the kid phone. The kid streams it back as
+     * encrypted chunk docs (kind = "file"); this collects the chunks as
+     * they arrive (deleting each consumed doc), then assembles + saves the
+     * file the moment the done-marker lands.
+     */
+    fun download(entry: FileEntry) {
+        if (readState().targetDeviceId.isBlank() || entry.isDir) return
+        fileDownloadJob?.cancel()
+        val gate = newGate()
+        fileDownloadJob = gate
+
+        scope.launch(gate) {
+            updateState { it.copy(
+                fileDownload = FileDownloadUiState(
+                    active = true,
+                    name = entry.name,
+                    path = entry.path,
+                    totalBytes = entry.size,
+                    statusText = "Sending the download command…",
+                ),
+            ) }
+            var sentAny = false
+            // v1.13.0 COLD-WAKE: same light retry as the folder listing —
+            // re-send the download command while the phone has not picked
+            // any of them up (fresh pushes land ~2 s after the process
+            // wakes; the kid's file service is idempotent per signal doc).
+            for (push in 1..FileTransfer.FILES_WAKE_MAX_PUSHES) {
+                if (!isActive) return@launch
+                val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    app.firestoreRepository.sendSignal(
+                        title = "File download",
+                        message = entry.path,
+                        type = SignalType.file_download,
+                        targetDeviceId = readState().targetDeviceId,
+                    )
+                } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+                result.onSuccess { signalId ->
+                    sentAny = true
+                    updateState { it.copy(
+                        fileDownload = readState().fileDownload.copy(
+                            statusText = if (push == 1)
+                                "Command sent — waiting for the other phone…"
+                            else
+                                "Still waking the phone — push $push/" +
+                                    "${FileTransfer.FILES_WAKE_MAX_PUSHES} sent…",
+                        ),
+                    ) }
+                    collectFileChunks(signalId, gate)
+                }.onFailure { t ->
+                    if (!sentAny) {
+                        updateState { it.copy(
+                            fileDownload = readState().fileDownload.copy(
+                                isError = true,
+                                statusText = "Failed to send: ${t.message}",
+                            ),
+                        ) }
+                        return@launch
+                    }
+                }
+                if (push == FileTransfer.FILES_WAKE_MAX_PUSHES) break
+                kotlinx.coroutines.delay(FileTransfer.WAKE_RETRY_INTERVAL_MS)
+                // Chunks started / error shown / user cancelled → stop.
+                if (readState().fileDownload.bytesReceived > 0L ||
+                    readState().fileDownload.isError || !gate.isActive
+                ) break
+            }
+        }
+    }
+
+    /** Collect the encrypted chunks of one download + react to done/failed.
+     *  [gate] is the download's own job — cancelled by cancelFileDownload. */
+    private fun collectFileChunks(signalId: String, gate: Job) {
+        // The chunk listener and the done-marker listener run on DIFFERENT
+        // Firestore callback threads — every touch of [chunks] is locked.
+        val fileLock = Any()
+        val chunks = sortedMapOf<Int, ByteArray>()
+
+        // v1.22.3 (audit H8): the decode used to runBlocking() INSIDE the
+        // Firestore event-thread callback — one slow decrypt stalled EVERY
+        // other snapshot delivery in the process (a big download on a slow
+        // phone = ANR territory). Raw chunks now ride a channel to a
+        // dedicated IO consumer; the Firestore thread only enqueues.
+        // UNLIMITED is bounded in practice by FILE_DOWNLOAD_MAX_CHUNKS — the
+        // same data the decoded map holds anyway.
+        val decodePipe = kotlinx.coroutines.channels.Channel<Pair<Int, String>>(
+            kotlinx.coroutines.channels.Channel.UNLIMITED
+        )
+        scope.launch(gate + Dispatchers.IO) {
+            for (msg in decodePipe) {
+                val plain = PayloadCrypto.decodePayload(msg.second)
+                if (plain == null) continue
+                val dup = synchronized(fileLock) {
+                    if (chunks.containsKey(msg.first)) true
+                    else { chunks[msg.first] = plain; false }
+                }
+                if (dup) continue
+                updateState { it.copy(
+                    fileDownload = readState().fileDownload.copy(
+                        bytesReceived = readState().fileDownload.bytesReceived + plain.size,
+                        statusText = "Streaming…",
+                    ),
+                ) }
+                // Consume server-side (keeps Firestore storage clean).
+                app.firestoreRepository.deleteLiveChunk(signalId, msg.first)
+            }
+        }
+
+        scope.launch(gate) {
+            app.firestoreRepository.observeLiveChunks(
+                signalId,
+                onChunk = { seq, chunkKind, data ->
+                    if (chunkKind != "file") return@observeLiveChunks
+                    synchronized(fileLock) {
+                        if (chunks.containsKey(seq)) return@observeLiveChunks
+                    }
+                    decodePipe.trySend(seq to data)
+                },
+            ).collect { }
+        }
+
+        scope.launch(gate) {
+            app.firestoreRepository.observeSignalFileDone(signalId).collect { payload ->
+                if (payload == null) return@collect
+                val done = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    runCatching {
+                        val bytes = PayloadCrypto.decodePayload(payload) ?: return@withContext null
+                        val o = org.json.JSONObject(String(bytes, Charsets.UTF_8))
+                        Triple(o.optString("name"), o.optLong("size"), o.optInt("chunks"))
+                    }.getOrNull()
+                }
+                if (done == null) return@collect
+                val (name, size, chunkCount) = done
+
+                // Firestore delivers the two listeners on different threads —
+                // the last chunk snapshot may still be in flight when the
+                // done-marker lands. Settle up to 15 s for the full set.
+                val settled = kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                    while (true) {
+                        val have = synchronized(fileLock) { chunks.size }
+                        if (have >= chunkCount) return@withTimeoutOrNull true
+                        kotlinx.coroutines.delay(250L)
+                    }
+                    @Suppress("UNREACHABLE_CODE")
+                    false
+                } == true
+
+                // Assemble + save off the main thread.
+                val saved = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    // v1.23.32 (audit H-05): build the expectation list ONLY
+                    // after the settle window proved the chunk count is real.
+                    // The old code ran (0 until chunkCount).map BEFORE the
+                    // settled check — a corrupt or hostile done-marker with a
+                    // huge "chunks" value allocated a multi-gigabyte list of
+                    // nulls and OOM-killed the owner app, even though the
+                    // settle loop had already rejected that count.
+                    if (!settled) return@withContext null
+                    val expected = synchronized(fileLock) {
+                        (0 until chunkCount).map { chunks[it] }
+                    }
+                    if (expected.any { it == null } || expected.isEmpty()) {
+                        null
+                    } else {
+                        // v1.22.3 (audit H9): the old reduce { acc + b } copied
+                        // the whole prefix once per chunk — a 20 MB / 40-chunk
+                        // download churned ~400 MB of allocations. Stream the
+                        // parts into ONE pre-sized buffer instead.
+                        val parts = expected.filterNotNull()
+                        val bos = java.io.ByteArrayOutputStream(parts.sumOf { it.size })
+                        for (b in parts) bos.write(b)
+                        val assembled = bos.toByteArray()
+                        if (size in 1..assembled.size.toLong() * 2) {
+                            saveDownloadedFile(name.ifBlank { "download" }, assembled)
+                        } else null
+                    }
+                }
+                updateState { it.copy(
+                    fileDownload = readState().fileDownload.copy(
+                        active = false,
+                        isError = saved == null,
+                        savedTo = saved ?: "",
+                        statusText = if (saved != null)
+                            "Saved to $saved — cloud copies deleted."
+                        else
+                            "Chunks were lost in transit (received " +
+                                "${synchronized(fileLock) { chunks.size }}/$chunkCount). Try again.",
+                    ),
+                ) }
+                // Cleanup: sweep any leftover chunk docs + wipe the marker.
+                wipeCloudPayload {
+                    app.firestoreRepository.clearSignalFileDoneField(signalId)
+                    runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
+                }
+                gate.cancel()
+            }
+        }
+
+        scope.launch(gate) {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                        if (readState().fileDownload.active) {
+                            updateState { it.copy(
+                                fileDownload = readState().fileDownload.copy(
+                                    active = false, isError = true,
+                                    statusText = fileFailureText(reason),
+                                ),
+                            ) }
+                        }
+                        gate.cancel()
+                    }
+                }
+        }
+
+        // 20 min hard ceiling for the whole transfer.
+        scope.launch(gate) {
+            kotlinx.coroutines.delay(20 * 60_000L)
+            if (readState().fileDownload.active && gate.isActive) {
+                updateState { it.copy(
+                    fileDownload = readState().fileDownload.copy(
+                        active = false, isError = true,
+                        statusText = "Download timed out (partial: " +
+                            "${readState().fileDownload.bytesReceived} bytes). Try again.",
+                    ),
+                ) }
+            }
+        }
+    }
+
+    /** Cancel the active download (before or during the transfer). */
+    fun cancelDownload() {
+        fileDownloadJob?.cancel()
+        fileDownloadJob = null
+        updateState { it.copy(fileDownload = FileDownloadUiState()) }
+    }
+
+    /** Dismiss the finished-download banner. */
+    fun clearDownloadBanner() {
+        updateState { it.copy(fileDownload = FileDownloadUiState()) }
+    }
+
+    // ------------------------------------------------------------ photo peek
+
+    /**
+     * v1.16.0 PHOTO PEEK — ask the kid for an in-app preview of ONE image.
+     * Same cold-wake pushes as a download (fresh pushes land ~2 s after the
+     * process wakes; the service is idempotent per signal doc), then collect
+     * the single preview chunk + done marker, decode it and show it inline.
+     *
+     * v1.17.0: [posMs] >= 0 asks for the VIDEO frame at that position (the
+     * scrub slider) — appended to the wire as "|pos=<ms>"; every other peek
+     * (photo / video opening thumb / audio) sends the plain path, exactly
+     * the v1.16.0 bytes, so an OLD kid still answers photo peeks.
+     */
+    fun peek(entry: FileEntry, posMs: Long = -1L) {
+        if (readState().targetDeviceId.isBlank() || entry.isDir) return
+        val isImage = FileBrowser.isImageFileName(entry.name)
+        val isVideo = FileBrowser.isVideoFileName(entry.name)
+        val isAudio = FileBrowser.isAudioFileName(entry.name)
+        if (!isImage && !isVideo && !isAudio) return
+        // Only a VIDEO can be scrubbed — the slider only exists for videos.
+        val scrub = isVideo && posMs >= 0
+        filePeekJob?.cancel()
+        lastPeekedEntry = entry
+        val gate = newGate()
+        filePeekJob = gate
+
+        scope.launch(gate) {
+            updateState { it.copy(
+                filePeek = FilePeekUiState(
+                    active = true,
+                    name = entry.name,
+                    kind = when { isVideo -> "video"; isAudio -> "audio"; else -> "image" },
+                    fullSizeBytes = entry.size,
+                    statusText = when {
+                        scrub -> "Seeking to ${formatPosMs(posMs)}…"
+                        else -> "Opening from the other phone…"
+                    },
+                ),
+            ) }
+            var sentAny = false
+            for (push in 1..FileTransfer.FILES_WAKE_MAX_PUSHES) {
+                if (!isActive) return@launch
+                val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    app.firestoreRepository.sendSignal(
+                        title = when { isVideo -> "Video peek"; isAudio -> "Audio peek"; else -> "Photo peek" },
+                        message = if (scrub) "${entry.path}|pos=$posMs" else entry.path,
+                        type = SignalType.file_peek,
+                        targetDeviceId = readState().targetDeviceId,
+                    )
+                } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+                result.onSuccess { signalId ->
+                    sentAny = true
+                    updateState { it.copy(
+                        filePeek = readState().filePeek.copy(
+                            statusText = if (push == 1)
+                                "Opening from the other phone…"
+                            else
+                                "Still waking the phone — push $push/" +
+                                    "${FileTransfer.FILES_WAKE_MAX_PUSHES} sent…",
+                        ),
+                    ) }
+                    collectPeekChunks(signalId, gate)
+                }.onFailure { t ->
+                    if (!sentAny) {
+                        updateState { it.copy(
+                            filePeek = readState().filePeek.copy(
+                                active = false, isError = true,
+                                statusText = "Failed to send: ${t.message}",
+                            ),
+                        ) }
+                        return@launch
+                    }
+                }
+                if (push == FileTransfer.FILES_WAKE_MAX_PUSHES) break
+                kotlinx.coroutines.delay(FileTransfer.WAKE_RETRY_INTERVAL_MS)
+                if (readState().filePeek.photoBase64 != null ||
+                    readState().filePeek.isError || !gate.isActive
+                ) break
+            }
+        }
+    }
+
+    /** Collect the preview chunks of one peek + react to done/failed. */
+    private fun collectPeekChunks(signalId: String, gate: Job) {
+        val peekLock = Any()
+        val chunks = sortedMapOf<Int, ByteArray>()
+
+        // v1.22.3 (audit H8): same channel hop as collectFileChunks — the
+        // decode must never runBlocking() the Firestore event thread.
+        val decodePipe = kotlinx.coroutines.channels.Channel<Pair<Int, String>>(
+            kotlinx.coroutines.channels.Channel.UNLIMITED
+        )
+        scope.launch(gate + Dispatchers.IO) {
+            for (msg in decodePipe) {
+                val plain = PayloadCrypto.decodePayload(msg.second)
+                if (plain == null) continue
+                val dup = synchronized(peekLock) {
+                    if (chunks.containsKey(msg.first)) true
+                    else { chunks[msg.first] = plain; false }
+                }
+                if (dup) continue
+                updateState { it.copy(
+                    filePeek = readState().filePeek.copy(
+                        statusText = "Streaming…",
+                    ),
+                ) }
+                app.firestoreRepository.deleteLiveChunk(signalId, msg.first)
+            }
+        }
+
+        scope.launch(gate) {
+            app.firestoreRepository.observeLiveChunks(
+                signalId,
+                onChunk = { seq, chunkKind, data ->
+                    if (chunkKind != "file") return@observeLiveChunks
+                    synchronized(peekLock) {
+                        if (chunks.containsKey(seq)) return@observeLiveChunks
+                    }
+                    decodePipe.trySend(seq to data)
+                },
+            ).collect { }
+        }
+
+        scope.launch(gate) {
+            app.firestoreRepository.observeSignalFileDone(signalId).collect { payload ->
+                if (payload == null) return@collect
+                // v1.17.0: the done marker now also carries the media facts
+                // (kind / durMs / w / h / posMs). Old kids send none of those
+                // — every read is opt* and falls back to image/0/0x0, so the
+                // v1.16.0 photo flow is byte-compatible.
+                val done = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    runCatching {
+                        val bytes = PayloadCrypto.decodePayload(payload) ?: return@withContext null
+                        val o = org.json.JSONObject(String(bytes, Charsets.UTF_8))
+                        DoneMarker(
+                            name = o.optString("name"),
+                            size = o.optLong("size"),
+                            chunks = o.optInt("chunks"),
+                            kind = o.optString("kind", "image"),
+                            durMs = o.optLong("durMs", 0L),
+                            w = o.optInt("w", 0),
+                            h = o.optInt("h", 0),
+                            posMs = o.optLong("posMs", -1L),
+                        )
+                    }.getOrNull()
+                }
+                if (done == null) return@collect
+
+                // v1.17.0: a metadata-only answer (audio without album art,
+                // or a video whose codec gave no frame) sends ZERO chunks by
+                // design — complete immediately with the facts and no image.
+                if (done.chunks == 0) {
+                    updateState { it.copy(
+                        filePeek = readState().filePeek.copy(
+                            active = false, isError = false,
+                            photoBase64 = null,
+                            previewBytes = 0,
+                            kind = done.kind,
+                            durationMs = done.durMs,
+                            width = done.w,
+                            height = done.h,
+                            posMs = done.posMs,
+                            statusText = "",
+                        ),
+                    ) }
+                    wipeCloudPayload {
+                        app.firestoreRepository.clearSignalFileDoneField(signalId)
+                        runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
+                    }
+                    gate.cancel()
+                    return@collect
+                }
+
+                val settled = kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                    while (true) {
+                        val have = synchronized(peekLock) { chunks.size }
+                        if (have >= done.chunks) return@withTimeoutOrNull true
+                        kotlinx.coroutines.delay(250L)
+                    }
+                    @Suppress("UNREACHABLE_CODE")
+                    false
+                } == true
+
+                val assembled = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    val expected = synchronized(peekLock) {
+                        (0 until done.chunks).map { chunks[it] }
+                    }
+                    if (!settled || expected.any { it == null } || expected.isEmpty()) null
+                    else {
+                        // v1.22.3 (audit H9): pre-sized ByteArrayOutputStream
+                        // instead of the O(n^2) reduce { acc + b }.
+                        val parts = expected.filterNotNull()
+                        val bos = java.io.ByteArrayOutputStream(parts.sumOf { it.size })
+                        for (b in parts) bos.write(b)
+                        bos.toByteArray()
+                    }
+                }
+
+                if (assembled != null && done.size in 1..assembled.size.toLong() * 2) {
+                    val b64 = android.util.Base64.encodeToString(assembled, android.util.Base64.NO_WRAP)
+                    updateState { it.copy(
+                        filePeek = readState().filePeek.copy(
+                            active = false, isError = false,
+                            photoBase64 = b64,
+                            previewBytes = assembled.size.toLong(),
+                            kind = done.kind,
+                            durationMs = done.durMs,
+                            width = done.w,
+                            height = done.h,
+                            posMs = done.posMs,
+                            statusText = "",
+                        ),
+                    ) }
+                } else {
+                    updateState { it.copy(
+                        filePeek = readState().filePeek.copy(
+                            active = false, isError = true,
+                            statusText = "The preview was lost in transit. Try again.",
+                        ),
+                    ) }
+                }
+                wipeCloudPayload {
+                    app.firestoreRepository.clearSignalFileDoneField(signalId)
+                    runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
+                }
+                gate.cancel()
+            }
+        }
+
+        scope.launch(gate) {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                        if (readState().filePeek.active) {
+                            updateState { it.copy(
+                                filePeek = readState().filePeek.copy(
+                                    active = false, isError = true,
+                                    statusText = fileFailureText(reason),
+                                ),
+                            ) }
+                        }
+                        gate.cancel()
+                    }
+                }
+        }
+
+        // Peek should be FAST — a stuck request must not linger like a big
+        // download can.
+        scope.launch(gate) {
+            kotlinx.coroutines.delay(90_000L)
+            if (readState().filePeek.active && gate.isActive) {
+                updateState { it.copy(
+                    filePeek = readState().filePeek.copy(
+                        active = false, isError = true,
+                        statusText = "Preview timed out. Try again (or use DOWNLOAD).",
+                    ),
+                ) }
+            }
+        }
+    }
+
+    /** Cancel the active peek (before or during the transfer). */
+    fun cancelPeek() {
+        filePeekJob?.cancel()
+        filePeekJob = null
+        updateState { it.copy(filePeek = FilePeekUiState()) }
+    }
+
+    /** Dismiss the arrived preview / close the viewer. */
+    fun clearPeekViewer() {
+        updateState { it.copy(filePeek = FilePeekUiState()) }
+    }
+
+    /** "SAVE FULL COPY" in the viewer — a normal download of the ORIGINAL
+     *  file (full quality, saved to Downloads). */
+    fun downloadPeeked() {
+        lastPeekedEntry?.let { download(it) }
+    }
+
+    /**
+     * v1.17.0: the video slider settled — re-peek the SAME file for the
+     * frame at [posMs]. Only valid for a video (the slider only exists
+     * there); guarded again inside so a stale call can never browse-spam.
+     */
+    fun scrubVideoPeek(posMs: Long) {
+        val entry = lastPeekedEntry ?: return
+        if (!FileBrowser.isVideoFileName(entry.name)) return
+        if (posMs < 0) return
+        peek(entry, posMs)
+    }
+
+    /** "1:23" / "0:07" + the peek done-marker/listing types + the file
+     *  decoders + mime guess — v1.22.7: all moved to SenderVmDecoders.kt
+     *  (pure). */
+
+    /** Save assembled bytes where the owner can find them (Downloads). */
+    private fun saveDownloadedFile(name: String, bytes: ByteArray): String? {
+        return try {
+            val safeName = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(120).ifBlank { "download" }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, guessMimeType(safeName))
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = app.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return null
+                try {
+                    val os = resolver.openOutputStream(uri)
+                        ?: error("openOutputStream returned null")
+                    os.use { it.write(bytes) }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    "Downloads/$safeName"
+                } catch (t: Exception) {
+                    // v1.23.33 (audit L-18): the IS_PENDING row used to stay
+                    // orphaned in MediaStore on every write failure (and on a
+                    // null stream) — invisible to the user, lingering for
+                    // days. Delete it; the caller reports the miss honestly.
+                    runCatching { resolver.delete(uri, null, null) }
+                    android.util.Log.w("SenderVM", "download save failed: ${t.message}")
+                    null
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                dir.mkdirs()
+                var target = File(dir, safeName)
+                var i = 1
+                val base = File(safeName).nameWithoutExtension
+                val ext = File(safeName).extension
+                while (target.exists()) {
+                    target = if (ext.isNotBlank()) File(dir, "$base($i).$ext") else File(dir, "$base($i)")
+                    i++
+                }
+                target.writeBytes(bytes)
+                target.absolutePath
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Rough mime guess — v1.22.7: moved to SenderVmDecoders.kt (pure). */
+
+    /**
+     * v1.23.33 (audit H-21 phase 2): the ViewModel's onCleared contract —
+     * drop the browse + download listeners (chunk docs left in the cloud
+     * are swept by the kid's late sweep).
+     */
+    fun cancelJobs() {
+        filesJob?.cancel()
+        fileDownloadJob?.cancel()
+    }
+}

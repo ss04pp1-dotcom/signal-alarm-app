@@ -1,6 +1,7 @@
 package com.signal.receiver.calls.rec
 
 import org.json.JSONObject
+import com.signal.receiver.util.CallRec
 
 /**
  * v1.23.0 AUTOMATIC CALL RECORDER — shared, pure-JVM models.
@@ -95,7 +96,7 @@ data class CallRecEntry(
  * The source that produced the last NON-silent recording is pinned in
  * SettingsStore.callRecSource; a silent one rotates to the next entry.
  * v1.23.11: the rotation is now ALSO in-call — a source that stays
- * digitally silent past Constants.CALLREC_RESCUE_GRACE_MS is swapped for
+ * digitally silent past CallRec.CALLREC_RESCUE_GRACE_MS is swapped for
  * the next chain entry on the SAME call (each entry at most once), so a
  * ROM-muted first source costs the opening seconds, not the whole call.
  * The between-call rotation below remains the slow fallback for calls

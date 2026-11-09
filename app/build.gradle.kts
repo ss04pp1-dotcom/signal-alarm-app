@@ -777,11 +777,12 @@ android {
         // v1.23.33: the Medium/Low audit-fix train (M-01..M-62 + L-01..L-72
         // shipped so far) — bump so both phones take it as a plain
         // update-over (same key), per the v1.23.32 High-train convention.
-        // v1.23.33 batch-7 (M-52/M-60/M-61/M-13/M-66): signal-dispatch
-        // honesty + notif-buffer debounce + god-constant cleanup + the
-        // test-gap closes ride the same train — one more plain update-over.
-        versionCode = 150
-        versionName = "1.23.33"
+        // v1.23.34 batch-9 (H-21 phase-2 + M-61 cosmetic): the tracking +
+        // file-manager controllers leave the SenderViewModel god-class, and
+        // the Constants god-file is domain-split — structure-only, zero
+        // behavior change, one plain update-over.
+        versionCode = 151
+        versionName = "1.23.34"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

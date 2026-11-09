@@ -11,7 +11,8 @@ import com.signal.receiver.realtime.ControlProtocol
 import com.signal.receiver.realtime.RealtimeClient
 import com.signal.receiver.realtime.RealtimeService
 import com.signal.receiver.realtime.RealtimeSignaling
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.FileTransfer
+import com.signal.receiver.util.Realtime
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -254,7 +255,7 @@ class ScreenControlViewModel(
         _ui.update {
             it.copy(
                 active = true, phase = "connecting", error = false,
-                statusText = "Waking the other phone (push 1/${Constants.WAKE_RETRY_MAX_PUSHES}) and connecting directly…",
+                statusText = "Waking the other phone (push 1/${FileTransfer.WAKE_RETRY_MAX_PUSHES}) and connecting directly…",
                 frame = null, lastAction = "", pullStatus = "", guideDigits = emptyMap(),
             )
         }
@@ -823,8 +824,8 @@ class ScreenControlViewModel(
      */
     private suspend fun rtWakeRetryLoop(sessionId: String, answered: () -> Boolean) {
         var pushes = 1
-        while (pushes < Constants.WAKE_RETRY_MAX_PUSHES) {
-            delay(Constants.WAKE_RETRY_INTERVAL_MS)
+        while (pushes < FileTransfer.WAKE_RETRY_MAX_PUSHES) {
+            delay(FileTransfer.WAKE_RETRY_INTERVAL_MS)
             if (answered()) return
             // v1.23.33 (audit L-32): session-scoped, not the shared flag.
             if (liveRtSessionId != sessionId) return
@@ -841,7 +842,7 @@ class ScreenControlViewModel(
             _ui.update {
                 it.copy(
                     statusText = "Still waking the other phone — push $pushes/" +
-                        "${Constants.WAKE_RETRY_MAX_PUSHES} sent (a deeply sleeping phone " +
+                        "${FileTransfer.WAKE_RETRY_MAX_PUSHES} sent (a deeply sleeping phone " +
                         "can take a couple of minutes; this keeps trying)…"
                 )
             }
@@ -850,6 +851,6 @@ class ScreenControlViewModel(
 
     /** Total no-answer budget: last push + the standard response window. */
     private fun rtWakeBudgetMs(): Long =
-        (Constants.WAKE_RETRY_MAX_PUSHES - 1) * Constants.WAKE_RETRY_INTERVAL_MS +
-            Constants.RT_CHECK_TIMEOUT_MS
+        (FileTransfer.WAKE_RETRY_MAX_PUSHES - 1) * FileTransfer.WAKE_RETRY_INTERVAL_MS +
+            Realtime.RT_CHECK_TIMEOUT_MS
 }

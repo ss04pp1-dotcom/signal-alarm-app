@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
+import com.signal.receiver.util.CallRec
 
 /**
  * v1.23.0 OWNER SIDE — the receive-and-clean engine.
@@ -99,7 +100,7 @@ object CallRecSync {
                 // Fetch + decrypt every chunk. Any miss = not ready yet.
                 val buffer = ByteArrayOutputStream(meta.bytes.toInt().coerceAtLeast(1024))
                 var ok = true
-                for (seq in 0 until meta.chunkCount.coerceIn(0, com.signal.receiver.util.Constants.CALLREC_MAX_CHUNKS)) {
+                for (seq in 0 until meta.chunkCount.coerceIn(0, com.signal.receiver.util.CallRec.CALLREC_MAX_CHUNKS)) {
                     val payload = withTimeoutOrNull(CHUNK_TIMEOUT_MS) {
                         app.firestoreRepository.readCallRecChunk(meta.recId, seq)
                     }

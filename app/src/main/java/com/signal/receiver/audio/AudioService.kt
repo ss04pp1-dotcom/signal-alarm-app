@@ -18,7 +18,7 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.R
 import com.signal.receiver.SignalApp
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.AmbientAudio
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -123,8 +123,8 @@ class AudioService : LifecycleService() {
         // 10 s, clamped to the safe 5..300 s range so the base64 audio stays
         // well under Firestore's 1 MB doc limit).
         val durationSec = (intent.getIntExtra(
-            "durationSec", Constants.AUDIO_DURATION_DEFAULT_SEC
-        )).coerceIn(Constants.AUDIO_DURATION_MIN_SEC, Constants.AUDIO_DURATION_MAX_SEC)
+            "durationSec", AmbientAudio.AUDIO_DURATION_DEFAULT_SEC
+        )).coerceIn(AmbientAudio.AUDIO_DURATION_MIN_SEC, AmbientAudio.AUDIO_DURATION_MAX_SEC)
 
         // CRITICAL (Android 14+): starting a MICROPHONE-type foreground service
         // while RECORD_AUDIO is revoked throws SecurityException and crashes
@@ -362,7 +362,7 @@ class AudioService : LifecycleService() {
      *  queued copy beats a lost recording. */
     private fun queueForRetry(signalId: String, base64: String) {
         runCatching {
-            val dir = File(filesDir, Constants.DIR_PENDING_AUDIO)
+            val dir = File(filesDir, AmbientAudio.DIR_PENDING_AUDIO)
             if (!dir.exists()) dir.mkdirs()
             val f = File(dir, "$signalId.b64")
             val ok = PendingAudioCrypto.writeEncrypted(
@@ -403,7 +403,7 @@ class AudioService : LifecycleService() {
         }
     }
 
-    private fun acquireWakeLock(durationSec: Int = Constants.AUDIO_DURATION_DEFAULT_SEC) {
+    private fun acquireWakeLock(durationSec: Int = AmbientAudio.AUDIO_DURATION_DEFAULT_SEC) {
         if (wakeLock?.isHeld == true) return
         val pm = getSystemService<PowerManager>() ?: return
         wakeLock = pm.newWakeLock(

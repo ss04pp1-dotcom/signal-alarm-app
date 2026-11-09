@@ -3,7 +3,7 @@ package com.signal.receiver.calls.rec
 import android.content.Context
 import android.util.Log
 import com.signal.receiver.audio.PendingAudioCrypto
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.CallRec
 import java.io.File
 import java.security.SecureRandom
 
@@ -36,7 +36,7 @@ object CallRecStore {
     private const val META_EXT = ".meta"
 
     private fun dir(ctx: Context): File =
-        File(ctx.filesDir, Constants.DIR_CALLREC).apply { mkdirs() }
+        File(ctx.filesDir, CallRec.DIR_CALLREC).apply { mkdirs() }
 
     fun audioFile(ctx: Context, recId: String): File =
         File(dir(ctx), recId + AUDIO_EXT)

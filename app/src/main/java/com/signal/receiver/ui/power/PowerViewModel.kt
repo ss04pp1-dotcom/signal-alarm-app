@@ -7,7 +7,7 @@ import com.signal.receiver.admin.AdminPowers
 import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.Presence
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.StateFlow
@@ -97,7 +97,7 @@ class PowerViewModel(
         val sorted = devs.sortedByDescending { it.lastSeen }
         val next = _ui.value.copy(
             devices = sorted,
-            activeDevices = sorted.filter { now - it.lastSeen < Constants.DEVICE_STALE_MS },
+            activeDevices = sorted.filter { now - it.lastSeen < Presence.DEVICE_STALE_MS },
             loadingDevices = false,
         )
         // The Sender's auto-select rule: while the target is still the

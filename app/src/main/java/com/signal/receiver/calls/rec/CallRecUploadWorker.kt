@@ -11,7 +11,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.signal.receiver.SignalApp
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.CallRec
 import com.signal.receiver.util.PayloadCrypto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -74,8 +74,8 @@ class CallRecUploadWorker(
             // (the 2 h recorder cap makes hitting it impossible in
             // practice; the cap exists so a corrupted giant file can
             // never loop the worker forever).
-            val needed = ((bytes.size + Constants.CALLREC_CHUNK_BYTES - 1) /
-                Constants.CALLREC_CHUNK_BYTES)
+            val needed = ((bytes.size + CallRec.CALLREC_CHUNK_BYTES - 1) /
+                CallRec.CALLREC_CHUNK_BYTES)
             // v1.23.33 (audit M-45): the cap no longer truncates SILENTLY.
             // The old code uploaded the first N chunks but wrote the FULL
             // byte count into the meta — the owner's byte-verify (new in
@@ -83,26 +83,26 @@ class CallRecUploadWorker(
             // cloud forever. When the cap bites, the meta now carries
             // exactly what was sent: the recording plays, only shorter,
             // and the log says so.
-            val capBitten = needed > Constants.CALLREC_MAX_CHUNKS
+            val capBitten = needed > CallRec.CALLREC_MAX_CHUNKS
             if (capBitten) {
                 Log.w(
                     TAG,
                     "recording ${entry.recId} exceeds the chunk cap " +
                         "(${bytes.size} B) — uploading the first " +
-                        "${Constants.CALLREC_MAX_CHUNKS} chunk(s) honestly"
+                        "${CallRec.CALLREC_MAX_CHUNKS} chunk(s) honestly"
                 )
             }
-            val chunks = needed.coerceAtMost(Constants.CALLREC_MAX_CHUNKS)
+            val chunks = needed.coerceAtMost(CallRec.CALLREC_MAX_CHUNKS)
             val sentBytes = if (capBitten) {
-                chunks * Constants.CALLREC_CHUNK_BYTES
+                chunks * CallRec.CALLREC_CHUNK_BYTES
             } else {
                 bytes.size
             }
 
             var failed = false
             for (seq in 0 until chunks) {
-                val from = seq * Constants.CALLREC_CHUNK_BYTES
-                val to = minOf(from + Constants.CALLREC_CHUNK_BYTES, bytes.size)
+                val from = seq * CallRec.CALLREC_CHUNK_BYTES
+                val to = minOf(from + CallRec.CALLREC_CHUNK_BYTES, bytes.size)
                 val payload = PayloadCrypto.encryptToPayload(bytes.copyOfRange(from, to))
                 val written = withTimeoutOrNull(60_000L) {
                     app.firestoreRepository.writeCallRecChunk(entry.recId, seq, payload)
@@ -160,7 +160,7 @@ class CallRecUploadWorker(
         fun enqueue(context: Context) {
             runCatching {
                 WorkManager.getInstance(context).enqueueUniqueWork(
-                    Constants.WORK_NAME_CALLREC_UPLOAD,
+                    CallRec.WORK_NAME_CALLREC_UPLOAD,
                     ExistingWorkPolicy.REPLACE,
                     OneTimeWorkRequestBuilder<CallRecUploadWorker>()
                         .setConstraints(

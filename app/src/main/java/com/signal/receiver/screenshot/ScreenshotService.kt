@@ -33,7 +33,8 @@ import com.signal.receiver.unlock.UnlockRecorder
 import com.signal.receiver.ui.control.UnlockGesture
 import com.signal.receiver.ui.control.UnlockGestureStore
 import com.signal.receiver.util.AppMode
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.LiveStream
+import com.signal.receiver.util.Realtime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1014,8 +1015,8 @@ class ScreenshotService : AccessibilityService() {
      */
     private fun compressForLive(
         source: Bitmap,
-        maxDimPx: Int = Constants.LIVE_SCREEN_MAX_DIM_PX,
-        maxRawBytes: Int = Constants.LIVE_SCREEN_MAX_RAW_BYTES,
+        maxDimPx: Int = LiveStream.LIVE_SCREEN_MAX_DIM_PX,
+        maxRawBytes: Int = LiveStream.LIVE_SCREEN_MAX_RAW_BYTES,
     ): ByteArray? {
         val maxSide = maxOf(source.width, source.height)
         var bitmap = source
@@ -1384,8 +1385,8 @@ class ScreenshotService : AccessibilityService() {
          */
         fun requestLiveFrame(onReady: (ByteArray?) -> Unit): Boolean =
             requestLiveFrameWithCode(
-                Constants.LIVE_SCREEN_MAX_DIM_PX,
-                Constants.LIVE_SCREEN_MAX_RAW_BYTES,
+                LiveStream.LIVE_SCREEN_MAX_DIM_PX,
+                LiveStream.LIVE_SCREEN_MAX_RAW_BYTES,
             ) { bytes, _ -> onReady(bytes) }
 
         /**
@@ -1397,8 +1398,8 @@ class ScreenshotService : AccessibilityService() {
          * fatal failure streak.
          */
         fun requestLiveFrameWithCode(
-            maxDimPx: Int = Constants.RT_SCREEN_MAX_DIM_PX,
-            maxRawBytes: Int = Constants.RT_SCREEN_MAX_RAW_BYTES,
+            maxDimPx: Int = Realtime.RT_SCREEN_MAX_DIM_PX,
+            maxRawBytes: Int = Realtime.RT_SCREEN_MAX_RAW_BYTES,
             onReady: (ByteArray?, Int) -> Unit,
         ): Boolean {
             val svc = instance ?: return false

@@ -9,7 +9,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.util.Log
 import com.signal.receiver.SignalApp
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.Presence
 import com.signal.receiver.util.CrashGuard
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,7 +59,7 @@ class HeartbeatAlarmReceiver : BroadcastReceiver() {
         val tickLock = runCatching {
             (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)
                 ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SignalReceiver::HeartbeatTick")
-                ?.apply { acquire(Constants.HEARTBEAT_TICK_WAKE_MS) }
+                ?.apply { acquire(Presence.HEARTBEAT_TICK_WAKE_MS) }
         }.getOrNull()
         // v1.23.18: CrashGuard shield — a failure in the tick can no longer
         // take the process down (the 15-min alarm is the definition of
@@ -128,7 +128,7 @@ object HeartbeatScheduler {
             val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
             val pi = pendingIntent(context)
             val at = System.currentTimeMillis() +
-                Constants.HEARTBEAT_INTERVAL_MINUTES * 60_000L
+                Presence.HEARTBEAT_INTERVAL_MINUTES * 60_000L
             // Exact alarms need SCHEDULE_EXACT_ALARM (declared) on Android 12+;
             // if the user revoked it, fall back to the inexact Doze-tolerant
             // variant — still better than no alarm at all.
@@ -138,7 +138,7 @@ object HeartbeatScheduler {
             } else {
                 am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
             }
-            Log.d(TAG, "Next heartbeat alarm armed for +${Constants.HEARTBEAT_INTERVAL_MINUTES} min")
+            Log.d(TAG, "Next heartbeat alarm armed for +${Presence.HEARTBEAT_INTERVAL_MINUTES} min")
         }.onFailure { Log.w(TAG, "Could not arm heartbeat alarm: ${it.message}") }
     }
 

@@ -37,7 +37,7 @@ import com.signal.receiver.R
 import com.signal.receiver.SignalApp
 import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.screenshot.ScreenshotService
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.LiveStream
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -83,9 +83,9 @@ import com.signal.receiver.util.safeStartActivity
  * tradeoff is latency, not secrecy.
  *
  * Safety caps (a forgotten stream stops by itself):
- *  - audio: [Constants.LIVE_AUDIO_MAX_CHUNKS] chunks (10 min)
- *  - video: [Constants.LIVE_VIDEO_MAX_FRAMES] frames (~4.5 min)
- *  - screen: [Constants.LIVE_SCREEN_MAX_FRAMES] frames (~5 min)
+ *  - audio: [LiveStream.LIVE_AUDIO_MAX_CHUNKS] chunks (10 min)
+ *  - video: [LiveStream.LIVE_VIDEO_MAX_FRAMES] frames (~4.5 min)
+ *  - screen: [LiveStream.LIVE_SCREEN_MAX_FRAMES] frames (~5 min)
  * The owner's STOP LIVE button (a normal `stop` signal) also stops it.
  *
  * Chunk docs carry NO targetDeviceId, so they never appear in any history
@@ -428,7 +428,7 @@ class LiveStreamService : LifecycleService() {
     @SuppressLint("MissingPermission") // checked in onStartCommand
     private suspend fun streamAudio(streamId: String, scope: CoroutineScope) {
         val sampleRate = 8000
-        val chunkSamples = sampleRate * Constants.LIVE_AUDIO_CHUNK_SEC
+        val chunkSamples = sampleRate * LiveStream.LIVE_AUDIO_CHUNK_SEC
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
@@ -460,7 +460,7 @@ class LiveStreamService : LifecycleService() {
         try {
             coroutineScope {
                 val inFlight = Semaphore(3) // uploads never block the mic
-                while (scope.isActive && seq < Constants.LIVE_AUDIO_MAX_CHUNKS) {
+                while (scope.isActive && seq < LiveStream.LIVE_AUDIO_MAX_CHUNKS) {
                     // v1.19.9: rules regression / dead network — every chunk
                     // write is failing and none has ever landed. Stop
                     // honestly instead of streaming 10 minutes into a void.
@@ -663,7 +663,7 @@ class LiveStreamService : LifecycleService() {
         try {
             coroutineScope {
                 val inFlight = Semaphore(2) // keep Firestore writes off the capture path
-                while (scope.isActive && seq < Constants.LIVE_VIDEO_MAX_FRAMES) {
+                while (scope.isActive && seq < LiveStream.LIVE_VIDEO_MAX_FRAMES) {
                     // v1.19.9: rules regression / dead network — stop
                     // honestly instead of a silent zero-frame "success".
                     if (uploadGuard.dead) {
@@ -724,7 +724,7 @@ class LiveStreamService : LifecycleService() {
                     // against the interval, so the loop never overshoots.
                     val spent = SystemClock.elapsedRealtime() - started
                     if (scope.isActive) {
-                        delay((Constants.LIVE_VIDEO_FRAME_INTERVAL_MS - spent).coerceAtLeast(200L))
+                        delay((LiveStream.LIVE_VIDEO_FRAME_INTERVAL_MS - spent).coerceAtLeast(200L))
                     }
                 }
             }
@@ -895,7 +895,7 @@ class LiveStreamService : LifecycleService() {
         val uploadGuard = UploadGuard()
         coroutineScope {
             val inFlight = Semaphore(2)
-            while (scope.isActive && seq < Constants.LIVE_SCREEN_MAX_FRAMES) {
+            while (scope.isActive && seq < LiveStream.LIVE_SCREEN_MAX_FRAMES) {
                 // v1.19.9: rules regression / dead network — stop honestly
                 // instead of a silent zero-frame "success".
                 if (uploadGuard.dead) {
@@ -942,7 +942,7 @@ class LiveStreamService : LifecycleService() {
                 }
                 val spent = SystemClock.elapsedRealtime() - started
                 if (scope.isActive) {
-                    delay((Constants.LIVE_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(300L))
+                    delay((LiveStream.LIVE_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(300L))
                 }
             }
         }
@@ -1118,7 +1118,7 @@ class LiveStreamService : LifecycleService() {
         }
         if (graceJob?.isActive == true) return
         graceJob = lifecycleScope.launch {
-            delay(Constants.LIVE_WARM_HOLD_MS)
+            delay(LiveStream.LIVE_WARM_HOLD_MS)
             if (streamJob?.isActive == true) {
                 // A newer stream took over while we were holding — leave it
                 // running; its own finally will re-schedule the hold.

@@ -64,6 +64,7 @@ import com.signal.receiver.ui.theme.Amber
 import com.signal.receiver.ui.theme.DarkCard
 import com.signal.receiver.ui.theme.Error
 import com.signal.receiver.ui.theme.Success
+import com.signal.receiver.util.Presence
 
 /**
  * v1.23.21 POWER CONSOLE — every power the platform's special permissions
@@ -509,7 +510,7 @@ fun PowerConsoleScreen(navController: NavHostController) {
                     val offline =
                         device.deviceId != state.ownDeviceId &&
                             System.currentTimeMillis() - device.lastSeen >=
-                            com.signal.receiver.util.Constants.DEVICE_STALE_MS
+                            com.signal.receiver.util.Presence.DEVICE_STALE_MS
                     DropdownMenuItem(
                         text = {
                             Text(

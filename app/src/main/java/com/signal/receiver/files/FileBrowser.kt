@@ -2,7 +2,7 @@ package com.signal.receiver.files
 
 import android.content.Context
 import android.os.Environment
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.FileTransfer
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -185,7 +185,7 @@ object FileBrowser {
             .map { it.first }
 
         val total = sorted.size
-        val shown = sorted.take(Constants.FILE_LIST_MAX_ENTRIES)
+        val shown = sorted.take(FileTransfer.FILE_LIST_MAX_ENTRIES)
         val truncated = total > shown.size
 
         val entries = JSONArray()

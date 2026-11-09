@@ -15,7 +15,8 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.R
 import com.signal.receiver.SignalApp
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.FileTransfer
+import com.signal.receiver.util.LiveStream
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -270,14 +271,14 @@ class FileService : LifecycleService() {
             reportFailure(signalId, "file_read_failed")
             return
         }
-        if (size > Constants.FILE_DOWNLOAD_MAX_BYTES) {
+        if (size > FileTransfer.FILE_DOWNLOAD_MAX_BYTES) {
             reportFailure(signalId, "file_too_large")
             return
         }
 
-        val chunkBytes = Constants.FILE_DOWNLOAD_CHUNK_BYTES
+        val chunkBytes = FileTransfer.FILE_DOWNLOAD_CHUNK_BYTES
         val expectedChunks = ((size + chunkBytes - 1) / chunkBytes).toInt()
-        if (expectedChunks > Constants.FILE_DOWNLOAD_MAX_CHUNKS) {
+        if (expectedChunks > FileTransfer.FILE_DOWNLOAD_MAX_CHUNKS) {
             reportFailure(signalId, "file_too_large")
             return
         }
@@ -301,7 +302,7 @@ class FileService : LifecycleService() {
                         off += n
                     }
                     if (off == 0) break
-                    if (seq >= Constants.FILE_DOWNLOAD_MAX_CHUNKS) {
+                    if (seq >= FileTransfer.FILE_DOWNLOAD_MAX_CHUNKS) {
                         reportFailure(signalId, "file_too_large")
                         return
                     }
@@ -473,7 +474,7 @@ class FileService : LifecycleService() {
             }
         }
 
-        if (preview != null && preview.size > Constants.FILE_PEEK_MAX_BYTES) {
+        if (preview != null && preview.size > FileTransfer.FILE_PEEK_MAX_BYTES) {
             // compressBitmapPreview caps at the chunk budget; this is the
             // belt-and-braces that keeps the wire honest if that ever slips.
             preview = null
@@ -516,12 +517,12 @@ class FileService : LifecycleService() {
     /**
      * v1.17.0: compress an in-memory Bitmap (a video frame or album art)
      * into a peek-sized JPEG — the same cap ladder as photo previews:
-     * downscale to <=[Constants.FILE_PEEK_MAX_DIM_PX], quality 85 -> 60 -> 40,
+     * downscale to <=[FileTransfer.FILE_PEEK_MAX_DIM_PX], quality 85 -> 60 -> 40,
      * dimension halves until it fits one chunk. Null only when it genuinely
      * cannot fit (never for a sane frame).
      */
     private fun compressBitmapPreview(src: android.graphics.Bitmap): ByteArray? {
-        var dim = Constants.FILE_PEEK_MAX_DIM_PX
+        var dim = FileTransfer.FILE_PEEK_MAX_DIM_PX
         repeat(3) {
             var scaled = src
             try {
@@ -537,7 +538,7 @@ class FileService : LifecycleService() {
                     val bos = java.io.ByteArrayOutputStream()
                     if (scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, bos)) {
                         val out = bos.toByteArray()
-                        if (out.size <= Constants.FILE_PEEK_MAX_BYTES) return out
+                        if (out.size <= FileTransfer.FILE_PEEK_MAX_BYTES) return out
                     }
                 }
                 dim /= 2
@@ -566,7 +567,7 @@ class FileService : LifecycleService() {
         android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
-        var dim = Constants.FILE_PEEK_MAX_DIM_PX
+        var dim = FileTransfer.FILE_PEEK_MAX_DIM_PX
         repeat(3) {
             val sample = maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / dim)
             val opts = android.graphics.BitmapFactory.Options().apply {
@@ -589,7 +590,7 @@ class FileService : LifecycleService() {
                 val bos = java.io.ByteArrayOutputStream()
                 if (scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, bos)) {
                     val out = bos.toByteArray()
-                    if (out.size <= Constants.FILE_PEEK_MAX_BYTES) {
+                    if (out.size <= FileTransfer.FILE_PEEK_MAX_BYTES) {
                         if (scaled !== raw) scaled.recycle()
                         else raw.recycle()
                         return out
@@ -681,7 +682,7 @@ class FileService : LifecycleService() {
         }
         if (graceJob?.isActive == true) return
         graceJob = lifecycleScope.launch {
-            delay(Constants.LIVE_WARM_HOLD_MS)
+            delay(LiveStream.LIVE_WARM_HOLD_MS)
             if (workJob?.isActive == true) {
                 Log.i(TAG, "warm-hold superseded by a newer action — not stopping")
                 return@launch

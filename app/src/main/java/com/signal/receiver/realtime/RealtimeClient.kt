@@ -7,7 +7,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.signal.receiver.SignalApp
-import com.signal.receiver.util.Constants
+import com.signal.receiver.util.Realtime
 import com.signal.receiver.util.CrashGuard
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -303,7 +303,7 @@ class RealtimeClient(private val context: Context) {
     /** True once [RtAudioRoute] was applied for an audio-bearing session. */
     private var routedAudio = false
 
-    /** v1.14.0: not-CONNECTED-within-[Constants.RT_CONNECT_TIMEOUT_MS]
+    /** v1.14.0: not-CONNECTED-within-[Realtime.RT_CONNECT_TIMEOUT_MS]
      *  watchdog. Covers BOTH the first attempt and the relay retry, and it
      *  is what finally ends the "connecting forever" hang: a session that
      *  cannot reach CONNECTED fails honestly instead of dangling. */
@@ -316,7 +316,7 @@ class RealtimeClient(private val context: Context) {
 
     /** v1.23.13 (realtime re-audit): armed on a post-connect DISCONNECTED /
      *  FAILED, cancelled at the next CONNECTED — see
-     *  [Constants.RT_LINK_LOSS_GRACE_MS] for why this bound exists.
+     *  [Realtime.RT_LINK_LOSS_GRACE_MS] for why this bound exists.
      *  @Volatile: written from WebRTC callback threads, cancelled from the
      *  executor (rebuild) and the teardown thread; the watchdog body's own
      *  CONNECTED re-check makes a stale read benign either way. */
@@ -371,7 +371,7 @@ class RealtimeClient(private val context: Context) {
         sessionId: String,
         kind: String,
         listener: Listener,
-        wakeTimeoutMs: Long = Constants.RT_CHECK_TIMEOUT_MS,
+        wakeTimeoutMs: Long = Realtime.RT_CHECK_TIMEOUT_MS,
         speakerOn: Boolean = true,
     ) {
         this.sessionId = sessionId
@@ -1611,7 +1611,7 @@ class RealtimeClient(private val context: Context) {
     private fun scheduleConnectDeadline() {
         connectDeadline?.cancel()
         connectDeadline = scope.launch {
-            delay(Constants.RT_CONNECT_TIMEOUT_MS)
+            delay(Realtime.RT_CONNECT_TIMEOUT_MS)
             if (stopped) return@launch
             stopped = true
             listener?.onPhase(
@@ -1646,7 +1646,7 @@ class RealtimeClient(private val context: Context) {
      * can never write the terminal session status and no retry offer is
      * coming: the owner's card sat on "Direct connection live" over a dead
      * link — silent audio / a frozen frame — until the user tapped STOP.
-     * [Constants.RT_LINK_LOSS_GRACE_MS] (45 s) is long enough for ICE
+     * [Realtime.RT_LINK_LOSS_GRACE_MS] (45 s) is long enough for ICE
      * consent expiry (~30 s), a WiFi hand-off self-heal and a full
      * relay-retry rebuild, and far shorter than the kid-side 10-minute cap
      * that used to be the only bound on this scenario.
@@ -1654,7 +1654,7 @@ class RealtimeClient(private val context: Context) {
     private fun armLinkLossDeadline() {
         linkLossDeadline?.cancel()
         linkLossDeadline = scope.launch {
-            delay(Constants.RT_LINK_LOSS_GRACE_MS)
+            delay(Realtime.RT_LINK_LOSS_GRACE_MS)
             if (stopped) return@launch
             // Healed after the timer was armed but before this round ran?
             // (CONNECTED normally cancels the timer; this is the belt for a
@@ -2291,7 +2291,7 @@ class RealtimeClient(private val context: Context) {
                 wakeLock = pm.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK,
                     "SignalReceiver::RtOwner",
-                ).apply { acquire(Constants.RT_WAKE_LOCK_MS) }
+                ).apply { acquire(Realtime.RT_WAKE_LOCK_MS) }
             }
         }.onFailure { Log.w(TAG, "owner wake lock failed: ${it.message}") }
         runCatching {
@@ -2311,7 +2311,7 @@ class RealtimeClient(private val context: Context) {
                 if (gen == wifiLockGeneration) {
                     runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
                 }
-            }, Constants.RT_WAKE_LOCK_MS)
+            }, Realtime.RT_WAKE_LOCK_MS)
         }.onFailure { Log.w(TAG, "owner wifi lock failed: ${it.message}") }
     }
 

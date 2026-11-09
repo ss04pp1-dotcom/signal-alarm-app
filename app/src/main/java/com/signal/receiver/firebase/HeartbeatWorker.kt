@@ -5,11 +5,12 @@ import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.signal.receiver.SignalApp
+import com.signal.receiver.util.Presence
 
 /**
  * Periodic presence heartbeat — see FirestoreRepository.heartbeat().
  *
- * Runs every [com.signal.receiver.util.Constants.HEARTBEAT_INTERVAL_MINUTES]
+ * Runs every [com.signal.receiver.util.Presence.HEARTBEAT_INTERVAL_MINUTES]
  * minutes (the WorkManager periodic floor) and refreshes this device's
  * Firestore doc so the owner's Sender screen can show an honest
  * "Active now / Seen X ago" state.
