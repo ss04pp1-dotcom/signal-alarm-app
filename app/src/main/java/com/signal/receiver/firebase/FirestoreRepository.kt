@@ -18,6 +18,7 @@ import com.signal.receiver.util.PayloadCrypto
 import com.signal.receiver.SignalApp
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -67,6 +68,85 @@ class FirestoreRepository(
 
     private fun deviceDocRef(deviceId: String): com.google.firebase.firestore.DocumentReference =
         fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+
+    // ---------------------------------------------------------------------
+    // v1.23.37 — SIGNALS-PATH STALL GUARD (the mirror of v1.23.36's
+    // rt_sessions train). WHY: the 2026-11-07/09 silent-stall field class
+    // was treated ONLY on the realtime signaling path; the /signals path —
+    // the capture / photo / audio / report commands AND their replies —
+    // still ran UNBOUNDED Tasks on the very same silently-stallable Firestore
+    // gRPC channel. Field shape (2026-11-09, owner on v1.23.35): "the first
+    // screenshot after a long idle captures FAST and arrives; every one
+    // right after never comes" — the idle channel died, the send's .set()
+    // sat uncommitted forever (so the FCM trigger never fired and the kid
+    // never woke), and nothing on THIS path ever forced a re-dial, so every
+    // re-tap rode the same dead channel. Same medicine as
+    // RealtimeSignaling: bound the write, and on a deadline TIMEOUT kick
+    // the channel (disableNetwork/enableNetwork) so the NEXT attempt — the
+    // user's re-tap, the wake-retry loop's next push — rides a fresh
+    // connection. A fast Firestore error does NOT kick: the server answered,
+    // the channel is alive. The zombie Task behind a timed-out write may
+    // still commit after the kick — harmless (same payload, same doc).
+    // ---------------------------------------------------------------------
+    private companion object {
+        /** v1.23.37: deadline for one /signals command-path write. Chosen to
+         *  fit inside EVERY existing caller budget (the capture/reports/
+         *  realtime wake paths all wrap sendSignal in 10 s). */
+        const val SIGNAL_RPC_BOUND_MS = 8_000L
+    }
+
+    /** v1.23.37: run one /signals write with a hard deadline. */
+    private suspend fun boundedSignalWrite(
+        ms: Long = SIGNAL_RPC_BOUND_MS,
+        block: suspend () -> Unit,
+    ): Result<Unit> = try {
+        withTimeoutOrNull(ms) { block() }
+            ?.let { Result.success(Unit) }
+            ?: Result.failure(
+                java.util.concurrent.TimeoutException(
+                    "signals write timed out (Firestore channel stalled?)"
+                )
+            )
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+    /** v1.23.37: was a /signals write failure the deadline (vs. a fast
+     *  Firestore error)? Callers use it to decide whether a channel kick
+     *  before the NEXT attempt can help. */
+    private fun isSignalRpcTimeout(res: Result<*>): Boolean =
+        res.exceptionOrNull() is java.util.concurrent.TimeoutException
+
+    /** v1.23.37: the owner-side LAST-CHANCE read — one bounded one-shot get()
+     *  of a signal doc's reply fields, used when a wait ceiling fires while
+     *  the watch stream may be silently starved (see
+     *  SenderCaptureController.observeScreenshotResult). Null = unreadable
+     *  in time (offline / stalled) or the doc is gone. */
+    suspend fun readSignalResultOnce(
+        signalId: String,
+        timeoutMs: Long = 5_000L,
+    ): SignalResultOnce? = try {
+        withTimeoutOrNull(timeoutMs) {
+            val snap = signalDocRef(signalId).get().await()
+            if (!snap.exists()) return@withTimeoutOrNull null
+            SignalResultOnce(
+                screenshotBase64 = snap.getString("screenshotBase64"),
+                status = snap.getString(Constants.FS_FIELD_STATUS),
+                failReason = snap.getString("failReason"),
+            )
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** v1.23.37: payload of [readSignalResultOnce] — the three fields a
+     *  starved owner listener may have missed: the media reply, the terminal
+     *  status and its honest reason. */
+    data class SignalResultOnce(
+        val screenshotBase64: String?,
+        val status: String?,
+        val failReason: String?,
+    )
 
     /**
      * v1.22.16: ONE-SHOT device status read (no listener). Feeds the owner's
@@ -500,10 +580,38 @@ class FirestoreRepository(
             Constants.FS_FIELD_STATUS to SignalStatus.sent.name.lowercase(),
             "expiresAt" to Timestamp(java.util.Date(System.currentTimeMillis() + Constants.SIGNAL_TTL_MS)),
         )
-        fs.collection(Constants.FS_COLLECTION_SIGNALS)
-            .document(signalId)
-            .set(payload)
-            .await()
+        // v1.23.37 (signals-path stall train): the command write is now
+        // deadline-bounded (8 s — see SIGNAL_RPC_BOUND_MS) and a TIMEOUT
+        // kicks the Firestore channel before this send returns its honest
+        // failure. WHY: on a silently-stalled gRPC channel the old unbounded
+        // .set() never committed and never errored — the signal doc never
+        // landed, the Cloud Function never fired, the kid slept on, and the
+        // owner re-tapped into the SAME dead channel forever (the
+        // "first screenshot works, the second never comes" field shape).
+        // One bounded attempt fits every caller's 10 s budget; after the
+        // kick the re-tap rides a fresh connection and commits in ~1 s.
+        val writeRes = boundedSignalWrite {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                .document(signalId)
+                .set(payload)
+                .await()
+        }
+        if (writeRes.isFailure) {
+            if (isSignalRpcTimeout(writeRes)) {
+                Log.w(
+                    "FirestoreRepository",
+                    "signal write timed out — kicking the Firestore channel " +
+                        "(the next attempt rides a fresh connection)"
+                )
+                runCatching {
+                    com.signal.receiver.realtime.RealtimeSignaling.kickChannel()
+                }.onFailure {
+                    Log.w("FirestoreRepository", "channel kick failed: ${it.message}")
+                }
+            }
+            throw writeRes.exceptionOrNull()
+                ?: IllegalStateException("signal write failed")
+        }
 
         // Trigger the push backends — FIXED since v1.10.5 (no user-editable
         // URL anywhere). v1.21.11 (connection audit): BOTH backends now fire

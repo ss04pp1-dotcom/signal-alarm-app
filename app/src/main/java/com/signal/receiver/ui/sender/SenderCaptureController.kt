@@ -1,8 +1,10 @@
 package com.signal.receiver.ui.sender
 
+import android.util.Log
 import com.signal.receiver.SignalApp
 import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
+import com.signal.receiver.realtime.RealtimeSignaling
 import com.signal.receiver.storage.OwnerMediaStore
 import com.signal.receiver.util.PayloadCrypto
 import kotlinx.coroutines.CoroutineScope
@@ -443,53 +445,59 @@ internal class SenderCaptureController(
             gate.cancel()
         }
 
+        // v1.23.37 (signals-path stall train): the decode+save+finish body,
+        // shared by the LIVE doc listener below and the wait ceiling's
+        // last-chance one-shot read — a starved watch stream must not be the
+        // only road to an uploaded screenshot.
+        suspend fun deliver(base64: String) {
+            // Decode (encrypted or legacy-plain), keep ONE local copy
+            // on THIS phone, then wipe the cloud copy.
+            // v1.21.5 (audit N4/N5): the save result is CHECKED and a
+            // decode failure no longer wipes — the cloud copy is the
+            // only version, and the usual decode failure is a
+            // transient key gap (retried in decodePayloadWithKeyRetry).
+            var decoded: ByteArray? = null
+            var saveFailed = false
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                // v1.23.33 (audit M-11): sniffed (see
+                // plausibleImageBytes) — junk never saves + wipes.
+                decoded = decodePayloadWithKeyRetry(base64)
+                    ?.takeIf { plausibleImageBytes(it) }
+                if (decoded != null &&
+                    !OwnerMediaStore.saveScreenshot(app, decoded!!)
+                ) saveFailed = true
+            }
+            val bytes = decoded
+            if (bytes != null) {
+                updateState { it.copy(
+                    screenshotBase64 = toPlainBase64(bytes),
+                ) }
+                if (saveFailed) {
+                    finish(
+                        "Screenshot received, but could NOT be saved on " +
+                            "this phone (storage full?) — the cloud copy was " +
+                            "KEPT. Free up space and try again.",
+                        error = true, wipe = false,
+                    )
+                } else {
+                    finish(
+                        "Screenshot received — saved on this phone (cloud copy deleted).",
+                        error = false, wipe = true,
+                    )
+                }
+            } else {
+                finish(
+                    "Screenshot received but could not be decoded — the " +
+                        "cloud copy was KEPT; try again in a moment.",
+                    error = true, wipe = false,
+                )
+            }
+        }
+
         scope.launch(gate) {
             app.firestoreRepository.observeSignalScreenshot(signalId).collect { base64 ->
                 if (stale()) return@collect
-                if (base64 != null) {
-                    // Decode (encrypted or legacy-plain), keep ONE local copy
-                    // on THIS phone, then wipe the cloud copy.
-                    // v1.21.5 (audit N4/N5): the save result is CHECKED and a
-                    // decode failure no longer wipes — the cloud copy is the
-                    // only version, and the usual decode failure is a
-                    // transient key gap (retried in decodePayloadWithKeyRetry).
-                    var decoded: ByteArray? = null
-                    var saveFailed = false
-                    kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        // v1.23.33 (audit M-11): sniffed (see
-                        // plausibleImageBytes) — junk never saves + wipes.
-                        decoded = decodePayloadWithKeyRetry(base64)
-                            ?.takeIf { plausibleImageBytes(it) }
-                        if (decoded != null &&
-                            !OwnerMediaStore.saveScreenshot(app, decoded!!)
-                        ) saveFailed = true
-                    }
-                    val bytes = decoded
-                    if (bytes != null) {
-                        updateState { it.copy(
-                            screenshotBase64 = toPlainBase64(bytes),
-                        ) }
-                        if (saveFailed) {
-                            finish(
-                                "Screenshot received, but could NOT be saved on " +
-                                    "this phone (storage full?) — the cloud copy was " +
-                                    "KEPT. Free up space and try again.",
-                                error = true, wipe = false,
-                            )
-                        } else {
-                            finish(
-                                "Screenshot received — saved on this phone (cloud copy deleted).",
-                                error = false, wipe = true,
-                            )
-                        }
-                    } else {
-                        finish(
-                            "Screenshot received but could not be decoded — the " +
-                                "cloud copy was KEPT; try again in a moment.",
-                            error = true, wipe = false,
-                        )
-                    }
-                }
+                if (base64 != null) deliver(base64)
             }
         }
         // Watch the signal status so a failure on the receiver (e.g. the
@@ -513,8 +521,53 @@ internal class SenderCaptureController(
         // v1.6.1: hard ceiling — if the receiver never answers at all (phone
         // dead / app killed / completely offline), stop waiting with a clear
         // message instead of an endless "Waiting for screenshot..." spinner.
+        // v1.23.37 (signals-path stall train): the ceiling now runs a
+        // LAST-CHANCE ladder before declaring the capture lost. The 2026-11-09
+        // field shape was "the first screenshot after a long idle arrives
+        // fast; every one after never comes" — while in the stall shape the
+        // kid HAD captured and uploaded: the owner's Firestore watch stream
+        // was silently starved (the mirror of the realtime post-mortem), so
+        // the doc listener never fired. (a) one bounded one-shot doc read
+        // (5 s) — catches the starved-watch / working-request shape; (b) a
+        // channel KICK plus one more bounded read — catches the fully-stalled
+        // shape and, either way, leaves THIS phone's Firestore channel fresh
+        // for the next command. Only then the honest verdict — now also
+        // naming a kid-side failure reason when the doc carries one (a
+        // starved listener missed that too).
         scope.launch(gate) {
             kotlinx.coroutines.delay(SCREENSHOT_WAIT_TIMEOUT_MS)
+            if (finished.get() || stale()) return@launch
+            var once = runCatching {
+                app.firestoreRepository.readSignalResultOnce(signalId)
+            }.getOrNull()
+            var b64 = once?.screenshotBase64
+            if (b64 == null) {
+                Log.w(
+                    "CaptureCtrl",
+                    "screenshot ceiling fired with nothing heard — " +
+                        "last-chance read + Firestore channel kick"
+                )
+                runCatching { RealtimeSignaling.kickChannel() }
+                    .onFailure {
+                        Log.w("CaptureCtrl", "last-chance kick failed: ${it.message}")
+                    }
+                once = runCatching {
+                    app.firestoreRepository.readSignalResultOnce(signalId)
+                }.getOrNull()
+                b64 = once?.screenshotBase64
+            }
+            if (b64 != null) {
+                deliver(b64)
+                return@launch
+            }
+            val st = once?.status?.lowercase()
+            if (st == SignalStatus.failed.name || st == SignalStatus.expired.name) {
+                finish(
+                    screenshotFailureText(once?.failReason),
+                    error = true, wipe = false,
+                )
+                return@launch
+            }
             finish(
                 "No screenshot arrived — the receiver phone may be " +
                     "offline or its app was closed. Try again.",

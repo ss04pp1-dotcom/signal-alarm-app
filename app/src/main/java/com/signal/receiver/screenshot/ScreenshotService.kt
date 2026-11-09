@@ -29,6 +29,7 @@ import androidx.core.content.ContextCompat
 import com.signal.receiver.SignalApp
 import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.realtime.ControlProtocol
+import com.signal.receiver.realtime.RealtimeSignaling
 import com.signal.receiver.unlock.PatternRecorder
 import com.signal.receiver.unlock.UnlockRecorder
 import com.signal.receiver.ui.control.UnlockGesture
@@ -677,6 +678,33 @@ class ScreenshotService : AccessibilityService() {
                                     if (res != null && res.isSuccess) {
                                         uploaded = true
                                         break
+                                    }
+                                    // v1.23.37 (signals-path stall train): a
+                                    // TIMEOUT on the first upload attempt (vs.
+                                    // a fast Firestore error) means THIS
+                                    // phone's Firestore gRPC channel is
+                                    // silently stalled — the exact class the
+                                    // 2026-11-07/09 post-mortem treated on
+                                    // the realtime path. Kick it
+                                    // (disableNetwork/enableNetwork) so the
+                                    // second 10 s attempt rides a fresh
+                                    // connection instead of hanging the same
+                                    // way; the owner's 45 s screenshot
+                                    // ceiling covers 25 s + kick + 10 s with
+                                    // room to spare. A fast error does NOT
+                                    // kick — the server answered, the channel
+                                    // is alive.
+                                    if (uploadAttempt == 1 && res == null) {
+                                        Log.w(
+                                            TAG,
+                                            "screenshot upload timed out — " +
+                                                "kicking the Firestore channel " +
+                                                "before the retry"
+                                        )
+                                        runCatching { RealtimeSignaling.kickChannel() }
+                                            .onFailure {
+                                                Log.w(TAG, "channel kick failed: ${it.message}")
+                                            }
                                     }
                                 }
                                 if (!uploaded) {

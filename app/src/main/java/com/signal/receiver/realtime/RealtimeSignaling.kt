@@ -177,7 +177,22 @@ object RealtimeSignaling {
     ): Boolean {
         // v1.22.3 (audit H1): the session doc records its TARGET device so
         // the rules can bind kid access to exactly that phone.
-        if (createSession(sessionId, kind, targetDeviceId).isFailure) return false
+        val cs = createSession(sessionId, kind, targetDeviceId)
+        if (cs.isFailure) {
+            // v1.23.37 (signals-path stall train): a deadline TIMEOUT on the
+            // FIRST session write means the owner's Firestore gRPC channel is
+            // silently stalled — the check/start fails honestly either way,
+            // but without this kick every re-tap rides the same dead channel
+            // and the failure repeats forever (the 2026-11-09 field shape:
+            // "check realtime failed" on every attempt after a long-idle
+            // success). A fast Firestore error does NOT kick — the server
+            // answered, the channel is alive.
+            if (isRpcTimeout(cs)) {
+                runCatching { kickChannel() }
+                    .onFailure { /* best-effort medicine */ }
+            }
+            return false
+        }
         val sent = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
             sendWake(wakeTitle, sessionId, wakeType, targetDeviceId)
         }

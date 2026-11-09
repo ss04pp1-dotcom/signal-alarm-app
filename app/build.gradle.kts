@@ -814,8 +814,30 @@ android {
         //      confirm") non-terminal forever; now the honest failed +
         //      handler_crashed:<type> lands, and the local history append is
         //      best-effort so it can no longer kill a dispatch.
-        versionCode = 154
-        versionName = "1.23.36"
+        // v1.23.37 — the signals-path stall train (the mirror of v1.23.36 for
+        // the /signals command path; post-mortem of the 2026-11-09 field
+        // report "first screenshot after a long idle captures fast and
+        // arrives, every one right after never comes + check realtime
+        // fails on every attempt", owner on v1.23.35):
+        //  (1) FirestoreRepository.sendSignal's command write is now
+        //      deadline-bounded (8 s, fits every caller's 10 s budget) and a
+        //      TIMEOUT kicks the Firestore channel before the honest failure —
+        //      a stalled channel used to leave the .set() uncommitted forever
+        //      (no FCM trigger, kid never woke) and every re-tap rode the
+        //      same dead channel;
+        //  (2) the kid's screenshot upload kicks the channel between its two
+        //      attempts when the first TIMED OUT (25 s + kick + 10 s, inside
+        //      the owner's 45 s ceiling);
+        //  (3) the owner's screenshot wait ceiling runs a LAST-CHANCE ladder
+        //      (bounded one-shot doc read, then channel kick + one more read)
+        //      before "No screenshot arrived" — recovers captures the kid
+        //      uploaded while this phone's watch stream was starved, and
+        //      names the kid-side failReason when the doc carries one;
+        //  (4) RealtimeSignaling.setupWake kicks the channel when the FIRST
+        //      session write times out, so a failed Check/Start leaves a
+        //      fresh channel behind instead of a permanently stalled one.
+        versionCode = 155
+        versionName = "1.23.37"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
