@@ -1,0 +1,676 @@
+package com.signal.receiver.ui.sender
+
+import com.signal.receiver.SignalApp
+import com.signal.receiver.model.SignalStatus
+import com.signal.receiver.model.SignalType
+import com.signal.receiver.storage.OwnerMediaStore
+import com.signal.receiver.util.PayloadCrypto
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** v1.6.1: overall wait limit for a screenshot reply from the receiver
+ *  (covers wake + up to 3 capture attempts + 2 upload attempts). */
+private const val SCREENSHOT_WAIT_TIMEOUT_MS = 45_000L
+
+/**
+ * v1.19.3: hard ceiling for the photo wait (screenshots got one in v1.6.1,
+ * photos never did — a kid that died mid-capture left this screen counting
+ * seconds forever). 90 s covers the kid's worst capture chain (~72 s incl.
+ * the dim-wake retry layer) plus the per-photo upload window.
+ */
+private const val PHOTO_WAIT_TIMEOUT_MS = 90_000L
+
+/** v1.23.33 (audit L-16): the 30 s second-photo grace timer — old kid
+ *  apps (≤ v1.19.6) never write the photoSetComplete marker, so the
+ *  observer finalizes with whatever arrived. Moved here with the capture
+ *  controller (its only caller). */
+private const val PHOTO_GRACE_MS = 30_000L
+
+/**
+ * =============================================================================
+ * v1.23.33 (audit H-21, phase 3): the CAPTURE controller — the fourth
+ * feature slice out of the SenderViewModel god-class (phase 1 the live
+ * audio engine, phase 2 tracking + the file manager).
+ *
+ * Owns EXACTLY what it did as inline ViewModel members (bodies are verbatim
+ * moves — only `viewModelScope`→[scope], `ui.value`→[readState],
+ * `_ui.update{}`→[updateState] and the [newGate]/[wipeCloudPayload]/
+ * [unlinkedTargetNote] hops changed):
+ *  - the snapshot / screenshot / ambient-audio command trio (each with the
+ *    v1.22.13 re-entrancy guard and the H-08 sweep-after-send-success flow),
+ *  - their result observers: progressive dual-lens display, the
+ *    photoSetComplete marker, per-attempt gates + active-id re-tap
+ *    protection, the 45/90 s ceilings, the 30 s old-kid grace, the N4/N5
+ *    save-checked-then-wipe privacy contract, the L-17 per-lens latches,
+ *  - the M-11 sniff-before-save guards and the N4 enc3 key-retry decode.
+ *
+ * The ViewModel keeps what belongs to it: the capture UI slices
+ * (isTakingSnapshot / isTakingScreenshot / isRecordingAudio + the base64
+ * fields in SenderUiState) and the shared plumbing (the v1.22.13 gate
+ * factory, the privacy wipe helper and the device-list's
+ * unlinkedTargetNote), handed over as lambdas. The gates stay children of
+ * the viewModelScope job, so a VM clear tears every observer down through
+ * the parent-child chain exactly as before.
+ * =============================================================================
+ */
+internal class SenderCaptureController(
+    private val scope: CoroutineScope,
+    private val app: SignalApp,
+    private val readState: () -> SenderUiState,
+    private val updateState: (((SenderUiState) -> SenderUiState) -> Unit),
+    private val newGate: () -> Job,
+    private val wipeCloudPayload: ((suspend () -> Result<Unit>) -> Unit),
+    /** The device-list area's honest "target not linked yet" note — read
+     *  at the same moments the old inline code called the VM member. */
+    private val unlinkedTargetNote: () -> String,
+) {
+    /**
+     * v1.19.7: the snapshot attempt that currently owns the UI. Timers and
+     * listeners of an older attempt check this before writing state, so a
+     * re-tap can never be clobbered by the previous attempt's grace timer
+     * or 90 s ceiling firing late.
+     */
+    private var activeSnapshotSignalId: String? = null
+
+    /** v1.19.7: the gate of the CURRENT snapshot attempt — cancelled the
+     *  instant a newer attempt starts (retires all its listeners). */
+    private var snapshotGate: Job? = null
+
+    /** v1.21.4 (audit M9): the screenshot attempt that currently owns the
+     *  UI + its gate — the same re-tap protection the snapshot path has
+     *  had since v1.19.7. The old version shared ONE implicit gate, so a
+     *  re-tap let the OLD attempt's 45 s timer clobber the NEW attempt
+     *  with a false "No screenshot arrived" and leaked the old listeners. */
+    private var activeScreenshotSignalId: String? = null
+    private var screenshotGate: Job? = null
+
+    /** v1.21.4 (audit M7+M9): the audio attempt that currently owns the
+     *  UI + its gate. Audio was the last capture observer without BOTH
+     *  re-tap protection and a hard wait ceiling. */
+    private var activeAudioSignalId: String? = null
+    private var audioGate: Job? = null
+
+    fun startAudioRecording() {
+        if (readState().targetDeviceId.isBlank()) return
+        // v1.22.13 (audit): re-entrancy guard — two taps in one frame both
+        // passed the old blank-only check, sent TWO record signals, and the
+        // kid recorded twice (second overwriting the first mid-flight).
+        if (readState().sending || readState().isRecordingAudio) return
+        val duration = readState().audioDurationSec
+
+        scope.launch {
+            updateState { it.copy(sending = true, isError = false, resultText = "", isRecordingAudio = true, audioBase64 = null) }
+
+            // PRIVACY FLOW (owner's request): a new recording must be the ONLY
+            // audio that exists anywhere.
+            // v1.23.32 (audit H-08): the old pre-send sweep (delete the local
+            // latest_audio + every previous cloud doc) ran BEFORE the signal
+            // was even sent — a failed send or an offline kid then destroyed
+            // the ONLY copy of the last recording. Now: the local file is
+            // replaced atomically by OwnerMediaStore.saveAudio when the new
+            // audio actually ARRIVES, and the cloud sweep runs only after the
+            // send SUCCEEDS (see onSuccess below). The temp playback cache is
+            // derived data — safe to drop here.
+            runCatching { java.io.File(app.cacheDir, "temp_playback.3gp").delete() }
+
+            val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Record Audio",
+                    // The duration is parsed by the receiver (SignalHandler).
+                    message = "Recording ${duration}s of ambient audio",
+                    type = SignalType.record_audio,
+                    targetDeviceId = readState().targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+            result.onSuccess { signalId ->
+                updateState { it.copy(sending = false, resultText = "Signal sent. Waiting ${duration}s for audio to be recorded..." + unlinkedTargetNote()) }
+                // v1.23.32 (audit H-08): the old-doc cloud sweep moved here —
+                // the send succeeded, the new doc exists and is excluded, so
+                // only genuinely OLD audio docs go; a FAILED send destroys
+                // nothing.
+                runCatching { app.firestoreRepository.clearPreviousAudio(readState().targetDeviceId, excludeSignalId = signalId) }
+                observeAudioResult(signalId, duration)
+            }.onFailure { t ->
+                updateState { it.copy(sending = false, isError = true, isRecordingAudio = false, resultText = "Failed to send signal: ${t.message}") }
+            }
+        }
+    }
+
+    fun startCameraSnapshot() {
+        if (readState().targetDeviceId.isBlank()) return
+        // v1.22.13 (audit): re-entrancy guard — same double-send class as
+        // startAudioRecording; also stops a re-tap's clearPrevious* sweep
+        // from stranding the first attempt's late-uploaded photos.
+        if (readState().sending || readState().isTakingSnapshot) return
+
+        scope.launch {
+            updateState { it.copy(sending = true, isError = false, resultText = "", isTakingSnapshot = true, frontImageBase64 = null, backImageBase64 = null) }
+            // PRIVACY: only the LATEST photos may exist.
+            // v1.23.32 (audit H-08): local clearPhotos removed (saveFront /
+            // saveBack atomically REPLACE the fixed-name files when the new
+            // photos actually arrive) and the cloud sweep moved to the
+            // send-success path — a failed send no longer destroys the only
+            // copy of the last snapshot.
+            val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Take Snapshot",
+                    message = "Taking stealth photos",
+                    type = SignalType.snapshot,
+                    targetDeviceId = readState().targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+            
+            result.onSuccess { signalId ->
+                updateState { it.copy(
+                    sending = false,
+                    resultText = "Signal sent. Waiting for photos..." + unlinkedTargetNote(),
+                ) }
+                // v1.23.32 (audit H-08): cloud sweep AFTER the send succeeded;
+                // the live doc (signalId) is excluded from deletion.
+                runCatching { app.firestoreRepository.clearPreviousImages(readState().targetDeviceId, excludeSignalId = signalId) }
+                observeSnapshotResult(signalId)
+            }.onFailure { t ->
+                updateState { it.copy(sending = false, isError = true, isTakingSnapshot = false, resultText = "Failed to send signal: ${t.message}") }
+            }
+        }
+    }
+
+    private fun observeSnapshotResult(signalId: String) {
+        // v1.19.7 REWRITE — the old observer killed itself (AND wiped the
+        // cloud copy) the moment the FIRST photo arrived. Since v1.19.3
+        // the kid uploads front and back as TWO SEPARATE writes (front
+        // first since v1.23.5, back seconds later), so the second photo
+        // landed after the owner had already stopped listening — captured
+        // fine, uploaded fine, and silently thrown away. THIS observer:
+        //   - shows each photo PROGRESSIVELY as it lands,
+        //   - keeps listening until the kid's photoSetComplete marker
+        //     (new kids), or BOTH photos are seen, or a one-shot grace
+        //     timer expires ~30 s after the first photo (old kids never
+        //     write the marker), or the 90 s ceiling / a failure status
+        //     ends the wait,
+        //   - only THEN wipes the cloud copy, and
+        //   - says plainly when the front (or back) photo never came,
+        //     with the kid's own diagnostic reason when it has one.
+        val gate = newGate()
+        snapshotGate?.cancel() // a re-tap instantly retires the old attempt
+        snapshotGate = gate
+        activeSnapshotSignalId = signalId
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+        val graceStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun stale() = activeSnapshotSignalId != signalId
+
+        fun finish(text: String?, error: Boolean, wipe: Boolean) {
+            if (finished.getAndSet(true)) return
+            if (stale()) {
+                gate.cancel() // a newer attempt owns the UI now
+                return
+            }
+            updateState { it.copy(isTakingSnapshot = false, isError = error) }
+            if (text != null) updateState { it.copy(resultText = text) }
+            if (wipe) wipeCloudPayload {
+                app.firestoreRepository.clearSignalImageFields(signalId)
+            }
+            gate.cancel()
+        }
+
+        /** Honest summary incl. the kid's per-lens diagnostic (v1.19.7). */
+        fun missingPhotoNote(frontError: String?, backError: String?): String {
+            val haveFront = readState().frontImageBase64 != null
+            val haveBack = readState().backImageBase64 != null
+            val sb = StringBuilder()
+            if (haveFront || haveBack) {
+                sb.append("Photos received — saved on this phone (cloud copy deleted).")
+            }
+            if (!haveFront) {
+                sb.append("\n⚠ Front camera photo did not arrive")
+                frontError?.let { sb.append(" (").append(it).append(")") }
+                sb.append(" — the receiver phone's front camera failed, is blocked by its ROM, or it has none.")
+            }
+            if (!haveBack) {
+                sb.append("\n⚠ Back camera photo did not arrive")
+                backError?.let { sb.append(" (").append(it).append(")") }
+                sb.append(".")
+            }
+            return sb.toString()
+        }
+
+        // Photos — progressive display; the listener stays alive for the
+        // second photo instead of dying on the first.
+        scope.launch(gate) {
+            // v1.23.33 (audit L-17): per-lens "already saved" latches — every
+            // snapshot emission used to re-DECODE + re-SAVE BOTH lenses' full
+            // payloads (multi-MB) even when only one side had newly landed.
+            var frontSaved = false
+            var backSaved = false
+            app.firestoreRepository.observeSignalImages(signalId).collect { images ->
+                if (stale()) return@collect
+                val front = images["front"]
+                val back = images["back"]
+                // OWNER PRIVACY: decode (encrypted or legacy-plain), keep ONE
+                // local copy on THIS phone, then wipe the cloud copy at the
+                // end of the set (see finish()).
+                // v1.21.5 (audit N4/N5): the SAVE result is now checked — a
+                // disk-full moment previously still wiped the cloud copy of
+                // the only remaining version (shown once from memory, then
+                // permanently lost).
+                var frontBytes: ByteArray? = null
+                var backBytes: ByteArray? = null
+                var saveFailed = false
+                kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    if (!frontSaved) front?.let { raw ->
+                        // v1.23.33 (audit M-11): sniff before save — junk
+                        // must not become the "latest photo" and wipe the
+                        // cloud copy (falls through to the honest
+                        // "could not be decoded" branch below).
+                        decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { f ->
+                            if (OwnerMediaStore.saveFront(app, f)) {
+                                frontBytes = f
+                                frontSaved = true
+                            } else saveFailed = true
+                        }
+                    }
+                    if (!backSaved) back?.let { raw ->
+                        decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { b ->
+                            if (OwnerMediaStore.saveBack(app, b)) {
+                                backBytes = b
+                                backSaved = true
+                            } else saveFailed = true
+                        }
+                    }
+                }
+                if (saveFailed) {
+                    finish(
+                        "Photos received, but could NOT be saved on this phone " +
+                            "(storage full?) — the cloud copy was KEPT. Free up " +
+                            "space and try again.",
+                        error = true, wipe = false,
+                    )
+                    return@collect
+                }
+                if (frontBytes != null || backBytes != null) {
+                    updateState { it.copy(
+                        frontImageBase64 = (frontBytes?.let { toPlainBase64(it) })
+                            ?: readState().frontImageBase64,
+                        backImageBase64 = (backBytes?.let { toPlainBase64(it) })
+                            ?: readState().backImageBase64,
+                        isTakingSnapshot = false,
+                    ) }
+                    val haveFront = readState().frontImageBase64 != null
+                    val haveBack = readState().backImageBase64 != null
+                    if (haveFront && haveBack) {
+                        finish(
+                            "Both photos received — saved on this phone (cloud copy deleted).",
+                            error = false, wipe = true,
+                        )
+                    } else {
+                        updateState { it.copy(
+                            resultText = "Photo received — waiting for the other camera..."
+                        ) }
+                        // OLD kid apps (≤ v1.19.6) never write the completion
+                        // marker: start a one-shot grace timer on the first
+                        // photo and finalize with whatever arrived.
+                        if (graceStarted.compareAndSet(false, true)) {
+                            scope.launch(gate) {
+                                kotlinx.coroutines.delay(PHOTO_GRACE_MS)
+                                finish(missingPhotoNote(null, null), error = false, wipe = true)
+                            }
+                        }
+                    }
+                } else if (front != null || back != null) {
+                    // A payload arrived but could not be decoded at all —
+                    // v1.21.5 (audit N4): do NOT wipe. The cloud copy is
+                    // the ONLY version; the usual cause is a transient key
+                    // gap (already retried inside decodePayloadWithKeyRetry)
+                    // and the next capture's clearPrevious* sweep cleans the
+                    // field anyway once this owner is done with it.
+                    finish(
+                        "Photos received but could not be decoded — the cloud " +
+                            "copy was KEPT; try again in a moment.",
+                        error = true, wipe = false,
+                    )
+                }
+            }
+        }
+        // v1.19.7: the kid's photoSetComplete marker — the set is final.
+        scope.launch(gate) {
+            app.firestoreRepository.observePhotoCompletion(signalId).collect { c ->
+                if (c?.complete == true) {
+                    // Let the images listener drain its final photo
+                    // snapshot first (the kid writes this marker AFTER both
+                    // photo writes; listener delivery order is not
+                    // guaranteed).
+                    kotlinx.coroutines.delay(2_500L)
+                    finish(missingPhotoNote(c.frontError, c.backError), error = false, wipe = true)
+                }
+            }
+        }
+        scope.launch(gate) {
+            // v1.17.4: read the doc's failReason too (v1.6.1 did this for
+            // screenshots/audio but photos kept one generic guess) — the kid
+            // has written precise reasons for a while (camera_busy,
+            // camera_permission_missing, camera_capture_failed ...).
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                        finish(photoFailureText(reason), error = true, wipe = false)
+                    }
+                }
+        }
+        // v1.19.3: hard ceiling — if the receiver never answers at all
+        // (phone dead / app killed / completely offline / silent upload
+        // death), stop waiting with a clear message instead of an endless
+        // "TAKING PHOTOS..." timer. Mirrors the screenshot ceiling.
+        scope.launch(gate) {
+            kotlinx.coroutines.delay(PHOTO_WAIT_TIMEOUT_MS)
+            finish(
+                "No photos arrived — the receiver phone may be offline, its " +
+                    "camera failed, or the upload timed out. Try again.",
+                error = true, wipe = false,
+            )
+        }
+    }
+
+    /** Send the remote SCREENSHOT command and watch for the result. */
+    fun startScreenshot() {
+        if (readState().targetDeviceId.isBlank()) return
+        // v1.22.13 (audit): re-entrancy guard (double-send class).
+        if (readState().sending || readState().isTakingScreenshot) return
+
+        scope.launch {
+            updateState { it.copy(
+                sending = true, isError = false, resultText = "",
+                isTakingScreenshot = true, screenshotBase64 = null,
+            ) }
+            // PRIVACY: only the LATEST screenshot may exist.
+            // v1.23.32 (audit H-08): same relocation as the snapshot flow —
+            // saveScreenshot atomically replaces the local file on arrival;
+            // the old-doc cloud sweep runs after the send succeeds.
+            val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Take Screenshot",
+                    message = "Capturing the screen",
+                    type = SignalType.screenshot,
+                    targetDeviceId = readState().targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+            result.onSuccess { signalId ->
+                updateState { it.copy(
+                    sending = false,
+                    resultText = "Signal sent. Waiting for screenshot..." + unlinkedTargetNote(),
+                ) }
+                // v1.23.32 (audit H-08): cloud sweep AFTER the send succeeded;
+                // the live doc (signalId) is excluded from deletion.
+                runCatching { app.firestoreRepository.clearPreviousImages(readState().targetDeviceId, excludeSignalId = signalId) }
+                observeScreenshotResult(signalId)
+            }.onFailure { t ->
+                updateState { it.copy(sending = false, isError = true, isTakingScreenshot = false, resultText = "Failed to send signal: ${t.message}") }
+            }
+        }
+    }
+
+    private fun observeScreenshotResult(signalId: String) {
+        // v1.21.4 (audit M9): gate-per-attempt — the snapshot pattern. The
+        // old version's 45 s ceiling checked the SHARED isTakingScreenshot
+        // flag, so a re-tap while a capture was pending let the OLD timer
+        // clobber the NEW attempt with "No screenshot arrived" and (when
+        // the flag was false) exit WITHOUT cancelling its gate — the old
+        // doc listeners stayed attached until the ViewModel died.
+        val gate = newGate()
+        screenshotGate?.cancel() // a re-tap instantly retires the old attempt
+        screenshotGate = gate
+        activeScreenshotSignalId = signalId
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun stale() = activeScreenshotSignalId != signalId
+
+        fun finish(text: String?, error: Boolean, wipe: Boolean) {
+            if (finished.getAndSet(true)) return
+            if (stale()) {
+                gate.cancel() // a newer attempt owns the UI now
+                return
+            }
+            updateState { it.copy(isTakingScreenshot = false, isError = error) }
+            if (text != null) updateState { it.copy(resultText = text) }
+            if (wipe) wipeCloudPayload {
+                app.firestoreRepository.clearSignalScreenshotField(signalId)
+            }
+            gate.cancel()
+        }
+
+        scope.launch(gate) {
+            app.firestoreRepository.observeSignalScreenshot(signalId).collect { base64 ->
+                if (stale()) return@collect
+                if (base64 != null) {
+                    // Decode (encrypted or legacy-plain), keep ONE local copy
+                    // on THIS phone, then wipe the cloud copy.
+                    // v1.21.5 (audit N4/N5): the save result is CHECKED and a
+                    // decode failure no longer wipes — the cloud copy is the
+                    // only version, and the usual decode failure is a
+                    // transient key gap (retried in decodePayloadWithKeyRetry).
+                    var decoded: ByteArray? = null
+                    var saveFailed = false
+                    kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        // v1.23.33 (audit M-11): sniffed (see
+                        // plausibleImageBytes) — junk never saves + wipes.
+                        decoded = decodePayloadWithKeyRetry(base64)
+                            ?.takeIf { plausibleImageBytes(it) }
+                        if (decoded != null &&
+                            !OwnerMediaStore.saveScreenshot(app, decoded!!)
+                        ) saveFailed = true
+                    }
+                    val bytes = decoded
+                    if (bytes != null) {
+                        updateState { it.copy(
+                            screenshotBase64 = toPlainBase64(bytes),
+                        ) }
+                        if (saveFailed) {
+                            finish(
+                                "Screenshot received, but could NOT be saved on " +
+                                    "this phone (storage full?) — the cloud copy was " +
+                                    "KEPT. Free up space and try again.",
+                                error = true, wipe = false,
+                            )
+                        } else {
+                            finish(
+                                "Screenshot received — saved on this phone (cloud copy deleted).",
+                                error = false, wipe = true,
+                            )
+                        }
+                    } else {
+                        finish(
+                            "Screenshot received but could not be decoded — the " +
+                                "cloud copy was KEPT; try again in a moment.",
+                            error = true, wipe = false,
+                        )
+                    }
+                }
+            }
+        }
+        // Watch the signal status so a failure on the receiver (e.g. the
+        // accessibility service is turned off there) resets the waiting state
+        // and tells the user exactly what went wrong. v1.6.1: the doc's
+        // failReason is read too, so the message shows the REAL cause.
+        scope.launch(gate) {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    if (stale()) return@collect
+                    // v1.23.33 (audit M-12): the photo/audio watchers also
+                    // treat `expired` as terminal; this screenshot watcher was
+                    // the one drifted copy — an expired screenshot signal
+                    // then waited out the full 45 s ceiling instead of
+                    // failing fast with the honest reason.
+                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                        finish(screenshotFailureText(reason), error = true, wipe = false)
+                    }
+                }
+        }
+        // v1.6.1: hard ceiling — if the receiver never answers at all (phone
+        // dead / app killed / completely offline), stop waiting with a clear
+        // message instead of an endless "Waiting for screenshot..." spinner.
+        scope.launch(gate) {
+            kotlinx.coroutines.delay(SCREENSHOT_WAIT_TIMEOUT_MS)
+            finish(
+                "No screenshot arrived — the receiver phone may be " +
+                    "offline or its app was closed. Try again.",
+                error = true, wipe = false,
+            )
+        }
+    }
+
+    private fun observeAudioResult(signalId: String, durationSec: Int) {
+        // v1.21.4 (audit M7+M9): gate-per-attempt + a HARD CEILING scaled to
+        // the requested duration. Audio was the LAST capture observer with
+        // no ceiling at all: a kid phone that never answered (offline /
+        // force-closed) left the owner on "RECORDING…" forever — nothing in
+        // the pipeline ever writes a terminal status for the never-picked-up
+        // case. Ceiling = duration + 60 s upload margin.
+        val gate = newGate()
+        audioGate?.cancel() // a re-tap instantly retires the old attempt
+        audioGate = gate
+        activeAudioSignalId = signalId
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun stale() = activeAudioSignalId != signalId
+
+        fun finish(text: String?, error: Boolean) {
+            if (finished.getAndSet(true)) return
+            if (stale()) {
+                gate.cancel() // a newer attempt owns the UI now
+                return
+            }
+            updateState { it.copy(isRecordingAudio = false, isError = error) }
+            if (text != null) updateState { it.copy(resultText = text) }
+            gate.cancel()
+        }
+
+        scope.launch(gate) {
+            app.firestoreRepository.observeSignalAudio(signalId).collect { base64 ->
+                if (stale()) return@collect
+                if (base64 != null) {
+                    // OWNER PRIVACY: decode (encrypted or legacy-plain), keep
+                    // ONE local copy on THIS phone, then wipe the cloud copy.
+                    // v1.21.5 (audit N5): the save result is CHECKED before
+                    // the wipe — disk-full no longer destroys the only copy.
+                    val decoded = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        // v1.23.33 (audit M-11): audio sniffed before save.
+                        decodePayloadWithKeyRetry(base64)?.takeIf { plausibleAudioBytes(it) }
+                    }
+                    if (decoded == null) {
+                        finish(
+                            "Audio received but could not be decoded — the cloud " +
+                                "copy was KEPT; try again in a moment.",
+                            error = true,
+                        )
+                        return@collect
+                    }
+                    val saved = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        OwnerMediaStore.saveAudio(app, decoded)
+                    }
+                    updateState { it.copy(
+                        audioBase64 = toPlainBase64(decoded),
+                    ) }
+                    if (saved) {
+                        finish(
+                            "Audio received — saved on this phone (cloud copy deleted).",
+                            error = false,
+                        )
+                        wipeCloudPayload {
+                            app.firestoreRepository.clearSignalAudioField(signalId)
+                        }
+                    } else {
+                        finish(
+                            "Audio received, but could NOT be saved on this phone " +
+                                "(storage full?) — the cloud copy was KEPT.",
+                            error = true,
+                        )
+                    }
+                }
+            }
+        }
+        scope.launch(gate) {
+            // v1.6.1: reason-aware failure text (mic off / overlay off /
+            // blocked in background) instead of one generic message.
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    if (stale()) return@collect
+                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
+                        finish(audioFailureText(reason), error = true)
+                    }
+                }
+        }
+        // v1.21.4 (audit M7): the hard ceiling.
+        scope.launch(gate) {
+            kotlinx.coroutines.delay(durationSec * 1000L + 60_000L)
+            finish(
+                "No audio arrived — the receiver phone may be offline or its " +
+                    "app was closed. Try again.",
+                error = true,
+            )
+        }
+    }
+
+    /**
+     * v1.21.5 (audit N4): decode a media payload, refreshing the enc3 key
+     * ring ONCE on failure. The most common TRANSIENT decode failure is an
+     * enc3 blob from a device whose key this phone has not fetched yet
+     * (fresh pairing / first launch while offline) — a single ensureAllKeys()
+     * + retry recovers it instead of failing the whole capture (and, before
+     * v1.21.5, wiping the only copy).
+     */
+    /**
+     * v1.23.33 (audit M-11): content sniffing BEFORE a decoded remote payload
+     * is trusted enough to SAVE + wipe the cloud copy. Base64 "decoding"
+     * succeeds for any bytes (the legacy plain-base64 branch especially), so
+     * a hostile or buggy kid could plant junk as the "latest screenshot" —
+     * the owner would save the junk and destroy the only good copy. Only the
+     * magic numbers the capture pipeline can legitimately produce are
+     * accepted; anything else reads as a decode failure (cloud copy KEPT,
+     * honest message).
+     */
+    private fun plausibleImageBytes(b: ByteArray): Boolean {
+        if (b.size < 12) return false
+        val jpeg = b[0] == 0xFF.toByte() && b[1] == 0xD8.toByte() && b[2] == 0xFF.toByte()
+        val png = b[0] == 0x89.toByte() && b[1] == 0x50.toByte() &&
+            b[2] == 0x4E.toByte() && b[3] == 0x47.toByte()
+        val webp = b[0] == 'R'.code.toByte() && b[1] == 'I'.code.toByte() &&
+            b[2] == 'F'.code.toByte() && b[3] == 'F'.code.toByte() &&
+            b[8] == 'W'.code.toByte() && b[9] == 'E'.code.toByte()
+        return jpeg || png || webp
+    }
+
+    /** Same idea for audio: AMR / 3GP-MP4-M4A / OGG / MP3 / AAC / WAV. */
+    private fun plausibleAudioBytes(b: ByteArray): Boolean {
+        if (b.size < 12) return false
+        val amr = b[0] == '#'.code.toByte() && b[1] == '!'.code.toByte() &&
+            b[2] == 'A'.code.toByte() && b[3] == 'M'.code.toByte() && b[4] == 'R'.code.toByte()
+        val ftyp = b[4] == 'f'.code.toByte() && b[5] == 't'.code.toByte() &&
+            b[6] == 'y'.code.toByte() && b[7] == 'p'.code.toByte()
+        val ogg = b[0] == 'O'.code.toByte() && b[1] == 'g'.code.toByte() &&
+            b[2] == 'g'.code.toByte() && b[3] == 'S'.code.toByte()
+        val mp3 = (b[0] == 'I'.code.toByte() && b[1] == 'D'.code.toByte() &&
+            b[2] == '3'.code.toByte()) ||
+            (b[0] == 0xFF.toByte() && (b[1].toInt() and 0xE0) == 0xE0)
+        val wav = b[0] == 'R'.code.toByte() && b[1] == 'I'.code.toByte() &&
+            b[2] == 'F'.code.toByte() && b[3] == 'F'.code.toByte() &&
+            b[8] == 'W'.code.toByte() && b[9] == 'A'.code.toByte()
+        return amr || ftyp || ogg || mp3 || wav
+    }
+
+    private suspend fun decodePayloadWithKeyRetry(payload: String): ByteArray? {
+        PayloadCrypto.decodePayload(payload)?.let { return it }
+        // v1.23.33 (audit M-54): the outer runCatching could never fire —
+        // the store catches internally and returns Result; the honest
+        // failure path rides the Result itself.
+        app.mediaKeyStore.ensureAllKeys()
+            .onFailure {
+                android.util.Log.w("SenderViewModel", "all-keys refresh deferred: ${it.message}")
+            }
+        return PayloadCrypto.decodePayload(payload)
+    }
+}

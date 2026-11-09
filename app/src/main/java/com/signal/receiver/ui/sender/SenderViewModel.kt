@@ -27,28 +27,11 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 import com.signal.receiver.model.DeviceInfo
-import com.signal.receiver.realtime.RealtimeClient
 import com.signal.receiver.realtime.RtAudioRoute
-import com.signal.receiver.realtime.RealtimeService
-import com.signal.receiver.realtime.RealtimeSignaling
-import org.webrtc.VideoTrack
 import com.signal.receiver.util.AmbientAudio
 import com.signal.receiver.util.FileTransfer
 import com.signal.receiver.util.LiveStream
 import com.signal.receiver.util.Presence
-import com.signal.receiver.util.Realtime
-
-/** v1.6.1: overall wait limit for a screenshot reply from the receiver
- *  (covers wake + up to 3 capture attempts + 2 upload attempts). */
-private const val SCREENSHOT_WAIT_TIMEOUT_MS = 45_000L
-
-/**
- * v1.19.3: hard ceiling for the photo wait (screenshots got one in v1.6.1,
- * photos never did — a kid that died mid-capture left this screen counting
- * seconds forever). 90 s covers the kid's worst capture chain (~72 s incl.
- * the dim-wake retry layer) plus the per-photo upload window.
- */
-private const val PHOTO_WAIT_TIMEOUT_MS = 90_000L
 
 /**
  * v1.19.4: how long the LINK ACCOUNT card follows the sent signal's fate
@@ -61,24 +44,33 @@ private const val LINK_POLL_MS = 6_000L
 
 /** v1.23.33 (audit L-16): the previously-inline magic delays, named.
  *  60 s = "still waiting" hint cadence for every report-style card
- *  (usage/calls/notif/files + the device-list refresh poll); 30 s = the
- *  second-photo grace timer (old kids never write the completion marker);
- *  20 s = the live command stall hint. (The 25 s slow-send status probe
- *  moved with the tracking controller — SenderTrackingController.kt,
- *  audit H-21 phase 2.) */
+ *  (usage/calls/notif/files + the device-list refresh poll); 20 s = the
+ *  live command stall hint. (The 25 s slow-send status probe moved with
+ *  the tracking controller — SenderTrackingController.kt, audit H-21
+ *  phase 2. The 30 s second-photo grace timer and the 45/90 s capture
+ *  ceilings moved with the capture controller — SenderCaptureController.kt,
+ *  audit H-21 phase 3.) */
 private const val REPORT_HINT_MS = 60_000L
 private const val DEVICE_REFRESH_MS = 60_000L
-private const val PHOTO_GRACE_MS = 30_000L
 private const val LIVE_STALL_HINT_MS = 20_000L
 
 // v1.23.33 (audit H-21 phase 1): the live-PCM ceiling consts moved WITH
 // the playback engine to SenderLiveAudioEngine.kt (they were file-private
 // here; the engine owns them now).
 
-/** v1.22.7 (audit H10 part 3): the thirteen UI-state data classes that
+/**
+ * v1.22.7 (audit H10 part 3): the thirteen UI-state data classes that
  *  used to sit here moved VERBATIM to SenderUiModels.kt (same package —
  *  no reference changes); the pure helpers moved to SenderVmDecoders.kt
- *  and SenderVmParsers.kt. What remains is the stateful orchestration. */
+ *  and SenderVmParsers.kt. What remains is the stateful orchestration.
+ *  v1.23.33 (audit H-21): the feature areas are leaving as controllers —
+ *  the live-audio engine (phase 1), tracking + the file manager (phase 2),
+ *  capture / reports / call-rec / realtime (phase 3) — leaving this class
+ *  the device list + link machinery, the alarm/message send path, the LIVE
+ *  broadcast plumbing, the security powers and the shared observeStatus
+ *  machinery, delegating to the controllers through a byte-identical
+ *  public API.
+ */
 class SenderViewModel(
     private val app: SignalApp = SignalApp.get(),
 ) : ViewModel() {
@@ -106,6 +98,14 @@ class SenderViewModel(
      *  end/reset — the preview must not keep painting a dead session). */
     private fun clearRtFrame() {
         _rtFrame.value = RtFramePayload()
+    }
+
+    /** v1.23.33 (audit H-21 phase 3): the realtime controller's frame
+     *  pump — the same read-modify-write the old inline onFrame listener
+     *  did. The flow itself stays here because the preview collects it as
+     *  ViewModel state (same split as the played-chunks counter). */
+    private fun pushRtFrame(jpeg: ByteArray) {
+        _rtFrame.value = RtFramePayload(bytes = jpeg, seq = _rtFrame.value.seq + 1)
     }
 
     /** v1.19.14 (audit M2): true once the owner picks a target in the
@@ -838,95 +838,36 @@ init {
             )
         }
     }
+    // v1.23.33 (audit H-21 phase 3): the CAPTURE feature area — the
+    // snapshot / screenshot / ambient-audio command trio, their observers
+    // (progressive display, per-attempt gates + active-id re-tap
+    // protection, the 45/90 s ceilings and the 30 s old-kid grace), the
+    // sniff-before-save guards (M-11) and the enc3 key-retry decode (N4) —
+    // now lives in SenderCaptureController.kt (the FOURTH controller out
+    // of this class; phase 1 the live-audio engine, phase 2 tracking +
+    // the file manager). Bodies are verbatim moves; the VM keeps the UI
+    // slices (isTakingSnapshot / isTakingScreenshot / isRecordingAudio +
+    // the base64 fields in SenderUiState) and the shared plumbing
+    // (newGate / wipeCloudPayload / unlinkedTargetNote), handed over as
+    // lambdas — the same shape as the file manager's.
+    private val capture = SenderCaptureController(
+        scope = viewModelScope,
+        app = app,
+        readState = { _ui.value },
+        updateState = { mut -> _ui.update(mut) },
+        newGate = { newGate() },
+        wipeCloudPayload = { wipe -> wipeCloudPayload(wipe) },
+        unlinkedTargetNote = { unlinkedTargetNote() },
+    )
 
+    /** Record ambient audio on the target phone (v1.22.13 guarded path). */
+    fun startAudioRecording() = capture.startAudioRecording()
 
+    /** Stealth front + back photo pair on the target phone. */
+    fun startCameraSnapshot() = capture.startCameraSnapshot()
 
-    fun startAudioRecording() {
-        if (ui.value.targetDeviceId.isBlank()) return
-        // v1.22.13 (audit): re-entrancy guard — two taps in one frame both
-        // passed the old blank-only check, sent TWO record signals, and the
-        // kid recorded twice (second overwriting the first mid-flight).
-        if (ui.value.sending || ui.value.isRecordingAudio) return
-        val duration = _ui.value.audioDurationSec
-
-        viewModelScope.launch {
-            _ui.update { it.copy(sending = true, isError = false, resultText = "", isRecordingAudio = true, audioBase64 = null) }
-
-            // PRIVACY FLOW (owner's request): a new recording must be the ONLY
-            // audio that exists anywhere.
-            // v1.23.32 (audit H-08): the old pre-send sweep (delete the local
-            // latest_audio + every previous cloud doc) ran BEFORE the signal
-            // was even sent — a failed send or an offline kid then destroyed
-            // the ONLY copy of the last recording. Now: the local file is
-            // replaced atomically by OwnerMediaStore.saveAudio when the new
-            // audio actually ARRIVES, and the cloud sweep runs only after the
-            // send SUCCEEDS (see onSuccess below). The temp playback cache is
-            // derived data — safe to drop here.
-            runCatching { java.io.File(app.cacheDir, "temp_playback.3gp").delete() }
-
-            val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "Record Audio",
-                    // The duration is parsed by the receiver (SignalHandler).
-                    message = "Recording ${duration}s of ambient audio",
-                    type = SignalType.record_audio,
-                    targetDeviceId = _ui.value.targetDeviceId,
-                )
-            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
-
-            result.onSuccess { signalId ->
-                _ui.update { it.copy(sending = false, resultText = "Signal sent. Waiting ${duration}s for audio to be recorded..." + unlinkedTargetNote()) }
-                // v1.23.32 (audit H-08): the old-doc cloud sweep moved here —
-                // the send succeeded, the new doc exists and is excluded, so
-                // only genuinely OLD audio docs go; a FAILED send destroys
-                // nothing.
-                runCatching { app.firestoreRepository.clearPreviousAudio(_ui.value.targetDeviceId, excludeSignalId = signalId) }
-                observeAudioResult(signalId, duration)
-            }.onFailure { t ->
-                _ui.update { it.copy(sending = false, isError = true, isRecordingAudio = false, resultText = "Failed to send signal: ${t.message}") }
-            }
-        }
-    }
-    
-
-    fun startCameraSnapshot() {
-        if (ui.value.targetDeviceId.isBlank()) return
-        // v1.22.13 (audit): re-entrancy guard — same double-send class as
-        // startAudioRecording; also stops a re-tap's clearPrevious* sweep
-        // from stranding the first attempt's late-uploaded photos.
-        if (ui.value.sending || ui.value.isTakingSnapshot) return
-
-        viewModelScope.launch {
-            _ui.update { it.copy(sending = true, isError = false, resultText = "", isTakingSnapshot = true, frontImageBase64 = null, backImageBase64 = null) }
-            // PRIVACY: only the LATEST photos may exist.
-            // v1.23.32 (audit H-08): local clearPhotos removed (saveFront /
-            // saveBack atomically REPLACE the fixed-name files when the new
-            // photos actually arrive) and the cloud sweep moved to the
-            // send-success path — a failed send no longer destroys the only
-            // copy of the last snapshot.
-            val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "Take Snapshot",
-                    message = "Taking stealth photos",
-                    type = SignalType.snapshot,
-                    targetDeviceId = _ui.value.targetDeviceId,
-                )
-            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
-            
-            result.onSuccess { signalId ->
-                _ui.update { it.copy(
-                    sending = false,
-                    resultText = "Signal sent. Waiting for photos..." + unlinkedTargetNote(),
-                ) }
-                // v1.23.32 (audit H-08): cloud sweep AFTER the send succeeded;
-                // the live doc (signalId) is excluded from deletion.
-                runCatching { app.firestoreRepository.clearPreviousImages(_ui.value.targetDeviceId, excludeSignalId = signalId) }
-                observeSnapshotResult(signalId)
-            }.onFailure { t ->
-                _ui.update { it.copy(sending = false, isError = true, isTakingSnapshot = false, resultText = "Failed to send signal: ${t.message}") }
-            }
-        }
-    }
+    /** Remote screenshot via the kid's accessibility service. */
+    fun startScreenshot() = capture.startScreenshot()
     
     /** v1.22.13 (full-project audit): observer gates were detached root
      *  `Job()`s — `viewModelScope.launch(gate)` REPLACES the scope's Job as
@@ -940,201 +881,10 @@ init {
      *  observer through the parent-child chain. */
     private fun newGate(): Job = Job(viewModelScope.coroutineContext[Job])
 
-    private fun observeSnapshotResult(signalId: String) {
-        // v1.19.7 REWRITE — the old observer killed itself (AND wiped the
-        // cloud copy) the moment the FIRST photo arrived. Since v1.19.3
-        // the kid uploads front and back as TWO SEPARATE writes (front
-        // first since v1.23.5, back seconds later), so the second photo
-        // landed after the owner had already stopped listening — captured
-        // fine, uploaded fine, and silently thrown away. THIS observer:
-        //   - shows each photo PROGRESSIVELY as it lands,
-        //   - keeps listening until the kid's photoSetComplete marker
-        //     (new kids), or BOTH photos are seen, or a one-shot grace
-        //     timer expires ~30 s after the first photo (old kids never
-        //     write the marker), or the 90 s ceiling / a failure status
-        //     ends the wait,
-        //   - only THEN wipes the cloud copy, and
-        //   - says plainly when the front (or back) photo never came,
-        //     with the kid's own diagnostic reason when it has one.
-        val gate = newGate()
-        snapshotGate?.cancel() // a re-tap instantly retires the old attempt
-        snapshotGate = gate
-        activeSnapshotSignalId = signalId
-        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
-        val graceStarted = java.util.concurrent.atomic.AtomicBoolean(false)
-
-        fun stale() = activeSnapshotSignalId != signalId
-
-        fun finish(text: String?, error: Boolean, wipe: Boolean) {
-            if (finished.getAndSet(true)) return
-            if (stale()) {
-                gate.cancel() // a newer attempt owns the UI now
-                return
-            }
-            _ui.update { it.copy(isTakingSnapshot = false, isError = error) }
-            if (text != null) _ui.update { it.copy(resultText = text) }
-            if (wipe) wipeCloudPayload {
-                app.firestoreRepository.clearSignalImageFields(signalId)
-            }
-            gate.cancel()
-        }
-
-        /** Honest summary incl. the kid's per-lens diagnostic (v1.19.7). */
-        fun missingPhotoNote(frontError: String?, backError: String?): String {
-            val haveFront = _ui.value.frontImageBase64 != null
-            val haveBack = _ui.value.backImageBase64 != null
-            val sb = StringBuilder()
-            if (haveFront || haveBack) {
-                sb.append("Photos received — saved on this phone (cloud copy deleted).")
-            }
-            if (!haveFront) {
-                sb.append("\n⚠ Front camera photo did not arrive")
-                frontError?.let { sb.append(" (").append(it).append(")") }
-                sb.append(" — the receiver phone's front camera failed, is blocked by its ROM, or it has none.")
-            }
-            if (!haveBack) {
-                sb.append("\n⚠ Back camera photo did not arrive")
-                backError?.let { sb.append(" (").append(it).append(")") }
-                sb.append(".")
-            }
-            return sb.toString()
-        }
-
-        // Photos — progressive display; the listener stays alive for the
-        // second photo instead of dying on the first.
-        viewModelScope.launch(gate) {
-            // v1.23.33 (audit L-17): per-lens "already saved" latches — every
-            // snapshot emission used to re-DECODE + re-SAVE BOTH lenses' full
-            // payloads (multi-MB) even when only one side had newly landed.
-            var frontSaved = false
-            var backSaved = false
-            app.firestoreRepository.observeSignalImages(signalId).collect { images ->
-                if (stale()) return@collect
-                val front = images["front"]
-                val back = images["back"]
-                // OWNER PRIVACY: decode (encrypted or legacy-plain), keep ONE
-                // local copy on THIS phone, then wipe the cloud copy at the
-                // end of the set (see finish()).
-                // v1.21.5 (audit N4/N5): the SAVE result is now checked — a
-                // disk-full moment previously still wiped the cloud copy of
-                // the only remaining version (shown once from memory, then
-                // permanently lost).
-                var frontBytes: ByteArray? = null
-                var backBytes: ByteArray? = null
-                var saveFailed = false
-                kotlinx.coroutines.withContext(Dispatchers.IO) {
-                    if (!frontSaved) front?.let { raw ->
-                        // v1.23.33 (audit M-11): sniff before save — junk
-                        // must not become the "latest photo" and wipe the
-                        // cloud copy (falls through to the honest
-                        // "could not be decoded" branch below).
-                        decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { f ->
-                            if (OwnerMediaStore.saveFront(app, f)) {
-                                frontBytes = f
-                                frontSaved = true
-                            } else saveFailed = true
-                        }
-                    }
-                    if (!backSaved) back?.let { raw ->
-                        decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { b ->
-                            if (OwnerMediaStore.saveBack(app, b)) {
-                                backBytes = b
-                                backSaved = true
-                            } else saveFailed = true
-                        }
-                    }
-                }
-                if (saveFailed) {
-                    finish(
-                        "Photos received, but could NOT be saved on this phone " +
-                            "(storage full?) — the cloud copy was KEPT. Free up " +
-                            "space and try again.",
-                        error = true, wipe = false,
-                    )
-                    return@collect
-                }
-                if (frontBytes != null || backBytes != null) {
-                    _ui.update { it.copy(
-                        frontImageBase64 = (frontBytes?.let { toPlainBase64(it) })
-                            ?: _ui.value.frontImageBase64,
-                        backImageBase64 = (backBytes?.let { toPlainBase64(it) })
-                            ?: _ui.value.backImageBase64,
-                        isTakingSnapshot = false,
-                    ) }
-                    val haveFront = _ui.value.frontImageBase64 != null
-                    val haveBack = _ui.value.backImageBase64 != null
-                    if (haveFront && haveBack) {
-                        finish(
-                            "Both photos received — saved on this phone (cloud copy deleted).",
-                            error = false, wipe = true,
-                        )
-                    } else {
-                        _ui.update { it.copy(
-                            resultText = "Photo received — waiting for the other camera..."
-                        ) }
-                        // OLD kid apps (≤ v1.19.6) never write the completion
-                        // marker: start a one-shot grace timer on the first
-                        // photo and finalize with whatever arrived.
-                        if (graceStarted.compareAndSet(false, true)) {
-                            viewModelScope.launch(gate) {
-                                kotlinx.coroutines.delay(PHOTO_GRACE_MS)
-                                finish(missingPhotoNote(null, null), error = false, wipe = true)
-                            }
-                        }
-                    }
-                } else if (front != null || back != null) {
-                    // A payload arrived but could not be decoded at all —
-                    // v1.21.5 (audit N4): do NOT wipe. The cloud copy is
-                    // the ONLY version; the usual cause is a transient key
-                    // gap (already retried inside decodePayloadWithKeyRetry)
-                    // and the next capture's clearPrevious* sweep cleans the
-                    // field anyway once this owner is done with it.
-                    finish(
-                        "Photos received but could not be decoded — the cloud " +
-                            "copy was KEPT; try again in a moment.",
-                        error = true, wipe = false,
-                    )
-                }
-            }
-        }
-        // v1.19.7: the kid's photoSetComplete marker — the set is final.
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observePhotoCompletion(signalId).collect { c ->
-                if (c?.complete == true) {
-                    // Let the images listener drain its final photo
-                    // snapshot first (the kid writes this marker AFTER both
-                    // photo writes; listener delivery order is not
-                    // guaranteed).
-                    kotlinx.coroutines.delay(2_500L)
-                    finish(missingPhotoNote(c.frontError, c.backError), error = false, wipe = true)
-                }
-            }
-        }
-        viewModelScope.launch(gate) {
-            // v1.17.4: read the doc's failReason too (v1.6.1 did this for
-            // screenshots/audio but photos kept one generic guess) — the kid
-            // has written precise reasons for a while (camera_busy,
-            // camera_permission_missing, camera_capture_failed ...).
-            app.firestoreRepository.observeSignalStatusWithReason(signalId)
-                .collect { (status, reason) ->
-                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
-                        finish(photoFailureText(reason), error = true, wipe = false)
-                    }
-                }
-        }
-        // v1.19.3: hard ceiling — if the receiver never answers at all
-        // (phone dead / app killed / completely offline / silent upload
-        // death), stop waiting with a clear message instead of an endless
-        // "TAKING PHOTOS..." timer. Mirrors the screenshot ceiling.
-        viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(PHOTO_WAIT_TIMEOUT_MS)
-            finish(
-                "No photos arrived — the receiver phone may be offline, its " +
-                    "camera failed, or the upload timed out. Try again.",
-                error = true, wipe = false,
-            )
-        }
-    }
+    // v1.23.33 (audit H-21 phase 3): observeSnapshotResult — the snapshot
+    // result observer (progressive dual-lens display, the photoSetComplete
+    // marker, the 30 s grace for old kids, the 90 s ceiling) — moved with
+    // the capture controller (SenderCaptureController.kt).
 
     /** v1.17.4: reason-mapped photo failure text — the photo path was the
      *  last capture feature still showing one generic guess ("check its
@@ -1143,153 +893,12 @@ init {
      *  v1.3.x. Mirrors screenshotFailureText()/audioFailureText(). */
     /** v1.22.5: photoFailureText moved to SenderVmParsers.kt (pure when-map). */
 
-    /** Send the remote SCREENSHOT command and watch for the result. */
-    fun startScreenshot() {
-        if (ui.value.targetDeviceId.isBlank()) return
-        // v1.22.13 (audit): re-entrancy guard (double-send class).
-        if (ui.value.sending || ui.value.isTakingScreenshot) return
+    // v1.23.33 (audit H-21 phase 3): startScreenshot moved with the
+    // capture controller (SenderCaptureController.kt) — delegate above.
 
-        viewModelScope.launch {
-            _ui.update { it.copy(
-                sending = true, isError = false, resultText = "",
-                isTakingScreenshot = true, screenshotBase64 = null,
-            ) }
-            // PRIVACY: only the LATEST screenshot may exist.
-            // v1.23.32 (audit H-08): same relocation as the snapshot flow —
-            // saveScreenshot atomically replaces the local file on arrival;
-            // the old-doc cloud sweep runs after the send succeeds.
-            val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "Take Screenshot",
-                    message = "Capturing the screen",
-                    type = SignalType.screenshot,
-                    targetDeviceId = _ui.value.targetDeviceId,
-                )
-            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
-
-            result.onSuccess { signalId ->
-                _ui.update { it.copy(
-                    sending = false,
-                    resultText = "Signal sent. Waiting for screenshot..." + unlinkedTargetNote(),
-                ) }
-                // v1.23.32 (audit H-08): cloud sweep AFTER the send succeeded;
-                // the live doc (signalId) is excluded from deletion.
-                runCatching { app.firestoreRepository.clearPreviousImages(_ui.value.targetDeviceId, excludeSignalId = signalId) }
-                observeScreenshotResult(signalId)
-            }.onFailure { t ->
-                _ui.update { it.copy(sending = false, isError = true, isTakingScreenshot = false, resultText = "Failed to send signal: ${t.message}") }
-            }
-        }
-    }
-
-    private fun observeScreenshotResult(signalId: String) {
-        // v1.21.4 (audit M9): gate-per-attempt — the snapshot pattern. The
-        // old version's 45 s ceiling checked the SHARED isTakingScreenshot
-        // flag, so a re-tap while a capture was pending let the OLD timer
-        // clobber the NEW attempt with "No screenshot arrived" and (when
-        // the flag was false) exit WITHOUT cancelling its gate — the old
-        // doc listeners stayed attached until the ViewModel died.
-        val gate = newGate()
-        screenshotGate?.cancel() // a re-tap instantly retires the old attempt
-        screenshotGate = gate
-        activeScreenshotSignalId = signalId
-        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
-
-        fun stale() = activeScreenshotSignalId != signalId
-
-        fun finish(text: String?, error: Boolean, wipe: Boolean) {
-            if (finished.getAndSet(true)) return
-            if (stale()) {
-                gate.cancel() // a newer attempt owns the UI now
-                return
-            }
-            _ui.update { it.copy(isTakingScreenshot = false, isError = error) }
-            if (text != null) _ui.update { it.copy(resultText = text) }
-            if (wipe) wipeCloudPayload {
-                app.firestoreRepository.clearSignalScreenshotField(signalId)
-            }
-            gate.cancel()
-        }
-
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalScreenshot(signalId).collect { base64 ->
-                if (stale()) return@collect
-                if (base64 != null) {
-                    // Decode (encrypted or legacy-plain), keep ONE local copy
-                    // on THIS phone, then wipe the cloud copy.
-                    // v1.21.5 (audit N4/N5): the save result is CHECKED and a
-                    // decode failure no longer wipes — the cloud copy is the
-                    // only version, and the usual decode failure is a
-                    // transient key gap (retried in decodePayloadWithKeyRetry).
-                    var decoded: ByteArray? = null
-                    var saveFailed = false
-                    kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        // v1.23.33 (audit M-11): sniffed (see
-                        // plausibleImageBytes) — junk never saves + wipes.
-                        decoded = decodePayloadWithKeyRetry(base64)
-                            ?.takeIf { plausibleImageBytes(it) }
-                        if (decoded != null &&
-                            !OwnerMediaStore.saveScreenshot(app, decoded!!)
-                        ) saveFailed = true
-                    }
-                    val bytes = decoded
-                    if (bytes != null) {
-                        _ui.update { it.copy(
-                            screenshotBase64 = toPlainBase64(bytes),
-                        ) }
-                        if (saveFailed) {
-                            finish(
-                                "Screenshot received, but could NOT be saved on " +
-                                    "this phone (storage full?) — the cloud copy was " +
-                                    "KEPT. Free up space and try again.",
-                                error = true, wipe = false,
-                            )
-                        } else {
-                            finish(
-                                "Screenshot received — saved on this phone (cloud copy deleted).",
-                                error = false, wipe = true,
-                            )
-                        }
-                    } else {
-                        finish(
-                            "Screenshot received but could not be decoded — the " +
-                                "cloud copy was KEPT; try again in a moment.",
-                            error = true, wipe = false,
-                        )
-                    }
-                }
-            }
-        }
-        // Watch the signal status so a failure on the receiver (e.g. the
-        // accessibility service is turned off there) resets the waiting state
-        // and tells the user exactly what went wrong. v1.6.1: the doc's
-        // failReason is read too, so the message shows the REAL cause.
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalStatusWithReason(signalId)
-                .collect { (status, reason) ->
-                    if (stale()) return@collect
-                    // v1.23.33 (audit M-12): the photo/audio watchers also
-                    // treat `expired` as terminal; this screenshot watcher was
-                    // the one drifted copy — an expired screenshot signal
-                    // then waited out the full 45 s ceiling instead of
-                    // failing fast with the honest reason.
-                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
-                        finish(screenshotFailureText(reason), error = true, wipe = false)
-                    }
-                }
-        }
-        // v1.6.1: hard ceiling — if the receiver never answers at all (phone
-        // dead / app killed / completely offline), stop waiting with a clear
-        // message instead of an endless "Waiting for screenshot..." spinner.
-        viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(SCREENSHOT_WAIT_TIMEOUT_MS)
-            finish(
-                "No screenshot arrived — the receiver phone may be " +
-                    "offline or its app was closed. Try again.",
-                error = true, wipe = false,
-            )
-        }
-    }
+    // v1.23.33 (audit H-21 phase 3): observeScreenshotResult
+    // (gate-per-attempt + the 45 s ceiling) moved with the capture
+    // controller (SenderCaptureController.kt).
 
     /** v1.6.1: human-readable text for each machine-readable reason the
      *  receiver can write for a failed screenshot — this replaces the old
@@ -1298,97 +907,9 @@ init {
 
     /** v1.22.5: audioFailureText moved to SenderVmParsers.kt (pure when-map). */
 
-    private fun observeAudioResult(signalId: String, durationSec: Int) {
-        // v1.21.4 (audit M7+M9): gate-per-attempt + a HARD CEILING scaled to
-        // the requested duration. Audio was the LAST capture observer with
-        // no ceiling at all: a kid phone that never answered (offline /
-        // force-closed) left the owner on "RECORDING…" forever — nothing in
-        // the pipeline ever writes a terminal status for the never-picked-up
-        // case. Ceiling = duration + 60 s upload margin.
-        val gate = newGate()
-        audioGate?.cancel() // a re-tap instantly retires the old attempt
-        audioGate = gate
-        activeAudioSignalId = signalId
-        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
-
-        fun stale() = activeAudioSignalId != signalId
-
-        fun finish(text: String?, error: Boolean) {
-            if (finished.getAndSet(true)) return
-            if (stale()) {
-                gate.cancel() // a newer attempt owns the UI now
-                return
-            }
-            _ui.update { it.copy(isRecordingAudio = false, isError = error) }
-            if (text != null) _ui.update { it.copy(resultText = text) }
-            gate.cancel()
-        }
-
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalAudio(signalId).collect { base64 ->
-                if (stale()) return@collect
-                if (base64 != null) {
-                    // OWNER PRIVACY: decode (encrypted or legacy-plain), keep
-                    // ONE local copy on THIS phone, then wipe the cloud copy.
-                    // v1.21.5 (audit N5): the save result is CHECKED before
-                    // the wipe — disk-full no longer destroys the only copy.
-                    val decoded = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        // v1.23.33 (audit M-11): audio sniffed before save.
-                        decodePayloadWithKeyRetry(base64)?.takeIf { plausibleAudioBytes(it) }
-                    }
-                    if (decoded == null) {
-                        finish(
-                            "Audio received but could not be decoded — the cloud " +
-                                "copy was KEPT; try again in a moment.",
-                            error = true,
-                        )
-                        return@collect
-                    }
-                    val saved = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        OwnerMediaStore.saveAudio(app, decoded)
-                    }
-                    _ui.update { it.copy(
-                        audioBase64 = toPlainBase64(decoded),
-                    ) }
-                    if (saved) {
-                        finish(
-                            "Audio received — saved on this phone (cloud copy deleted).",
-                            error = false,
-                        )
-                        wipeCloudPayload {
-                            app.firestoreRepository.clearSignalAudioField(signalId)
-                        }
-                    } else {
-                        finish(
-                            "Audio received, but could NOT be saved on this phone " +
-                                "(storage full?) — the cloud copy was KEPT.",
-                            error = true,
-                        )
-                    }
-                }
-            }
-        }
-        viewModelScope.launch(gate) {
-            // v1.6.1: reason-aware failure text (mic off / overlay off /
-            // blocked in background) instead of one generic message.
-            app.firestoreRepository.observeSignalStatusWithReason(signalId)
-                .collect { (status, reason) ->
-                    if (stale()) return@collect
-                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
-                        finish(audioFailureText(reason), error = true)
-                    }
-                }
-        }
-        // v1.21.4 (audit M7): the hard ceiling.
-        viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(durationSec * 1000L + 60_000L)
-            finish(
-                "No audio arrived — the receiver phone may be offline or its " +
-                    "app was closed. Try again.",
-                error = true,
-            )
-        }
-    }
+    // v1.23.33 (audit H-21 phase 3): observeAudioResult (the
+    // duration-scaled hard ceiling) moved with the capture controller
+    // (SenderCaptureController.kt).
 
     /** Fire-and-forget cloud wipe after a payload was received + saved
      *  locally. Best-effort with a timeout — a failed wipe (e.g. the phone
@@ -1400,90 +921,15 @@ init {
         }
     }
 
-    /**
-     * v1.21.5 (audit N4): decode a media payload, refreshing the enc3 key
-     * ring ONCE on failure. The most common TRANSIENT decode failure is an
-     * enc3 blob from a device whose key this phone has not fetched yet
-     * (fresh pairing / first launch while offline) — a single ensureAllKeys()
-     * + retry recovers it instead of failing the whole capture (and, before
-     * v1.21.5, wiping the only copy).
-     */
-    /**
-     * v1.23.33 (audit M-11): content sniffing BEFORE a decoded remote payload
-     * is trusted enough to SAVE + wipe the cloud copy. Base64 "decoding"
-     * succeeds for any bytes (the legacy plain-base64 branch especially), so
-     * a hostile or buggy kid could plant junk as the "latest screenshot" —
-     * the owner would save the junk and destroy the only good copy. Only the
-     * magic numbers the capture pipeline can legitimately produce are
-     * accepted; anything else reads as a decode failure (cloud copy KEPT,
-     * honest message).
-     */
-    private fun plausibleImageBytes(b: ByteArray): Boolean {
-        if (b.size < 12) return false
-        val jpeg = b[0] == 0xFF.toByte() && b[1] == 0xD8.toByte() && b[2] == 0xFF.toByte()
-        val png = b[0] == 0x89.toByte() && b[1] == 0x50.toByte() &&
-            b[2] == 0x4E.toByte() && b[3] == 0x47.toByte()
-        val webp = b[0] == 'R'.code.toByte() && b[1] == 'I'.code.toByte() &&
-            b[2] == 'F'.code.toByte() && b[3] == 'F'.code.toByte() &&
-            b[8] == 'W'.code.toByte() && b[9] == 'E'.code.toByte()
-        return jpeg || png || webp
-    }
+    // v1.23.33 (audit H-21 phase 3): plausibleImageBytes /
+    // plausibleAudioBytes (the M-11 sniff-before-save guards) and
+    // decodePayloadWithKeyRetry (the N4 enc3 key-ring refresh + retry)
+    // moved with the capture controller (SenderCaptureController.kt).
 
-    /** Same idea for audio: AMR / 3GP-MP4-M4A / OGG / MP3 / AAC / WAV. */
-    private fun plausibleAudioBytes(b: ByteArray): Boolean {
-        if (b.size < 12) return false
-        val amr = b[0] == '#'.code.toByte() && b[1] == '!'.code.toByte() &&
-            b[2] == 'A'.code.toByte() && b[3] == 'M'.code.toByte() && b[4] == 'R'.code.toByte()
-        val ftyp = b[4] == 'f'.code.toByte() && b[5] == 't'.code.toByte() &&
-            b[6] == 'y'.code.toByte() && b[7] == 'p'.code.toByte()
-        val ogg = b[0] == 'O'.code.toByte() && b[1] == 'g'.code.toByte() &&
-            b[2] == 'g'.code.toByte() && b[3] == 'S'.code.toByte()
-        val mp3 = (b[0] == 'I'.code.toByte() && b[1] == 'D'.code.toByte() &&
-            b[2] == '3'.code.toByte()) ||
-            (b[0] == 0xFF.toByte() && (b[1].toInt() and 0xE0) == 0xE0)
-        val wav = b[0] == 'R'.code.toByte() && b[1] == 'I'.code.toByte() &&
-            b[2] == 'F'.code.toByte() && b[3] == 'F'.code.toByte() &&
-            b[8] == 'W'.code.toByte() && b[9] == 'A'.code.toByte()
-        return amr || ftyp || ogg || mp3 || wav
-    }
-
-    private suspend fun decodePayloadWithKeyRetry(payload: String): ByteArray? {
-        PayloadCrypto.decodePayload(payload)?.let { return it }
-        // v1.23.33 (audit M-54): the outer runCatching could never fire —
-        // the store catches internally and returns Result; the honest
-        // failure path rides the Result itself.
-        app.mediaKeyStore.ensureAllKeys()
-            .onFailure {
-                android.util.Log.w("SenderViewModel", "all-keys refresh deferred: ${it.message}")
-            }
-        return PayloadCrypto.decodePayload(payload)
-    }
-
-    /**
-     * v1.19.7: the snapshot attempt that currently owns the UI. Timers and
-     * listeners of an older attempt check this before writing state, so a
-     * re-tap can never be clobbered by the previous attempt's grace timer
-     * or 90 s ceiling firing late.
-     */
-    private var activeSnapshotSignalId: String? = null
-
-    /** v1.19.7: the gate of the CURRENT snapshot attempt — cancelled the
-     *  instant a newer attempt starts (retires all its listeners). */
-    private var snapshotGate: Job? = null
-
-    /** v1.21.4 (audit M9): the screenshot attempt that currently owns the
-     *  UI + its gate — the same re-tap protection the snapshot path has
-     *  had since v1.19.7. The old version shared ONE implicit gate, so a
-     *  re-tap let the OLD attempt's 45 s timer clobber the NEW attempt
-     *  with a false "No screenshot arrived" and leaked the old listeners. */
-    private var activeScreenshotSignalId: String? = null
-    private var screenshotGate: Job? = null
-
-    /** v1.21.4 (audit M7+M9): the audio attempt that currently owns the
-     *  UI + its gate. Audio was the last capture observer without BOTH
-     *  re-tap protection and a hard wait ceiling. */
-    private var activeAudioSignalId: String? = null
-    private var audioGate: Job? = null
+    // v1.23.33 (audit H-21 phase 3): the capture attempt owners
+    // (activeSnapshot / activeScreenshot / activeAudio signal ids + their
+    // gates) moved with the capture controller — the re-tap protection is
+    // entirely the controller's internal state now.
 
     /** v1.22.5: toPlainBase64 moved to SenderVmParsers.kt (pure Base64 helper). */
 
@@ -1605,7 +1051,7 @@ init {
         isSessionActive = { _ui.value.live.active },
         speakerOn = { _ui.value.speakerOn },
         onChunkPlayed = { _liveAudioChunks.update { it + 1 } },
-        realtimeOwnsRoute = { rtClient != null },
+        realtimeOwnsRoute = { realtime.hasClient },
     )
 
     // v1.23.33 (audit M-08): the queue drains at PLAYBACK rate (real time).
@@ -2094,909 +1540,97 @@ init {
      */
     fun setSpeakerMode(speakerOn: Boolean) {
         _ui.update { it.copy(speakerOn = speakerOn) }
-        val client = rtClient
-        if (client != null) {
-            client.setLoudspeaker(speakerOn)
+        // v1.23.33 (audit H-21 phase 3): rtClient lives in the realtime
+        // controller now — hasClient / setLoudspeaker read it at exactly
+        // the moment the old inline code held the field.
+        if (realtime.hasClient) {
+            realtime.setLoudspeaker(speakerOn)
         } else if (liveAudio.hasTrack) {
             RtAudioRoute.apply(app, speakerOn)
         }
     }
 
     // =====================================================================
-    // v1.7.0 REALTIME — direct phone-to-phone (WebRTC) sessions
+    // v1.7.0 REALTIME — direct phone-to-phone (WebRTC) sessions.
+    // v1.23.33 (audit H-21 phase 3): the whole feature area — the CHECK
+    // probe, the five stream kinds, FLIP CAMERA / WIDE VIEW, the cold-wake
+    // retry loop, the session-doc setup and both teardowns — now lives in
+    // SenderRealtimeController.kt (the SEVENTH controller out of this
+    // class). The VM keeps the rt UI slice (RtUiState), the rtFrame flow
+    // the preview collects and this shared EglContext window.
     // =====================================================================
-
-    private var rtClient: RealtimeClient? = null
 
     /** GL context shared with the UI's video renderer (null = no session). */
     val rtEglContext: org.webrtc.EglBase.Context?
-        get() = rtClient?.eglContext
+        get() = realtime.eglContext
 
-    /**
-     * THE CHECK BUTTON: proves whether a direct (realtime) connection is
-     * possible RIGHT NOW, and reports the measured round-trip time.
-     * v1.13.0: cold-wake retry — re-pushes the same session up to
-     * [FileTransfer.WAKE_RETRY_MAX_PUSHES] times while still waiting, because
-     * a deeply frozen kid phone delivers the FIRST push minutes late.
-     */
-    fun rtCheck() {
-        if (_ui.value.targetDeviceId.isBlank()) return
-        val cur = _ui.value.rt
-        if (cur.checking || cur.active) return
-        rtClient?.stop(byOwner = false)
-        rtClient = null
-        _ui.update { it.copy(
-            rt = cur.copy(
-                checking = true, checkOk = null, checkText =
-                "Waking the other phone (push 1/${FileTransfer.WAKE_RETRY_MAX_PUSHES})…",
-            )
-        ) }
-        viewModelScope.launch {
-            val sid = newRtSessionId()
-            if (!rtSetupOk(sid, RealtimeService.KIND_CHECK, SignalType.rt_check)) {
-                _ui.update { it.copy(
-                    rt = _ui.value.rt.copy(
-                        checking = false, checkOk = false,
-                        checkText = "Check failed — network problem. Try again.",
-                    )
-                ) }
-                return@launch
-            }
-            // v1.22.25 (audit 2.1): the user may have tapped STOP while the
-            // session doc was still being created — rtStop() found rtClient
-            // == null and did nothing. Do not start a session nobody is
-            // waiting for; delete the doc so the wake signal that already
-            // left dead-ends at the kid instead of waking it into a timeout.
-            if (!_ui.value.rt.active && !_ui.value.rt.checking) {
-                runCatching { RealtimeSignaling.deleteSession(sid) }
-                return@launch
-            }
-            // v1.13.0: any phase change beyond "connecting" means the phone
-            // answered (negotiating/live/stopped/failed) — stop re-pushing.
-            // Atomic: the listener fires on the client's IO threads, the
-            // retry loop reads it from the main thread.
-            val phoneAnswered = java.util.concurrent.atomic.AtomicBoolean(false)
-            // v1.15.0: selected-pair report (direct vs TURN relay + its rtt) —
-            // threaded into the check result so "why is it a bit slower" is
-            // answered in plain sight: a relay detour simply costs some ms.
-            val pairInfo = java.util.concurrent.atomic.AtomicReference<String?>(null)
-            val client = RealtimeClient(app)
-            rtClient = client
-            client.start(
-                sid, RealtimeService.KIND_CHECK,
-                wakeTimeoutMs = rtWakeBudgetMs(),
-                listener = object : RealtimeClient.Listener {
-                    override fun onPhase(phase: String, message: String) {
-                        if (phase != "connecting") phoneAnswered.set(true)
-                        if (phase == "failed" || phase == "stopped") {
-                            _ui.update { cur ->
-                                if (cur.rt.checking && cur.rt.checkOk == null) {
-                                    cur.copy(
-                                        rt = cur.rt.copy(
-                                            checking = false, checkOk = false,
-                                            checkText = message.ifBlank { "Realtime is NOT available right now." },
-                                        )
-                                    )
-                                } else cur
-                            }
-                        }
-                    }
+    private val realtime = SenderRealtimeController(
+        scope = viewModelScope,
+        app = app,
+        readState = { _ui.value },
+        updateState = { mut -> _ui.update(mut) },
+        clearFrame = { clearRtFrame() },
+        pushFrame = { jpeg -> pushRtFrame(jpeg) },
+    )
 
-                    override fun onFrame(jpeg: ByteArray) { /* not in check mode */ }
-
-                    override fun onVideoTrack(track: VideoTrack) { /* not in check mode */ }
-
-                    override fun onRtt(roundTripMs: Long) {
-                        _ui.update { cur ->
-                            cur.copy(
-                                rt = cur.rt.copy(
-                                    checking = false, checkOk = true,
-                                    checkText = "Realtime is AVAILABLE — connection speed " +
-                                        "$roundTripMs ms. Screen / camera / audio will be " +
-                                        "near-instant." +
-                                        (pairInfo.get()?.let { "\nPath: $it" } ?: ""),
-                                )
-                            )
-                        }
-                    }
-
-                    override fun onPairInfo(info: String) {
-                        pairInfo.set(info)
-                        _ui.update { cur ->
-                            val r = cur.rt
-                            if (r.checkOk == true && !r.checking &&
-                                !r.checkText.contains("Path:")) {
-                                cur.copy(rt = r.copy(checkText = r.checkText + "\nPath: $info"))
-                            } else cur
-                        }
-                    }
-                },
-            )
-            // v1.13.0 COLD-WAKE LOOP: the first push may sit minutes in a
-            // frozen phone's delivery queue; each fresh push is another
-            // chance to be the one that lands while fresh (< 60 s stale-skip).
-            rtWakeRetryLoop(sid, SignalType.rt_check) { phoneAnswered.get() }
-        }
-    }
+    /** THE CHECK BUTTON: proves whether a direct (realtime) connection is
+     *  possible right now, and reports the measured round-trip time. */
+    fun rtCheck() = realtime.rtCheck()
 
     /** Start a realtime (direct P2P) stream: audio | camera | screen. */
-    fun rtStart(kind: String) {
-        if (_ui.value.targetDeviceId.isBlank()) return
-        if (_ui.value.rt.active || _ui.value.rt.checking) return
-        val type = when (kind) {
-            RealtimeService.KIND_AUDIO -> SignalType.rt_audio
-            RealtimeService.KIND_CAMERA -> SignalType.rt_camera
-            RealtimeService.KIND_CAM_AUDIO -> SignalType.rt_cam_audio
-            RealtimeService.KIND_SCREEN_AUDIO -> SignalType.rt_screen_audio
-            RealtimeService.KIND_BACK_CAMERA -> SignalType.rt_back_camera
-            else -> SignalType.rt_screen
-        }
-        val label = when (kind) {
-            RealtimeService.KIND_AUDIO -> "audio"
-            RealtimeService.KIND_CAMERA -> "camera"
-            RealtimeService.KIND_CAM_AUDIO -> "camera + voice"
-            RealtimeService.KIND_SCREEN_AUDIO -> "screen + voice"
-            RealtimeService.KIND_BACK_CAMERA -> "back camera"
-            else -> "screen"
-        }
-        rtClient?.stop(byOwner = false)
-        rtClient = null
-        // v1.22.3 (audit H10): a fresh session starts with a clean frame.
-        clearRtFrame()
-        _ui.update { it.copy(
-            rt = RtUiState(active = true, kind = kind, phase = "connecting",
-                cameraSide = when (kind) {
-                    RealtimeService.KIND_CAMERA, RealtimeService.KIND_CAM_AUDIO -> "front"
-                    RealtimeService.KIND_BACK_CAMERA -> "back"
-                    else -> ""
-                },
-                statusText = "Waking the other phone (push 1/${FileTransfer.WAKE_RETRY_MAX_PUSHES}) " +
-                    "and connecting directly…")
-        ) }
-        viewModelScope.launch {
-            val sid = newRtSessionId()
-            if (!rtSetupOk(sid, kind, type)) {
-                clearRtFrame()
-                _ui.update { it.copy(
-                    rt = RtUiState(active = false, checkText = _ui.value.rt.checkText,
-                        checkOk = _ui.value.rt.checkOk)
-                ) }
-                _ui.update { it.copy(
-                    resultText = "Could not start the realtime $label — network problem. Try again.",
-                    isError = true
-                ) }
-                return@launch
-            }
-            // v1.22.25 (audit 2.1): cancelled while the session doc was being
-            // created (rtStop found rtClient == null and did nothing) — tear
-            // the doc down quietly instead of starting an unstoppable session.
-            if (!_ui.value.rt.active && !_ui.value.rt.checking) {
-                clearRtFrame()
-                runCatching { RealtimeSignaling.deleteSession(sid) }
-                return@launch
-            }
-            // v1.13.0: set the moment the kid's offer arrives ("negotiating")
-            // or the session ends — the cold-wake loop stops pushing then.
-            val phoneAnswered = java.util.concurrent.atomic.AtomicBoolean(false)
-            // v1.22.17 OLD-KID DETECTOR: a v1.22.15+ kid ALWAYS sends a
-            // caminfo report at capture start (queued until the data channel
-            // opens, so it can only be late if the channel itself was late —
-            // and then there would be no video either). A live camera session
-            // with video flowing but NO caminfo after 10 s means the kid runs
-            // a pre-v1.22.15 app: it ignores WIDE VIEW (the 8 s timeout)
-            // AND still uses the old cropped camera picker. Named on screen
-            // instead of failing silently — "wide kaj kore na" answered in
-            // one glance. One check per session; a late caminfo clears the
-            // warning (see onCameraInfo).
-            val oldKidCheckFired = java.util.concurrent.atomic.AtomicBoolean(false)
-            val client = RealtimeClient(app)
-            rtClient = client
-            client.start(
-                sid, kind,
-                wakeTimeoutMs = rtWakeBudgetMs(),
-                speakerOn = _ui.value.speakerOn,
-                listener = object : RealtimeClient.Listener {
-                    override fun onPhase(phase: String, message: String) {
-                        if (phase != "connecting") phoneAnswered.set(true)
-                        _ui.update { cur ->
-                            val r = cur.rt
-                            if (!r.active) return@update cur
-                            when (phase) {
-                                "negotiating" -> cur.copy(
-                                    rt = r.copy(
-                                        phase = "negotiating",
-                                        statusText = message.ifBlank {
-                                            "The phone is up — setting up the direct link…"
-                                        },
-                                    )
-                                )
-                                "live" -> cur.copy(
-                                    rt = r.copy(
-                                        phase = "live",
-                                        statusText = "Direct connection live — this is REALTIME ($label).",
-                                    )
-                                )
-                                "stopped" -> {
-                                    clearRtFrame()
-                                    // v1.23.6: the quiet card-vanish is over.
-                                    // A session ended BY THE OTHER SIDE now
-                                    // leaves its reason on screen (the kid's
-                                    // autopsy stopReason rides the phase
-                                    // message — RealtimeClient doc observer).
-                                    // The owner's own STOP never reaches this
-                                    // branch (stop(byOwner = true) fires no
-                                    // phase), and an empty message keeps the
-                                    // previous resultText untouched.
-                                    val endedText = message.trim()
-                                    cur.copy(
-                                        rt = RtUiState(checkOk = r.checkOk, checkText = r.checkText)
-                                            .let { it.copy(statusText = "") },
-                                        resultText = if (endedText.isNotEmpty()) endedText else cur.resultText,
-                                        isError = false,
-                                    )
-                                }
-                                "failed" -> {
-                                    clearRtFrame()
-                                    cur.copy(
-                                        rt = RtUiState(
-                                            checkOk = r.checkOk, checkText = r.checkText,
-                                        ),
-                                        resultText = message.ifBlank { "Realtime $label failed." },
-                                        isError = true,
-                                    )
-                                }
-                                else -> cur
-                            }
-                        }
-                    }
+    fun rtStart(kind: String) = realtime.rtStart(kind)
 
-                override fun onFrame(jpeg: ByteArray) {
-                    // v1.22.3 (audit H10): frames ride their OWN StateFlow —
-                    // no more per-frame copies of the whole SenderUiState
-                    // (the recomposition storm behind a laggy UI while a
-                    // realtime session ran). The phase promotion below runs
-                    // only ONCE per session (idempotent copy → equal state →
-                    // StateFlow suppresses the re-emission).
-                    if (!_ui.value.rt.active) return
-                    _rtFrame.value = RtFramePayload(
-                        bytes = jpeg,
-                        seq = _rtFrame.value.seq + 1,
-                    )
-                    _ui.update { cur ->
-                        val r = cur.rt
-                        if (!r.active || r.phase == "live") cur
-                        else cur.copy(rt = r.copy(phase = "live"))
-                    }
-                }
+    /** v1.20.0 FLIP CAMERA: swap the voice+camera session's lens. */
+    fun rtFlipCamera() = realtime.rtFlipCamera()
 
-                override fun onVideoTrack(track: VideoTrack) {
-                    _ui.update { cur ->
-                        if (!cur.rt.active) return@update cur
-                        cur.copy(rt = cur.rt.copy(videoTrack = track, phase = "live"))
-                    }
-                }
+    /** v1.22.15 WIDE VIEW: the full-sensor capture toggle. */
+    fun rtToggleWideView() = realtime.rtToggleWideView()
 
-                override fun onRtt(roundTripMs: Long) { /* stream mode — not used */ }
-
-                override fun onPairInfo(info: String) {
-                    _ui.update { cur ->
-                        val r = cur.rt
-                        if (!r.active) return@update cur
-                        cur.copy(
-                            rt = r.copy(
-                                statusText = "Direct connection live — this is REALTIME ($label). Path: $info"
-                            )
-                        )
-                    }
-                }
-
-                // v1.22.2: the first decoded frame's real resolution + fps —
-                // shown right under the live video so the full-FOV change is
-                // verifiable in the field without logcat.
-                override fun onVideoFormat(info: String) {
-                    _ui.update { cur ->
-                        val r = cur.rt
-                        if (!r.active) return@update cur
-                        cur.copy(rt = r.copy(videoInfo = info))
-                    }
-                    // v1.22.17: video is flowing — arm the ONE old-kid check
-                    // for camera kinds (only they have a video track). Fire
-                    // once per session, 10 s later, and only name the problem
-                    // if caminfo still has not arrived by then.
-                    if (oldKidCheckFired.compareAndSet(false, true)) {
-                        val k = _ui.value.rt.kind
-                        if (k == RealtimeService.KIND_CAM_AUDIO ||
-                            k == RealtimeService.KIND_CAMERA ||
-                            k == RealtimeService.KIND_BACK_CAMERA
-                        ) {
-                            viewModelScope.launch {
-                                kotlinx.coroutines.delay(10_000L)
-                                val cur = _ui.value.rt
-                                if (cur.active && cur.phase == "live" &&
-                                    cur.cameraInfo.isBlank()
-                                ) {
-                                    _ui.update { c ->
-                                        val r2 = c.rt
-                                        if (!r2.active || !r2.cameraInfo.isBlank()) c
-                                        else c.copy(
-                                            rt = r2.copy(
-                                                statusText = "The other phone's app is OLD " +
-                                                    "(pre-v1.22.15) — it ignores WIDE VIEW and uses " +
-                                                    "the old cropped camera view. Install the latest " +
-                                                    "APK on THAT phone."
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // v1.22.20 SMOOTH VIDEO / WHOSE NETWORK: the kid's 5 s
-                // uplink report (level + "up=…|bw=…|rtt=…"). Combined with
-                // onLocalNet below, this is the "whose network is bad"
-                // verdict the owner reads on screen: clean arrival here +
-                // weak kid uplink = camera phone's net.
-                // v1.22.21: the report may also carry "|via=relay|direct"
-                // (the kid's read of the selected candidate pair — the
-                // same pair this phone's own onLocalNet reads from the
-                // other end; either landing first sets the path verdict).
-                override fun onRemoteNet(level: String, detail: String) {
-                    val via = viaFromDetail(detail)
-                    _ui.update { cur ->
-                        val r = cur.rt
-                        if (!r.active) return@update cur
-                        cur.copy(
-                            rt = r.copy(
-                                netKidLevel = level, netKidText = detail,
-                                netViaRelay = via ?: r.netViaRelay,
-                            )
-                        )
-                    }
-                }
-
-                // v1.22.20: THIS phone's own arrival quality every 5 s
-                // (inbound loss / freezes / decode fps) — loss on arrival
-                // names THIS phone's side; a soft-but-continuous picture
-                // stays the kid's report to make. v1.22.21: the detail also
-                // carries this phone's OWN path verdict ("|via=…" from the
-                // selected candidate pair) — the DIRECT / TURN RELAY badge
-                // on screen.
-                override fun onLocalNet(level: String, detail: String) {
-                    val via = viaFromDetail(detail)
-                    _ui.update { cur ->
-                        val r = cur.rt
-                        if (!r.active) return@update cur
-                        cur.copy(
-                            rt = r.copy(
-                                netOwnLevel = level, netOwnText = detail,
-                                netViaRelay = via ?: r.netViaRelay,
-                            )
-                        )
-                    }
-                }
-
-                // v1.20.0: the kid finished the requested camera swap.
-                override fun onCameraSide(side: String) {
-                    _ui.update { cur ->
-                        val r = cur.rt
-                        if (!r.active || r.kind != RealtimeService.KIND_CAM_AUDIO) return@update cur
-                        cur.copy(
-                            rt = r.copy(
-                                cameraSide = side,
-                                flipPending = false,
-                                flipAck = false,
-                                statusText = "Camera switched to the " +
-                                    (if (side == "back") "BACK" else "FRONT") + " lens — live. " +
-                                    if (side == "back") "Widest full-area view."
-                                    else "Face view.",
-                            )
-                        )
-                    }
-                }
-
-                // v1.20.1: the kid acked — lens swap in progress on a phone
-                // whose camera re-open can legally take several seconds.
-                override fun onCameraSideAck() {
-                    _ui.update { cur ->
-                        val r = cur.rt
-                        if (!r.active || r.kind != RealtimeService.KIND_CAM_AUDIO) return@update cur
-                        cur.copy(
-                            rt = r.copy(
-                                flipAck = true,
-                                statusText = "Switching the lens — the other phone is re-opening " +
-                                    "its camera (this can take a few seconds on some phones)…"
-                            )
-                        )
-                    }
-                }
-
-                // v1.20.0: the kid could not swap (honest reason).
-                override fun onCameraSideFailed(reason: String) {
-                    _ui.update { cur ->
-                        val r = cur.rt
-                        if (!r.active || r.kind != RealtimeService.KIND_CAM_AUDIO) return@update cur
-                        cur.copy(
-                            rt = r.copy(
-                                flipPending = false,
-                                flipAck = false,
-                                statusText = "Camera switch failed ($reason)."
-                            )
-                        )
-                    }
-                }
-
-                // v1.22.15 WIDE VIEW: the kid applied / refused the live
-                // full-sensor capture toggle. state "on" = the snapshot's
-                // whole area, "off" = normal mode, "failed" = honest reason
-                // (session keeps the previous mode).
-                override fun onCameraWide(state: String, detail: String) {
-                    _ui.update { cur ->
-                        val r = cur.rt
-                        if (!r.active) return@update cur
-                        when (state) {
-                            "on" -> cur.copy(
-                                rt = r.copy(
-                                    wideOn = true, widePending = false,
-                                    statusText = "WIDEST VIEW ON ($detail) — the camera's " +
-                                        "full sensor area, the same view a snapshot takes. " +
-                                        "The small card and FULLSCREEN both show this " +
-                                        "whole area."
-                                )
-                            )
-                            "off" -> cur.copy(
-                                rt = r.copy(
-                                    wideOn = false, widePending = false,
-                                    // v1.22.19: "Normal view" was the misleading
-                                    // word — the field report read a cropped
-                                    // card as a view-size bug because "normal"
-                                    // sounded healthy. The caminfo that follows
-                                    // milliseconds later refines this line with
-                                    // the kid's ;fov= verdict (see onCameraInfo).
-                                    statusText = "Wide view OFF ($detail) — tap " +
-                                        "WIDE VIEW any time for the full sensor area."
-                                )
-                            )
-                            else -> cur.copy(
-                                rt = r.copy(
-                                    widePending = false,
-                                    statusText = "Wide view not possible on that phone ($detail)."
-                                )
-                            )
-                        }
-                    }
-                }
-
-                // v1.22.15: the kid's camera-mode report — shown under the
-                // video so a "still cropped?" report is answerable from
-                // the screen alone (capture mode, native readout, wide).
-                // v1.22.17: its arrival also RETRACTS the old-kid warning —
-                // caminfo exists exactly when the kid runs v1.22.15+.
-                // v1.22.18 THE FRONT-WIDE FIX: caminfo is now the SOURCE OF
-                // TRUTH for the wide state. v1.22.17 auto-wide silently put
-                // the KID into wide at session start (front camera: 4:3
-                // 8 MP readout, fps gate passed), but the OWNER's wideOn
-                // stayed false — the button honestly said "WIDE VIEW: OFF",
-                // the user tapped it, and the kid TOGGLED WIDE OFF (the
-                // field report: "front e wide hoy na"). The back camera
-                // never auto-wides (its 3000x3000 readout is 1:1 — the
-                // aspect gate fails), so its first tap really turned wide
-                // ON ("pisone wide hoy") — the exact asymmetry reported.
-                // Parsing wide=on/off here syncs EVERY path: session-start
-                // auto-wide, the flip (each lens re-picks its mode) and the
-                // manual toggle's own caminfo refresh.
-                override fun onCameraInfo(info: String) {
-                    _ui.update { cur ->
-                        val r = cur.rt
-                        if (!r.active) return@update cur
-                        val cleanStatus = if (
-                            r.statusText.startsWith("The other phone's app is OLD")
-                        ) "" else r.statusText
-                        val wideNow = info
-                            .split(";")
-                            .firstOrNull { it.startsWith("wide=") }
-                            ?.removePrefix("wide=")
-                        val synced = when (wideNow) {
-                            "on" -> r.copy(wideOn = true, widePending = false)
-                            "off" -> r.copy(wideOn = false, widePending = false)
-                            else -> r
-                        }
-                        // v1.22.19 CROP VERDICT: the kid appends ";fov=full|crop"
-                        // to every caminfo (absent on pre-v1.22.19 kids -> null,
-                        // badge hidden). false = the current mode is a suspected
-                        // center crop — the field report compared FULLSCREEN
-                        // (wide on, whole room) with the small card (wide off,
-                        // edges cut) and read the difference as a view-SIZE bug;
-                        // the badge + refined status line make the truth visible
-                        // on the screen alone.
-                        val fovTok = info
-                            .split(";")
-                            .firstOrNull { it.startsWith("fov=") }
-                            ?.removePrefix("fov=")
-                        val fovFull = when (fovTok) {
-                            "full" -> true
-                            "crop" -> false
-                            else -> null
-                        }
-                        // Upgrade ONLY our own "Wide view OFF" line once the
-                        // verdict proves the edges are really cut — flip /
-                        // timeout / old-kid messages are never touched.
-                        val status = if (
-                            fovFull == false && synced.statusText.startsWith("Wide view OFF")
-                        ) {
-                            "⚠ CROPPED view — the picture's edges are cut off. " +
-                                "Tap WIDE VIEW for the FULL area."
-                        } else cleanStatus
-                        cur.copy(
-                            rt = synced.copy(
-                                cameraInfo = info,
-                                fovFull = fovFull,
-                                statusText = status,
-                            )
-                        )
-                    }
-                }
-
-                // v1.22.18 HONEST FRAME METER: the camera's REAL output for
-                // the current mode — displayed next to the requested mode so
-                // a silently cropping/scaling camera driver is visible from
-                // the owner's screen alone.
-                override fun onCameraActual(info: String) {
-                    _ui.update { cur ->
-                        val r = cur.rt
-                        if (!r.active) return@update cur
-                        cur.copy(rt = r.copy(cameraActual = info))
-                    }
-                }
-                },
-            )
-            // v1.13.0 COLD-WAKE LOOP: keep pushing fresh wake signals for the
-            // SAME session until the phone answers — the automated version
-            // of the "stop, tap again, now it works" workaround.
-            rtWakeRetryLoop(sid, type) { phoneAnswered.get() }
-        }
-    }
-
-    /**
-     * v1.20.0 FLIP CAMERA: ask the kid (over the live data channel) to swap
-     * the voice+camera session's lens front<->back. The kid replies
-     * camswapped:/camswap_failed:; v1.20.1 adds a two-stage honest timeout:
-     * no ACK within 6 s = old kid version / dead control channel; ACK but
-     * no final result by 15 s = a slow camera re-open on that phone (some
-     * HALs legally take 6 s+ to close one lens and open the other).
-     */
-    fun rtFlipCamera() {
-        val r = _ui.value.rt
-        if (!r.active || r.phase != "live" || r.flipPending) return
-        if (r.kind != RealtimeService.KIND_CAM_AUDIO) return
-        val client = rtClient ?: return
-        if (!client.flipCamera()) {
-            _ui.update { it.copy(
-                rt = r.copy(
-                    statusText = "Camera switch not sent — the live link's control channel is not open."
-                )
-            ) }
-            return
-        }
-        _ui.update { it.copy(
-            rt = r.copy(
-                flipPending = true,
-                flipAck = false,
-                statusText = "Asking the other phone to switch camera…"
-            )
-        ) }
-        viewModelScope.launch {
-            // v1.20.1: poll instead of a single fixed sleep — the flip can
-            // legally finish at ANY moment via the kid's reply, and the two
-            // deadlines (6 s no-ack, 15 s no-result) need different honest
-            // messages. On any final result (flipPending=false) we stop.
-            var waited = 0L
-            while (waited < 15_000L) {
-                kotlinx.coroutines.delay(1_000L)
-                waited += 1_000L
-                val cur = _ui.value.rt
-                if (!cur.flipPending) return@launch
-                if (waited >= 6_000L && !cur.flipAck) {
-                    _ui.update { it.copy(
-                        rt = cur.copy(
-                            flipPending = false,
-                            statusText = "No answer to the camera-switch request — the other " +
-                                "phone may be on an older version (needs v1.20.0+)."
-                        )
-                    ) }
-                    return@launch
-                }
-            }
-            val cur = _ui.value.rt
-            if (cur.flipPending) {
-                _ui.update { it.copy(
-                    rt = cur.copy(
-                        flipPending = false,
-                        statusText = "The camera switch is taking unusually long on the other " +
-                            "phone (slow camera re-open). If the view does not change in a " +
-                            "moment, tap FLIP again."
-                    )
-                ) }
-            }
-        }
-    }
-
-    /**
-     * v1.22.15 WIDE VIEW: ask the kid (over the live data channel) to
-     * toggle its camera capture between the normal mode and the sensor's
-     * FULL readout — the mode the still-photo pipeline uses. This is the
-     * owner-side control for HALs that center-crop every listed "video"
-     * mode (four field reports on the kid phone: 1280x960, 1920x1080 and
-     * 1600x1200 were ALL crops while the snapshot showed the whole area).
-     * The kid replies camwide:on/off/camwide_failed:; an 8 s honest
-     * timeout covers a pre-v1.22.15 kid that ignores the message.
-     */
-    fun rtToggleWideView() {
-        val r = _ui.value.rt
-        if (!r.active || r.phase != "live" || r.widePending) return
-        if (r.kind != RealtimeService.KIND_CAM_AUDIO &&
-            r.kind != RealtimeService.KIND_CAMERA &&
-            r.kind != RealtimeService.KIND_BACK_CAMERA
-        ) return
-        val client = rtClient ?: return
-        if (!client.toggleWideView()) {
-            _ui.update { it.copy(
-                rt = r.copy(
-                    statusText = "Wide view not sent — the live link's control channel is not open."
-                )
-            ) }
-            return
-        }
-        _ui.update { it.copy(
-            rt = r.copy(
-                widePending = true,
-                statusText = "Asking the other phone to switch its camera view…"
-            )
-        ) }
-        viewModelScope.launch {
-            var waited = 0L
-            while (waited < 8_000L) {
-                kotlinx.coroutines.delay(1_000L)
-                waited += 1_000L
-                if (!_ui.value.rt.widePending) return@launch
-            }
-            val cur = _ui.value.rt
-            if (cur.widePending) {
-                _ui.update { it.copy(
-                    rt = cur.copy(
-                        widePending = false,
-                        statusText = "No answer to the wide-view request — the other " +
-                            "phone's app is OLDER than v1.22.15 and ignores WIDE VIEW. " +
-                            "Install the latest APK on THAT (kid) phone, then try again."
-                    )
-                ) }
-            }
-        }
-    }
+    /** STOP button — tells the kid phone to end the session too. */
+    fun rtStop() = realtime.rtStop()
 
     /** v1.22.15: clear the pinned LAST COMMAND bar (its new ✕). The bar
-     * is pure status text — the underlying command keeps running; the
-     * next phase update simply re-shows it. */
+     *  is pure status text — the underlying command keeps running; the
+     *  next phase update simply re-shows it. */
     fun clearResultText() {
         _ui.update { it.copy(resultText = "", isError = false) }
     }
 
-    /**
-     * v1.13.0 COLD-WAKE LOOP — shared by rtCheck and rtStart. Re-sends the
-     * wake signal for [sessionId] every [FileTransfer.WAKE_RETRY_INTERVAL_MS]
-     * until [answered]() turns true or the push budget is spent. Each send
-     * is a fresh high-priority FCM push (dual backend): on a frozen kid
-     * phone the first push can take 2-6 MINUTES, but any push that
-     * penetrates wakes the process — and the next fresh one then lands in
-     * ~2 s and starts this session (fresh signals are never stale-skipped;
-     * duplicate wakes for a running session are ignored by the kid).
-     */
-    private suspend fun rtWakeRetryLoop(
-        sessionId: String,
-        type: SignalType,
-        answered: () -> Boolean,
-    ) {
-        var pushes = 1
-        while (pushes < FileTransfer.WAKE_RETRY_MAX_PUSHES) {
-            kotlinx.coroutines.delay(FileTransfer.WAKE_RETRY_INTERVAL_MS)
-            if (answered()) return
-            // v1.22.25 (audit 2.2): the owner stopped the session while the
-            // kid had not answered — keep pushing would wake the kid into a
-            // session that no longer exists. ScreenControlViewModel's loop
-            // has had exactly this guard since birth; this one now matches.
-            if (!_ui.value.rt.active && !_ui.value.rt.checking) return
-            pushes++
-            val sent = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "Realtime session (wake retry)",
-                    message = sessionId,
-                    type = type,
-                    targetDeviceId = _ui.value.targetDeviceId,
-                )
-            }
-            if (sent?.isSuccess != true) continue
-            // Honest progress — the owner sees it is still trying, not stuck.
-            val r = _ui.value.rt
-            if (r.active || r.checking) {
-                _ui.update { it.copy(
-                    rt = if (r.active) r.copy(
-                        statusText = "Still waking the other phone — push $pushes/" +
-                            "${FileTransfer.WAKE_RETRY_MAX_PUSHES} sent (a deeply sleeping " +
-                            "phone can take a couple of minutes; this keeps trying)…"
-                    ) else r.copy(
-                        checkText = "Still waking the other phone — push $pushes/" +
-                            "${FileTransfer.WAKE_RETRY_MAX_PUSHES} sent…"
-                    )
-                ) }
-            }
-        }
-    }
-
-    /** Total no-answer budget: last push + the standard response window. */
-    private fun rtWakeBudgetMs(): Long =
-        (FileTransfer.WAKE_RETRY_MAX_PUSHES - 1) * FileTransfer.WAKE_RETRY_INTERVAL_MS +
-            Realtime.RT_CHECK_TIMEOUT_MS
-
-    /** v1.22.21 PATH VERDICT: pull the "via=" member out of either side's
-     *  5 s report detail ("up=310|bw=350|…|via=relay"). Both halves of the
-     *  session read the SAME selected candidate pair (this phone via its
-     *  inbound stats, the kid via its netinfo text), so the two agree; a
-     *  report without the member (old app / stats gap) returns null and
-     *  the last known verdict stands — never guessed at. */
-    private fun viaFromDetail(detail: String): Boolean? = when {
-        detail.contains("via=relay") -> true
-        detail.contains("via=direct") -> false
-        else -> null
-    }
+    // v1.23.33 (audit H-21 phase 3): rtCheck / rtStart / rtFlipCamera /
+    // rtToggleWideView / rtWakeRetryLoop / rtWakeBudgetMs / viaFromDetail /
+    // rtStop / rtSetupOk and the rtClient field moved with the realtime
+    // controller (SenderRealtimeController.kt) — the delegates above keep
+    // every SenderScreen call site compiling unchanged.
 
     // =====================================================================
-    // v1.7.4 APP USAGE — remote app-usage report (Usage access on the kid)
+    // v1.7.4 / v1.9.0 REPORTS — usage / calls+SMS / notifications.
+    // v1.23.33 (audit H-21 phase 3): all three request + observe pairs
+    // (the v1.10.7 recovery pass, the shared gate pattern, the 60 s hint
+    // and 10 min ceilings, the decode + cloud-wipe flow) moved to
+    // SenderReportsController.kt (the FIFTH controller out of this
+    // class). The VM keeps the UI slices (usageApps / callEntries /
+    // smsEntries / notifEntries + their requesting flags in SenderUiState)
+    // and the shared plumbing, handed over as lambdas.
     // =====================================================================
+
+    private val reports = SenderReportsController(
+        scope = viewModelScope,
+        app = app,
+        readState = { _ui.value },
+        updateState = { mut -> _ui.update(mut) },
+        newGate = { newGate() },
+        wipeCloudPayload = { wipe -> wipeCloudPayload(wipe) },
+        reportHintMs = REPORT_HINT_MS,
+    )
 
     /** Send the usage_report command and watch for the result. */
-    fun requestUsageReport() {
-        if (ui.value.targetDeviceId.isBlank()) return
-        // v1.22.13 (audit): re-entrancy guard (double-send class).
-        if (ui.value.sending || ui.value.isRequestingUsage) return
-        viewModelScope.launch {
-            _ui.update { it.copy(
-                sending = true, isError = false, resultText = "",
-                isRequestingUsage = true, usageApps = emptyList(),
-            ) }
-            // v1.10.7 RECOVERY: a previous request's report may have landed
-            // while this screen was closed (kid was offline, push was slow —
-            // the payload just sat in Firestore unconsumed). Show + wipe it
-            // now instead of sending a duplicate; if one is still pending
-            // and fresh, re-attach to it instead of stacking signals.
-            val previous = runCatching {
-                app.firestoreRepository.findRecentReportSignal(
-                    _ui.value.targetDeviceId, SignalType.usage_report, "usageReport",
-                )
-            }.getOrNull()
-            if (previous != null && !previous.terminal) {
-                if (previous.payload != null) {
-                    val entries = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        decodeUsageReport(previous.payload)
-                    }
-                    if (entries != null) {
-                        _ui.update { it.copy(
-                            sending = false, isRequestingUsage = false,
-                            usageApps = entries,
-                            resultText = "Recovered the app-usage report " +
-                                formatReportAge(previous.deliveredAtMs, previous.createdAtMs) +
-                                " (it arrived while nobody was watching — cloud copy deleted).",
-                        ) }
-                        wipeCloudPayload {
-                            app.firestoreRepository.clearSignalUsageField(previous.signalId)
-                        }
-                        return@launch
-                    }
-                } else if (System.currentTimeMillis() - previous.createdAtMs < 10 * 60_000L) {
-                    _ui.update { it.copy(
-                        sending = false,
-                        resultText = "The previous request is still waiting — the other " +
-                            "phone has not picked it up yet. Watching it; the report " +
-                            "appears the moment that phone wakes (worst case ~15 min).",
-                    ) }
-                    observeUsageResult(previous.signalId)
-                    return@launch
-                }
-            }
-            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "App Usage",
-                    message = "Report the last 24 h of app usage",
-                    type = SignalType.usage_report,
-                    targetDeviceId = _ui.value.targetDeviceId,
-                )
-            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+    fun requestUsageReport() = reports.requestUsageReport()
 
-            result.onSuccess { signalId ->
-                _ui.update { it.copy(
-                    sending = false,
-                    resultText = "Signal sent. Waiting for the usage report...",
-                ) }
-                observeUsageResult(signalId)
-            }.onFailure { t ->
-                _ui.update { it.copy(
-                    sending = false, isError = true, isRequestingUsage = false,
-                    resultText = "Failed to send signal: ${t.message}",
-                ) }
-            }
-        }
-    }
+    /** Send the callsms_report command and watch for the result. */
+    fun requestCallsSmsReport() = reports.requestCallsSmsReport()
 
-    private fun observeUsageResult(signalId: String) {
-        // GATE FIX pattern: both collectors die together (see observeSnapshotResult).
-        val gate = newGate()
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalUsage(signalId).collect { payload ->
-                if (payload != null) {
-                    val entries = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        decodeUsageReport(payload)
-                    }
-                    if (entries != null) {
-                        _ui.update { it.copy(
-                            isRequestingUsage = false,
-                            usageApps = entries,
-                            resultText = "Usage report received (cloud copy deleted).",
-                        ) }
-                        wipeCloudPayload {
-                            app.firestoreRepository.clearSignalUsageField(signalId)
-                        }
-                    } else {
-                        _ui.update { it.copy(
-                            isRequestingUsage = false, isError = true,
-                            resultText = "Usage report received but could not be decoded.",
-                        ) }
-                    }
-                    gate.cancel()
-                }
-            }
-        }
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalStatusWithReason(signalId)
-                .collect { (status, reason) ->
-                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
-                        if (_ui.value.isRequestingUsage) {
-                            _ui.update { it.copy(
-                                isRequestingUsage = false, isError = true,
-                                resultText = usageFailureText(reason),
-                            ) }
-                        }
-                        gate.cancel()
-                    }
-                }
-        }
-        // v1.10.7 honest waiting: hint at 60 s, spinner off at 10 min. The
-        // collectors above stay attached — a report that lands late still
-        // displays and wipes its cloud copy.
-        viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(REPORT_HINT_MS)
-            if (_ui.value.isRequestingUsage) {
-                _ui.update { it.copy(
-                    resultText = "Still waiting — the other phone has not picked this " +
-                        "up yet (offline, dozing, or its push was missed). It lands " +
-                        "when that phone wakes; worst case ~15 min.",
-                ) }
-            }
-        }
-        viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(10 * 60_000L)
-            if (_ui.value.isRequestingUsage) {
-                _ui.update { it.copy(
-                    sending = false, isRequestingUsage = false,
-                    resultText = "No pickup after 10 min — the other phone is offline " +
-                        "right now. The report will be recovered automatically the " +
-                        "next time you tap this button.",
-                ) }
-            }
-        }
-    }
-
-    /** v1.10.7: human "when" for a recovered report — v1.22.7: moved to
-     *  SenderVmDecoders.kt (pure). */
+    /** Send the notif_report command and watch for the result. */
+    fun requestNotifReport() = reports.requestNotifReport()
 
     // =====================================================================
     // v1.9.0 REMOTE SCREEN LOCK — device-admin lockNow() on the kid phone
@@ -3314,405 +1948,52 @@ init {
     }
 
     // =====================================================================
-    // v1.9.0 CALLS + SMS report (who called / texted the kid phone)
+    // v1.9.0 CALLS + SMS report (who called / texted the kid phone) —
+    // v1.23.33 (audit H-21 phase 3): moved with the reports controller
+    // (SenderReportsController.kt); the delegate rides the REPORTS section
+    // above.
     // =====================================================================
 
-    /** Send the callsms_report command and watch for the result. */
-    fun requestCallsSmsReport() {
-        if (ui.value.targetDeviceId.isBlank()) return
-        // v1.22.13 (audit): re-entrancy guard (double-send class).
-        if (ui.value.sending || ui.value.isRequestingCalls) return
-        viewModelScope.launch {
-            _ui.update { it.copy(
-                sending = true, isError = false, resultText = "",
-                isRequestingCalls = true, callEntries = emptyList(), smsEntries = emptyList(),
-            ) }
-            // v1.10.7 RECOVERY — same rationale as requestUsageReport.
-            val previous = runCatching {
-                app.firestoreRepository.findRecentReportSignal(
-                    _ui.value.targetDeviceId, SignalType.callsms_report, "callsReport",
-                )
-            }.getOrNull()
-            if (previous != null && !previous.terminal) {
-                if (previous.payload != null) {
-                    val decoded = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        decodeCallsSmsReport(previous.payload)
-                    }
-                    if (decoded != null) {
-                        _ui.update { it.copy(
-                            sending = false, isRequestingCalls = false,
-                            callEntries = decoded.first, smsEntries = decoded.second,
-                            resultText = "Recovered the calls + SMS report " +
-                                formatReportAge(previous.deliveredAtMs, previous.createdAtMs) +
-                                " (it arrived while nobody was watching — cloud copy deleted).",
-                        ) }
-                        wipeCloudPayload {
-                            app.firestoreRepository.clearSignalCallsField(previous.signalId)
-                        }
-                        return@launch
-                    }
-                } else if (System.currentTimeMillis() - previous.createdAtMs < 10 * 60_000L) {
-                    _ui.update { it.copy(
-                        sending = false,
-                        resultText = "The previous request is still waiting — the other " +
-                            "phone has not picked it up yet. Watching it; the report " +
-                            "appears the moment that phone wakes (worst case ~15 min).",
-                    ) }
-                    observeCallsSmsResult(previous.signalId)
-                    return@launch
-                }
-            }
-            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "Calls + SMS",
-                    message = "Report the last calls and SMS messages",
-                    type = SignalType.callsms_report,
-                    targetDeviceId = _ui.value.targetDeviceId,
-                )
-            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
-
-            result.onSuccess { signalId ->
-                _ui.update { it.copy(
-                    sending = false,
-                    resultText = "Signal sent. Waiting for the calls + SMS report...",
-                ) }
-                observeCallsSmsResult(signalId)
-            }.onFailure { t ->
-                _ui.update { it.copy(
-                    sending = false, isError = true, isRequestingCalls = false,
-                    resultText = "Failed to send signal: ${t.message}",
-                ) }
-            }
-        }
-    }
-
-    private fun observeCallsSmsResult(signalId: String) {
-        // GATE FIX pattern: both collectors die together (see observeSnapshotResult).
-        val gate = newGate()
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalCalls(signalId).collect { payload ->
-                if (payload != null) {
-                    val decoded = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        decodeCallsSmsReport(payload)
-                    }
-                    if (decoded != null) {
-                        _ui.update { it.copy(
-                            isRequestingCalls = false,
-                            callEntries = decoded.first,
-                            smsEntries = decoded.second,
-                            resultText = "Calls + SMS report received (cloud copy deleted).",
-                        ) }
-                        wipeCloudPayload {
-                            app.firestoreRepository.clearSignalCallsField(signalId)
-                        }
-                    } else {
-                        _ui.update { it.copy(
-                            isRequestingCalls = false, isError = true,
-                            resultText = "Calls + SMS report received but could not be decoded.",
-                        ) }
-                    }
-                    gate.cancel()
-                }
-            }
-        }
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalStatusWithReason(signalId)
-                .collect { (status, reason) ->
-                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
-                        if (_ui.value.isRequestingCalls) {
-                            _ui.update { it.copy(
-                                isRequestingCalls = false, isError = true,
-                                resultText = callsSmsFailureText(reason),
-                            ) }
-                        }
-                        gate.cancel()
-                    }
-                }
-        }
-        // v1.10.7 honest waiting (see observeUsageResult).
-        viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(REPORT_HINT_MS)
-            if (_ui.value.isRequestingCalls) {
-                _ui.update { it.copy(
-                    resultText = "Still waiting — the other phone has not picked this " +
-                        "up yet (offline, dozing, or its push was missed). It lands " +
-                        "when that phone wakes; worst case ~15 min.",
-                ) }
-            }
-        }
-        viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(10 * 60_000L)
-            if (_ui.value.isRequestingCalls) {
-                _ui.update { it.copy(
-                    sending = false, isRequestingCalls = false,
-                    resultText = "No pickup after 10 min — the other phone is offline " +
-                        "right now. The report will be recovered automatically the " +
-                        "next time you tap this button.",
-                ) }
-            }
-        }
-    }
-
-    /** Encrypted payload -> (calls, sms) rows — v1.22.7: moved to
-     *  SenderVmDecoders.kt (pure). */
-
-    // =====================================================================
-    // v1.9.0 NOTIFICATIONS report (WhatsApp / Messenger / everything)
-    // =====================================================================
+    // v1.9.0 NOTIFICATIONS report (WhatsApp / Messenger / everything) —
+    // v1.23.33 (audit H-21 phase 3): moved with the reports controller
+    // (SenderReportsController.kt); the delegate rides the REPORTS section
+    // above.
 
     // =====================================================================
     // v1.23.0 AUTOMATIC CALL RECORDER — owner side.
     //
-    // The feature is a fully separate module (calls/rec/*); this ViewModel
-    // only wires its UI state: an automatic receive pass on open (the
-    // "owner phone receives as soon as it has internet" half of the spec),
-    // the on/off toggle for the SELECTED phone, and the local
-    // play / save-to-phone / delete actions on received recordings.
+    // v1.23.33 (audit H-21 phase 3): the feature wiring — manual SYNC, the
+    // per-phone on/off toggle and the local play / save-to-phone / delete
+    // actions — moved to SenderCallRecController.kt (the SIXTH controller
+    // out of this class). The VM keeps the on-open hydration + automatic
+    // receive pass in its init block (startup wiring, the same class of
+    // on-open job as the device list) and the callRecs / callRecSyncing /
+    // callRecToggling / callRecCloudWaiting UI slices in SenderUiState.
     // =====================================================================
 
-    /** Auto pass on open: receive + save every cloud recording, then wipe
-     *  the cloud copies. Manual SYNC runs the exact same code. */
-    fun syncCallRecordings(manual: Boolean = false) {
-        if (ui.value.callRecSyncing) return
-        if (!manual && ui.value.callRecs.isNotEmpty()) {
-            // Something local already — one auto pass per app session is
-            // plenty (manual SYNC always re-runs).
-        }
-        viewModelScope.launch {
-            _ui.update { it.copy(callRecSyncing = true) }
-            runCatching {
-                val res = com.signal.receiver.calls.rec.CallRecSync.syncOnce(app)
-                _ui.update { it.copy(
-                    callRecSyncing = false,
-                    callRecCloudWaiting = res.waiting,
-                    callRecs = com.signal.receiver.calls.rec.OwnerCallRecStore.list(app),
-                    resultText = if (manual || res.received > 0 || res.cleanedOnly > 0) {
-                        "Call recordings: received ${res.received}, cleaned ${res.cleanedOnly}" +
-                            (if (res.waiting > 0) ", ${res.waiting} still uploading/waiting" else "") +
-                            (if (res.decodeFailures > 0) ", ${res.decodeFailures} could not be decrypted" else "") +
-                            "."
-                    } else _ui.value.resultText,
-                    isError = false,
-                ) }
-            }.onFailure {
-                _ui.update { it.copy(
-                    callRecSyncing = false,
-                    resultText = "Call recording sync failed: ${it.message ?: "unknown error"}",
-                    isError = true,
-                ) }
-            }
-        }
-    }
+    private val callRec = SenderCallRecController(
+        scope = viewModelScope,
+        app = app,
+        readState = { _ui.value },
+        updateState = { mut -> _ui.update(mut) },
+    )
 
-    /** Toggle call recording for ONE kid phone: device-doc field (source of
-     *  truth, survives an offline kid) + the callrec_toggle signal (instant
-     *  effect when the phone is reachable). */
-    fun toggleCallRec(deviceId: String, on: Boolean) {
-        if (deviceId.isBlank() || ui.value.callRecToggling) return
-        viewModelScope.launch {
-            _ui.update { it.copy(callRecToggling = true, isError = false) }
-            val fieldOk = runCatching {
-                kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                    app.firestoreRepository.setDeviceCallRecOn(deviceId, on)
-                }
-            }.getOrNull()?.isSuccess == true
-            val signalOk = runCatching {
-                kotlinx.coroutines.withTimeoutOrNull(15_000L) {
-                    app.firestoreRepository.sendSignal(
-                        title = "Call recording",
-                        message = if (on) "on" else "off",
-                        type = SignalType.callrec_toggle,
-                        targetDeviceId = deviceId,
-                    )
-                }
-            }.getOrNull()?.isSuccess == true
-            _ui.update { it.copy(
-                callRecToggling = false,
-                resultText = when {
-                    fieldOk || signalOk ->
-                        if (on) "Call recording turned ON for that phone — every call is recorded from its next call onward."
-                        else "Call recording turned OFF for that phone."
-                    else -> "Could not toggle call recording — check your connection and try again."
-                },
-                isError = !(fieldOk || signalOk),
-            ) }
-        }
-    }
+    /** Auto/manual receive pass: receive + save every cloud recording,
+     *  then wipe the cloud copies. */
+    fun syncCallRecordings(manual: Boolean = false) = callRec.syncCallRecordings(manual)
 
-    /** Owner's explicit local delete (the cloud copy is already gone once
-     *  received — this only removes this phone's vault entry + audio). */
-    fun deleteCallRecording(recId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val ok = com.signal.receiver.calls.rec.OwnerCallRecStore.delete(app, recId)
-            _ui.update { it.copy(
-                callRecs = com.signal.receiver.calls.rec.OwnerCallRecStore.list(app),
-                resultText = if (ok) "Recording deleted from this phone."
-                else "Could not delete that recording.",
-                isError = !ok,
-            ) }
-        }
-    }
+    /** Toggle call recording for ONE kid phone (device-doc field + signal). */
+    fun toggleCallRec(deviceId: String, on: Boolean) = callRec.toggleCallRec(deviceId, on)
 
-    /** "Save to phone": export one recording into the public Music library
-     *  (Music/Call Recordings) so it survives as an ordinary audio file. */
-    fun exportCallRecording(recId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val owned = com.signal.receiver.calls.rec.OwnerCallRecStore.list(app)
-                .firstOrNull { it.recId == recId }
-            if (owned == null) {
-                _ui.update { it.copy(
-                    resultText = "That recording is no longer on this phone.",
-                    isError = true,
-                ) }
-                return@launch
-            }
-            val uri = com.signal.receiver.calls.rec.OwnerCallRecStore.exportToMusic(app, owned)
-            _ui.update { it.copy(
-                resultText = if (uri != null)
-                    "Saved to Music / Call Recordings — it now behaves like any ordinary audio file."
-                else "Could not save that recording to the phone's Music library.",
-                isError = uri == null,
-            ) }
-        }
-    }
+    /** Owner's explicit local delete (this phone's vault entry + audio). */
+    fun deleteCallRecording(recId: String) = callRec.deleteCallRecording(recId)
 
-    /** Send the notif_report command and watch for the result. */
-    fun requestNotifReport() {
-        if (ui.value.targetDeviceId.isBlank()) return
-        // v1.22.13 (audit): re-entrancy guard (double-send class).
-        if (ui.value.sending || ui.value.isRequestingNotif) return
-        viewModelScope.launch {
-            _ui.update { it.copy(
-                sending = true, isError = false, resultText = "",
-                isRequestingNotif = true, notifEntries = emptyList(),
-            ) }
-            // v1.10.7 RECOVERY — same rationale as requestUsageReport.
-            val previous = runCatching {
-                app.firestoreRepository.findRecentReportSignal(
-                    _ui.value.targetDeviceId, SignalType.notif_report, "notifReport",
-                )
-            }.getOrNull()
-            if (previous != null && !previous.terminal) {
-                if (previous.payload != null) {
-                    val entries = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        decodeNotifReport(previous.payload)
-                    }
-                    if (entries != null) {
-                        _ui.update { it.copy(
-                            sending = false, isRequestingNotif = false,
-                            notifEntries = entries,
-                            resultText = "Recovered the notification report " +
-                                formatReportAge(previous.deliveredAtMs, previous.createdAtMs) +
-                                " (it arrived while nobody was watching — cloud copy deleted).",
-                        ) }
-                        wipeCloudPayload {
-                            app.firestoreRepository.clearSignalNotifField(previous.signalId)
-                        }
-                        return@launch
-                    }
-                } else if (System.currentTimeMillis() - previous.createdAtMs < 10 * 60_000L) {
-                    _ui.update { it.copy(
-                        sending = false,
-                        resultText = "The previous request is still waiting — the other " +
-                            "phone has not picked it up yet. Watching it; the report " +
-                            "appears the moment that phone wakes (worst case ~15 min).",
-                    ) }
-                    observeNotifResult(previous.signalId)
-                    return@launch
-                }
-            }
-            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "Notifications",
-                    message = "Report the last 48 h of notifications",
-                    type = SignalType.notif_report,
-                    targetDeviceId = _ui.value.targetDeviceId,
-                )
-            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+    /** "Save to phone": export one recording into Music/Call Recordings. */
+    fun exportCallRecording(recId: String) = callRec.exportCallRecording(recId)
 
-            result.onSuccess { signalId ->
-                _ui.update { it.copy(
-                    sending = false,
-                    resultText = "Signal sent. Waiting for the notification report...",
-                ) }
-                observeNotifResult(signalId)
-            }.onFailure { t ->
-                _ui.update { it.copy(
-                    sending = false, isError = true, isRequestingNotif = false,
-                    resultText = "Failed to send signal: ${t.message}",
-                ) }
-            }
-        }
-    }
-
-    private fun observeNotifResult(signalId: String) {
-        // GATE FIX pattern: both collectors die together (see observeSnapshotResult).
-        val gate = newGate()
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalNotif(signalId).collect { payload ->
-                if (payload != null) {
-                    val entries = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        decodeNotifReport(payload)
-                    }
-                    if (entries != null) {
-                        _ui.update { it.copy(
-                            isRequestingNotif = false,
-                            notifEntries = entries,
-                            resultText = "Notification report received (cloud copy deleted).",
-                        ) }
-                        wipeCloudPayload {
-                            app.firestoreRepository.clearSignalNotifField(signalId)
-                        }
-                    } else {
-                        _ui.update { it.copy(
-                            isRequestingNotif = false, isError = true,
-                            resultText = "Notification report received but could not be decoded.",
-                        ) }
-                    }
-                    gate.cancel()
-                }
-            }
-        }
-        viewModelScope.launch(gate) {
-            app.firestoreRepository.observeSignalStatusWithReason(signalId)
-                .collect { (status, reason) ->
-                    if (status == SignalStatus.failed || status == SignalStatus.expired) {
-                        if (_ui.value.isRequestingNotif) {
-                            _ui.update { it.copy(
-                                isRequestingNotif = false, isError = true,
-                                resultText = notifFailureText(reason),
-                            ) }
-                        }
-                        gate.cancel()
-                    }
-                }
-        }
-        // v1.10.7 honest waiting (see observeUsageResult).
-        viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(REPORT_HINT_MS)
-            if (_ui.value.isRequestingNotif) {
-                _ui.update { it.copy(
-                    resultText = "Still waiting — the other phone has not picked this " +
-                        "up yet (offline, dozing, or its push was missed). It lands " +
-                        "when that phone wakes; worst case ~15 min.",
-                ) }
-            }
-        }
-        viewModelScope.launch(gate) {
-            kotlinx.coroutines.delay(10 * 60_000L)
-            if (_ui.value.isRequestingNotif) {
-                _ui.update { it.copy(
-                    sending = false, isRequestingNotif = false,
-                    resultText = "No pickup after 10 min — the other phone is offline " +
-                        "right now. The report will be recovered automatically the " +
-                        "next time you tap this button.",
-                ) }
-            }
-        }
-    }
-
-    /** Encrypted payload -> notification rows + its failure text —
-     *  v1.22.7: both moved to SenderVmDecoders.kt (pure). */
+    // v1.23.33 (audit H-21 phase 3): requestNotifReport +
+    // observeNotifResult moved with the reports controller
+    // (SenderReportsController.kt) — delegate above.
 
     // =====================================================================
     // v1.12.0 FILE MANAGER — real-time remote browse + chunked download.
@@ -3766,35 +2047,15 @@ init {
      *  frame at [posMs]. */
     fun scrubVideoPeek(posMs: Long) = fileManager.scrubVideoPeek(posMs)
 
-    /** STOP button — tells the kid phone to end the session too. */
-    fun rtStop() {
-        rtClient?.stop(byOwner = true)
-        rtClient = null
-        _ui.update { it.copy(rt = RtUiState(checkOk = _ui.value.rt.checkOk, checkText = _ui.value.rt.checkText)) }
-    }
+    // v1.23.33 (audit H-21 phase 3): rtStop moved with the realtime
+    // controller — the delegate rides the REALTIME section above.
 
     /** Fresh short session id — v1.22.7: moved to SenderVmDecoders.kt
      *  (pure). */
 
-    /** Create the signaling doc + wake the kid. False = cannot even start. */
-    private suspend fun rtSetupOk(sessionId: String, kind: String, type: SignalType): Boolean =
-        // v1.23.33 (audit M-27): the shared RealtimeSignaling.setupWake —
-        // this used to be a private drift-prone twin of the Control VM's
-        // (their divergence birthed M-20's wake-retry bugs).
-        RealtimeSignaling.setupWake(
-            sessionId = sessionId,
-            kind = kind,
-            targetDeviceId = _ui.value.targetDeviceId,
-            wakeTitle = "Realtime session",
-            wakeType = type,
-        ) { title, message, t, target ->
-            app.firestoreRepository.sendSignal(
-                title = title,
-                message = message,
-                type = t,
-                targetDeviceId = target,
-            )
-        }
+    // v1.23.33 (audit H-21 phase 3): rtSetupOk (the shared
+    // RealtimeSignaling.setupWake twin, M-27) moved with the realtime
+    // controller (SenderRealtimeController.kt).
 
     override fun onCleared() {
         // Release the live player; the receiver's stream self-caps safely.
@@ -3807,8 +2068,7 @@ init {
         // tear down within its observer latency (~instant). The Sender
         // backstack entry is popped on tab-away (saveState), so the owner's
         // audio/view is gone here anyway — nobody is watching.
-        rtClient?.stop(byOwner = true)
-        rtClient = null
+        realtime.ownerGone()
         // v1.12.0 FILE MANAGER: drop browse + download listeners (chunk
         // docs left in the cloud are swept by the kid's late sweep).
         // v1.23.33 (audit H-21 phase 2): the jobs live in the controller.

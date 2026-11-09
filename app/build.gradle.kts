@@ -781,8 +781,12 @@ android {
         // file-manager controllers leave the SenderViewModel god-class, and
         // the Constants god-file is domain-split — structure-only, zero
         // behavior change, one plain update-over.
-        versionCode = 151
-        versionName = "1.23.34"
+        // v1.23.35 batch-10 (H-21 phase-3): the capture / reports /
+        // call-rec / realtime controllers leave the SenderViewModel
+        // god-class — the last four of the audit's eight-controller sketch,
+        // structure-only, zero behavior change, one plain update-over.
+        versionCode = 152
+        versionName = "1.23.35"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
