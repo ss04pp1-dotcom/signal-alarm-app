@@ -110,6 +110,38 @@ describe('devices collection', () => {
     await assertSucceeds(db.collection('devices').doc('dev_test1').delete());
   });
 
+  // v1.23.33 (audit M-66): the OWNER side of `allow list: if isOwner()` was
+  // never exercised — every deny-side LIST was pinned, but if isOwner() got
+  // inverted (or the list line dropped) the whole suite still passed while
+  // the owner's fleet picker / history queries broke in production.
+  it('owner can LIST devices (M-66: the allow-list line, positively pinned)', async () => {
+    const db = ownerDb();
+    await assertSucceeds(
+      db.collection('devices').doc('dev_test1').set(validDevice, { merge: true })
+    );
+    await assertSucceeds(db.collection('devices').get());
+  });
+
+  // v1.23.33 (audit M-66): owner create/update FIELD VALIDATION negatives —
+  // the owner branch of devices bounds fcmToken (string, < 4096) and
+  // deviceName (string, < 120); a malformed owner write must be refused
+  // exactly like a malformed kid write is.
+  it('owner create with a malformed shape is rejected (M-66 field validation)', async () => {
+    const db = ownerDb();
+    await assertFails(
+      db.collection('devices').doc('dev_test1')
+        .set({ ...validDevice, fcmToken: 12345 }) // non-string token
+    );
+    await assertFails(
+      db.collection('devices').doc('dev_test1')
+        .set({ ...validDevice, deviceName: 'X'.repeat(200) }) // oversized name
+    );
+    await assertFails(
+      db.collection('devices').doc('dev_test1')
+        .set({ ...validDevice, deviceName: null }) // non-string name
+    );
+  });
+
   it('attacker account is denied everything', async () => {
     const db = attackerDb();
     await assertFails(db.collection('devices').get());
@@ -170,6 +202,31 @@ describe('signals collection', () => {
     );
     // And the consistent shape must pass (control):
     await assertSucceeds(db.collection('signals').doc('sig_1').set(validSignal));
+  });
+
+  // v1.23.33 (audit M-66): owner LIST positively pinned — the owner's
+  // History / report-recovery / chunk observers all ride on
+  // `allow list: if isOwner()` which was never tested to PASS.
+  it('owner can LIST signals (M-66: the allow-list line, positively pinned)', async () => {
+    const db = ownerDb();
+    await assertSucceeds(db.collection('signals').doc('sig_1').set(validSignal));
+    await assertSucceeds(db.collection('signals').get());
+  });
+
+  // v1.23.33 (audit M-66): owner signal create/update FIELD VALIDATION —
+  // type is bounded (string, < 40) on BOTH create and update; an owner
+  // write stuffing an oversized type must be refused.
+  it('owner signal writes with an oversized type are rejected (M-66 field validation)', async () => {
+    const db = ownerDb();
+    await assertFails(
+      db.collection('signals').doc('sig_1')
+        .set({ ...validSignal, type: 'T'.repeat(50) })
+    );
+    await assertSucceeds(db.collection('signals').doc('sig_1').set(validSignal));
+    await assertFails(
+      db.collection('signals').doc('sig_1')
+        .update({ type: 'T'.repeat(50) })
+    );
   });
 });
 
@@ -301,6 +358,14 @@ describe('rt_sessions collection', () => {
   it('unauthenticated is denied everything', async () => {
     const db = unauthDb();
     await assertFails(db.collection('rt_sessions').doc('sess_1').set(validSession));
+  });
+
+  // v1.23.33 (audit M-66): owner LIST positively pinned — the owner's
+  // session observer rides on `allow list: if isOwner()`.
+  it('owner can LIST rt_sessions (M-66: the allow-list line, positively pinned)', async () => {
+    const db = ownerDb();
+    await assertSucceeds(db.collection('rt_sessions').doc('sess_1').set(validSession));
+    await assertSucceeds(db.collection('rt_sessions').get());
   });
 });
 
@@ -564,6 +629,17 @@ describe('v1.21.0 kid sessions — signals + live chunks', () => {
     );
     await assertFails(
       kid.collection('signals').doc('sig_parent_kid').update({ type: 'message' })
+    );
+  });
+
+  // v1.23.33 (audit M-66): the senderUid freeze — signalUntouched() pins
+  // senderUid beside target/type, but no test ever tried to rewrite it. A
+  // kid re-stamping WHO commanded its phone is a forged audit trail.
+  it('kid CANNOT rewrite senderUid on its own command (M-66 sender freeze)', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    await assertFails(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ senderUid: 'uid-forged' })
     );
   });
 
@@ -941,6 +1017,73 @@ describe('call_recordings collection', () => {
     const bad = { ...validRecMeta, dir: 'sideways' };
     await assertFails(
       kidDb('dev_kid1').collection('call_recordings').doc('rec_abc123').set(bad)
+    );
+  });
+
+  // v1.23.33 (audit M-66): the meta doc's NUMERIC bounds were never
+  // exercised — durSec (0..14400), bytes (0..64 MB), chunkCount
+  // (int, 0..4096). A kid stuffing a 10-year call or a float chunk count
+  // must be refused; the honest maxima must still pass.
+  it('kid meta NUMERIC bounds are enforced (durSec / bytes / chunkCount)', async () => {
+    const db = kidDb('dev_kid1');
+    // durSec: non-number / negative / over-max all rejected…
+    await assertFails(
+      db.collection('call_recordings').doc('rec_abc123')
+        .set({ ...validRecMeta, durSec: '120' })
+    );
+    await assertFails(
+      db.collection('call_recordings').doc('rec_abc123')
+        .set({ ...validRecMeta, durSec: -1 })
+    );
+    await assertFails(
+      db.collection('call_recordings').doc('rec_abc123')
+        .set({ ...validRecMeta, durSec: 14401 })
+    );
+    // …the exact ceiling is still legal (a full 4 h call).
+    await assertSucceeds(
+      db.collection('call_recordings').doc('rec_abc123')
+        .set({ ...validRecMeta, durSec: 14400 })
+    );
+    // bytes: negative / over 64 MB rejected…
+    await assertFails(
+      db.collection('call_recordings').doc('rec_abc123')
+        .set({ ...validRecMeta, bytes: -1 })
+    );
+    await assertFails(
+      db.collection('call_recordings').doc('rec_abc123')
+        .set({ ...validRecMeta, bytes: 67108865 })
+    );
+    // chunkCount: a FLOAT is not an int, and 4097 exceeds the cap.
+    await assertFails(
+      db.collection('call_recordings').doc('rec_abc123')
+        .set({ ...validRecMeta, chunkCount: 1.5 })
+    );
+    await assertFails(
+      db.collection('call_recordings').doc('rec_abc123')
+        .set({ ...validRecMeta, chunkCount: 4097 })
+    );
+  });
+
+  // v1.23.33 (audit M-66): the chunk doc's seq bound (int, 0..4095) was
+  // equally untested.
+  it('kid chunk seq bounds are enforced (int, 0..4095)', async () => {
+    const db = kidDb('dev_kid1');
+    await assertFails(
+      db.collection('call_recordings').doc('rec_abc123__c-1')
+        .set(validRecChunk(-1)) // doc id also breaks the ^rec_c[0-9]+$ pin
+    );
+    await assertFails(
+      db.collection('call_recordings').doc('rec_abc123__c4096')
+        .set({ ...validRecChunk(4096), seq: 4096 })
+    );
+    await assertFails(
+      db.collection('call_recordings').doc('rec_abc123__c1')
+        .set({ ...validRecChunk(1), seq: 1.5 }) // float seq
+    );
+    // The honest ceiling still writes.
+    await assertSucceeds(
+      db.collection('call_recordings').doc('rec_abc123__c4095')
+        .set({ ...validRecChunk(4095), seq: 4095 })
     );
   });
 

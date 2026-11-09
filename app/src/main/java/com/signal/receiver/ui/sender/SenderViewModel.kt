@@ -1747,16 +1747,19 @@ init {
     // first (~8-10 s behind live). Now a single streaming AudioTrack drains
     // a PCM queue — zero gap between chunks, and 2 s chunks from the new
     // receiver land ~3-4 s behind live.
-    private val livePcmQueue = ArrayDeque<ByteArray>()
-    private val livePcmLock = Any()
+    private val livePcmQueue = CappedPcmQueue(
+        maxBytes = LIVE_PCM_MAX_BYTES,
+        dropNoticeBytes = LIVE_PCM_DROP_NOTICE_BYTES,
+    )
 
     // v1.23.33 (audit M-08): the queue drains at PLAYBACK rate (real time).
     // A hostile or buggy kid sending faster than that used to grow it
     // without bound — owner-side OOM. Queued PCM is now capped at ~60 s of
     // 8 kHz 16-bit mono; overflow drops the OLDEST audio (live monitoring
     // wants the RECENT end) and says so honestly on screen.
-    private var livePcmQueuedBytes = 0L
-    private var livePcmDroppedBytes = 0L
+    // v1.23.33 (audit M-13): the cap/drop-oldest arithmetic now lives in the
+    // unit-tested CappedPcmQueue (SenderVmDecoders.kt) — this lock-guarded
+    // inline copy was the untested version.
     // v1.23.33 (audit M-10): live-session field mutations are now confined
     // behind one monitor (+ @Volatile for cross-thread readers). The IO
     // consumer (chunk arrival: pump start, idle re-arm, sample-rate parse)
@@ -2082,22 +2085,9 @@ init {
             // (the chunk COUNT is bumped by pumpLiveAudio when the chunk is
             // PLAYED, not when merely received — see _liveAudioChunks.)
             val pcm = wavToPcm(plainBytes) ?: return
-            var overflowNote: String? = null
-            synchronized(livePcmLock) {
-                livePcmQueuedBytes += pcm.size
-                livePcmQueue.addLast(pcm)
-                while (livePcmQueuedBytes > LIVE_PCM_MAX_BYTES && livePcmQueue.size > 1) {
-                    val dropped = livePcmQueue.removeFirst()
-                    livePcmQueuedBytes -= dropped.size
-                    livePcmDroppedBytes += dropped.size
-                }
-                if (livePcmDroppedBytes >= LIVE_PCM_DROP_NOTICE_BYTES) {
-                    overflowNote =
-                        "audio lost in transit (~" + (livePcmDroppedBytes / 16_000) +
-                            " s) — sender outrunning playback"
-                    livePcmDroppedBytes = 0L
-                }
-            }
+            // v1.23.33 (audit M-13): the byte-cap + drop-oldest + honest
+            // loss-note policy is CappedPcmQueue's now (unit-tested there).
+            val overflowNote = livePcmQueue.offer(pcm)
             pumpLiveAudio()
             _ui.update {
                 it.copy(live = it.live.copy(phase = "live", statusText = overflowNote ?: ""))
@@ -2350,9 +2340,7 @@ init {
             runCatching { track.play() }
             try {
                 while (true) {
-                    val next = synchronized(livePcmLock) {
-                        livePcmQueue.removeFirstOrNull()?.also { livePcmQueuedBytes -= it.size }
-                    } ?: break
+                    val next = livePcmQueue.poll() ?: break
                     var off = 0
                     while (off < next.size) {
                         // write() blocks when the track buffer is full (natural
@@ -2385,11 +2373,7 @@ init {
             livePump?.cancel()
             livePump = null
         }
-        synchronized(livePcmLock) {
-            livePcmQueue.clear()
-            livePcmQueuedBytes = 0L
-            livePcmDroppedBytes = 0L
-        }
+        livePcmQueue.clear()
         runCatching { liveTrack?.pause() }
         runCatching { liveTrack?.flush() }
         runCatching { liveTrack?.release() }

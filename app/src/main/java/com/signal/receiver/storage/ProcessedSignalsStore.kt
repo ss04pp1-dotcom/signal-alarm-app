@@ -90,7 +90,7 @@ class ProcessedSignalsStore(private val context: Context) {
     }
 
     private fun trim() {
-        while (entries.size > Constants.DEDUP_KEEP_N) entries.removeFirst()
+        while (entries.size > Constants.DEDUP_RING_CAP) entries.removeFirst()
     }
 
     private suspend fun persist() = withContext(Dispatchers.IO) {

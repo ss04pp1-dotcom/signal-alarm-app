@@ -79,6 +79,71 @@ internal class ChunkReorderer(private val stallMs: Long = 3_000L) {
     }
 }
 
+/**
+ * v1.23.33 (audit M-13 + M-08): the owner-side live-audio PCM queue,
+ * lifted VERBATIM out of SenderViewModel's inline ArrayDeque arithmetic
+ * (queuedBytes / droppedBytes / livePcmLock) so the byte-ceiling policy
+ * is UNIT-TESTABLE — the M-08 overflow ceiling shipped with zero tests
+ * because it lived as raw fields inside the ViewModel. Semantics
+ * preserved exactly: queued PCM is capped at [maxBytes] (~60 s of
+ * 8 kHz 16-bit mono); overflow drops the OLDEST audio (live monitoring
+ * wants the RECENT end) but never the chunk that was just offered
+ * (size > 1 guard), and once [dropNoticeBytes] (~5 s) has been dropped
+ * since the last report, [offer] hands back an honest loss note for the
+ * UI instead of a silent gap. Thread-safe on its own lock: the Firestore
+ * snapshot thread offers, the pump thread polls, Main clears.
+ */
+internal class CappedPcmQueue(
+    private val maxBytes: Long,
+    private val dropNoticeBytes: Long,
+) {
+    private val lock = Any()
+    private val q = ArrayDeque<ByteArray>()
+    private var droppedBytes = 0L
+
+    /** Bytes currently queued (exposed for tests + honest UI stats). */
+    var queuedBytes = 0L
+        private set
+
+    fun size(): Int = synchronized(lock) { q.size }
+
+    /**
+     * Enqueue one decoded PCM chunk. Returns an overflow note for the UI
+     * when enough audio was dropped since the last note (~5 s at 8 kHz
+     * 16-bit mono = 16,000 bytes/s), else null.
+     */
+    fun offer(pcm: ByteArray): String? {
+        var note: String? = null
+        synchronized(lock) {
+            queuedBytes += pcm.size
+            q.addLast(pcm)
+            while (queuedBytes > maxBytes && q.size > 1) {
+                val dropped = q.removeFirst()
+                queuedBytes -= dropped.size
+                droppedBytes += dropped.size
+            }
+            if (droppedBytes >= dropNoticeBytes) {
+                note = "audio lost in transit (~" + (droppedBytes / 16_000) +
+                    " s) — sender outrunning playback"
+                droppedBytes = 0L
+            }
+        }
+        return note
+    }
+
+    /** Take the oldest queued chunk (null when empty). */
+    fun poll(): ByteArray? = synchronized(lock) {
+        q.removeFirstOrNull()?.also { queuedBytes -= it.size }
+    }
+
+    /** End-of-stream reset (called by the Main-thread stop path). */
+    fun clear() = synchronized(lock) {
+        q.clear()
+        queuedBytes = 0L
+        droppedBytes = 0L
+    }
+}
+
 /** v1.10.7: human "when" for a recovered report. */
 internal fun formatReportAge(deliveredAtMs: Long, createdAtMs: Long): String {
     val t = if (deliveredAtMs > 0) deliveredAtMs else createdAtMs

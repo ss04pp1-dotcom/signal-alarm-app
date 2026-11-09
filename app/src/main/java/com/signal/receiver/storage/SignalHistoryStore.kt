@@ -110,7 +110,7 @@ class SignalHistoryStore(private val context: Context) {
             list.removeAll { it.signalId == signal.signalId }
             list.add(0, signal)
             // Cap to N most-recent entries to bound file size.
-            while (list.size > Constants.DEDUP_KEEP_N) list.removeAt(list.lastIndex)
+            while (list.size > Constants.DEDUP_RING_CAP) list.removeAt(list.lastIndex)
             _history.value = list
             // v1.22.3 (audit correctness — the ProcessedSignalsStore B8 fix,
             // applied here): atomic tmp+rename. A crash mid-writeText used to

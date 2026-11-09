@@ -64,6 +64,10 @@ class KidNotificationListener : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        // v1.23.33 (audit M-60): flush any debounce-pending tail before the
+        // process loses this service — bounded (~300 entries / tens of KB),
+        // one encrypted atomic write at most.
+        runCatching { Buffer.flushNow(applicationContext) }
         io.shutdown()
         super.onDestroy()
     }
@@ -94,6 +98,14 @@ class KidNotificationListener : NotificationListenerService() {
         /** v1.22.3 (audit privacy): Keystore alias wrapping this buffer. */
         private const val BUFFER_KEY_ALIAS = "notif_buffer_wrap"
 
+        /** v1.23.33 (audit M-60): quiet window before a burst of appends
+         *  actually hits disk. A chatty phone (WhatsApp burst = dozens of
+         *  posts in seconds) used to run the FULL decrypt→parse→serialize→
+         *  encrypt→write pipeline + a Keystore op PER notification, nonstop
+         *  on the writer thread. Now the disk write happens at most once
+         *  per burst tail. */
+        private const val FLUSH_DEBOUNCE_MS = 3_000L
+
         /** Packages whose notifications are pure system noise. */
         val SKIP_PKGS = setOf("com.android.systemui")
 
@@ -109,22 +121,72 @@ class KidNotificationListener : NotificationListenerService() {
         )
 
         private fun file(context: Context): File =
-            File(context.filesDir, "${Constants.DIR_NOTIF_BUFFER}/${Constants.FILE_NOTIF_BUFFER}")
+            File(context.applicationContext.filesDir, "${Constants.DIR_NOTIF_BUFFER}/${Constants.FILE_NOTIF_BUFFER}")
                 .also { it.parentFile?.mkdirs() }
+
+        // ------------------------------------------------------------------
+        // v1.23.33 (audit M-60): in-memory mirror + debounced flush.
+        //
+        // The disk file is now a CHECKPOINT, not a per-notification
+        // round-trip: the ring lives in [cached] (loaded lazily from disk
+        // on first touch, then kept in memory), appends update ONLY memory
+        // and schedule ONE delayed flush per quiet window; [read] serves
+        // the reporter from memory (always a superset of what is on disk
+        // — never a stale report). Crash without a flush loses at most
+        // FLUSH_DEBOUNCE_MS of tail entries on a best-effort 48 h ring —
+        // the reporter's own reads and the service's onDestroy both
+        // flush first, so the normal paths lose nothing.
+        // ------------------------------------------------------------------
+
+        /** In-memory mirror of the ring (null = not loaded yet). Guarded
+         *  by [ioLock]; [dirty] means memory is ahead of disk. */
+        private var cached: List<Entry>? = null
+
+        @Volatile private var dirty = false
+
+        /** True while a delayed flush is queued (so one burst = one write).
+         *  Only touched on the writer/flush threads. */
+        @Volatile private var flushScheduled = false
+
+        private val flushes = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "notif-buffer-flush")
+        }
 
         /** Append + cap (N newest kept, older-than-48 h dropped). */
         fun append(context: Context, entry: Entry) {
+            val appCtx = context.applicationContext
             synchronized(ioLock) {
-                val list = readLocked(context).toMutableList()
+                val list = (cached ?: readLocked(appCtx)).toMutableList()
                 list.add(entry)
                 val cutoff = System.currentTimeMillis() - Constants.NOTIF_BUFFER_TTL_MS
-                val capped = list
+                cached = list
                     .filter { it.ts >= cutoff }
                     .takeLast(Constants.NOTIF_BUFFER_MAX)
+                dirty = true
+            }
+            scheduleFlush(appCtx)
+        }
+
+        /** Read the whole buffer (empty list when never written / unreadable). */
+        fun read(context: Context): List<Entry> {
+            val appCtx = context.applicationContext
+            // Memory is the source of truth: when dirty it is AHEAD of
+            // disk — flushing first would only make disk catch up to what
+            // we already return below.
+            return synchronized(ioLock) { cached ?: readLocked(appCtx).also { cached = it } }
+        }
+
+        /** Synchronous flush (service onDestroy / reporter): writes the
+         *  in-memory ring to disk iff there is anything pending. */
+        fun flushNow(context: Context) {
+            val appCtx = context.applicationContext
+            synchronized(ioLock) {
+                val snapshot = cached ?: return
+                if (!dirty) return
                 runCatching {
-                    val target = file(context)
+                    val target = file(appCtx)
                     val payload =
-                        json.encodeToString(Envelope(capped)).toByteArray(Charsets.UTF_8)
+                        json.encodeToString(Envelope(snapshot)).toByteArray(Charsets.UTF_8)
                     // v1.22.3 (audit privacy): the buffer holds WhatsApp /
                     // Messenger preview text — SENSITIVE. It is ENCRYPTED at
                     // rest (Keystore-wrapped AES-GCM — the same
@@ -150,14 +212,31 @@ class KidNotificationListener : NotificationListenerService() {
                             "encrypted buffer write refused — entry DROPPED, " +
                                 "never silently stored plaintext"
                         )
+                        return@synchronized // keep dirty: retry on next flush
                     }
-                }.onFailure { Log.w(TAG, "buffer write failed: ${it.message}") }
+                    dirty = false
+                }.onFailure {
+                    Log.w(TAG, "buffer flush failed: ${it.message}")
+                    // dirty stays true — the next debounce window retries.
+                }
             }
         }
 
-        /** Read the whole buffer (empty list when never written / unreadable). */
-        fun read(context: Context): List<Entry> = synchronized(ioLock) {
-            readLocked(context)
+        /** One delayed flush per quiet window (M-60 debounce). */
+        private fun scheduleFlush(context: Context) {
+            if (flushScheduled) return
+            flushScheduled = true
+            runCatching {
+                flushes.schedule({
+                    flushScheduled = false
+                    flushNow(context)
+                }, FLUSH_DEBOUNCE_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }.onFailure {
+                // Scheduler rejected (shutdown) — flush now rather than lose
+                // the window.
+                flushScheduled = false
+                flushNow(context)
+            }
         }
 
         private fun readLocked(context: Context): List<Entry> = runCatching {

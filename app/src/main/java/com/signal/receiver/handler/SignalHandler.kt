@@ -112,6 +112,36 @@ object SignalHandler {
     }
 
     /**
+     * v1.23.33 (audit M-52): ONE shared launch ladder for every capture
+     * command — direct service start first (no activity => no YouTube
+     * picture-in-picture kick, see startCaptureService), the overlay
+     * trampoline only when the OS refuses the background start, and the
+     * honest failed-mark with the caller's reason when BOTH paths were
+     * refused. This exact block existed as NINE drifting hand copies
+     * (camera / screenshot-adjacent captures / audio / live audio / live
+     * video / live screen / location / file browse / file download /
+     * file peek); the semantics of every copy are preserved verbatim:
+     * a short-circuit `||` so the trampoline only fires when the direct
+     * start failed, and failed=true + markSignalFailed(reason) only when
+     * both were refused. Callers set `failed = !launchCapture(...)`.
+     */
+    private fun launchCapture(
+        app: SignalApp,
+        context: Context,
+        signalId: String,
+        serviceIntent: Intent,
+        trampoline: Intent,
+        failReason: String,
+    ): Boolean {
+        val direct = startCaptureService(context, serviceIntent)
+        val bounced = direct || runCatching { context.safeStartActivity(trampoline) }.isSuccess
+        if (!bounced) {
+            app.firestoreRepository.markSignalFailed(signalId, failReason)
+        }
+        return bounced
+    }
+
+    /**
      * Owner-chosen ambient-audio duration, encoded by the sender in the
      * message ("Recording 45s of ambient audio") and parsed here. Falls back
      * to the 10 s default for anything unparseable — old senders keep working.
@@ -241,19 +271,16 @@ object SignalHandler {
                         )
                     }
                     else -> {
-                        // v1.22.27: direct service start first (no activity
-                        // => no YouTube picture-in-picture kick); trampoline
-                        // only when the OS refuses the background start.
-                        val direct = startCaptureService(
-                            context,
+                        // v1.22.27 (now the shared launchCapture ladder):
+                        // direct service start first (no activity => no
+                        // YouTube picture-in-picture kick); trampoline only
+                        // when the OS refuses the background start.
+                        failed = !launchCapture(
+                            app, context, signal.signalId,
                             Intent(context, CameraService::class.java)
                                 .putExtra("signalId", signal.signalId),
-                        )
-                        failed = !(direct || runCatching {
-                            context.safeStartActivity(trampolineIntent(context, signal.signalId))
-                        }.isSuccess)
-                        if (failed) app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "camera_launch_failed"
+                            trampolineIntent(context, signal.signalId),
+                            "camera_launch_failed",
                         )
                     }
                 }
@@ -324,22 +351,16 @@ object SignalHandler {
                     }
                     else -> {
                         val dur = parseAudioDurationSec(signal.message)
-                        val direct = startCaptureService(
-                            context,
+                        failed = !launchCapture(
+                            app, context, signal.signalId,
                             Intent(context, AudioService::class.java)
                                 .putExtra("signalId", signal.signalId)
                                 .apply { if (dur != null) putExtra("durationSec", dur) },
-                        )
-                        failed = !(direct || runCatching {
-                            context.safeStartActivity(
-                                trampolineIntent(
-                                    context, signal.signalId, action = "start_audio",
-                                    durationSec = dur,
-                                )
-                            )
-                        }.isSuccess)
-                        if (failed) app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "audio_launch_failed"
+                            trampolineIntent(
+                                context, signal.signalId, action = "start_audio",
+                                durationSec = dur,
+                            ),
+                            "audio_launch_failed",
                         )
                     }
                 }
@@ -384,23 +405,17 @@ object SignalHandler {
                             )
                             return
                         }
-                        val direct = startCaptureService(
-                            context,
+                        failed = !launchCapture(
+                            app, context, signal.signalId,
                             Intent(context, LiveStreamService::class.java)
                                 .putExtra("signalId", signal.signalId)
                                 .putExtra(LiveStreamService.EXTRA_KIND, LiveStreamService.KIND_AUDIO)
                                 .putExtra("createdAt", signal.createdAt),
-                        )
-                        failed = !(direct || runCatching {
-                            context.safeStartActivity(
-                                trampolineIntent(
-                                    context, signal.signalId, action = "start_live_audio",
-                                    timestamp = signal.createdAt,
-                                )
-                            )
-                        }.isSuccess)
-                        if (failed) app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "live_audio_launch_failed"
+                            trampolineIntent(
+                                context, signal.signalId, action = "start_live_audio",
+                                timestamp = signal.createdAt,
+                            ),
+                            "live_audio_launch_failed",
                         )
                     }
                 }
@@ -436,23 +451,17 @@ object SignalHandler {
                             )
                             return
                         }
-                        val direct = startCaptureService(
-                            context,
+                        failed = !launchCapture(
+                            app, context, signal.signalId,
                             Intent(context, LiveStreamService::class.java)
                                 .putExtra("signalId", signal.signalId)
                                 .putExtra(LiveStreamService.EXTRA_KIND, LiveStreamService.KIND_VIDEO)
                                 .putExtra("createdAt", signal.createdAt),
-                        )
-                        failed = !(direct || runCatching {
-                            context.safeStartActivity(
-                                trampolineIntent(
-                                    context, signal.signalId, action = "start_live_video",
-                                    timestamp = signal.createdAt,
-                                )
-                            )
-                        }.isSuccess)
-                        if (failed) app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "live_video_launch_failed"
+                            trampolineIntent(
+                                context, signal.signalId, action = "start_live_video",
+                                timestamp = signal.createdAt,
+                            ),
+                            "live_video_launch_failed",
                         )
                     }
                 }
@@ -503,23 +512,17 @@ object SignalHandler {
                             )
                             return
                         }
-                        val direct = startCaptureService(
-                            context,
+                        failed = !launchCapture(
+                            app, context, signal.signalId,
                             Intent(context, LiveStreamService::class.java)
                                 .putExtra("signalId", signal.signalId)
                                 .putExtra(LiveStreamService.EXTRA_KIND, LiveStreamService.KIND_SCREEN)
                                 .putExtra("createdAt", signal.createdAt),
-                        )
-                        failed = !(direct || runCatching {
-                            context.safeStartActivity(
-                                trampolineIntent(
-                                    context, signal.signalId, action = "start_live_screen",
-                                    timestamp = signal.createdAt,
-                                )
-                            )
-                        }.isSuccess)
-                        if (failed) app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "live_screen_launch_failed"
+                            trampolineIntent(
+                                context, signal.signalId, action = "start_live_screen",
+                                timestamp = signal.createdAt,
+                            ),
+                            "live_screen_launch_failed",
                         )
                     }
                 }
@@ -553,18 +556,12 @@ object SignalHandler {
                         )
                     }
                     else -> {
-                        val direct = startCaptureService(
-                            context,
+                        failed = !launchCapture(
+                            app, context, signal.signalId,
                             Intent(context, LocationService::class.java)
                                 .putExtra("signalId", signal.signalId),
-                        )
-                        failed = !(direct || runCatching {
-                            context.safeStartActivity(
-                                trampolineIntent(context, signal.signalId, action = "start_location")
-                            )
-                        }.isSuccess)
-                        if (failed) app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "location_launch_failed"
+                            trampolineIntent(context, signal.signalId, action = "start_location"),
+                            "location_launch_failed",
                         )
                     }
                 }
@@ -1200,26 +1197,20 @@ object SignalHandler {
                             )
                             return
                         }
-                        val direct = startCaptureService(
-                            context,
+                        failed = !launchCapture(
+                            app, context, signal.signalId,
                             Intent(context, FileService::class.java)
                                 .putExtra("signalId", signal.signalId)
                                 .putExtra(FileService.EXTRA_ACTION, FileService.ACTION_BROWSE)
                                 .apply { if (signal.message.isNotBlank()) putExtra(FileService.EXTRA_PATH, signal.message) }
                                 .putExtra("createdAt", signal.createdAt),
-                        )
-                        failed = !(direct || runCatching {
-                            context.safeStartActivity(
-                                trampolineIntent(
-                                    context, signal.signalId,
-                                    action = "file_browse",
-                                    message = signal.message,
-                                    timestamp = signal.createdAt,
-                                )
-                            )
-                        }.isSuccess)
-                        if (failed) app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "file_browse_launch_failed"
+                            trampolineIntent(
+                                context, signal.signalId,
+                                action = "file_browse",
+                                message = signal.message,
+                                timestamp = signal.createdAt,
+                            ),
+                            "file_browse_launch_failed",
                         )
                     }
                 }
@@ -1262,26 +1253,20 @@ object SignalHandler {
                             )
                             return
                         }
-                        val direct = startCaptureService(
-                            context,
+                        failed = !launchCapture(
+                            app, context, signal.signalId,
                             Intent(context, FileService::class.java)
                                 .putExtra("signalId", signal.signalId)
                                 .putExtra(FileService.EXTRA_ACTION, FileService.ACTION_DOWNLOAD)
                                 .apply { if (signal.message.isNotBlank()) putExtra(FileService.EXTRA_PATH, signal.message) }
                                 .putExtra("createdAt", signal.createdAt),
-                        )
-                        failed = !(direct || runCatching {
-                            context.safeStartActivity(
-                                trampolineIntent(
-                                    context, signal.signalId,
-                                    action = "file_download",
-                                    message = signal.message,
-                                    timestamp = signal.createdAt,
-                                )
-                            )
-                        }.isSuccess)
-                        if (failed) app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "file_download_launch_failed"
+                            trampolineIntent(
+                                context, signal.signalId,
+                                action = "file_download",
+                                message = signal.message,
+                                timestamp = signal.createdAt,
+                            ),
+                            "file_download_launch_failed",
                         )
                     }
                 }
@@ -1322,26 +1307,20 @@ object SignalHandler {
                             )
                             return
                         }
-                        val direct = startCaptureService(
-                            context,
+                        failed = !launchCapture(
+                            app, context, signal.signalId,
                             Intent(context, FileService::class.java)
                                 .putExtra("signalId", signal.signalId)
                                 .putExtra(FileService.EXTRA_ACTION, FileService.ACTION_PEEK)
                                 .apply { if (signal.message.isNotBlank()) putExtra(FileService.EXTRA_PATH, signal.message) }
                                 .putExtra("createdAt", signal.createdAt),
-                        )
-                        failed = !(direct || runCatching {
-                            context.safeStartActivity(
-                                trampolineIntent(
-                                    context, signal.signalId,
-                                    action = "file_peek",
-                                    message = signal.message,
-                                    timestamp = signal.createdAt,
-                                )
-                            )
-                        }.isSuccess)
-                        if (failed) app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "file_peek_launch_failed"
+                            trampolineIntent(
+                                context, signal.signalId,
+                                action = "file_peek",
+                                message = signal.message,
+                                timestamp = signal.createdAt,
+                            ),
+                            "file_peek_launch_failed",
                         )
                     }
                 }
@@ -1440,6 +1419,23 @@ object SignalHandler {
                 }
                 // The AlarmService builds the foreground notification with the
                 // full-screen intent — no need to post a separate one.
+            }
+
+            // v1.23.33 (audit M-52): an unknown SignalType used to fall
+            // through the whole dispatch doing NOTHING and still land the
+            // tail's "delivered" write — a future type (new owner app on an
+            // old kid phone) read as delivered on the owner's screen while
+            // nothing ran. The honest terminal for a type this build has no
+            // branch for is failed, with the type name in the reason. Today
+            // every enum value has a branch so this is pure future-proofing:
+            // the day someone adds a SignalType without a handler, CI + the
+            // field both say so instead of lying.
+            else -> {
+                failed = true
+                Log.w(TAG, "Unhandled SignalType '${signal.type}' for ${signal.signalId} — marking failed")
+                app.firestoreRepository.markSignalFailed(
+                    signal.signalId, "unhandled_signal_type_${signal.type}"
+                )
             }
         }
 

@@ -71,7 +71,11 @@ object Constants {
     // re-triggering the alarm / capture. signalIds are always fresh Firestore
     // doc IDs, so a wider window can never suppress a legitimate signal.
     const val DEDUP_WINDOW_MS = 30 * 60 * 1000L          // 30 min
-    const val DEDUP_KEEP_N = 200                          // ring buffer cap
+    // v1.23.33 (audit M-61): renamed from DEDUP_KEEP_N — the old name lied
+    // twice: it is not only the processed-id ring's cap, it ALSO caps the
+    // persisted history list (SignalHistoryStore). One cap, both rings,
+    // one honest name.
+    const val DEDUP_RING_CAP = 200                       // ring buffer cap (processed ids + history rows)
     const val SIGNAL_TTL_MS = 24 * 60 * 60 * 1000L        // 24h
     const val SNOOZE_DURATION_MS = 5 * 60 * 1000L        // 5 min
     // v1.22.25 (audit 1.1): hard safety cap for the siren. A kid
@@ -87,13 +91,13 @@ object Constants {
     // --- Local storage file names ---
     const val DIR_PROCESSED = "processed_signals"
     const val DIR_HISTORY = "history"
-    const val DIR_SETTINGS = "settings"
     const val FILE_PROCESSED = "processed.json"
     const val FILE_HISTORY = "history.json"
 
-    // --- SharedPreferences (only for tiny boot-time flags) ---
-    const val PREFS_BOOT = "boot_prefs"
-    const val PREF_KEY_FCM_REGISTERED = "fcm_registered_v1"
+    // v1.23.33 (audit M-61): the dead trio DIR_SETTINGS / PREFS_BOOT /
+    // PREF_KEY_FCM_REGISTERED is GONE — zero readers repo-wide (verified
+    // by grep before deletion; the boot flag they described has been
+    // WorkManager's WORK_NAME_TOKEN_REFRESH reality since v1.6).
 
     // --- WorkManager tags ---
     const val WORK_TAG_TOKEN_REFRESH = "token_refresh"

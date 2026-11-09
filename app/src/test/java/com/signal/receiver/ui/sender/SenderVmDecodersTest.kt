@@ -74,6 +74,92 @@ class SenderVmDecodersTest {
         assertTrue(r.flush().isEmpty()) // nothing left
     }
 
+    // v1.23.33 (audit M-13): the base-skip branch — a chunk arriving BELOW
+    // the current nextSeq (a late duplicate / already-skipped hole filler
+    // after a stall) must be silently IGNORED, never replayed and never
+    // stuck in pending forever.
+    @Test
+    fun `reorderer ignores late chunks below the skip base`() {
+        val r = ChunkReorderer(stallMs = 0L)
+        // Base 5 drains; 7 stall-skips forward (6 gone forever) and drains.
+        r.offer(5, "a", "d5")
+        r.offer(7, "a", "d7")
+        // NOW the missing 6 finally lands — nextSeq is 8; 6 < 8 must be
+        // dropped on the floor (a replay would double-play / reorder).
+        val out = r.offer(6, "a", "late6")
+        assertTrue(out.isEmpty())
+        // And a duplicate of an already-emitted seq is equally dead.
+        assertTrue(r.offer(5, "a", "dup5").isEmpty())
+        // The next REAL seq still flows normally.
+        assertEquals(
+            listOf(8 to "d8"),
+            r.offer(8, "a", "d8").map { it.first to it.third },
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // CappedPcmQueue (v1.23.33 audit M-13 — the M-08 ceiling, now tested)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `pcm queue caps queued bytes dropping the OLDEST audio`() {
+        // 1000-byte cap, 400-byte chunks: after 4 chunks the queue must
+        // have dropped the oldest until <= 1000 bytes remain.
+        val q = CappedPcmQueue(maxBytes = 1_000L, dropNoticeBytes = Long.MAX_VALUE)
+        q.offer(ByteArray(400)) // 400
+        q.offer(ByteArray(400)) // 800
+        q.offer(ByteArray(400)) // 1200 -> drop oldest -> 800
+        assertEquals(800L, q.queuedBytes)
+        assertEquals(2, q.size())
+        q.offer(ByteArray(400)) // 1200 -> drop oldest -> 800
+        assertEquals(800L, q.queuedBytes)
+        assertEquals(2, q.size())
+        // The oldest was dropped first: what survives is chunk 3 + 4.
+        val a = q.poll(); val b = q.poll()
+        assertNotNull(a); assertNotNull(b)
+        assertTrue(a!!.size == 400 && b!!.size == 400)
+        assertTrue(q.poll() == null) // drained
+        assertEquals(0L, q.queuedBytes)
+    }
+
+    @Test
+    fun `pcm queue never drops the chunk that was just offered`() {
+        // size > 1 guard: a single HUGE chunk over the cap stays queued —
+        // live playback always has something to play, even oversized.
+        val q = CappedPcmQueue(maxBytes = 100L, dropNoticeBytes = Long.MAX_VALUE)
+        q.offer(ByteArray(5_000))
+        assertEquals(1, q.size())
+        assertEquals(5_000L, q.queuedBytes)
+    }
+
+    @Test
+    fun `pcm queue reports the loss note once per notice window`() {
+        // 100-byte cap, 400-byte chunks: every offer drops 300 bytes of
+        // oldest. notice threshold 300 -> a note on EVERY offer after the
+        // first. With a huge threshold -> never a note (silent cap).
+        val chatty = CappedPcmQueue(maxBytes = 100L, dropNoticeBytes = 300L)
+        assertNull(chatty.offer(ByteArray(400))) // queue: [400], no drop yet
+        assertNotNull(chatty.offer(ByteArray(400))) // dropped 300 -> note
+        assertNotNull(chatty.offer(ByteArray(400))) // dropped 300 again -> note
+        val quiet = CappedPcmQueue(maxBytes = 100L, dropNoticeBytes = 10_000L)
+        assertNull(quiet.offer(ByteArray(400)))
+        assertNull(quiet.offer(ByteArray(400))) // dropped 300, under 10k -> silent
+    }
+
+    @Test
+    fun `pcm queue clear resets everything`() {
+        val q = CappedPcmQueue(maxBytes = 100L, dropNoticeBytes = Long.MAX_VALUE)
+        q.offer(ByteArray(400))
+        q.offer(ByteArray(400))
+        q.clear()
+        assertEquals(0L, q.queuedBytes)
+        assertEquals(0, q.size())
+        assertTrue(q.poll() == null)
+        // Usable again after clear.
+        q.offer(ByteArray(50))
+        assertEquals(50L, q.queuedBytes)
+    }
+
     // ------------------------------------------------------------------
     // Report decoders — real enc2 round-trips
     // ------------------------------------------------------------------
