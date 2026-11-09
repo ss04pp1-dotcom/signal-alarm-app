@@ -170,4 +170,45 @@ class AdminPowerCfgTest {
         assertEquals(mapOf("fp" to 0L), bio)
         assertTrue(rest.isEmpty())
     }
+
+    // ------------------------------------ v1.23.33 read-back verdict
+
+    @Test
+    fun verdictTrueWhenAllDemandedBitsPresent() {
+        // The field phone's shape: EMUI stores the demanded biometric
+        // bits AND throws — only the read-back tells the truth, and the
+        // truth is "applied".
+        assertTrue(AdminPowers.biometricsAppliedDespiteRefusal(0b0110, 0b0110))
+        // Extra bits (the rest-group flags ride along in the same
+        // policy) must not change the verdict.
+        assertTrue(AdminPowers.biometricsAppliedDespiteRefusal(0b1111, 0b0110))
+        assertTrue(AdminPowers.biometricsAppliedDespiteRefusal(0b0001, 0b0001))
+    }
+
+    @Test
+    fun verdictFalseWhenAnyDemandedBitMissing() {
+        // A ROM that truly refuses leaves the demanded bits out of the
+        // stored policy — that, and only that, is keyguard_biometrics_
+        // refused.
+        assertFalse(AdminPowers.biometricsAppliedDespiteRefusal(0b0100, 0b0110))
+        assertFalse(AdminPowers.biometricsAppliedDespiteRefusal(0b0000, 0b0110))
+        assertFalse(AdminPowers.biometricsAppliedDespiteRefusal(0, 0b0001))
+    }
+
+    @Test
+    fun verdictFalseWhenTheReadItselfFailed() {
+        // -1 = getKeyguardDisabledFeatures threw too — no verdict is
+        // possible, so the honest refusal stands.
+        assertFalse(AdminPowers.biometricsAppliedDespiteRefusal(-1, 0b0110))
+    }
+
+    @Test
+    fun verdictFalseForZeroDemandedBits() {
+        // bioFlags == 0 never reaches the verdict path (the biometric
+        // call only runs when the owner wants a block ON) — pin that
+        // contract so a future reorder cannot turn "asked for nothing"
+        // into "applied".
+        assertFalse(AdminPowers.biometricsAppliedDespiteRefusal(0, 0))
+        assertFalse(AdminPowers.biometricsAppliedDespiteRefusal(0b0110, 0))
+    }
 }

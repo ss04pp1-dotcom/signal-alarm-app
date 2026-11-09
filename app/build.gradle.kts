@@ -836,8 +836,31 @@ android {
         //  (4) RealtimeSignaling.setupWake kicks the channel when the FIRST
         //      session write times out, so a failed Check/Start leaves a
         //      fresh channel behind instead of a permanently stalled one.
-        versionCode = 155
-        versionName = "1.23.37"
+        //
+        // v1.23.38 FINGERPRINT BLOCK, KEPT (owner report: "red
+        //      keyguard_biometrics_refused box… app thik-i bolche… kintu
+        //      kaj korsilo block" — the box was honest, and the block WAS
+        //      working, then stopped): setKeyguardDisabledFeatures
+        //      REPLACES the admin's whole keyguard policy, and the
+        //      v1.23.30 split ran the biometric call FIRST — so on the
+        //      apply-then-refuse field ROM (CLK-LX2 / EMUI 10 stores the
+        //      fingerprint bit AND throws SecurityException) the
+        //      follow-up rest call landed next and WIPED the just-applied
+        //      bit, every ~15-min tick. Now: the rest call runs FIRST
+        //      (the one EMUI-type ROMs accept — it also clears the
+        //      biometric bits when the owner turns the block OFF), the
+        //      FULL set (rest|biometrics) goes LAST so nothing after it
+        //      can wipe it, and when that call throws, the verdict comes
+        //      from the phone's stored state — getKeyguardDisabledFeatures
+        //      read back: bits present = applied-then-refused = counted
+        //      as ON (green), bits genuinely missing = the honest
+        //      keyguard_biometrics_refused red box (owner text updated to
+        //      say the phone itself confirmed it). Pure verdict helper +
+        //      JVM tests; getKeyguardDisabledFeatures is API 17+ (safe at
+        //      minSdk 26). Both phones should update; the kid phone
+        //      re-asserts on its next tick — no re-pairing needed.
+        versionCode = 156
+        versionName = "1.23.38"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

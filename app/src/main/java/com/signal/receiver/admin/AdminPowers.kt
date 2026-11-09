@@ -122,12 +122,45 @@ object AdminPowers {
      * Everything else: sm (trust agents), nf (secure/unredacted
      * notifications + remote input), cm (secure camera), sc (shortcuts +
      * widgets).
+     *
+     * v1.23.33 CALL ORDER (owner report: "app thik-i bolche… kintu kaj
+     * korsilo block" — the box said refused, the fingerprint block was
+     * actually ON): setKeyguardDisabledFeatures REPLACES the admin's whole
+     * keyguard policy — it is a setter, not an OR. v1.23.30 ran the
+     * BIOMETRIC call first, so on the field phone the sequence was:
+     * EMUI applies the fingerprint bit AND throws (an apply-then-refuse
+     * OEM — the block worked, hence the owner's "kaj korsilo"), then the
+     * rest call SUCCEEDED and REPLACED the policy without the fingerprint
+     * bit — wiping the block the ROM had just applied, every single tick.
+     * The order is now REST FIRST, FULL SET LAST (see [applyAll]): the
+     * last call is the only one whose bits survive, so it is the one that
+     * carries the biometric bits, and its verdict comes from the phone's
+     * stored state ([biometricsAppliedDespiteRefusal]), not the exception.
      */
     fun splitKeyguardCfg(cfg: Map<String, Long>): Pair<Map<String, Long>, Map<String, Long>> {
         val biometrics = cfg.filterKeys { it == "fp" || it == "fc" }
         val rest = cfg.filterKeys { it == "sm" || it == "nf" || it == "cm" || it == "sc" }
         return biometrics to rest
     }
+
+    /**
+     * v1.23.33 READ-BACK VERDICT (pure, JVM-testable): when a biometric
+     * setKeyguardDisabledFeatures call THREW, did the phone apply the bits
+     * anyway? The field phone (kid CLK-LX2 / EMUI 10) answers BOTH ways at
+     * once — it stores the biometric bits in the keyguard policy AND
+     * throws SecurityException for a non-device-owner admin, which is
+     * exactly how the block "worked" while the app's box was red. So the
+     * exception is a complaint, not a verdict; the phone's stored state is
+     * the truth.
+     *
+     * [readBack] is getKeyguardDisabledFeatures' answer for our admin
+     * (API 17+, always legal at minSdk 26); -1 = the read itself failed
+     * (no verdict possible — the honest refusal stands). [bioFlags] are
+     * the bits we demanded. ALL demanded bits present = the OEM
+     * applied-then-refused = applied.
+     */
+    fun biometricsAppliedDespiteRefusal(readBack: Int, bioFlags: Int): Boolean =
+        readBack >= 0 && bioFlags != 0 && (readBack and bioFlags) == bioFlags
 
     // ---------------------------------------------------------- appliers
 
@@ -240,9 +273,12 @@ object AdminPowers {
             }
         }
 
-        // --- keyguard powers (device admin, v1.23.30: TWO DPM calls — see
-        //     [splitKeyguardCfg]; a biometric refusal no longer kills the
-        //     notification/camera/widget blocks too) ---
+        // --- keyguard powers (device admin, v1.23.33: REST-FIRST ORDER +
+        //     READ-BACK VERDICT — see [splitKeyguardCfg] and
+        //     [biometricsAppliedDespiteRefusal]; a biometric refusal still
+        //     cannot kill the notification/camera/widget blocks, and an OEM
+        //     that APPLIES the biometric bits before throwing no longer has
+        //     them wiped by the follow-up call) ---
         if (cfg.containsKey("fp") || cfg.containsKey("fc") ||
             cfg.containsKey("sm") || cfg.containsKey("nf") ||
             cfg.containsKey("cm") || cfg.containsKey("sc")
@@ -250,51 +286,88 @@ object AdminPowers {
             if (!active) fail("device_admin_missing") else {
                 val (biometrics, rest) = splitKeyguardCfg(cfg)
 
-                // Call 1 — biometrics (fingerprint / face / iris): the
-                // group EMUI-type ROMs reserve for device owners.
-                if (biometrics.isNotEmpty()) {
-                    var flags = 0
-                    if ((biometrics["fp"] ?: 0L) != 0L) {
-                        flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_FINGERPRINT
+                // The two flag sets. setKeyguardDisabledFeatures REPLACES
+                // the admin's whole keyguard policy (a setter, not an OR),
+                // so the LAST call's flags are the ones that stick.
+                var restFlags = 0
+                if ((rest["sm"] ?: 0L) != 0L) {
+                    restFlags = restFlags or DevicePolicyManager.KEYGUARD_DISABLE_TRUST_AGENTS
+                }
+                if ((rest["nf"] ?: 0L) != 0L) {
+                    restFlags = restFlags or
+                        DevicePolicyManager.KEYGUARD_DISABLE_SECURE_NOTIFICATIONS or
+                        DevicePolicyManager.KEYGUARD_DISABLE_UNREDACTED_NOTIFICATIONS or
+                        DevicePolicyManager.KEYGUARD_DISABLE_REMOTE_INPUT
+                }
+                if ((rest["cm"] ?: 0L) != 0L) {
+                    restFlags = restFlags or DevicePolicyManager.KEYGUARD_DISABLE_SECURE_CAMERA
+                }
+                if ((rest["sc"] ?: 0L) != 0L) {
+                    restFlags = restFlags or DevicePolicyManager.KEYGUARD_DISABLE_WIDGETS_ALL
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        restFlags = restFlags or DevicePolicyManager.KEYGUARD_DISABLE_SHORTCUTS_ALL
                     }
-                    if ((biometrics["fc"] ?: 0L) != 0L) {
-                        // Face + iris arrive with API 28; below that the bits
-                        // simply did not exist and stay unset (an Android 8-9
-                        // phone has neither sensor wired to them anyway).
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                            flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_FACE or
-                                DevicePolicyManager.KEYGUARD_DISABLE_IRIS
-                        }
+                }
+                var bioFlags = 0
+                if ((biometrics["fp"] ?: 0L) != 0L) {
+                    bioFlags = bioFlags or DevicePolicyManager.KEYGUARD_DISABLE_FINGERPRINT
+                }
+                if ((biometrics["fc"] ?: 0L) != 0L) {
+                    // Face + iris arrive with API 28; below that the bits
+                    // simply did not exist and stay unset (an Android 8-9
+                    // phone has neither sensor wired to them anyway).
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        bioFlags = bioFlags or DevicePolicyManager.KEYGUARD_DISABLE_FACE or
+                            DevicePolicyManager.KEYGUARD_DISABLE_IRIS
                     }
-                    runCatching { dm.setKeyguardDisabledFeatures(component, flags) }
-                        .onFailure { fail("keyguard_biometrics_refused") }
+                }
+                val wantRest = rest.isNotEmpty()
+                val wantBio = biometrics.isNotEmpty()
+                val bioOn = bioFlags != 0
+
+                // Call 1 — everything a plain admin may set (trust agents,
+                // secure/unredacted notifications, remote input, secure
+                // camera, widgets, shortcuts), and ALSO the "biometrics
+                // back on" transition: a call carrying NO biometric bits
+                // sets the rest AND clears any biometric block in the one
+                // call EMUI-type ROMs accept. It runs FIRST so a biometric
+                // refusal can never take the rest of the toolbox down
+                // with it (the v1.23.30 goal, kept).
+                if (wantRest || (wantBio && !bioOn)) {
+                    runCatching { dm.setKeyguardDisabledFeatures(component, restFlags) }
+                        .onFailure { fail("keyguard_refused") }
                 }
 
-                // Call 2 — everything else (trust agents, secure/
-                // unredacted notifications, remote input, secure camera,
-                // widgets, shortcuts): the flags every plain admin may set.
-                if (rest.isNotEmpty()) {
-                    var flags = 0
-                    if ((rest["sm"] ?: 0L) != 0L) {
-                        flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_TRUST_AGENTS
-                    }
-                    if ((rest["nf"] ?: 0L) != 0L) {
-                        flags = flags or
-                            DevicePolicyManager.KEYGUARD_DISABLE_SECURE_NOTIFICATIONS or
-                            DevicePolicyManager.KEYGUARD_DISABLE_UNREDACTED_NOTIFICATIONS or
-                            DevicePolicyManager.KEYGUARD_DISABLE_REMOTE_INPUT
-                    }
-                    if ((rest["cm"] ?: 0L) != 0L) {
-                        flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_SECURE_CAMERA
-                    }
-                    if ((rest["sc"] ?: 0L) != 0L) {
-                        flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_WIDGETS_ALL
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                            flags = flags or DevicePolicyManager.KEYGUARD_DISABLE_SHORTCUTS_ALL
+                // Call 2 — the biometric block (fingerprint / face /
+                // iris), LAST so no later call can wipe what it set. It
+                // carries the FULL desired set: on an AOSP-type ROM the
+                // call succeeds and lands the whole policy in one state;
+                // on an EMUI-type ROM it throws — and that exception is a
+                // complaint, NOT a verdict, because the field phone
+                // (CLK-LX2 / EMUI 10) APPLIES the bits and throws anyway
+                // (owner report: the block worked while the box was red).
+                // So before reporting the refusal we ask the phone what
+                // its keyguard ACTUALLY holds (v1.23.33 READ-BACK
+                // VERDICT); only a state that is genuinely missing the
+                // biometric bits is a refusal.
+                if (bioOn) {
+                    val refused = runCatching {
+                        dm.setKeyguardDisabledFeatures(component, restFlags or bioFlags)
+                    }.isFailure
+                    if (refused) {
+                        val now = runCatching {
+                            dm.getKeyguardDisabledFeatures(component)
+                        }.getOrDefault(-1)
+                        if (biometricsAppliedDespiteRefusal(now, bioFlags)) {
+                            Log.w(
+                                TAG,
+                                "keyguard biometrics: ROM refused the call but the " +
+                                    "flags ARE set (applied-then-refused) — counted as applied"
+                            )
+                        } else {
+                            fail("keyguard_biometrics_refused")
                         }
                     }
-                    runCatching { dm.setKeyguardDisabledFeatures(component, flags) }
-                        .onFailure { fail("keyguard_refused") }
                 }
             }
         }

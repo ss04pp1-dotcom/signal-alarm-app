@@ -508,14 +508,18 @@ class PowerViewModel(
                     "apps — a plain device admin cannot set it on that phone."
             r == "keyguard_biometrics_refused" ->
                 "that phone's ROM (EMUI-type hardening) refuses to switch " +
-                    "fingerprint/face unlock off for a normal device admin — it " +
-                    "reserves that for device-owner level privilege, which cannot " +
-                    "be granted from the phone alone. Every OTHER keyguard power " +
-                    "(notifications / camera / widgets blocks) still applies; the " +
-                    "phone re-tries this one every ~15 min in case a ROM update " +
-                    "loosens it. The fingerprint itself stays enrolled — use the " +
-                    "wrong-PIN auto-wipe + PIN change powers as the enforcement " +
-                    "path instead."
+                    "fingerprint/face unlock off for a normal device admin — and " +
+                    "this red box now means the phone ITSELF confirmed the switch " +
+                    "did not stick (its keyguard state was read back and those " +
+                    "unlocks are genuinely still enabled; a ROM that applies the " +
+                    "block despite the error is reported as ON instead). The ROM " +
+                    "reserves that power for device-owner level privilege, which " +
+                    "cannot be granted from the phone alone. Every OTHER keyguard " +
+                    "power (notifications / camera / widgets blocks) still " +
+                    "applies; the phone re-tries this one every ~15 min in case a " +
+                    "ROM update loosens it. The fingerprint itself stays " +
+                    "enrolled — use the wrong-PIN auto-wipe + PIN change powers " +
+                    "as the enforcement path instead."
             r == "camera_block_failed" || r == "camera_unblock_failed" ->
                 "that phone's system refused the camera block."
             r == "lock_failed" ->

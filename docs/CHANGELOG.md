@@ -3,6 +3,52 @@
 Every release's full notes live here, newest first. The README keeps
 only the durable project documentation.
 
+## v1.23.38 — FINGERPRINT BLOCK, KEPT: the red box was honest, the phone was right, the ORDER was the bug
+
+Owner report (the field, kid CLK-LX2 / EMUI 10): *"red
+keyguard_biometrics_refused box — eta actually app thik-i bolche… kintu
+kaj korsilo block"* — the red box told the truth (EMUI really does throw
+`SecurityException` for `setKeyguardDisabledFeatures` biometric bits from
+a plain, non-device-owner admin), and the fingerprint block really WAS
+working at the same time. Both facts together name the bug:
+
+1. **The ROM applies, then refuses.** EMUI's hardened framework writes
+   the biometric bits into the keyguard policy AND throws — which is how
+   the block "worked" while every red box said it didn't.
+2. **`setKeyguardDisabledFeatures` is a setter, not an OR.** Each call
+   REPLACES the admin's whole keyguard policy. The v1.23.30 split ran
+   the biometric call FIRST and the rest call SECOND — so every apply
+   (and every ~15-min re-assert) ended with the rest call landing last
+   and WIPING the fingerprint bit the ROM had just applied. The block
+   that used to stick silently stopped sticking, tick after tick.
+
+The fix (AdminPowers, `applyAll` keyguard section):
+
+* **REST FIRST** — the call EMUI-type ROMs accept (no biometric bits)
+  runs first, so a biometric refusal still cannot poison the
+  notification / camera / widget blocks (the v1.23.30 goal, kept). The
+  same call carries the "biometrics back ON" transition: when the owner
+  turns fp/fc OFF, a no-biometric-bits call sets the rest AND clears the
+  block in the one call the ROM accepts.
+* **FULL SET LAST** — the biometric call goes last and carries the whole
+  desired policy (`restFlags or bioFlags`), so nothing after it can wipe
+  what it set. On an AOSP-type ROM it simply succeeds.
+* **READ-BACK VERDICT** — when that call throws, the app no longer
+  trusts the exception: it reads the phone's own stored state
+  (`getKeyguardDisabledFeatures`, API 17+ — safe at minSdk 26). Bits
+  present = the OEM applied-then-refused = **counted as ON, green**.
+  Bits genuinely missing = the honest `keyguard_biometrics_refused` red
+  box — and the owner text now says the phone ITSELF confirmed the
+  switch did not stick, instead of blaming the error alone.
+
+Pure verdict helper `biometricsAppliedDespiteRefusal` + 4 new JVM tests
+in `AdminPowerCfgTest` (all-bits-present, any-bit-missing, read-failed,
+zero-demanded). Wire format, signals, doc fields, manifest: zero change.
+`scripts/verify_v1_23_38.py` — structural checks, ALL PASS. versionCode
+156. Both phones should update; the kid phone re-asserts the whole
+powerCfg on its next presence tick — the fingerprint block comes back
+(and finally shows green) without re-pairing or re-granting anything.
+
 ## v1.23.27 — UNLOCK RECORDS PULL: the kid phone records its own unlock, the owner pulls it
 
 
