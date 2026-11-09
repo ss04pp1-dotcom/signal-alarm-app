@@ -11,10 +11,10 @@ Studio, and running it on a physical device.
 
 | Tool | Version | Notes |
 |------|---------|-------|
-| Android Studio | Hedgehog 2023.1.1 or newer | with Kotlin 2.0 + Compose plugin |
+| Android Studio | Narwhal 2025.1.1 or newer | AGP 9.4 + Kotlin 2.4 + Compose plugin |
 | JDK | 17 (bundled with Studio) | sourceCompatibility = 17 |
-| Android SDK | Platform 34 + Build Tools 34.0.0 | install via SDK Manager |
-| Gradle | 8.7 (auto-downloaded by wrapper) | do NOT use system Gradle |
+| Android SDK | Platform 37 | install via SDK Manager (v1.23.33 audit M-70: was listed as 34 — the project compiles against 37) |
+| Gradle | 9.8.2 (auto-downloaded by wrapper) | do NOT use system Gradle |
 | A physical Android device | Android 8.0+ (API 26+) | with USB debugging on |
 
 Verify the device has USB debugging enabled (Settings → Developer Options).
@@ -28,7 +28,7 @@ Verify the device has USB debugging enabled (Settings → Developer Options).
 ```
 
 When Android Studio asks to sync Gradle, accept. The first sync will
-download the Gradle 8.7 distribution and all dependencies — this takes
+download the Gradle 9.8.2 distribution and all dependencies — this takes
 a few minutes.
 
 If you see `Google-services plugin failed: missing file`, you skipped step 5
@@ -42,8 +42,11 @@ of [FIREBASE_SETUP.md](FIREBASE_SETUP.md). Drop `google-services.json` into
 cp ~/Downloads/google-services.json app/google-services.json
 ```
 
-The repo ships a template at `app/google-services.json.template`. Do NOT
-use the template directly — it has placeholder values that won't authenticate.
+The repo carries the project's own `app/google-services.json` (committed
+for the two-phone workflow — v1.23.33 audit M-70: the old text claimed a
+`.template` file that does not exist). To use YOUR OWN Firebase project,
+replace `app/google-services.json` with the one downloaded from the
+Firebase console.
 
 ## 4. Build the debug APK and install
 
