@@ -125,7 +125,11 @@ object SignalHandler {
      * start failed, and failed=true + markSignalFailed(reason) only when
      * both were refused. Callers set `failed = !launchCapture(...)`.
      */
-    private fun launchCapture(
+    // v1.23.33 (batch-7 CI fix): SUSPEND — markSignalFailed is a suspend
+    // fun (the old inline copies compiled because they sat inside the
+    // suspend handle()); every call site here is inside that same suspend
+    // dispatch, so the helper must carry the modifier through.
+    private suspend fun launchCapture(
         app: SignalApp,
         context: Context,
         signalId: String,
