@@ -374,7 +374,7 @@ class UnlockGestureStoreTest {
         assertEquals(79L, cmd.seq)
         assertEquals(600L, cmd.durationMs)
         assertEquals(3, cmd.points.size)
-        assertEquals(0.5, cmd.points[1].x, 1e-9)
+        assertEquals(0.5, cmd.points[1].nx, 1e-9)
     }
 
     @Test
@@ -387,6 +387,6 @@ class UnlockGestureStoreTest {
         assertTrue(cmd is ControlProtocol.Command.Key)
         cmd as ControlProtocol.Command.Key
         assertEquals(80L, cmd.seq)
-        assertEquals("back", cmd.key)
+        assertEquals("back", cmd.action)
     }
 }

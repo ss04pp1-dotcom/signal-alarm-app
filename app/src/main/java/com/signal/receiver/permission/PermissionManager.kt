@@ -424,19 +424,19 @@ class PermissionManager(private val context: Context) {
             data = Uri.parse("package:${context.packageName}")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.safeStartActivity(intent)
-            .onFailure {
-                // Some ROMs lack the per-app page — fall back to the full
-                // special-access list where the app can be found by name.
-                runCatching {
-                    context.safeStartActivity(
-                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                            data = Uri.fromParts("package", context.packageName, null)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                    )
+        // v1.23.33 (audit L-69 compile fix): the old runCatching{...}.onFailure
+        // chain survived the safeStartActivity conversion as .onFailure on a
+        // Boolean. The fallback is the returned flag now — same behavior.
+        if (!context.safeStartActivity(intent)) {
+            // Some ROMs lack the per-app page — fall back to the full
+            // special-access list where the app can be found by name.
+            context.safeStartActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.fromParts("package", context.packageName, null)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-            }
+            )
+        }
     }
 
     // --- Data Saver (v1.23.20 POWER & KEEP-ALIVE) ---
