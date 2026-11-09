@@ -325,4 +325,68 @@ class UnlockGestureStoreTest {
         assertEquals("b", UnlockGestureStore.bestUnlockTrail(listOf(a, b))!!.id)
         assertNull(UnlockGestureStore.bestUnlockTrail(emptyList()))
     }
+
+    // ------------------------------------------------------------------
+    // v1.23.33 (audit L-35): the REPLAY ENGINE wire test. Both replay
+    // paths (the owner's UnlockReplayViewModel and the in-session pull
+    // replay) funnel every recorded step through the ONE shared builder
+    // ControlProtocol.commandForStep — a drift there breaks replay with no
+    // test failing. Every step kind must build a command that parses back
+    // to the equivalent live command with the caller's seq intact.
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `commandForStep replays a recorded TAP as a live tap with the seq`() {
+        val json = ControlProtocol.commandForStep(77, RecordedStep(kind = "tap", nx = 0.3, ny = 0.7, dtMs = 120))
+        val cmd = ControlProtocol.parseCommand(json)
+        assertTrue(cmd is ControlProtocol.Command.Tap)
+        cmd as ControlProtocol.Command.Tap
+        assertEquals(77L, cmd.seq)
+        assertEquals(0.3, cmd.nx, 1e-9)
+        assertEquals(0.7, cmd.ny, 1e-9)
+    }
+
+    @Test
+    fun `commandForStep replays a recorded SWIPE with its duration`() {
+        val json = ControlProtocol.commandForStep(
+            78,
+            RecordedStep(kind = "swipe", nx = 0.1, ny = 0.2, nx2 = 0.8, ny2 = 0.9, durMs = 250),
+        )
+        val cmd = ControlProtocol.parseCommand(json)
+        assertTrue(cmd is ControlProtocol.Command.Swipe)
+        cmd as ControlProtocol.Command.Swipe
+        assertEquals(78L, cmd.seq)
+        assertEquals(250L, cmd.durationMs)
+        assertEquals(0.8, cmd.nx2, 1e-9)
+        assertEquals(0.9, cmd.ny2, 1e-9)
+    }
+
+    @Test
+    fun `commandForStep replays a recorded PATH with its points`() {
+        val pts = listOf(0.2 to 0.8, 0.5 to 0.85, 0.8 to 0.8)
+        val json = ControlProtocol.commandForStep(
+            79,
+            RecordedStep(kind = "path", points = pts, durMs = 600),
+        )
+        val cmd = ControlProtocol.parseCommand(json)
+        assertTrue(cmd is ControlProtocol.Command.Path)
+        cmd as ControlProtocol.Command.Path
+        assertEquals(79L, cmd.seq)
+        assertEquals(600L, cmd.durationMs)
+        assertEquals(3, cmd.points.size)
+        assertEquals(0.5, cmd.points[1].x, 1e-9)
+    }
+
+    @Test
+    fun `commandForStep maps an unknown kind to a KEY command (never a crash)`() {
+        // RecordedStep's contract mirrors ControlProtocol's shapes; if a
+        // future kind lands without a builder branch, the shared choke
+        // point degrades to a key press — pinned so the choice is visible.
+        val json = ControlProtocol.commandForStep(80, RecordedStep(kind = "future", action = "back", dtMs = 50))
+        val cmd = ControlProtocol.parseCommand(json)
+        assertTrue(cmd is ControlProtocol.Command.Key)
+        cmd as ControlProtocol.Command.Key
+        assertEquals(80L, cmd.seq)
+        assertEquals("back", cmd.key)
+    }
 }

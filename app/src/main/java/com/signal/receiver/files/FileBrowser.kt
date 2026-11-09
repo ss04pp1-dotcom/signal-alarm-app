@@ -134,10 +134,12 @@ object FileBrowser {
      * null = rejected (escape attempt, unreadable path, gone). This is the
      * app's #1 security control — a hardening fix lands HERE now, once,
      * instead of in four drifting copies.
+     *
+     * v1.23.33 (audit L-35): [root] is injectable for the temp-dir JVM
+     * suite (FileBrowserTest) — production callers keep the default.
      */
-    fun jailedFile(rawPath: String?): File? {
+    fun jailedFile(rawPath: String?, root: String = storageRoot()): File? {
         if (rawPath.isNullOrBlank()) return null
-        val root = storageRoot()
         val canonical = try {
             File(rawPath.trim()).canonicalPath
         } catch (_: Exception) {

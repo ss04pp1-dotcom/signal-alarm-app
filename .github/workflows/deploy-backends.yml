@@ -169,7 +169,7 @@ jobs:
         working-directory: cloudflare-backend
         run: |
           set -e
-          for t in mint-smoke ttl-cron watchdog-cron pair-report pair-rebind; do
+          for t in mint-smoke ttl-cron watchdog-cron pair-report pair-rebind media-key-race; do
             echo "== test/$t.mjs =="
             node "test/$t.mjs"
           done
