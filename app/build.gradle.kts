@@ -859,8 +859,34 @@ android {
         //      JVM tests; getKeyguardDisabledFeatures is API 17+ (safe at
         //      minSdk 26). Both phones should update; the kid phone
         //      re-asserts on its next tick — no re-pairing needed.
-        versionCode = 156
-        versionName = "1.23.38"
+        //
+        // v1.23.39 THE LATE-VERDICT WATCH (port of the unshipped v1.23.32
+        //      power-console work onto the v1.23.37+ base — owner report:
+        //      "administration power er eigula akhono waiting ei thake"):
+        //      audit M-26 already painted an amber "no answer after 2
+        //      minutes" verdict, but the observer was already DEAD by then
+        //      (withTimeoutOrNull cancelled the collect) — on an
+        //      EMUI-managed kid phone the real answer comes from the
+        //      ~15-min heartbeat catch-up, long after 120 s, so the
+        //      verdict froze at amber forever. Now the observer STAYS
+        //      attached until a terminal status (delivered / failed /
+        //      expired) or ViewModel death: a late real result still
+        //      lands whenever it lands (0->1->2 compare-and-set ladder —
+        //      a terminal verdict always wins over the interim, never
+        //      the reverse); after 120 s the amber INTERIM verdict shows
+        //      the per-command text PLUS the target's last-check-in age
+        //      (one-shot peekDeviceStatus read — "asleep" vs "refusing"
+        //      is now visible); a stream that dies without a verdict
+        //      (Firestore listener error, audit M6) degrades to the same
+        //      honest amber instead of a frozen waiting text; a fresh
+        //      command retires the previous watcher (ONE observer at a
+        //      time). M-25's resultKey scoping and L-31's red-expired
+        //      lock/PIN/wipe semantics ride along unchanged, and the
+        //      AdminHealthCard now shows the TRANSLATED powerErr
+        //      (powerErrText — the same powerReasonText mapping the
+        //      result line uses) instead of the raw machine string.
+        versionCode = 157
+        versionName = "1.23.39"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -586,7 +586,7 @@ fun PowerConsoleScreen(navController: NavHostController) {
         Spacer(Modifier.height(8.dp))
         // v1.23.23: the admin health of the picked phone — a kid whose
         // Device admin is off does NOTHING with any command below.
-        AdminHealthCard(picked)
+        AdminHealthCard(picked, viewModel.powerErrText(picked))
         val cfg = AdminPowers.parse(picked?.powerCfg)
         val targetIsOther = picked != null && picked.deviceId != state.ownDeviceId
         PowerCatalog.ADMIN.forEach { feature ->
@@ -679,9 +679,15 @@ private fun resultColor(state: PowerUiState): Color =
  * EMUI reserving force-network-time for device owners) is visible without
  * sending anything. Absent perm key (old build) / absent powerErr show
  * nothing — a present-false only, exactly like permHealthLabel.
+ *
+ *  v1.23.39: [powerErrText] carries the TRANSLATED refusal (the same
+ *  [PowerViewModel.powerReasonText] mapping the result line uses) — the
+ *  owner saw the raw "keyguard_biometrics_refused" machine string and
+ *  had no way to know that ROM never grants that one power at all. The
+ *  raw string stays as the fallback for unknown reasons.
  */
 @Composable
-private fun AdminHealthCard(picked: DeviceInfo?) {
+private fun AdminHealthCard(picked: DeviceInfo?, powerErrText: String? = null) {
     if (picked == null) return
     val adminOff = picked.perm?.get("deviceAdmin") == false
     val powerErr = picked.powerErr?.takeIf { it.isNotBlank() }
@@ -709,7 +715,7 @@ private fun AdminHealthCard(picked: DeviceInfo?) {
             if (powerErr != null) {
                 if (adminOff) Spacer(Modifier.height(8.dp))
                 Text(
-                    "Last check-in on that phone refused: $powerErr. The setting stays " +
+                    "Last check-in on that phone refused: ${powerErrText ?: powerErr}. The setting stays " +
                         "saved and keeps retrying every ~15 min.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -778,7 +784,7 @@ fun PowerFeatureScreen(key: String?) {
             // v1.23.23: the same admin-health banner as the hub — the
             // owner must see "that phone's Device admin is OFF" on the
             // very screen they are about to send a power from.
-            AdminHealthCard(picked)
+            AdminHealthCard(picked, viewModel.powerErrText(picked))
         }
 
         Text(

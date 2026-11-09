@@ -8,13 +8,15 @@ import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.util.Presence
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * v1.23.23 HONEST POWER FEEDBACK — the owner's report: "command
@@ -46,6 +48,13 @@ class PowerViewModel(
     val ui: StateFlow<PowerUiState> = _ui
 
     private var userPickedTarget = false
+
+    /**
+     * v1.23.39: the power command this VM is still watching (ONE observer
+     * at a time — a fresh command retires the previous watcher, whose
+     * result text it has already superseded).
+     */
+    private var pendingObserve: Job? = null
 
     init {
         viewModelScope.launch {
@@ -214,6 +223,9 @@ class PowerViewModel(
                 "That phone refused this power: ",
                 "That phone is unreachable right now — the setting is saved and " +
                     "applies at its next check-in (within ~15 min of reconnecting).",
+                "No confirmation from that phone yet (2+ min). The setting IS " +
+                    "saved — that phone applies it at its next check-in, about " +
+                    "every 15 min while it is reachable.",
                 key = key,
             )
             loadDevices(quiet = true)
@@ -244,7 +256,12 @@ class PowerViewModel(
                     resultText = "Lock command sent — the screen goes dark the moment it arrives.",
                     resultKey = "lock",
                 ) }
-                observeSignal(id, "Locked.", "Lock failed: ", "Lock command expired (phone unreachable).", key = "lock", expiredIsWarning = false)
+                observeSignal(
+                    id, "Locked.", "Lock failed: ", "Lock command expired (phone unreachable).",
+                    "That phone has not confirmed the lock yet (2+ min) — the " +
+                        "command stays queued and fires the moment it wakes.",
+                    key = "lock", expiredIsWarning = false,
+                )
             }.onFailure { t ->
                 _ui.update { it.copy(
                     busy = false, isError = true,
@@ -288,6 +305,8 @@ class PowerViewModel(
                     "New PIN applied on that phone. The old PIN/pattern no longer works.",
                     "The phone refused the PIN: ",
                     "PIN command expired (phone unreachable).",
+                    "That phone has not confirmed the new PIN yet (2+ min) — the " +
+                        "command stays queued and fires the moment it wakes.",
                     key = "pin",
                     expiredIsWarning = false,
                 )
@@ -328,6 +347,9 @@ class PowerViewModel(
                         "This app is erased with everything else; no further reports will arrive.",
                     "The phone refused the wipe: ",
                     "Wipe command expired (phone unreachable).",
+                    "That phone has not confirmed the wipe yet (2+ min) — nothing " +
+                        "is happening on it right now; the command stays queued " +
+                        "and fires the moment it wakes.",
                     key = "wipe",
                     expiredIsWarning = false,
                 )
@@ -396,6 +418,9 @@ class PowerViewModel(
                 "That phone refused the camera block: ",
                 "That phone is unreachable right now — the block is saved and applies " +
                     "at its next check-in (within ~15 min of reconnecting).",
+                "No confirmation from that phone yet (2+ min). The block IS saved — " +
+                    "it applies at that phone's next check-in, about every 15 min " +
+                    "while it is reachable.",
                 key = "cam",
             )
             loadDevices(quiet = true)
@@ -416,69 +441,151 @@ class PowerViewModel(
      *  expired with reason) — the Sender's observe*Result shape, compact.
      *  v1.23.23: `failed` reasons pass through [powerReasonText] (the
      *  machine string becomes the exact fix), and `expired` sets the new
-     * AMBER warning state instead of red — for a doc-backed power an
-     * unreachable phone is a DELAY, not a failure. */
+     *  AMBER warning state instead of red — for a doc-backed power an
+     *  unreachable phone is a DELAY, not a failure.
+     *
+     *  v1.23.33 (audit L-31): lock/PIN/wipe have NO doc-backed
+     *  later-apply — for them `expired` means the command is DEAD (red),
+     *  unlike doc-backed powers where the phone still applies it at its
+     *  next check-in (amber).
+     *
+     *  v1.23.39 THE LATE-VERDICT WATCH (port of the unshipped v1.23.32
+     *  work, merged with audit M-26 — owner report: "administration
+     *  power er eigula akhono waiting ei thake"): the old watcher stopped
+     *  listening after 120 s IN SILENCE (M-26 painted an amber verdict
+     *  there but the observer was already dead), and on an
+     *  aggressively-managed phone (EMUI-type ROMs) nothing answers that
+     *  fast — the FCM push and the live Firestore listener are exactly
+     *  the paths those ROMs kill, so the real answer usually comes from
+     *  the ~15-min heartbeat catch-up, long after the watcher had quit.
+     *  The green waiting text then froze forever even though the phone
+     *  DID eventually apply (or refuse) the power. Now:
+     *   - the observer STAYS attached until a terminal status (delivered
+     *     / failed / expired) or this ViewModel dies — the real result
+     *     lands whenever it lands;
+     *   - after 120 s without an answer the AMBER interim verdict
+     *     ([interimText] — M-26's verdict, now an interim) replaces the
+     *     waiting text, plus the target's last-check-in age
+     *     ([probeTargetSeenSuffix] — one tiny one-shot doc read, the
+     *     Sender's stuck-at-sent shape): "asleep" becomes
+     *     distinguishable from "refusing";
+     *   - a terminal status ALWAYS wins over the interim verdict (the
+     *     0 -> 1 -> 2 state ladder is compare-and-set, so a late real
+     *     result can still overwrite an interim one, never the reverse);
+     *   - if the observer stream itself dies without a verdict
+     *     (the Firestore listener closes NORMALLY on an error — audit
+     *     M6), the amber interim text replaces the frozen waiting text
+     *     instead of lying by omission. */
     private fun observeSignal(
         signalId: String,
         deliveredText: String,
         failedPrefix: String,
         expiredText: String,
+        interimText: String,
         key: String,
-        /** v1.23.33 (audit L-31): lock/PIN/wipe have NO doc-backed
-         *  later-apply — for them `expired` means the command is DEAD (red),
-         *  unlike doc-backed powers where the phone still applies it at its
-         *  next check-in (amber). */
         expiredIsWarning: Boolean = true,
     ) {
-        viewModelScope.launch {
-            var terminal = false
-            withTimeoutOrNull(120_000L) {
+        // One observer at a time — a fresh command retires the previous
+        // one's watcher (its result text is already superseded).
+        pendingObserve?.cancel()
+        val gate = Job(viewModelScope.coroutineContext[Job])
+        pendingObserve = gate
+        val targetId = _ui.value.targetDeviceId
+        viewModelScope.launch(gate) {
+            // 0 = still waiting, 1 = interim verdict shown, 2 = terminal.
+            val state = AtomicInteger(0)
+            // The 120-s no-answer verdict — does NOT end the watch (a late
+            // real result still overwrites it via 1 -> 2).
+            launch {
+                delay(120_000L)
+                if (state.compareAndSet(0, 1)) {
+                    _ui.update { it.copy(
+                        resultText = interimText + probeTargetSeenSuffix(targetId),
+                        isError = false,
+                        isWarning = true,
+                        resultKey = key,
+                    ) }
+                }
+            }
+            try {
                 app.firestoreRepository.observeSignalStatusWithReason(signalId)
                     .collect { (status, reason) ->
                         when (status) {
                             SignalStatus.delivered -> {
-                                terminal = true
-                                _ui.update { it.copy(
-                                    resultText = deliveredText, isError = false, isWarning = false,
-                                    resultKey = key,
-                                ) }
-                                this@withTimeoutOrNull.cancel()
+                                if (state.compareAndSet(0, 2) || state.compareAndSet(1, 2)) {
+                                    _ui.update { it.copy(
+                                        resultText = deliveredText, isError = false, isWarning = false,
+                                        resultKey = key,
+                                    ) }
+                                }
+                                gate.cancel()
                             }
                             SignalStatus.failed -> {
-                                terminal = true
-                                _ui.update { it.copy(
-                                    resultText = failedPrefix + powerReasonText(reason),
-                                    isError = true,
-                                    isWarning = false,
-                                    resultKey = key,
-                                ) }
-                                this@withTimeoutOrNull.cancel()
+                                if (state.compareAndSet(0, 2) || state.compareAndSet(1, 2)) {
+                                    _ui.update { it.copy(
+                                        resultText = failedPrefix + powerReasonText(reason),
+                                        isError = true,
+                                        isWarning = false,
+                                        resultKey = key,
+                                    ) }
+                                }
+                                gate.cancel()
                             }
                             SignalStatus.expired -> {
-                                terminal = true
-                                _ui.update { it.copy(
-                                    resultText = expiredText,
-                                    isError = !expiredIsWarning,
-                                    isWarning = expiredIsWarning,
-                                    resultKey = key,
-                                ) }
-                                this@withTimeoutOrNull.cancel()
+                                if (state.compareAndSet(0, 2) || state.compareAndSet(1, 2)) {
+                                    _ui.update { it.copy(
+                                        resultText = expiredText,
+                                        isError = !expiredIsWarning,
+                                        isWarning = expiredIsWarning,
+                                        resultKey = key,
+                                    ) }
+                                }
+                                gate.cancel()
                             }
                             else -> Unit
                         }
                     }
+            } finally {
+                // Reached on gate.cancel() (terminal — state is 2, nothing
+                // to do), on a superseding command (pendingObserve no longer
+                // points here — the fresh "Sent…" text must not be clobbered),
+                // and when the stream ENDS without a verdict (Firestore
+                // listener error, audit M6): swap the frozen waiting text for
+                // the honest amber interim state.
+                if (pendingObserve === gate && state.compareAndSet(0, 1)) {
+                    _ui.update { it.copy(
+                        resultText = interimText,
+                        isError = false,
+                        isWarning = true,
+                        resultKey = key,
+                    ) }
+                }
             }
-            // v1.23.33 (audit M-26): the 120 s timeout used to have NO
-            // branch — a phone that stayed silent left "Sent — waiting…"
-            // on the screen forever. Amber verdict now.
-            if (!terminal) {
-                _ui.update { it.copy(
-                    resultText = "No answer from that phone after 2 minutes — the " +
-                        "command stays queued and applies the moment it reconnects.",
-                    isError = false,
-                    isWarning = true,
-                    resultKey = key,
-                ) }
+        }
+    }
+
+    /**
+     * v1.23.39: the picked phone's last-check-in age for the interim
+     * verdict — one tiny one-shot device-doc read (never a listener).
+     * "" when unreadable (an offline moment): the plain interim text
+     * stays.
+     */
+    private suspend fun probeTargetSeenSuffix(targetId: String): String {
+        if (targetId.isBlank()) return ""
+        val doc = runCatching {
+            withTimeoutOrNull(5_000L) { app.firestoreRepository.peekDeviceStatus(targetId) }
+        }.getOrNull() ?: return ""
+        val lastSeenMs = (doc["lastSeen"] as? com.google.firebase.Timestamp)?.toDate()?.time
+            ?: return ""
+        val ageMin = (System.currentTimeMillis() - lastSeenMs) / 60_000L
+        return when {
+            ageMin < 2L -> " That phone was online moments ago — it should pick this up soon."
+            ageMin <= 30L ->
+                " That phone's last check-in was $ageMin min ago (reachable phones check in about every 15 min)."
+            else -> {
+                val h = ageMin / 60L
+                val m = ageMin % 60L
+                " That phone has not checked in for ${h} h ${m} min — it is offline or asleep; this applies the moment it reconnects."
             }
         }
     }
@@ -534,6 +641,17 @@ class PowerViewModel(
             else -> r
         }
     }
+
+    /**
+     * v1.23.39: the picked phone's last kid-reported powerErr, translated
+     * for the AdminHealthCard ([powerReasonText]) — the raw machine string
+     * ("keyguard_biometrics_refused"…) told the owner nothing about WHAT
+     * that ROM refuses and whether anything can be done; the health card
+     * now shows the same honest sentence a refused command's result line
+     * does. Null when there is nothing to show.
+     */
+    fun powerErrText(dev: DeviceInfo?): String? =
+        dev?.powerErr?.takeIf { it.isNotBlank() }?.let { powerReasonText(it) }
 }
 
 /** v1.23.21 POWER CONSOLE UI state (+ v1.23.23 AMBER warning state). */

@@ -3,6 +3,44 @@
 Every release's full notes live here, newest first. The README keeps
 only the durable project documentation.
 
+## v1.23.39 — THE LATE-VERDICT WATCH: the power screen's answer now lands whenever the phone answers
+
+Owner report: *"administration power er eigula akhono waiting ei thake"*
+— both Power screens sat on "Sent — waiting…" for hours. The v1.23.33
+audit M-26 already painted an amber "no answer after 2 minutes" verdict,
+but the observer was already dead by then: `withTimeoutOrNull` cancelled
+the Firestore collect at 120 s, and on an aggressively-managed kid phone
+(EMUI-type ROMs) the real answer comes from the ~15-min heartbeat
+catch-up — long after the watcher had quit. The verdict froze forever
+even though the phone DID eventually apply (or refuse) the power.
+
+This release ports the unshipped v1.23.32 power-console work onto the
+v1.23.38 base, merged with the audit trains' semantics (M-25 resultKey
+scoping, L-31 red-expired lock/PIN/wipe, M-26's amber as the interim):
+
+* **The observer outlives the 120 s** — it stays attached until a
+  terminal status (delivered / failed / expired) or ViewModel death, so
+  the real result lands whenever it lands. A 0 → 1 → 2 compare-and-set
+  ladder keeps a terminal verdict always winning over the interim one,
+  never the reverse.
+* **The interim verdict is informative** — after 120 s of silence each
+  command shows its own amber text (setting saved / command queued) PLUS
+  the target's last-check-in age (one one-shot `peekDeviceStatus` read):
+  "asleep" becomes distinguishable from "refusing".
+* **A dying stream no longer lies** — when the Firestore listener closes
+  without a verdict (audit M6's normal-close error path), the amber
+  interim replaces the frozen waiting text instead of omitting it.
+* **One observer at a time** — a fresh command retires the previous
+  watcher, whose result text it has already superseded.
+* **The AdminHealthCard speaks human** — the picked phone's last
+  kid-reported `powerErr` is now translated through the same
+  `powerReasonText` mapping the result line uses (`powerErrText`), so
+  "keyguard_biometrics_refused" reads as the sentence that says what
+  that ROM refuses and what to do, not a raw machine string.
+
+`scripts/verify_v1_23_39.py` — structural checks, ALL PASS. versionCode
+157. Plain update-over for both phones (same pinned key).
+
 ## v1.23.38 — FINGERPRINT BLOCK, KEPT: the red box was honest, the phone was right, the ORDER was the bug
 
 Owner report (the field, kid CLK-LX2 / EMUI 10): *"red
