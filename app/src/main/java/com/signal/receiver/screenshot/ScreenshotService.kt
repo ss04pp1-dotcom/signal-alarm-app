@@ -44,6 +44,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import com.signal.receiver.util.safeStartActivity
 
 /**
  * Accessibility service that enables REMOTE SCREENSHOT capture.
@@ -753,7 +754,7 @@ class ScreenshotService : AccessibilityService() {
         val alreadyUp = DimWakeActivity.isUp
         val launched = alreadyUp || runCatching {
             dimWakeActive.value = true
-            startActivity(
+            safeStartActivity(
                 Intent(applicationContext, DimWakeActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     putExtra(DimWakeActivity.EXTRA_WATCH, DimWakeActivity.WATCH_SCREENSHOT)

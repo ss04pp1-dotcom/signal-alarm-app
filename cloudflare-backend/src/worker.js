@@ -342,6 +342,14 @@ function b64UrlToBytes(s) {
 
 const rateBuckets = new Map(); // key -> array of epoch-ms timestamps (per isolate)
 
+/** v1.23.33 (audit I-19): the RATE_LIMIT_KV failure is logged LOUDLY once
+ *  per isolate, then quiet — the wrangler.toml binding ships with the
+ *  __RATE_LIMIT_KV_ID__ placeholder and a manual deploy that skips the
+ *  substitution silently ships a dead namespace (every KV op fails,
+ *  rate limiting silently degrades to per-isolate). One loud line makes
+ *  the dead binding visible in `wrangler tail` without per-request spam. */
+let kvDeadLogged = false;
+
 /** KV fixed-window gate. Returns true when the binding is absent.
  *
  *  v1.22.14 (audit C3): every KV operation is wrapped — a KV error (quota
@@ -364,7 +372,15 @@ async function kvAllowRequest(env, key, limit, windowMs) {
     await kv.put(kvKey, String(current + 1), { expirationTtl: ttl });
     return true;
   } catch (e) {
-    console.warn('kvAllowRequest: KV failed, failing open —', e && e.message);
+    if (!kvDeadLogged) {
+      kvDeadLogged = true;
+      console.error(
+        'RATE_LIMIT_KV unusable — failing open. If this repeats, wrangler.toml ' +
+          'still ships the __RATE_LIMIT_KV_ID__ placeholder (manual deploy skipped ' +
+          'the substitution): create the namespace and paste the real id. (' +
+          (e && e.message) + ')'
+      );
+    }
     return true;
   }
 }

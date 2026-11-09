@@ -284,10 +284,19 @@ service cloud.firestore {
       // Updates: the receiving phone writes results + the owner's app wipes
       // consumed media fields. Kid updates are bounded to its own commands
       // with target/sender/type frozen (signalUntouched).
+      // v1.23.33 (audit I-20): the kid branch now bounds its status write
+      // (< 40) exactly like the owner branch above — a compromised kid
+      // session used to be able to stuff an unbounded string into its own
+      // command docs. Every status the app writes ("sent"/"delivered"/
+      // "chunk"/"stopped"/"failed") is a single short word, so the bound
+      // costs nothing.
       allow update: if (isOwner()
           && request.resource.data.type is string
           && request.resource.data.type.size() < 40)
-        || (targetsKid() && signalUntouched());
+        || (targetsKid()
+          && signalUntouched()
+          && request.resource.data.status is string
+          && request.resource.data.status.size() < 40);
       // Deletes: the owner wipes consumed payloads/chunks; a paired kid may
       // delete its OWN leftover chunk docs (did-stamped) at stream end.
       allow delete: if isOwner()

@@ -61,6 +61,7 @@ import com.signal.receiver.ui.theme.Error
 import com.signal.receiver.ui.theme.Success
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.CrashGuard
+import com.signal.receiver.util.safeStartActivity
 
 private const val RINGTONE_PICKER_REQUEST = 1001
 
@@ -348,7 +349,7 @@ private fun DiagnosticsSection() {
             ) { Text("Details") }
             OutlinedButton(
                 onClick = {
-                    context.startActivity(
+                    context.safeStartActivity(
                         android.content.Intent(android.content.Intent.ACTION_SEND).apply {
                             type = "text/plain"
                             putExtra(

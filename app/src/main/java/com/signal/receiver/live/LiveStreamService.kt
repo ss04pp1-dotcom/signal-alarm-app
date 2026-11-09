@@ -55,6 +55,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
+import com.signal.receiver.util.safeStartActivity
 
 /**
  * Near-LIVE broadcast service (owner-requested feature).
@@ -625,7 +626,7 @@ class LiveStreamService : LifecycleService() {
         if ((provider == null || imageCapture == null) && screenWasOff) {
             Log.w(TAG, "Live-video bind incomplete with the display off — dim-wake retry")
             runCatching {
-                startActivity(Intent(this, DimWakeActivity::class.java).apply {
+                safeStartActivity(Intent(this, DimWakeActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     putExtra(DimWakeActivity.EXTRA_WATCH, DimWakeActivity.WATCH_LIVE)
                 })

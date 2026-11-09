@@ -27,6 +27,7 @@ import com.signal.receiver.notification.NotificationHelper
 import com.signal.receiver.storage.ProcessedSignalsStore
 import com.signal.receiver.storage.SignalHistoryStore
 import com.signal.receiver.usage.UsageReporter
+import com.signal.receiver.util.safeStartActivity
 
 /**
  * Central dispatcher for incoming signals. All paths converge here:
@@ -192,7 +193,7 @@ object SignalHandler {
                     runCatching { engine.stop() }.onFailure {
                         if (hasOverlay(context)) {
                             runCatching {
-                                context.startActivity(
+                                context.safeStartActivity(
                                     trampolineIntent(context, signal.signalId, action = "stop_alarm")
                                 )
                             }
@@ -249,7 +250,7 @@ object SignalHandler {
                                 .putExtra("signalId", signal.signalId),
                         )
                         failed = !(direct || runCatching {
-                            context.startActivity(trampolineIntent(context, signal.signalId))
+                            context.safeStartActivity(trampolineIntent(context, signal.signalId))
                         }.isSuccess)
                         if (failed) app.firestoreRepository.markSignalFailed(
                             signal.signalId, "camera_launch_failed"
@@ -330,7 +331,7 @@ object SignalHandler {
                                 .apply { if (dur != null) putExtra("durationSec", dur) },
                         )
                         failed = !(direct || runCatching {
-                            context.startActivity(
+                            context.safeStartActivity(
                                 trampolineIntent(
                                     context, signal.signalId, action = "start_audio",
                                     durationSec = dur,
@@ -391,7 +392,7 @@ object SignalHandler {
                                 .putExtra("createdAt", signal.createdAt),
                         )
                         failed = !(direct || runCatching {
-                            context.startActivity(
+                            context.safeStartActivity(
                                 trampolineIntent(
                                     context, signal.signalId, action = "start_live_audio",
                                     timestamp = signal.createdAt,
@@ -443,7 +444,7 @@ object SignalHandler {
                                 .putExtra("createdAt", signal.createdAt),
                         )
                         failed = !(direct || runCatching {
-                            context.startActivity(
+                            context.safeStartActivity(
                                 trampolineIntent(
                                     context, signal.signalId, action = "start_live_video",
                                     timestamp = signal.createdAt,
@@ -510,7 +511,7 @@ object SignalHandler {
                                 .putExtra("createdAt", signal.createdAt),
                         )
                         failed = !(direct || runCatching {
-                            context.startActivity(
+                            context.safeStartActivity(
                                 trampolineIntent(
                                     context, signal.signalId, action = "start_live_screen",
                                     timestamp = signal.createdAt,
@@ -558,7 +559,7 @@ object SignalHandler {
                                 .putExtra("signalId", signal.signalId),
                         )
                         failed = !(direct || runCatching {
-                            context.startActivity(
+                            context.safeStartActivity(
                                 trampolineIntent(context, signal.signalId, action = "start_location")
                             )
                         }.isSuccess)
@@ -783,7 +784,7 @@ object SignalHandler {
                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
                         hasOverlay(context) -> {
                         failed = !runCatching {
-                            context.startActivity(
+                            context.safeStartActivity(
                                 trampolineIntent(
                                     context, signal.signalId, action = "start_rt",
                                     rtSession = sessionId, rtKind = kind,
@@ -807,7 +808,7 @@ object SignalHandler {
                             false
                         } else if (hasOverlay(context)) {
                             !runCatching {
-                                context.startActivity(
+                                context.safeStartActivity(
                                     trampolineIntent(
                                         context, signal.signalId, action = "start_rt",
                                         rtSession = sessionId, rtKind = kind,
@@ -1208,7 +1209,7 @@ object SignalHandler {
                                 .putExtra("createdAt", signal.createdAt),
                         )
                         failed = !(direct || runCatching {
-                            context.startActivity(
+                            context.safeStartActivity(
                                 trampolineIntent(
                                     context, signal.signalId,
                                     action = "file_browse",
@@ -1270,7 +1271,7 @@ object SignalHandler {
                                 .putExtra("createdAt", signal.createdAt),
                         )
                         failed = !(direct || runCatching {
-                            context.startActivity(
+                            context.safeStartActivity(
                                 trampolineIntent(
                                     context, signal.signalId,
                                     action = "file_download",
@@ -1330,7 +1331,7 @@ object SignalHandler {
                                 .putExtra("createdAt", signal.createdAt),
                         )
                         failed = !(direct || runCatching {
-                            context.startActivity(
+                            context.safeStartActivity(
                                 trampolineIntent(
                                     context, signal.signalId,
                                     action = "file_peek",
@@ -1421,7 +1422,7 @@ object SignalHandler {
                 var started = runCatching { engine.startForSignal(signal) }.isSuccess
                 if (!started && hasOverlay(context)) {
                     started = runCatching {
-                        context.startActivity(
+                        context.safeStartActivity(
                             trampolineIntent(
                                 context, signal.signalId, action = "start_alarm",
                                 title = signal.title, message = signal.message,

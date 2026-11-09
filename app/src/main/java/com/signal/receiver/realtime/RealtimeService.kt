@@ -39,6 +39,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import com.signal.receiver.util.safeStartActivity
 
 /**
  * v1.7.0 REALTIME — kid-side foreground service for WebRTC P2P sessions.
@@ -1140,7 +1141,7 @@ class RealtimeService : LifecycleService() {
                 }.onFailure { Log.w(TAG, "control dim wake lock failed: ${it.message}") }
                 runCatching {
                     if (!DimWakeActivity.isUp) {
-                        startActivity(
+                        safeStartActivity(
                             Intent(applicationContext, DimWakeActivity::class.java).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 putExtra(DimWakeActivity.EXTRA_WATCH, DimWakeActivity.WATCH_CONTROL)

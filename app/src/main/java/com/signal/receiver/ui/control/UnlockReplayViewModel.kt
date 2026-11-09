@@ -67,7 +67,11 @@ data class ReplayUiState(
     /** idle | connecting | live | replaying | stopped | failed */
     val phase: String = "idle",
     val statusText: String = "",
-    val frame: Bitmap? = null,
+    // v1.23.33 (audit L-33): the live JPEG frame MOVED OUT — it changed at
+    // the stream cadence and every bump copied the whole ReplayUiState,
+    // recomposing the entire replay screen per frame. It now rides the
+    // dedicated [UnlockReplayViewModel.liveFrame] flow (same treatment as
+    // H-17's audio counter / v1.22.3's SenderScreen frame).
     val error: Boolean = false,
     val gestures: List<UnlockGesture> = emptyList(),
     val replayingGestureName: String = "",
@@ -84,6 +88,11 @@ class UnlockReplayViewModel(
 
     private val _ui = MutableStateFlow(ReplayUiState())
     val ui: StateFlow<ReplayUiState> = _ui
+
+    /** v1.23.33 (audit L-33): frames tick at stream cadence — own flow, so
+     *  only the frame card subscribes and the rest of the screen stays put. */
+    private val _liveFrame = MutableStateFlow<Bitmap?>(null)
+    val liveFrame: StateFlow<Bitmap?> = _liveFrame
 
     private var rtClient: RealtimeClient? = null
     private var userPickedTarget = false
@@ -186,12 +195,13 @@ class UnlockReplayViewModel(
         if (_ui.value.targetDeviceId.isBlank() ||
             _ui.value.targetDeviceId == _ui.value.ownDeviceId
         ) return
+        _liveFrame.value = null   // L-33: a fresh session starts frame-less
         _ui.update {
             it.copy(
                 active = true, phase = "connecting", error = false,
                 statusText = "Waking the other phone (push 1/${Constants.WAKE_RETRY_MAX_PUSHES}) " +
                     "and connecting directly…",
-                frame = null, replayLog = "", pullCount = 0,
+                replayLog = "", pullCount = 0,
                 replayingGestureName = gesture.name,
                 replayStep = 0, replayTotal = gesture.steps.size,
             )
@@ -252,7 +262,7 @@ class UnlockReplayViewModel(
                             val bmp = runCatching {
                                 BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
                             }.getOrNull()
-                            if (bmp != null) _ui.update { it.copy(frame = bmp) }
+                            if (bmp != null) _liveFrame.value = bmp
                         }
                     }
 
@@ -559,6 +569,7 @@ class UnlockReplayViewModel(
         pendingAcks.clear()
         rtClient?.stop(byOwner = true)
         rtClient = null
+        _liveFrame.value = null   // L-33: no stale last frame after a stop
         _ui.update {
             it.copy(
                 active = false, phase = "stopped",

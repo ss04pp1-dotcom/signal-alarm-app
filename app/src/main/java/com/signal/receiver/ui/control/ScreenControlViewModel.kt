@@ -129,9 +129,17 @@ class ScreenControlViewModel(
      * Stop capturing. The captured steps stay visible (recordStepCount)
      * until the owner saves or discards — the UI offers the name dialog
      * when there is anything to save.
+     *
+     * v1.23.33 (audit L-27): returns whether anything was captured — the
+     * SCREEN used to read its composition-captured `ui.recordStepCount`
+     * for the save-dialog decision, so a step that landed after the last
+     * recomposition was invisible to the click and its save dialog was
+     * skipped (the trail was silently discarded). The decision now reads
+     * the LIVE VM buffer, which cannot be stale.
      */
-    fun stopRecording() {
+    fun stopRecording(): Boolean {
         _ui.update { it.copy(recording = false) }
+        return recordBuf.isNotEmpty()
     }
 
     /** Persist the captured steps under [name]; false when nothing to save. */

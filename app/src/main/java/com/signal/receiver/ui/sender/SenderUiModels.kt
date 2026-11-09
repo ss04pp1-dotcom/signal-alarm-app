@@ -36,7 +36,8 @@ data class LiveStreamUiState(
     // recomposing the entire SenderScreen at the chunk cadence. The counter
     // now rides [SenderViewModel.liveAudioChunks] (same treatment as the
     // v1.22.3 frame fix).
-    val lastAudioBase64: String? = null,
+    // v1.23.33 (audit I-05): dead lastAudioBase64 REMOVED with it — nothing
+    // read it anymore (H-17's fix orphaned the field).
     // v1.10.8: live delivery feedback so the owner SEES what is happening
     // instead of staring at "Waiting for the first frame…" forever:
     //   sent     — command written, phone has not picked it up yet

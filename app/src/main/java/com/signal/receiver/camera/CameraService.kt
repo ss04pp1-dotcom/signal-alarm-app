@@ -38,6 +38,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicInteger
+import com.signal.receiver.util.safeStartActivity
 
 /**
  * Foreground service that captures the stealth snapshot photos.
@@ -337,7 +338,7 @@ class CameraService : LifecycleService() {
                         "back=${back != null}) — retrying with a dim display wake"
                 )
                 runCatching {
-                    startActivity(Intent(this, DimWakeActivity::class.java).apply {
+                    safeStartActivity(Intent(this, DimWakeActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     })
                 }.onFailure { Log.w(TAG, "DimWakeActivity launch failed", it) }

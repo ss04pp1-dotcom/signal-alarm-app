@@ -61,6 +61,9 @@ fun UnlockReplayScreen(
     onOpenControl: (() -> Unit)? = null,
 ) {
     val ui by vm.ui.collectAsState()
+    // v1.23.33 (audit L-33): the frame rides its OWN flow so the per-frame
+    // recomposition is confined to the feed card below.
+    val frame by vm.liveFrame.collectAsState()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -295,9 +298,9 @@ fun UnlockReplayScreen(
         }
 
         // -------------------------------------------------- live feed (the verdict)
-        if (ui.active && ui.frame != null) {
+        if (ui.active && frame != null) {
             item {
-                val frame = ui.frame ?: return@item
+                val bmp = frame ?: return@item
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(8.dp)) {
                         Text(
@@ -307,11 +310,11 @@ fun UnlockReplayScreen(
                         )
                         Spacer(Modifier.height(8.dp))
                         Image(
-                            bitmap = frame.asImageBitmap(),
+                            bitmap = bmp.asImageBitmap(),
                             contentDescription = "Live screen of the other phone",
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .aspectRatio(frame.width.toFloat() / frame.height.toFloat()),
+                                .aspectRatio(bmp.width.toFloat() / bmp.height.toFloat()),
                             contentScale = ContentScale.Fit,
                         )
                     }

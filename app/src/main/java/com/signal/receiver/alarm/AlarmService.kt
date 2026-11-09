@@ -414,7 +414,14 @@ class AlarmService : LifecycleService() {
             timestamp = sig?.createdAt ?: System.currentTimeMillis(),
             isTest = currentIsTest,
         )
-        val am = getSystemService<android.app.AlarmManager>()!!
+        // v1.23.33 (audit I-15): the package's ONLY `!!` — getSystemService
+        // is nullable and a stub/removed service would have crashed the
+        // snooze path outright. Bail out honestly instead.
+        val am = getSystemService<android.app.AlarmManager>() ?: run {
+            Log.w("AlarmService", "AlarmManager unavailable — cannot schedule snooze re-fire")
+            stopSelfSafely()
+            return
+        }
         val triggerAt = System.currentTimeMillis() + Constants.SNOOZE_DURATION_MS
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()) {
             am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pending)

@@ -33,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -265,8 +266,11 @@ fun ScreenControlScreen(
                         if (!ui.recording) {
                             vm.startRecording()
                         } else {
-                            vm.stopRecording()
-                            if (ui.recordStepCount > 0) {
+                            // v1.23.33 (audit L-27): the VM reads its LIVE
+                            // buffer — the old `ui.recordStepCount > 0` read
+                            // a stale composition snapshot and a just-landed
+                            // final step lost its save dialog.
+                            if (vm.stopRecording()) {
                                 saveName = ""
                                 showSaveDialog = true
                             }
@@ -649,17 +653,23 @@ private fun ControlFeed(vm: ScreenControlViewModel, ui: ControlUiState) {
         // phone — the owner asked for exactly this ("guide er button thik
         // shei position e update hobe").
         if (ui.pinGuide) {
+            // v1.23.33 (audit L-33): the label Paint used to be rebuilt on
+            // EVERY Canvas draw pass — hoisted to composition; only the
+            // per-digit color mutates on the shared instance now.
+            val guideDensity = LocalDensity.current
+            val label = remember(guideDensity) {
+                android.graphics.Paint().apply {
+                    isAntiAlias = true
+                    textAlign = android.graphics.Paint.Align.CENTER
+                    textSize = with(guideDensity) { 14.dp.toPx() }
+                    color = 0xB3FFFFFF.toInt() // 70% white
+                }
+            }
             Canvas(Modifier.fillMaxSize()) {
                 val cols = floatArrayOf(0.315f, 0.5f, 0.685f)
                 val rows = floatArrayOf(0.52f, 0.64f, 0.76f)
                 val ringApprox = Color.White.copy(alpha = 0.28f)
                 val ringReal = Color(0xFF3DFF88).copy(alpha = 0.60f)
-                val label = android.graphics.Paint().apply {
-                    isAntiAlias = true
-                    textAlign = android.graphics.Paint.Align.CENTER
-                    textSize = 14.dp.toPx()
-                    color = 0xB3FFFFFF.toInt() // 70% white
-                }
                 fun drawDigit(d: String, approxX: Float, approxY: Float) {
                     val real = ui.guideDigits[d]
                     val isReal = real != null

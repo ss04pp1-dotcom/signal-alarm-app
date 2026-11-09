@@ -11,6 +11,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.getSystemService
 import com.signal.receiver.screenshot.ScreenshotService
+import com.signal.receiver.util.safeStartActivity
 
 /**
  * Centralized helper for all the permissions the app needs. Each permission is
@@ -36,7 +37,7 @@ class PermissionManager(private val context: Context) {
             data = Uri.parse("package:${context.packageName}")
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
-        runCatching { context.startActivity(intent) }
+        context.safeStartActivity(intent)
     }
 
     // --- Camera ---
@@ -49,7 +50,7 @@ class PermissionManager(private val context: Context) {
             data = Uri.fromParts("package", context.packageName, null)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
-        context.startActivity(intent)
+        context.safeStartActivity(intent)
     }
 
     // --- Microphone ---
@@ -62,7 +63,7 @@ class PermissionManager(private val context: Context) {
             data = Uri.fromParts("package", context.packageName, null)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
-        context.startActivity(intent)
+        context.safeStartActivity(intent)
     }
 
     // --- Location ---
@@ -92,7 +93,7 @@ class PermissionManager(private val context: Context) {
             data = Uri.fromParts("package", context.packageName, null)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
-        context.startActivity(intent)
+        context.safeStartActivity(intent)
     }
 
     // --- Notifications (Android 13+) ---
@@ -131,7 +132,7 @@ class PermissionManager(private val context: Context) {
             data = Uri.parse("package:${context.packageName}")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(intent) }
+        context.safeStartActivity(intent)
     }
 
     // --- Do Not Disturb / Notification Policy access ---
@@ -147,7 +148,7 @@ class PermissionManager(private val context: Context) {
         val intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(intent) }
+        context.safeStartActivity(intent)
     }
 
     // --- Battery optimization exemption ---
@@ -164,7 +165,7 @@ class PermissionManager(private val context: Context) {
             data = Uri.parse("package:${context.packageName}")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(intent) }
+        context.safeStartActivity(intent)
     }
 
     // --- Manufacturer-specific background execution (no direct grant path) ---
@@ -268,7 +269,7 @@ class PermissionManager(private val context: Context) {
         for (i in intents) {
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (i.resolveActivity(pm) != null) {
-                runCatching { context.startActivity(i) }
+                context.safeStartActivity(i)
                 return true
             }
         }
@@ -276,7 +277,7 @@ class PermissionManager(private val context: Context) {
         val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(fallback) }
+        context.safeStartActivity(fallback)
         return false
     }
 
@@ -331,7 +332,7 @@ class PermissionManager(private val context: Context) {
         val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(intent) }
+        context.safeStartActivity(intent)
     }
 
     // --- Usage access (v1.7.4 app-usage reports) ---
@@ -353,7 +354,7 @@ class PermissionManager(private val context: Context) {
         val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(intent) }
+        context.safeStartActivity(intent)
     }
 
     // --- Device admin (uninstall protection, kid build) ---
@@ -388,7 +389,7 @@ class PermissionManager(private val context: Context) {
             )
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(intent) }
+        context.safeStartActivity(intent)
     }
 
     // --- Exact alarms (Android 12+ "Alarms & reminders" special access) ---
@@ -423,12 +424,12 @@ class PermissionManager(private val context: Context) {
             data = Uri.parse("package:${context.packageName}")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(intent) }
+        context.safeStartActivity(intent)
             .onFailure {
                 // Some ROMs lack the per-app page — fall back to the full
                 // special-access list where the app can be found by name.
                 runCatching {
-                    context.startActivity(
+                    context.safeStartActivity(
                         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                             data = Uri.fromParts("package", context.packageName, null)
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -468,7 +469,7 @@ class PermissionManager(private val context: Context) {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (runCatching { intent.resolveActivity(context.packageManager) }.getOrNull() != null) {
-            runCatching { context.startActivity(intent) }
+            context.safeStartActivity(intent)
             return
         }
         openAppSettings()
@@ -501,7 +502,7 @@ class PermissionManager(private val context: Context) {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (runCatching { intent.resolveActivity(context.packageManager) }.getOrNull() != null) {
-            runCatching { context.startActivity(intent) }
+            context.safeStartActivity(intent)
             return
         }
         openAppSettings()
@@ -536,7 +537,7 @@ class PermissionManager(private val context: Context) {
         val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(intent) }
+        context.safeStartActivity(intent)
     }
 
     // --- Calls + SMS (v1.9.0 call-log / SMS report) ---
@@ -599,14 +600,14 @@ class PermissionManager(private val context: Context) {
         // Some ROMs lack the per-app page; fall back to the full list.
         if (intent.resolveActivity(context.packageManager) == null) {
             runCatching {
-                context.startActivity(
+                context.safeStartActivity(
                     Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
             }
             return
         }
-        runCatching { context.startActivity(intent) }
+        context.safeStartActivity(intent)
     }
 
     // --- App settings shortcut ---
@@ -616,7 +617,7 @@ class PermissionManager(private val context: Context) {
             data = Uri.parse("package:${context.packageName}")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(intent) }
+        context.safeStartActivity(intent)
     }
 
     // --- Aggregate summary used by Home/Onboarding ---

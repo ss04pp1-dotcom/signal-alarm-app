@@ -92,6 +92,7 @@ import com.signal.receiver.ui.theme.Error
 import com.signal.receiver.ui.theme.Success
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
+import com.signal.receiver.util.safeStartActivity
 
 // =============================================================================
 // v1.22.20 SMOOTH VIDEO / WHOSE NETWORK — the "kar network kharap"
@@ -2736,7 +2737,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     TextButton(onClick = {
                         val uri = android.net.Uri.parse("https://maps.google.com/?q=${newest.lat},${newest.lng}")
                         runCatching {
-                            ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, uri))
+                            ctx.safeStartActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, uri))
                         }
                     }) {
                         Text("OPEN LATEST POINT IN MAPS", color = Success)
@@ -2794,7 +2795,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                             onClick = {
                                 val uri = android.net.Uri.parse("https://maps.google.com/?q=$fixLat,$fixLng")
                                 val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri)
-                                context.startActivity(intent)
+                                context.safeStartActivity(intent)
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = Success),
                             shape = RoundedCornerShape(12.dp),

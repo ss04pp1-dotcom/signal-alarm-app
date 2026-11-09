@@ -567,6 +567,22 @@ describe('v1.21.0 kid sessions — signals + live chunks', () => {
     );
   });
 
+  // v1.23.33 (audit I-20): the kid-update branch bounds its status write
+  // (< 40) exactly like the owner branch — a compromised kid session must
+  // not be able to stuff an unbounded string into its own command docs.
+  it('kid CANNOT write an oversized status into its own command (I-20)', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    await assertFails(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ status: 'x'.repeat(200) })
+    );
+    // The bound costs the honest paths nothing: every real status word fits.
+    await assertSucceeds(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ status: 'delivered' })
+    );
+  });
+
   it('kid can CREATE its OWN hybrid live chunk (did + parent targets it)', async () => {
     await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
     await assertSucceeds(

@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.signal.receiver.ui.kid.islamic.BengaliDigits
 import com.signal.receiver.ui.kid.islamic.IslamicPrefs
+import com.signal.receiver.util.safeStartActivity
 
 /** Namaz tab: rakat table + wudu + prayer essentials (static content). */
 @Composable
@@ -295,7 +296,7 @@ fun MoreScreen(onBack: (() -> Unit)? = null) {
                             "Islamic Life — নামাজের সময়, কুরআন, দোয়া ও জিকির এক অ্যাপে।",
                         )
                     }
-                    context.startActivity(
+                    context.safeStartActivity(
                         android.content.Intent.createChooser(send, "শেয়ার করুন"),
                     )
                 }

@@ -1,10 +1,26 @@
 package com.signal.receiver.util
 
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import java.util.UUID
+
+/**
+ * v1.23.33 (audit L-69): the package's ONE launch policy. startActivity can
+ * throw (ActivityNotFoundException on OEM deep links, BackgroundActivityLaunch
+ * on some ROMs when a service fires it) and the 42 call sites used to mix bare
+ * calls with scattered runCatching wrappers — the policy drifted per file.
+ * Every launch now goes through this: never throws, always logs a failure so
+ * a dead Settings link is visible instead of a silent no-op or a crash.
+ *
+ * @return true when the launch was dispatched.
+ */
+fun Context.safeStartActivity(intent: Intent, tag: String = "StartActivity"): Boolean =
+    runCatching { startActivity(intent) }
+        .onFailure { android.util.Log.w(tag, "activity launch failed: ${it.message}") }
+        .isSuccess
 
 /** Small extension/utility helpers shared across the codebase. */
 object Extensions {
