@@ -800,6 +800,21 @@ class RealtimeService : LifecycleService() {
                                     TAG,
                                     "offer publish attempt $attempt/3 failed ($lastErr)"
                                 )
+                                // v1.23.41 (stall train part 3): the LADDER
+                                // HEARTBEAT. This diag line is not just for
+                                // the report — the OWNER (v1.23.41+) reads
+                                // every kidDiag change as proof we are ALIVE
+                                // and extends its 35 s connect deadline
+                                // (RealtimeClient's kid-progress re-arm), so
+                                // a kid grinding through this ladder no
+                                // longer gets its rescue killed by the
+                                // owner's clock between offers.
+                                if (attempt < 3) {
+                                    diag(
+                                        "offer publish attempt $attempt/3 failed " +
+                                            "(Firestore said: $lastErr) — retrying"
+                                    )
+                                }
                                 // v1.23.34: a deadline TIMEOUT (not a fast
                                 // Firestore error) means the channel is
                                 // silently stalled — kick it so the retry
@@ -1321,7 +1336,7 @@ class RealtimeService : LifecycleService() {
             //     silently-stalled gRPC channel to re-dial) plus a kidDiag
             //     line. That converts the 40 s fake-failure into either a
             //     late-but-working connect or an honest report.
-            val readStallKicked = java.util.concurrent.atomic.AtomicBoolean(false)
+            val readStallKicked = java.util.concurrent.atomic.AtomicInteger(0)
             launch {
                 var readStreak = 0
                 while (true) {
@@ -1338,13 +1353,25 @@ class RealtimeService : LifecycleService() {
                             "A3 poll #" + readStreak + " read nothing (doc gone, offline, " +
                                 "or channel stalled)"
                         )
+                        // v1.23.41 (stall train part 3): the kick is no
+                        // longer ONE-SHOT. The CLK-LX2 field stalls outlive
+                        // a single re-dial — reads time out again on the
+                        // fresh channel too. Re-kick at every 3rd
+                        // consecutive dead read while the answer is still
+                        // outstanding, up to 3 kicks per session (bounded:
+                        // disableNetwork/enableNetwork tears down EVERY
+                        // Firestore stream on the phone, so an unbounded
+                        // loop would starve the very channel it is trying
+                        // to heal).
                         if (answerOutstanding && readStreak >= 2 &&
-                            readStallKicked.compareAndSet(false, true)
+                            (readStreak - 2) % 3 == 0 &&
+                            readStallKicked.incrementAndGet() <= 3
                         ) {
                             diag(
-                                "session-doc reads are timing out on this phone — " +
-                                    "the cloud link stalled; forcing a reconnect (the " +
-                                    "owner's answer may already be waiting)"
+                                "session-doc reads are timing out on this phone " +
+                                    "(streak " + readStreak + ") — the cloud link " +
+                                    "stalled; forcing a reconnect (the owner's " +
+                                    "answer may already be waiting)"
                             )
                             runCatching { RealtimeSignaling.kickChannel() }
                                 .onFailure {

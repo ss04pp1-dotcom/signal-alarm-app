@@ -916,8 +916,41 @@ android {
         //      — the kid's own latency-compensated "failed" echo used to
         //      beat the cancel and blame "the owner's app stopped the
         //      session" while the owner had done nothing.
-        versionCode = 158
-        versionName = "1.23.40"
+        //
+        // v1.23.41 THE KID-PROGRESS DEADLINE (the CLK-LX2 stall train,
+        //      part 3 — owner report 2026-11-10, on v1.23.40: "screenshot
+        //      prothom bar hubi druto ashe tobe realtime bar bar failed
+        //      kore... Direct connection hossei na... shudhu relay diye
+        //      hoy" while V2556-on-1.23.27 was smooth): the wake nudge
+        //      worked (first screenshot fast), the offer ladder worked
+        //      (relay sessions DO complete) — but the OWNER's 35 s connect
+        //      deadline still only re-armed on a NEW OFFER, so a kid that
+        //      was alive and grinding through its publish/retry ladders
+        //      (3x ≈ 30 s + the relay-only rebuild) without a fresh offer
+        //      landing yet got its rescue killed mid-ladder as "The network
+        //      is blocking the connection". FIXES: (1) the owner now reads
+        //      every kidDiag CHANGE and every kidCandidates growth as a
+        //      LIVENESS PROOF and extends the connect deadline (max 3
+        //      extensions — bounded, CONNECTED still cancels instantly,
+        //      generation-guarded so a stale interleaved timer can never
+        //      kill a live session); (2) the kid's offer-publish ladder now
+        //      writes a kidDiag HEARTBEAT per failed attempt ("attempt N/3
+        //      failed (Firestore said: …) — retrying") — the very signal
+        //      fix (1) listens for, and a richer failure report; (3) the
+        //      kid's A3-poll channel kick is no longer one-shot (re-kick at
+        //      every 3rd consecutive dead read, max 3 — the CLK stalls
+        //      outlive a single re-dial); (4) the owner's answer-publish
+        //      ladder re-arms the deadline per attempt so the deadline
+        //      cannot fire mid-ladder and race the ladder's own honest
+        //      verdict; (5) HONEST PATH TEXT — a session carried by the
+        //      TURN relay no longer calls itself "Direct connection live"
+        //      (the CLK reality: owner 4G CGNAT + kid ISP NAT block every
+        //      direct pair, every session relays; the screen used to say
+        //      "Direct" and "Path: … relay" in the same sentence). NO wire
+        //      change, NO rules change, NO manifest change — every fix is
+        //      inside the two realtime classes + the sender's status text.
+        versionCode = 159
+        versionName = "1.23.41"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

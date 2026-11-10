@@ -276,7 +276,13 @@ internal class SenderRealtimeController(
                                 "live" -> cur.copy(
                                     rt = r.copy(
                                         phase = "live",
-                                        statusText = "Direct connection live — this is REALTIME ($label).",
+                                        // v1.23.41: neutral until the PAIR
+                                        // verdict lands (onPairInfo, a beat
+                                        // later) — calling every session
+                                        // "Direct connection live" while the
+                                        // selected pair was a TURN relay was
+                                        // a lie the field saw every day.
+                                        statusText = "Connection live — this is REALTIME ($label).",
                                     )
                                 )
                                 "stopped" -> {
@@ -342,9 +348,27 @@ internal class SenderRealtimeController(
                     updateState { cur ->
                         val r = cur.rt
                         if (!r.active) return@updateState cur
+                        // v1.23.41: HONEST PATH TEXT. The old line hardcoded
+                        // "Direct connection live" even when the selected
+                        // pair carried BOTH ends through the TURN relay — the
+                        // CLK-LX2 field reality (owner 4G CGNAT + kid ISP NAT
+                        // block every direct pair, every session relays), so
+                        // the screen said "Direct" and "Path: … relay…" in
+                        // the same sentence. Name the winning path plainly:
+                        // a relay session is a WORKING session, not a
+                        // degraded one — but it must not be called "direct".
+                        val relayed = info.contains("relay")
+                        val verdictText = if (relayed) {
+                            "Relay connection live — this is REALTIME ($label), " +
+                                "carried through the TURN relay (phone-to-phone " +
+                                "direct is blocked between these two networks " +
+                                "right now; everything still works)."
+                        } else {
+                            "Direct connection live — this is REALTIME ($label)."
+                        }
                         cur.copy(
                             rt = r.copy(
-                                statusText = "Direct connection live — this is REALTIME ($label). Path: $info"
+                                statusText = verdictText + " Path: $info"
                             )
                         )
                     }

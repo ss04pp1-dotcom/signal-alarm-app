@@ -309,6 +309,36 @@ class RealtimeClient(private val context: Context) {
      *  cannot reach CONNECTED fails honestly instead of dangling. */
     private var connectDeadline: Job? = null
 
+    /** v1.23.41 (the CLK-LX2 stall train, part 3): monotonic generation for
+     *  [connectDeadline]. The deadline is now (re-)armed from FIVE places
+     *  (createPcAndAnswer, the FAILED branch, the answer-publish ladder,
+     *  consumeSnapshot's kid-progress re-arm, teardown's cancel) on three
+     *  different threads; two interleaved cancel-then-launch pairs could
+     *  otherwise LEAK an armed timer that later kills a LIVE session. Every
+     *  scheduled body stands down unless it is still the NEWEST generation
+     *  (a stale timer firing late reads a mismatch and returns). */
+    private val deadlineGen = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** v1.23.41: the kid-progress fingerprint of the newest snapshot —
+     *  kidDiag + the kid's candidate count. A CHANGE means the kid phone is
+     *  ALIVE and still writing the session doc (its diag lands at every
+     *  ladder step: "answer received", "attempt 1 dead…", "attempt 2
+     *  started…", and its candidate flush batches grow the array). See
+     *  [deadlineExtensions]. */
+    @Volatile private var kidProgressMark: String = ""
+
+    /** v1.23.41: how many times the connect deadline has been EXTENDED on
+     *  kid progress (max [deadlineMaxExtensions]) — the re-arm is bounded
+     *  so a kid that keeps writing diag lines can never keep the owner
+     *  "connecting" forever; the kid-side watchdogs (40 s answer + the
+     *  10-min cap) bound the far end regardless. */
+    private val deadlineExtensions = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** v1.23.41: the extension budget — 3 extra × 35 s on top of the armed
+     *  deadline (≈ 140 s of total "connecting" tolerance for a kid that is
+     *  demonstrably alive and grinding through its ladders). */
+    private val deadlineMaxExtensions = 3
+
     /** v1.23.13 (realtime re-audit): the pc reached CONNECTED at least once
      *  — the mid-stream link-loss watchdog below only applies from then on
      *  (a PRE-connect FAILED is the relay-retry path's business, unchanged). */
@@ -496,6 +526,37 @@ class RealtimeClient(private val context: Context) {
              */
             suspend fun consumeSnapshot(session: RtSession) {
                 lastSession = session
+                // v1.23.41 (the CLK-LX2 stall train, part 3): KID-PROGRESS
+                // DEADLINE EXTENSION. The 35 s connect deadline used to
+                // re-arm ONLY on a new offer — but on a stall-prone network
+                // the kid can be alive and grinding through its ladders
+                // (offer publish 3x ≈ 30 s, then the relay-retry rebuild)
+                // WITHOUT a new offer reaching us yet; the deadline then
+                // killed a session whose rescue was seconds away (the
+                // "realtime bar bar failed" shape of 2026-11-10: kid relay=36
+                // candidates flowing, owner verdict "network is blocking").
+                // The kid's OWN writes are the liveness proof this side can
+                // SEE: kidDiag changes at every ladder step and every
+                // candidate flush grows kidCandidates. Each change extends
+                // the deadline once, bounded by [deadlineMaxExtensions] (3),
+                // and only after we have ANSWERED (before that the wake
+                // budget — not this deadline — owns the waiting). CONNECTED
+                // still cancels instantly via [cancelConnectDeadline].
+                if (answeredOffer != null && !stopped && !gotRtt) {
+                    val mark = (session.kidDiag ?: "") + "#" + session.kidCandidates.size
+                    if (mark != kidProgressMark) {
+                        kidProgressMark = mark
+                        if (deadlineExtensions.incrementAndGet() <= deadlineMaxExtensions) {
+                            Log.i(
+                                TAG,
+                                "kid progress (diag/candidates changed) — extending " +
+                                    "the connect deadline (" +
+                                    deadlineExtensions.get() + "/" + deadlineMaxExtensions + ")"
+                            )
+                            scheduleConnectDeadline()
+                        }
+                    }
+                }
                 // v1.21.11 (connection audit): capture the kid's shared
                 // credentials the moment they appear — same pattern as the
                 // kid's ownerIceJson. The kid publishes kidIce BEFORE its
@@ -554,6 +615,14 @@ class RealtimeClient(private val context: Context) {
                         if (!stopped && answeredOffer != offer) {
                             val isRetry = answeredOffer != null
                             answeredOffer = offer
+                            // v1.23.41: baseline the kid-progress fingerprint
+                            // AT THE ANSWER — the snapshot that carries this
+                            // offer also carries the kid's current diag +
+                            // candidates; without this baseline the very next
+                            // snapshot would burn one of the 3 deadline
+                            // extensions on state that predates our answer.
+                            kidProgressMark =
+                                (session.kidDiag ?: "") + "#" + session.kidCandidates.size
                             // v1.13.0: the phone is UP and offering — tell the owner
                             // (also stops the cold-wake retry loop; further pushes
                             // are pointless once the session exists).
@@ -960,6 +1029,22 @@ class RealtimeClient(private val context: Context) {
                                                                             "${res.exceptionOrNull()?.message}"
                                                                     )
                                                                     if (attempt >= 3) break
+                                                                    // v1.23.41: the deadline
+                                                                    // was armed at pc creation
+                                                                    // — 35 s can expire MID-
+                                                                    // LADDER (worst ladder:
+                                                                    // 8+2+8+4 = 22 s before
+                                                                    // the last attempt even
+                                                                    // starts) and race this
+                                                                    // loop's own honest fail
+                                                                    // with the misleading
+                                                                    // "network is blocking"
+                                                                    // verdict. Re-arm per
+                                                                    // attempt (gen-guarded,
+                                                                    // see deadlineGen) so
+                                                                    // the LADDER's verdict is
+                                                                    // the one that lands.
+                                                                    scheduleConnectDeadline()
                                                                     if (RealtimeSignaling.isRpcTimeout(res)) {
                                                                         Log.w(
                                                                             TAG,
@@ -1050,7 +1135,10 @@ class RealtimeClient(private val context: Context) {
                         // after a WiFi hand-off, or the kid's relay retry made
                         // it through).
                         linkLossDeadline?.cancel()
-                        connectDeadline?.cancel()
+                        // v1.23.41: gen-bumped cancel — stands down every
+                        // armed deadline body, including any a racing re-arm
+                        // leaked (see deadlineGen).
+                        cancelConnectDeadline()
                         // Re-assert the output route at media start — some
                         // ROMs reset routing when the audio unit spins up.
                         if (routedAudio) RtAudioRoute.apply(context, speakerPref)
@@ -1643,12 +1731,18 @@ class RealtimeClient(private val context: Context) {
      * the moment CONNECTED arrives. This is what finally ends the
      * "connecting forever" hang — the session either connects or fails
      * with the REAL reason.
+     *
+     * v1.23.41: generation-guarded (see [deadlineGen]) — with the new
+     * re-arm sites a stale interleaved timer must never be able to kill a
+     * LIVE session; only the NEWEST generation's body runs its verdict.
      */
     private fun scheduleConnectDeadline() {
+        val gen = deadlineGen.incrementAndGet()
         connectDeadline?.cancel()
         connectDeadline = scope.launch {
             delay(Realtime.RT_CONNECT_TIMEOUT_MS)
             if (stopped) return@launch
+            if (gen != deadlineGen.get()) return@launch // superseded — stand down
             stopped = true
             listener?.onPhase(
                 "failed",
@@ -1664,6 +1758,18 @@ class RealtimeClient(private val context: Context) {
             }
             teardown()
         }
+    }
+
+    /**
+     * v1.23.41: cancel the connect deadline AND retire every armed body —
+     * bumping the generation stands down any timer a racing re-arm leaked,
+     * so a live session can never be shot by a stale deadline (see
+     * [deadlineGen]). Called at CONNECTED and at teardown.
+     */
+    private fun cancelConnectDeadline() {
+        deadlineGen.incrementAndGet()
+        connectDeadline?.cancel()
+        connectDeadline = null
     }
 
     /**
@@ -2246,7 +2352,9 @@ class RealtimeClient(private val context: Context) {
         if (tornDown) return
         tornDown = true
         releaseSessionPower()
-        connectDeadline?.cancel()
+        // v1.23.41: gen-bumped cancel (see deadlineGen) — no leaked deadline
+        // body may outlive the session.
+        cancelConnectDeadline()
         // v1.23.13 (realtime re-audit): the mid-stream loss watchdog dies
         // with the session — scope.cancel() below would catch it too, but an
         // explicit cancel keeps the invariant readable.
