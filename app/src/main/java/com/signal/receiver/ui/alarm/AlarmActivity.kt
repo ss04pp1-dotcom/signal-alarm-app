@@ -179,7 +179,23 @@ private fun AlarmScreen(
     // finish() while the siren kept ringing somewhere behind it — the same
     // stranded-siren hazard the kid path already guards against. Back =
     // stop on every ringing path now.
-    BackHandler(enabled = !isMessageOnly) { onStop() }
+    // v1.23.42 (owner request "kono vabe stop button kete gele alarm o
+    // bondho hoye jabe"): REVERSED for the KID stop UI — the holder was
+    // silencing the alarm by pressing back, which made the whole point of
+    // the alarm (ring until acknowledged) defeatable in one tap. The siren
+    // now survives EVERY dismissal of this screen, and AlarmService's
+    // relaunch ladder (startKidStopUiLoop) brings the screen back within
+    // ~2 s while it rings — the stranded-siren concern that justified
+    // back=stop is covered structurally now. So on the kid UI back is
+    // SWALLOWED: the only ways out are the STOP button, the owner's remote
+    // STOP, or the 5-minute auto-stop. The OWNER path keeps back=stop
+    // (v1.23.33 L-42): the owner's own phone always has the notification
+    // to fall back to, and the owner is the one who armed the alarm.
+    BackHandler(enabled = !isMessageOnly) {
+        // v1.23.42: on the KID stop UI back is swallowed — see the note
+        // above; only the owner path keeps back = stop.
+        if (!isKidStop) onStop()
+    }
     val bgColor = if (isMessageOnly) Color(0xFF0A101A) else Color(0xFF1A0A0A)
     val accentColor = if (isMessageOnly) Color(0xFF1976D2) else Color(0xFFD32F2F)
     val glowColor = accentColor.copy(alpha = 0.15f)

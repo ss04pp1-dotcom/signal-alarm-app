@@ -949,8 +949,26 @@ android {
         //      "Direct" and "Path: … relay" in the same sentence). NO wire
         //      change, NO rules change, NO manifest change — every fix is
         //      inside the two realtime classes + the sender's status text.
-        versionCode = 159
-        versionName = "1.23.41"
+        // v1.23.42 (owner request "Ei 2ta kaj i age valo vabe koro"):
+        // (1) THE UNDEFEATABLE SIREN — the kid stop screen's back gesture
+        //      no longer stops the alarm (the holder was silencing it in
+        //      one tap), and AlarmService re-launches the stop screen
+        //      every 2 s while the siren rings (KID_STOP_UI_RELAUNCH_MS):
+        //      HOME/dismissal can neither silence the alarm nor strand it
+        //      without a STOP button. STOP button / remote STOP / the
+        //      5-min cap remain the only exits.
+        // (2) THE HONEST REALTIME VERDICT — the connect deadline no longer
+        //      blanket-blames "the network is blocking the connection":
+        //      when the kid's latched diag never carried "answer received"
+        //      (the 2026-11-10 CLK-LX2 stall signature — candidates
+        //      flowing, reads dead), the report now says the kid's CLOUD
+        //      LINK stalled and drops the wrong "try mobile data" advice;
+        //      a refused retry-offer publish gets its own line too.
+        //      Relay-vs-direct itself is unchanged (relay remains a
+        //      fully working path, just honest-labeled since v1.23.41).
+        // NO wire change, NO rules change, NO manifest change.
+        versionCode = 160
+        versionName = "1.23.42"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

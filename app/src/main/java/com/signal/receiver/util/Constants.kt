@@ -89,6 +89,16 @@ object Constants {
     // AlarmService.acquireWakeLock so the auto-stop Handler always fires
     // while the CPU is held.
     const val ALARM_AUTO_STOP_MS = 5 * 60 * 1000L        // 5 min
+    // v1.23.42 (owner request "stop button kete gele alarm o bondho hoye
+    // jabe"): the KID stop-UI relaunch cadence. While the siren rings,
+    // AlarmService re-launches the full-screen stop screen every 2 s if
+    // it is not up (the kid pressed HOME / the screen was dismissed) —
+    // the ringing itself always carries a reachable STOP button, so no
+    // dismissal can ever strand the siren OR silence it. Short enough
+    // that the screen feels inescapable, long enough that an
+    // already-visible screen is not hammered (singleInstance launch =
+    // a cheap onNewIntent refresh).
+    const val KID_STOP_UI_RELAUNCH_MS = 2_000L           // 2 s
     // --- Local storage file names ---
     const val DIR_PROCESSED = "processed_signals"
     const val DIR_HISTORY = "history"

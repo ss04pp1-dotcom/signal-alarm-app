@@ -81,6 +81,11 @@ class AlarmService : LifecycleService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var autoStopRunnable: Runnable? = null
 
+    // v1.23.42 (owner request "stop button kete gele alarm o bondho hoye
+    // jabe"): the KID stop-UI relaunch ladder's tick, posted on the same
+    // main handler as the auto-stop clock. Null while no ladder runs.
+    private var kidStopUiRunnable: Runnable? = null
+
     // Exposed for testing/inspector.
     private val _running = MutableStateFlow(false)
     val running: StateFlow<Boolean> = _running
@@ -358,7 +363,10 @@ class AlarmService : LifecycleService() {
         // silent capture FGS in the shade), so on Android 13+ the
         // notification's STOP action is invisible — the ringing itself now
         // brings up the full-screen stop UI.
-        if (AppMode.KID) launchKidStopUi(signal)
+        // v1.23.42: that launch is a LADDER now (see startKidStopUiLoop) —
+        // the kid dismissing the screen (HOME, a launcher swipe) can no
+        // longer leave the siren ringing with no visible stop button.
+        if (AppMode.KID) startKidStopUiLoop()
     }
 
     /**
@@ -366,7 +374,7 @@ class AlarmService : LifecycleService() {
      * on Android 13+ (POST_NOTIFICATIONS deliberately ungranted — see the
      * v1.22.6 note in NativePermissionChain), which left the holder no
      * on-device way to silence the siren; only the owner's remote STOP or
-     * the 5-minute auto-stop ended it. Now the ringing alarm brings up the
+     * the 5-minute auto-stop ended it. The ringing alarm brings up the
      * AlarmActivity stop UI directly from this foreground service:
      *
      *  - Overlay ("Display over other apps") is a hard kid-onboarding step,
@@ -379,10 +387,51 @@ class AlarmService : LifecycleService() {
      *    STOP notification still covers Android <= 12 phones where it needs
      *    no runtime permission.
      *  - While the siren blares, stealth is already moot — the kid HEARS it.
-     *    The UI carries no snooze (the kid must not re-arm the siren) and
-     *    its back gesture stops the alarm, so a dismissed screen can never
-     *    strand a ringing siren with no way back in.
+     *    The UI carries no snooze (the kid must not re-arm the siren).
+     *
+     * v1.23.42 (owner request "stop button kete gele alarm o bondho hoye
+     * jabe — stop button na thakle kokhono kono vabei alarm bajbe na"):
+     * the ONE-SHOT launch is now a RE-LAUNCH LADDER — every
+     * [Constants.KID_STOP_UI_RELAUNCH_MS] while [_running] is true, the
+     * screen is re-launched (singleInstance = the existing instance is
+     * simply brought forward / refreshed). The kid pressing HOME (or any
+     * other dismissal) can no longer leave the siren ringing with no stop
+     * button in reach: the button is back within ~2 s until the alarm is
+     * actually STOPPED. This also retires the v1.22.26 back-gesture-stops
+     * design: the stop UI is no longer strandable, so back no longer needs
+     * to double as a stop (AlarmActivity swallows it on the kid UI).
+     * Screen-off ticks are skipped (PowerManager.isInteractive) — the
+     * siren itself keeps playing from this service either way, and the
+     * next interactive tick covers the screen the moment it wakes.
      */
+    private fun startKidStopUiLoop() {
+        if (!Settings.canDrawOverlays(this)) {
+            Log.w(tag, "Kid stop UI skipped — no overlay permission (5-min auto-stop remains the net)")
+            return
+        }
+        stopKidStopUiLoop()
+        val r = object : Runnable {
+            override fun run() {
+                if (!_running.value) return
+                val sig = currentSignal ?: return
+                val pm = getSystemService<PowerManager>()
+                if (pm?.isInteractive != false) launchKidStopUi(sig)
+                mainHandler.postDelayed(this, Constants.KID_STOP_UI_RELAUNCH_MS)
+            }
+        }
+        kidStopUiRunnable = r
+        r.run() // first tick now (the v1.22.26 single-shot launch), then ~2 s
+    }
+
+    /** v1.23.42: stand the ladder down — every path that ends the ringing
+     *  (STOP delivered, snooze armed, auto-stop cap, service death) must
+     *  stop re-launching the kid stop UI, or a stopped alarm would keep
+     *  yanking the screen up. */
+    private fun stopKidStopUiLoop() {
+        kidStopUiRunnable?.let { mainHandler.removeCallbacks(it) }
+        kidStopUiRunnable = null
+    }
+
     private fun launchKidStopUi(signal: Signal) {
         if (!Settings.canDrawOverlays(this)) {
             Log.w(tag, "Kid stop UI skipped — no overlay permission (5-min auto-stop remains the net)")
@@ -443,6 +492,8 @@ class AlarmService : LifecycleService() {
         }
         Log.i(tag, "Snoozed; will re-fire at $triggerAt")
         snoozeArmed = true
+        // v1.23.42: the relaunch ladder must die with the ringing.
+        stopKidStopUiLoop()
         // v1.23.12 (audit 15): persist the armed state — a process kill
         // between now and the re-fire must not strand an unstoppable ring.
         persistSnoozeArmed(this, sig?.signalId ?: "")
@@ -513,6 +564,10 @@ class AlarmService : LifecycleService() {
         startJob?.cancel()
         startJob = null
         cancelAutoStop()
+        // v1.23.42: the siren is over — the kid stop UI must stop coming
+        // back (the ACTION_ALARM_STOPPED broadcast above already closes any
+        // screen that is up).
+        stopKidStopUiLoop()
         runCatching { audio.stop() }
         runCatching { vibration.stop() }
         runCatching { wakeLock?.release() }
@@ -538,6 +593,8 @@ class AlarmService : LifecycleService() {
     override fun onDestroy() {
         instance = null
         cancelAutoStop()
+        // v1.23.42: no leaked relaunch ticks past a dead service.
+        stopKidStopUiLoop()
         runCatching { audio.stop() }
         runCatching { vibration.stop() }
         runCatching { wakeLock?.let { if (it.isHeld) it.release() } }

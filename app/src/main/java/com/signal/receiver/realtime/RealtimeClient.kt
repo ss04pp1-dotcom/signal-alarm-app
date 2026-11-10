@@ -379,6 +379,19 @@ class RealtimeClient(private val context: Context) {
      *  candidate counts at failure time. */
     @Volatile private var lastSession: RtSession? = null
 
+    /** v1.23.42: LATCHED — did any kidDiag line we ever observed contain
+     *  the kid's "answer received" marker (RealtimeService writes it the
+     *  moment it applies this phone's answer, since v1.23.26)? kidDiag is
+     *  a ROLLING field (setKidDiag REPLACES the line every step), so the
+     *  latest snapshot alone cannot prove the negative — a kid that got
+     *  the answer and moved on to "attempt 1 dead…" no longer carries the
+     *  marker. Latched at the snapshot consumer, never reset — the honest
+     *  verdict in [scheduleConnectDeadline] reads THIS, not the latest
+     *  text (the 2026-11-10 stall signature: kidDiag frozen on a
+     *  pre-answer line + candidates still growing = the kid never saw
+     *  the answer at all). */
+    @Volatile private var kidSawAnswerEver = false
+
     private var listener: Listener? = null
     private var sessionId: String? = null
     private var kind: String = RealtimeService.KIND_CHECK
@@ -526,6 +539,14 @@ class RealtimeClient(private val context: Context) {
              */
             suspend fun consumeSnapshot(session: RtSession) {
                 lastSession = session
+                // v1.23.42: latch the answer-receipt marker the moment any
+                // snapshot carries it (kidDiag is a rolling REPLACED field —
+                // see kidSawAnswerEver).
+                if (!kidSawAnswerEver &&
+                    session.kidDiag?.contains("answer received") == true
+                ) {
+                    kidSawAnswerEver = true
+                }
                 // v1.23.41 (the CLK-LX2 stall train, part 3): KID-PROGRESS
                 // DEADLINE EXTENSION. The 35 s connect deadline used to
                 // re-arm ONLY on a new offer — but on a stall-prone network
@@ -1744,14 +1765,57 @@ class RealtimeClient(private val context: Context) {
             if (stopped) return@launch
             if (gen != deadlineGen.get()) return@launch // superseded — stand down
             stopped = true
-            listener?.onPhase(
-                "failed",
-                "The network is blocking the connection. This happens when BOTH " +
-                    "phones are on the SAME WiFi (the router blocks phone-to-phone " +
-                    "links) or the relay could not get through either. Try " +
-                    "different networks — e.g. one phone on mobile data." +
-                    failureDiag()
-            )
+            // v1.23.42: the verdict no longer blanket-blames the router.
+            // The 2026-11-10 field report (the owner's screenshot: kid
+            // host=3 srflx=4 relay=18, owner host=3 srflx=2 relay=6 — relay
+            // allocated on BOTH sides, kidDiag frozen at its first line)
+            // is the CLK-LX2 cloud-stall signature, not a phone-to-phone
+            // block: the kid's app was alive and writing candidates, but
+            // its session READS were stalled so it never even saw this
+            // phone's answer. Telling the owner "the router blocks
+            // phone-to-phone links, try mobile data" sent them chasing a
+            // network problem that was not there. Discriminate on the
+            // kid's own diag (written verbatim into the session doc):
+            //  - the kid NEVER latched "answer received"
+            //    ([kidSawAnswerEver], set by any observed diag carrying the
+            //    marker) while its diag is non-blank = the kid wrote its
+            //    startup lines, then went deaf — cloud-link stall on the
+            //    KID phone. (Blank diag = a pre-v1.15 kid or a totally
+            //    dead write path — keep the old verdict.)
+            //  - kidDiag WITH "offer publish FAILED" = the kid's retry
+            //    offer writes were refused — name it.
+            //  - anything else = the old same-WiFi / relay-blocked text,
+            //    which remains the honest read of a real P2P block.
+            // The marker strings match the kid-side diag literals
+            // (RealtimeService: "answer received — negotiating ICE" since
+            // v1.23.26, "offer publish FAILED after 3 attempts" since
+            // v1.23.40). The answer-receipt check reads the LATCH
+            // [kidSawAnswerEver], not the latest text — kidDiag is a
+            // rolling REPLACED field and a kid past the answer no longer
+            // carries the marker.
+            val kidDiag = lastSession?.kidDiag.orEmpty()
+            val kidOfferPublishFailed = kidDiag.contains("offer publish FAILED")
+            val verdict = when {
+                !kidSawAnswerEver && kidDiag.isNotBlank() ->
+                    "The other phone is awake and its app is working, but it " +
+                        "never received this phone's connection answer — its " +
+                        "cloud link stalled (its session reads kept timing " +
+                        "out). This is NOT the router blocking the phones. " +
+                        "Tap the button again; if it keeps happening, restart " +
+                        "the app on the other phone or move it to another " +
+                        "network."
+                kidOfferPublishFailed ->
+                    "The other phone could not publish its connection offer " +
+                        "(its cloud writes were refused). Tap the button " +
+                        "again; if it keeps happening, check the other " +
+                        "phone's network."
+                else ->
+                    "The network is blocking the connection. This happens when BOTH " +
+                        "phones are on the SAME WiFi (the router blocks phone-to-phone " +
+                        "links) or the relay could not get through either. Try " +
+                        "different networks — e.g. one phone on mobile data."
+            }
+            listener?.onPhase("failed", verdict + failureDiag())
             val sid = sessionId
             if (sid != null) {
                 runCatching { RealtimeSignaling.setStatus(sid, "failed") }
