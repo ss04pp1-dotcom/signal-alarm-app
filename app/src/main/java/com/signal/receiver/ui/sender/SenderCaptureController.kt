@@ -6,6 +6,7 @@ import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.realtime.RealtimeSignaling
 import com.signal.receiver.storage.OwnerMediaStore
+import com.signal.receiver.util.FileTransfer
 import com.signal.receiver.util.PayloadCrypto
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -568,9 +569,72 @@ internal class SenderCaptureController(
                 )
                 return@launch
             }
+            // v1.23.40 WAKE NUDGE LADDER (port of the unshipped v1.23.33
+            // post-mortem, riding on the v1.23.37 last-chance ladder): the
+            // 45 s ceiling used to end in the verdict below while the
+            // frozen-ROM clock (measured on the kid CLK-LX2) can hold the
+            // FIRST push for 2-6 MINUTES — the owner's "works after long
+            // idle, never the second time" report: the first command
+            // cold-starts a DEAD process (instant), the second lands on a
+            // FROZEN one (minutes late). Instead of giving up, send fresh
+            // wake_nudge pushes (the realtime ladder's one-shot twin — see
+            // FileTransfer.NUDGE_*): any push that penetrates wakes the
+            // kid, its FCM presence tick runs catch-up, and the ORIGINAL
+            // screenshot command dispatches — the observers above are
+            // still attached, so the picture shows the moment it lands.
+            // No double capture: the nudge carries no command of its own.
+            // Each round ALSO does a bounded one-shot read — the
+            // starved-watch shape the v1.23.37 ladder caught once can recur
+            // on every round (the observer stream can stay starved for
+            // minutes on this ROM).
+            var nudges = 0
+            while (nudges < FileTransfer.NUDGE_MAX_SENDS) {
+                nudges++
+                runCatching {
+                    kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                        app.firestoreRepository.sendSignal(
+                            title = "Wake nudge",
+                            message = "nudge",
+                            type = SignalType.wake_nudge,
+                            targetDeviceId = readState().targetDeviceId,
+                        )
+                    }
+                }
+                if (!finished.get() && !stale()) {
+                    updateState { it.copy(
+                        resultText = "Still waking the other phone — fresh wake push " +
+                            "$nudges/${FileTransfer.NUDGE_MAX_SENDS} sent (a deeply frozen " +
+                            "phone can take a few minutes; the screenshot appears the " +
+                            "moment it wakes)…",
+                    ) }
+                }
+                kotlinx.coroutines.delay(FileTransfer.NUDGE_INTERVAL_MS)
+                if (finished.get() || stale()) return@launch
+                once = runCatching {
+                    app.firestoreRepository.readSignalResultOnce(signalId)
+                }.getOrNull()
+                b64 = once?.screenshotBase64
+                if (b64 != null) {
+                    deliver(b64)
+                    return@launch
+                }
+                val stNudge = once?.status?.lowercase()
+                if (stNudge == SignalStatus.failed.name ||
+                    stNudge == SignalStatus.expired.name
+                ) {
+                    finish(
+                        screenshotFailureText(once?.failReason),
+                        error = true, wipe = false,
+                    )
+                    return@launch
+                }
+            }
             finish(
-                "No screenshot arrived — the receiver phone may be " +
-                    "offline or its app was closed. Try again.",
+                "No screenshot arrived — the phone stayed silent through " +
+                    "${FileTransfer.NUDGE_MAX_SENDS} wake pushes. It may be offline or " +
+                    "force-closed, or its battery manager is freezing it " +
+                    "(Huawei/EMUI: Battery → App launch → this app → Manage manually, " +
+                    "all three toggles on). Try again.",
                 error = true, wipe = false,
             )
         }

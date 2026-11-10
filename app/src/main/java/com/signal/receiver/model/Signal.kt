@@ -37,6 +37,7 @@ data class Signal(
         SignalType.both -> "Message + Alarm"
         SignalType.stop -> "Stop"
         SignalType.account_link -> "Account link"
+        SignalType.wake_nudge -> "Wake nudge"
         else -> type.name
     }
 }

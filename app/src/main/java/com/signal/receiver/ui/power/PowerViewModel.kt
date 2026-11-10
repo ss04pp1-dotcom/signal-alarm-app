@@ -7,6 +7,7 @@ import com.signal.receiver.admin.AdminPowers
 import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
+import com.signal.receiver.util.FileTransfer
 import com.signal.receiver.util.Presence
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -501,6 +502,93 @@ class PowerViewModel(
                 if (state.compareAndSet(0, 1)) {
                     _ui.update { it.copy(
                         resultText = interimText + probeTargetSeenSuffix(targetId),
+                        isError = false,
+                        isWarning = true,
+                        resultKey = key,
+                    ) }
+                }
+            }
+            // v1.23.40 WAKE NUDGE LADDER (port of the unshipped v1.23.33
+            // post-mortem, merged onto the late-verdict watch): the
+            // frozen-ROM clock measured on the kid CLK-LX2 holds the FIRST
+            // push for 2-6 MINUTES — a one-shot admin_power signal that hit
+            // that window used to sit on "Sent — waiting…" until the 24 h
+            // TTL. This ladder sends fresh wake_nudge pushes (a dedicated
+            // type carrying NO command — no double apply): any push that
+            // penetrates wakes the kid, its FCM presence tick runs
+            // catch-up, and the ORIGINAL signal applies + confirms. It runs
+            // alongside the still-attached observer above (a late real
+            // result always wins via the 0/1 -> 2 CAS), and each round adds
+            // a bounded one-shot doc read — the v1.23.37 starved-watch
+            // guard, so a verdict that landed while the watch stream was
+            // starved still reaches the screen.
+            launch {
+                delay(120_000L)
+                var nudges = 0
+                while (nudges < FileTransfer.NUDGE_MAX_SENDS && state.get() != 2) {
+                    nudges++
+                    runCatching {
+                        withTimeoutOrNull(10_000L) {
+                            app.firestoreRepository.sendSignal(
+                                title = "Wake nudge",
+                                message = "nudge",
+                                type = SignalType.wake_nudge,
+                                targetDeviceId = targetId,
+                            )
+                        }
+                    }
+                    if (state.get() != 2) {
+                        _ui.update { it.copy(
+                            resultText = "Still waking that phone — fresh wake push " +
+                                "$nudges/${FileTransfer.NUDGE_MAX_SENDS} sent (a deeply frozen " +
+                                "phone can take a few minutes; the setting applies the " +
+                                "moment it wakes)…",
+                            isError = false,
+                            isWarning = false,
+                            resultKey = key,
+                        ) }
+                    }
+                    delay(FileTransfer.NUDGE_INTERVAL_MS)
+                    if (state.get() == 2) break
+                    val once = runCatching {
+                        app.firestoreRepository.readSignalResultOnce(signalId)
+                    }.getOrNull()
+                    val st = once?.status?.lowercase()
+                    when (st) {
+                        SignalStatus.delivered.name ->
+                            if (state.compareAndSet(0, 2) || state.compareAndSet(1, 2)) {
+                                _ui.update { it.copy(
+                                    resultText = deliveredText, isError = false, isWarning = false,
+                                    resultKey = key,
+                                ) }
+                            }
+                        SignalStatus.failed.name ->
+                            if (state.compareAndSet(0, 2) || state.compareAndSet(1, 2)) {
+                                _ui.update { it.copy(
+                                    resultText = failedPrefix + powerReasonText(once?.failReason),
+                                    isError = true, isWarning = false,
+                                    resultKey = key,
+                                ) }
+                            }
+                        SignalStatus.expired.name ->
+                            if (state.compareAndSet(0, 2) || state.compareAndSet(1, 2)) {
+                                _ui.update { it.copy(
+                                    resultText = expiredText,
+                                    isError = !expiredIsWarning, isWarning = expiredIsWarning,
+                                    resultKey = key,
+                                ) }
+                            }
+                    }
+                    if (state.get() == 2) gate.cancel()
+                }
+                if (state.get() != 2 && pendingObserve === gate) {
+                    _ui.update { it.copy(
+                        resultText = "That phone never confirmed — it stayed silent " +
+                            "through all wake pushes. The setting IS saved and applies " +
+                            "at its next check-in (within ~15 min of reconnecting); if it " +
+                            "stays silent for hours, its battery manager is likely " +
+                            "freezing it (Huawei/EMUI: Battery → App launch → this app → " +
+                            "Manage manually, all three toggles on).",
                         isError = false,
                         isWarning = true,
                         resultKey = key,

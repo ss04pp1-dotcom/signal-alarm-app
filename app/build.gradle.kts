@@ -885,8 +885,39 @@ android {
         //      AdminHealthCard now shows the TRANSLATED powerErr
         //      (powerErrText — the same powerReasonText mapping the
         //      result line uses) instead of the raw machine string.
-        versionCode = 157
-        versionName = "1.23.39"
+        //
+        // v1.23.40 THE ONE-SHOT WAKE NUDGE LADDER (port of the unshipped
+        //      v1.23.33 CLK-LX2 post-mortem onto the v1.23.39 base —
+        //      owner reports: "onek shomoy por capture screenshot dile
+        //      khub druto ashe kintu 2nd bar ashe na" + "administration
+        //      power er eigula akhono waiting ei thake"): the realtime
+        //      chain has re-pushed FCM wakes for a frozen kid since
+        //      v1.13.0, but a ONE-SHOT command (screenshot / admin_power)
+        //      got exactly ONE push — on the frozen-ROM clock measured on
+        //      the kid (first push 2-6 MIN late), the second command hit
+        //      a FROZEN process while the first had cold-started a DEAD
+        //      one, so the screenshot ceiling expired at 45 s and the
+        //      Power card sat on "waiting" for the 24 h TTL. A new
+        //      wake_nudge SignalType carries NO command (no double
+        //      execution; old kids still wake + tick + catch-up — the
+        //      presence tick fires for ANY data payload before the
+        //      parse): the screenshot ceiling and the Power observer now
+        //      send fresh nudges while non-terminal (first at the old
+        //      ceiling, then every 75 s, 4 max ≈ 6 min of waking) with
+        //      honest progress text, per-round bounded one-shot doc reads
+        //      (the v1.23.37 starved-watch guard, on the power ladder
+        //      too), and the screenshot observer stays attached so a
+        //      recovered capture SHOWS. Realtime hardening rides along:
+        //      the offer-publish retry is now the candidate flush loop's
+        //      3-attempt ladder (2 s / 4 s) with the Firestore EXCEPTION
+        //      MESSAGE in the kidDiag, and all three pre-write-then-
+        //      cancel failure paths (offer publish / answer watchdog /
+        //      control display wake) cancel FIRST with the honest reason
+        //      — the kid's own latency-compensated "failed" echo used to
+        //      beat the cancel and blame "the owner's app stopped the
+        //      session" while the owner had done nothing.
+        versionCode = 158
+        versionName = "1.23.40"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

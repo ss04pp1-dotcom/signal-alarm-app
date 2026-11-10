@@ -1107,6 +1107,19 @@ object SignalHandler {
                 }
             }
 
+            // v1.23.40 ONE-SHOT WAKE NUDGE — deliberately EMPTY. This signal
+            // is the owner's automated re-push for a one-shot command that
+            // hit a frozen-ROM window (see SignalType.wake_nudge): by the
+            // time this branch runs, the wake already happened — the FCM
+            // delivery (or the fallback listener / catch-up that found this
+            // doc) started the process, FcmService's presence tick ran
+            // SignalsListener.catchUp, and the ORIGINAL still-waiting command
+            // (screenshot / admin_power / …) dispatched through its own
+            // branch. Nothing to execute here — the tail below marks the
+            // nudge delivered so its doc never reads "waiting…" on the
+            // owner's History.
+            SignalType.wake_nudge -> { /* pure wake — see above */ }
+
             // v1.9.0 CALLS + SMS — kid returns who called / texted (last 50
             // calls + 50 SMS, encrypted into this signal doc; the owner's
             // app displays it and wipes the cloud copy — usage_report flow).

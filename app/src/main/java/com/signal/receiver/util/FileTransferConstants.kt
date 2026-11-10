@@ -44,4 +44,25 @@ object FileTransfer {
     const val WAKE_RETRY_MAX_PUSHES = 7
     /** File manager: lighter budget (3 pushes ≈ 50 s). */
     const val FILES_WAKE_MAX_PUSHES = 3
+
+    // --- v1.23.40 ONE-SHOT WAKE NUDGE -------------------------------------
+    // THE GAP THIS CLOSES (port of the unshipped v1.23.33 post-mortem,
+    // riding on the v1.23.39 late-verdict watch): the cold-wake ladder
+    // above protects REALTIME and LIVE — but a ONE-SHOT command (screenshot
+    // / admin power) got a single FCM push and nothing else. On the same
+    // frozen-ROM clock the field measured (CLK-LX2: first push 2-6 MINUTES
+    // late, any push that penetrates wakes the process, the next lands in
+    // ~2 s), a one-shot that hits the frozen window simply vanished: the
+    // owner's 45 s screenshot ceiling expired, the Power card sat on
+    // "waiting…" for the 24 h TTL. The nudge is a dedicated wake_nudge
+    // SIGNAL (not a re-send of the command — no double execution): its
+    // high-priority FCM push wakes the kid, FcmService's presence tick
+    // runs catchUp on the spot, and the STILL-WAITING original command
+    // dispatches through the normal path. Old kid apps that cannot parse
+    // the new type still wake + tick (the presence tick fires for ANY
+    // data payload before the parse).
+    /** Gap between automatic one-shot wake nudges. */
+    const val NUDGE_INTERVAL_MS = 75_000L
+    /** Screenshot / power: up to 4 nudges ≈ 5 extra minutes of waking. */
+    const val NUDGE_MAX_SENDS = 4
 }

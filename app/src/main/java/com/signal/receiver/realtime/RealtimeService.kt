@@ -763,16 +763,42 @@ class RealtimeService : LifecycleService() {
                         // write loss, offline blip) left the owner waiting
                         // for an offer that would never come while our 40 s
                         // answer watchdog burned to a fake "could not start
-                        // the connection" verdict. One retry, then the honest
-                        // end: the diag names the real cause on the owner's
-                        // failure report (it shows kidDiag verbatim).
+                        // the connection" verdict. The honest end: the diag
+                        // names the real cause on the owner's failure report
+                        // (it shows kidDiag verbatim).
+                        // v1.23.40 (port of the unshipped v1.23.33
+                        // post-mortem): the old ONE retry 1.5 s apart was
+                        // far too eager — the failed session carried 36
+                        // delivered relay candidates plus a SUCCESSFUL
+                        // kidDiag write around the two refused offer writes,
+                        // i.e. the write path recovered seconds later and
+                        // the session died anyway. Same 3-attempt ladder
+                        // the candidate flush loop uses (2 s / 4 s backoff),
+                        // and the diag now carries the EXCEPTION MESSAGE so
+                        // the owner's report names the actual Firestore
+                        // error (PERMISSION_DENIED / NOT_FOUND /
+                        // UNAVAILABLE …) instead of a generic "network
+                        // problem" guess. ORDER FIX: the cancel now
+                        // PRECEDES the terminal status write — the old
+                        // await-then-cancel let the kid's own
+                        // locally-echoed "failed" snapshot beat the cancel
+                        // through consumeSessionSnapshot, replacing the
+                        // honest stopReason with the misleading "the
+                        // owner's app stopped the session" (the owner had
+                        // done nothing; the 2026-11-09 field report).
                         eScope.launch {
-                            val res = RealtimeSignaling.publishOffer(sessionId, sdp)
-                            if (res.isFailure) {
+                            var lastErr: String? = null
+                            var published = false
+                            for (attempt in 1..3) {
+                                val res = RealtimeSignaling.publishOffer(sessionId, sdp)
+                                if (res.isSuccess) {
+                                    published = true
+                                    break
+                                }
+                                lastErr = res.exceptionOrNull()?.message ?: "no message"
                                 Log.w(
                                     TAG,
-                                    "offer publish failed " +
-                                        "(${res.exceptionOrNull()?.message}) — one retry"
+                                    "offer publish attempt $attempt/3 failed ($lastErr)"
                                 )
                                 // v1.23.34: a deadline TIMEOUT (not a fast
                                 // Firestore error) means the channel is
@@ -782,17 +808,17 @@ class RealtimeService : LifecycleService() {
                                 if (RealtimeSignaling.isRpcTimeout(res)) {
                                     runCatching { RealtimeSignaling.kickChannel() }
                                 }
-                                delay(1_500L)
-                                if (RealtimeSignaling.publishOffer(sessionId, sdp).isFailure) {
-                                    diag(
-                                        "offer publish FAILED — this phone could not " +
-                                            "write the session doc (network problem on " +
-                                            "the kid phone)"
-                                    )
-                                    runCatching {
-                                        RealtimeSignaling.setStatus(sessionId, "failed")
-                                    }
-                                    sessionScope.cancel("offer publish failed")
+                                if (attempt < 3) delay(2_000L * attempt)
+                            }
+                            if (!published) {
+                                diag(
+                                    "offer publish FAILED after 3 attempts — this phone " +
+                                        "could not write the session doc (Firestore said: " +
+                                        "$lastErr)"
+                                )
+                                sessionScope.cancel("offer publish failed")
+                                runCatching {
+                                    RealtimeSignaling.setStatus(sessionId, "failed")
                                 }
                             }
                         }
@@ -1168,7 +1194,14 @@ class RealtimeService : LifecycleService() {
                 }
                 if (pm?.isInteractive != true) {
                     diag("display would not light for control — failing honestly")
-                    runCatching { RealtimeSignaling.setStatus(sessionId, "failed") }
+                    // v1.23.40 (reason-race fix, port of the unshipped
+                    // v1.23.33 post-mortem): fire-and-forget + cancel first
+                    // — the awaited write let our own echoed "failed"
+                    // snapshot mislabel the stopReason as "session ended by
+                    // status" (see the watchdog C note).
+                    eScope.launch {
+                        runCatching { RealtimeSignaling.setStatus(sessionId, "failed") }
+                    }
                     currentEngine.get()?.sendControlError("display_wake_failed")
                     sessionScope.cancel("control display wake failed")
                     // Non-local return runs the finally below (engine stop,
@@ -1567,8 +1600,19 @@ class RealtimeService : LifecycleService() {
                                 "the offer — either the owner phone has not answered " +
                                 "or this phone's cloud connection is stalled"
                         )
-                        runCatching {
-                            RealtimeSignaling.setStatus(sessionId, "failed")
+                        // v1.23.40 (reason-race fix, port of the unshipped
+                        // v1.23.33 post-mortem): fire-and-forget the terminal
+                        // status on eScope, THEN cancel — the old awaited
+                        // setStatus let our OWN locally-echoed "failed"
+                        // snapshot arrive mid-await, and
+                        // consumeSessionSnapshot's
+                        // cancel("session ended by status") beat THIS cancel,
+                        // so the owner's report showed the false "the owner's
+                        // app stopped the session" instead of the honest
+                        // answer timeout. Same pattern the camera-error path
+                        // has used since v1.17.0.
+                        eScope.launch {
+                            runCatching { RealtimeSignaling.setStatus(sessionId, "failed") }
                         }
                         this@coroutineScope.cancel("no answer from owner (current engine)")
                         return@launch
@@ -1866,6 +1910,9 @@ class RealtimeService : LifecycleService() {
                 "the owner's side closed the direct link"
             raw == "session ended by status" ->
                 "the owner's app stopped the session"
+            raw == "offer publish failed" ->
+                "the receiver phone could not write its connection offer " +
+                    "to the cloud (its report below names the exact error)"
             raw == "no answer from owner (current engine)" ->
                 "the owner's answer never arrived (setup timed out)"
             raw == "control display wake failed" ->

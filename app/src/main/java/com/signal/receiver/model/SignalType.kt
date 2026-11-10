@@ -118,6 +118,22 @@ enum class SignalType {
      * phone missed while offline still applies within ~15 min.
      */
     admin_power,
+    /**
+     * v1.23.40 ONE-SHOT WAKE NUDGE (port of the unshipped v1.23.33
+     * post-mortem) — not a command: a dedicated FCM re-push for ONE-SHOT
+     * commands (screenshot / admin power) whose single original push hit a
+     * frozen ROM window (the realtime ladder has re-pushed for years;
+     * one-shots never did). Carries no payload and executes NOTHING on the
+     * kid: the high-priority push itself wakes the process, FcmService's
+     * presence tick immediately runs SignalsListener.catchUp, and the
+     * still-waiting ORIGINAL command dispatches through the normal path —
+     * no double execution. The kid handler marks it delivered so its doc
+     * never looks stuck (see SignalHandler). Old kid apps that cannot
+     * parse the type still wake + tick + catch up (the presence tick fires
+     * for ANY data payload before the parse check), so the nudge heals
+     * them too.
+     */
+    wake_nudge,
     /** v1.19.0 ACCOUNT LINK: the owner remotely delivers the shared account
      *  (email + password, RSA-encrypted to THIS device's public key) to a
      *  phone that has no account UI — the sold/kid flavor. The receiver
