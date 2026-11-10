@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""watch_ci_v1_23_40.py — poll the v1.23.40 CI run (commit 7270a18) until
+"""watch_ci_v1_23_40.py — poll the v1.23.40 CI run (commit 789c21fd0d74e651b7d621fc35b213b5b30583be) until
 it ends; print the conclusion + job steps (same mechanism as v1.23.30's)."""
 import json
 import subprocess
@@ -8,7 +8,7 @@ import time
 import urllib.request
 
 REPO = "ss04pp1-dotcom/signal-alarm-app"
-SHA = "7270a18"
+SHA = "789c21fd0d74e651b7d621fc35b213b5b30583be"
 
 
 def token():
