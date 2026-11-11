@@ -114,7 +114,13 @@ jobs:
           for APK in release/*.apk; do
             echo "== $APK =="
             BADGING="$("$AAPT" dump badging "$APK")"
-            echo "$BADGING" | head -4
+            # v1.23.44: was `| head -4` — head exits after 4 lines, and under
+            # `set -o pipefail` + `set -e` a lost race (head closing the pipe
+            # before echo's write finishes) fails the WHOLE step with
+            # "echo: write error: Broken pipe" (it killed the v1.23.44 kid
+            # APK's first verify run while the code itself was green). sed
+            # reads the ENTIRE stream — the writer can never get EPIPE.
+            echo "$BADGING" | sed -n '1,4p'
             # v1.23.33 (audit L-85): line-ANCHORED and closing-quote-terminated —
             # the old substring grep accepted attribute reordering and let
             # 'com.self.signalalarm.evil' pass as the expected package.
@@ -143,7 +149,9 @@ jobs:
               echo "::error::$APK: signature verification FAILED"
               exit 1
             }
-            echo "$CERTS" | head -3
+            # v1.23.44: same Broken-pipe race as the badging print above —
+            # sed instead of head.
+            echo "$CERTS" | sed -n '1,3p'
             # Zip integrity.
             unzip -t "$APK" > /dev/null || { echo "::error::$APK: zip check failed"; exit 1; }
           done
