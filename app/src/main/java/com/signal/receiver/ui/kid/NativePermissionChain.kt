@@ -153,6 +153,13 @@ private data class NativePermStep(
     /** Runtime-only fallback when the dialog path fails on a ROM
      *  (background location / storage redirecting to Settings). */
     val fallbackOpen: ((PermissionManager) -> Unit)? = null,
+    /** v1.23.44 (kid-chain K-1/K-3): true on steps the SYSTEM can silently
+     *  deny without ever showing a dialog (Android 11+ background location,
+     *  Android 13+ READ_EXTERNAL_STORAGE). A denial there is the system
+     *  speaking, not the holder — in popup-only mode the step is SKIPPED
+     *  (the Setup screen's run takes it through the fallback walk), never
+     *  a session halt. */
+    val silentDenyPossible: Boolean = false,
     /** Best-effort steps (EMUI autostart, DND, storage, local network)
      *  never gate the chain's completion. */
     val optional: Boolean = false,
@@ -219,10 +226,37 @@ private fun nativeSteps(): List<NativePermStep> {
             // Android 10/11+ shows an "Allow all the time" runtime dialog
             // when background is requested AFTER foreground; ROMs that
             // redirect instead fall back to the app-details Settings page
-            // (Setup screen only -- popup-only mode halts instead of ever
-            // walking into Settings from the Home screen).
+            // (Setup screen only -- popup-only mode SKIPS the step now
+            // instead of ever halting: v1.23.44 K-1).
             fallbackOpen = { it.launchLocationSettings() },
+            // v1.23.44 (K-1): Android 11+ is where the platform started
+            // blocking this runtime dialog outright on some ROMs (the
+            // request returns denied with no dialog ever shown) — that
+            // silent deny used to park the whole chain on the HOME screen
+            // for the rest of the process.
+            silentDenyPossible = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
         ),
+        // ================= SYSTEM DIALOGS (still over the app) ============
+        // Both render as dialogs ON TOP of the app -- they feel like the
+        // popups above, so they stay allowed in popup-only mode too.
+        NativePermStep(
+            key = "battery",
+            isRuntime = false,
+            check = { it.isBatteryOptimizationExempt() },
+            open = { it.requestBatteryOptimizationExemption() },
+        ),
+        NativePermStep(
+            key = "device_admin",
+            isRuntime = false,
+            check = { it.isDeviceAdminEnabled() },
+            open = { it.requestDeviceAdmin() },
+        ),
+        // v1.23.44 (kid-chain K-2): the OPTIONAL storage / local-network
+        // runtime steps moved here, AFTER the critical battery / device-admin
+        // system dialogs. They used to sit BEFORE them, so on a ROM where the
+        // optional ask was refused (or silently denied -> the old halt) the
+        // CRITICAL battery / admin dialogs became unreachable — the exact
+        // "chain stuck forever" field shape. Critical first, optional after.
         // STORAGE: the plain READ runtime grant is full File-path access on
         // Android 10-12 (the legacy model every Android version honors for
         // target<30 -- requestLegacyExternalStorage additionally holds on
@@ -238,6 +272,11 @@ private fun nativeSteps(): List<NativePermStep> {
                 Manifest.permission.READ_EXTERNAL_STORAGE,
             ),
             fallbackOpen = { it.openAllFilesAccessSettings() },
+            // v1.23.44 (K-3): on Android 13+ this runtime request is
+            // auto-denied by the system with NO dialog (the permission is
+            // deprecated at that API); the old code read that as the human
+            // refusing and halted the chain for the session.
+            silentDenyPossible = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
         ),
         // v1.22.35 LOCAL NETWORK (Android 17, targetSdk 37): LAN / link-local
         // sockets are locked behind the ACCESS_LOCAL_NETWORK runtime
@@ -257,21 +296,6 @@ private fun nativeSteps(): List<NativePermStep> {
             runtimePermissions = listOf(
                 Manifest.permission.ACCESS_LOCAL_NETWORK,
             ),
-        ),
-        // ================= SYSTEM DIALOGS (still over the app) ============
-        // Both render as dialogs ON TOP of the app -- they feel like the
-        // popups above, so they stay allowed in popup-only mode too.
-        NativePermStep(
-            key = "battery",
-            isRuntime = false,
-            check = { it.isBatteryOptimizationExempt() },
-            open = { it.requestBatteryOptimizationExemption() },
-        ),
-        NativePermStep(
-            key = "device_admin",
-            isRuntime = false,
-            check = { it.isDeviceAdminEnabled() },
-            open = { it.requestDeviceAdmin() },
         ),
         // ================= SETTINGS WALKS (Setup screen only) =============
         // Pure Settings pages -- popup-only mode (kid Home) parks before
@@ -520,6 +544,15 @@ fun NativePermissionChain(
                         }
                     }
                 }
+
+                // v1.23.44 (kid-chain K-1/K-3): a denial on a step the SYSTEM
+                // can silently deny (Android 11+ background location dialog
+                // blocked by the platform; Android 13+ storage READ
+                // auto-denied with no dialog at all) is NOT a human refusal —
+                // but the old code read it as one and HALTED the whole chain
+                // for the session on the HOME screen. Skip it here; the Setup
+                // screen's run takes it through the fallbackOpen walk.
+                popupsOnly && step.silentDenyPossible -> advancePast(step)
 
                 // Still denied with no fallback = the human refused.
                 else -> {

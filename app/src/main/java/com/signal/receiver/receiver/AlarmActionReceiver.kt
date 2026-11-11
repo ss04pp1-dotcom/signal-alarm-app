@@ -63,7 +63,19 @@ class AlarmActionReceiver : BroadcastReceiver() {
             }
             val ts = source.getLongExtra(Constants.EXTRA_TIMESTAMP, -1L)
             if (ts > 0) putExtra(Constants.EXTRA_TIMESTAMP, ts)
+            // v1.23.44 (trio audit AL-3): the TEST marker died at THIS hop —
+            // PAYLOAD_EXTRAS copies only STRINGS, so a snoozed TEST alarm
+            // re-fired from here as a REAL one (the exact M-48 bug the
+            // PendingIntent half of this path fixed in v1.23.33, defeated
+            // one hop later by this receiver).
+            if (source.getBooleanExtra(Constants.EXTRA_TEST, false)) {
+                putExtra(Constants.EXTRA_TEST, true)
+            }
         }
+        // v1.23.44 (trio audit AL-1): a forwarded START (the snooze re-fire)
+        // is a dispatch like the engine's — stamp it so a stop landing in
+        // the dispatch gap stays a covered startup race.
+        if (action == Constants.ACTION_START_ALARM) AlarmService.noteStartDispatch()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             ContextCompat.startForegroundService(context, svc)
         } else {
@@ -83,6 +95,8 @@ class AlarmActionReceiver : BroadcastReceiver() {
             putExtra(Constants.EXTRA_MESSAGE, "Local test from receiver.")
             putExtra(Constants.EXTRA_TIMESTAMP, System.currentTimeMillis())
         }
+        // v1.23.44 (AL-1): same dispatch stamp as the engine funnels.
+        AlarmService.noteStartDispatch()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             ContextCompat.startForegroundService(context, svc)
         } else {

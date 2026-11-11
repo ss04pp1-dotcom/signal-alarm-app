@@ -116,7 +116,10 @@ class FirestoreRepository(
      *  of a signal doc's reply fields, used when a wait ceiling fires while
      *  the watch stream may be silently starved (see
      *  SenderCaptureController.observeScreenshotResult). Null = unreadable
-     *  in time (offline / stalled) or the doc is gone. */
+     *  in time (offline / stalled) or the doc is gone.
+     *  v1.23.44 (trio audit SN-1): now also carries the photo (front/back
+     *  + photoSetComplete marker) and audio fields — the photo & audio
+     *  ladders read exactly what the screenshot ladder always could. */
     suspend fun readSignalResultOnce(
         signalId: String,
         timeoutMs: Long = 5_000L,
@@ -126,6 +129,12 @@ class FirestoreRepository(
             if (!snap.exists()) return@withTimeoutOrNull null
             SignalResultOnce(
                 screenshotBase64 = snap.getString("screenshotBase64"),
+                frontImageBase64 = snap.getString("frontImageBase64"),
+                backImageBase64 = snap.getString("backImageBase64"),
+                audioBase64 = snap.getString("audioBase64"),
+                photoSetComplete = snap.getBoolean("photoSetComplete") == true,
+                frontPhotoError = snap.getString("frontPhotoError"),
+                backPhotoError = snap.getString("backPhotoError"),
                 status = snap.getString(Constants.FS_FIELD_STATUS),
                 failReason = snap.getString("failReason"),
             )
@@ -134,11 +143,18 @@ class FirestoreRepository(
         null
     }
 
-    /** v1.23.37: payload of [readSignalResultOnce] — the three fields a
-     *  starved owner listener may have missed: the media reply, the terminal
-     *  status and its honest reason. */
+    /** v1.23.37: payload of [readSignalResultOnce] — the reply fields a
+     *  starved owner listener may have missed: the media replies, the
+     *  terminal status and its honest reason. v1.23.44 (SN-1): the photo
+     *  & audio twins of the screenshot field. */
     data class SignalResultOnce(
         val screenshotBase64: String?,
+        val frontImageBase64: String?,
+        val backImageBase64: String?,
+        val audioBase64: String?,
+        val photoSetComplete: Boolean,
+        val frontPhotoError: String?,
+        val backPhotoError: String?,
         val status: String?,
         val failReason: String?,
     )
@@ -1059,6 +1075,36 @@ class FirestoreRepository(
 
     suspend fun markSignalDelivered(signalId: String) = runCatching {
         // No isOnline guard — Firestore queues offline and syncs later.
+        //
+        // v1.23.44 (trio audit SS-1): READ-FIRST. This used to be a blind
+        // update() — a failed capture's markSignalFailed could land while an
+        // in-flight markSignalDelivered (backoff ladder tail, up to ~20 s)
+        // was still winding down; the delivered write then landed LAST and
+        // flipped the doc back to "delivered", leaving the owner waiting
+        // forever for photos/screenshot/audio that had already failed
+        // honestly (the requestCapture-class commands share this writer).
+        // Now: if the doc already says the command ended (failed / stopped /
+        // expired — or is already delivered), the write stays away. The
+        // pre-read is bounded (the R-STALL pattern) and an UNREADABLE doc
+        // skips the write too — losing an ack marker is cheap; resurrecting
+        // a failed command is not.
+        val current = withTimeoutOrNull(8_000L) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .get().await().getString(Constants.FS_FIELD_STATUS)
+        }
+        val terminal = setOf(
+            SignalStatus.failed.name.lowercase(),
+            SignalStatus.stopped.name.lowercase(),
+            SignalStatus.expired.name.lowercase(),
+            SignalStatus.delivered.name.lowercase(),
+        )
+        if (current == null || current.lowercase() in terminal) {
+            Log.w(
+                "FirestoreRepository",
+                "markSignalDelivered skipped — doc already terminal ('$current') or unreadable",
+            )
+            return@runCatching
+        }
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update(
                 Constants.FS_FIELD_STATUS, SignalStatus.delivered.name.lowercase(),

@@ -125,9 +125,46 @@ class AlarmService : LifecycleService() {
         // stale latch from swallowing fresh alarms.
         private const val PENDING_STOP_FRESH_MS = 10_000L
 
+        /** v1.23.44 (trio audit AL-1): the START-dispatch stamp. The
+         *  latch below used to arm UNCONDITIONALLY — with nothing ringing
+         *  and no START in flight it armed a NULL-target latch, and
+         *  consumePendingStop() reads a null target as "the startup
+         *  race", so the NEXT real alarm inside the 10 s window was
+         *  silently swallowed and acked "delivered" (the "alarm májhé
+         *  májhé bajé na" shape: a failed IDENTIFY's auto-stop, or an
+         *  untagged teardown STOP, followed by an ALARM within 10 s).
+         *  The latch now arms ONLY when a stop can actually land on
+         *  something: a ringing alarm, or a START dispatched within the
+         *  last ~15 s — the true startup race (sub-second normally;
+         *  generous for a frozen ROM). */
+        @Volatile private var lastStartDispatchAtMs = 0L
+
+        /** v1.23.44 (AL-1): sits above the 10 s freshness window so a
+         *  stop pressed right after a dispatch stays covered by the
+         *  latch until the START's own onStartCommand consumes it. */
+        private const val RECENT_START_DISPATCH_MS = 15_000L
+
+        /** v1.23.44 (AL-1): a START is about to be dispatched (engine /
+         *  receiver funnels) — a stop landing in the dispatch gap is the
+         *  startup race this latch exists for. */
+        fun noteStartDispatch() {
+            lastStartDispatchAtMs = SystemClock.elapsedRealtime()
+        }
+
         /** Record that the owner asked for a stop RIGHT NOW — consumed by
-         *  the next START if it lands inside the startup race window. */
+         *  the next START if it lands inside the startup race window.
+         *  v1.23.44 (AL-1): armed only when it can bite something (see
+         *  lastStartDispatchAtMs); a stop with nothing running and nothing
+         *  in flight is dropped — exactly the case the needsStop() guard
+         *  right after it in AlarmEngine.stop() already skips the service
+         *  cold-start for. */
         fun notePendingStop() {
+            if (!isRunning() &&
+                SystemClock.elapsedRealtime() - lastStartDispatchAtMs >
+                    RECENT_START_DISPATCH_MS
+            ) {
+                return
+            }
             pendingStopAtMs = SystemClock.elapsedRealtime()
             pendingStopTargetId =
                 if (isRunning()) instance?.currentSignal?.signalId else null
@@ -251,7 +288,7 @@ class AlarmService : LifecycleService() {
             // skipped the contract satisfaction the STOP/default branches
             // already had — ForegroundServiceDidNotStartInTimeException
             // crash, the exact crash this helper exists to prevent.
-            Constants.ACTION_SNOOZE_ALARM -> { satisfyForegroundContract(); snoozeAlarm() }
+            Constants.ACTION_SNOOZE_ALARM -> { satisfyForegroundContract(); snoozeAlarm(intent) }
             else -> { satisfyForegroundContract(); stopSelfSafely() }
         }
         return START_STICKY
@@ -339,6 +376,18 @@ class AlarmService : LifecycleService() {
 
         // Run audio + vibration. Tracked (audit 1.7) so stop paths can
         // cancel a start that is still suspended on the settings read.
+        // v1.23.44 (trio audit AL-2): the previous START's job used to be
+        // ORPHANED here — the field was overwritten without a cancel, so
+        // a replacement START(B) arriving while job(A) was still suspended
+        // on the cold settings read left A un-cancelled: the later STOP
+        // cancelled only B (the field), A then resumed AFTER the teardown
+        // and fired audio.start() past a dead service — an unstoppable
+        // siren with no notification / auto-stop / kid stop UI until
+        // process death. Cancel A before arming B; and after every
+        // suspension the job re-checks _running so no late continuation
+        // can outlive a stop either way.
+        startJob?.cancel()
+        startJob = null
         startJob = lifecycleScope.launch {
             val settings = settingsStore.data.first()
             // v1.22.3 (audit correctness): the persisted Alarm Volume setting
@@ -350,9 +399,14 @@ class AlarmService : LifecycleService() {
             // classic frozen-siren ANR on a slow/cold provider). It runs on IO
             // now; vibration stays inline (one binder call).
             withContext(Dispatchers.IO) {
+                // v1.23.44 (AL-2): re-check after the suspension window —
+                // a stop that raced this start must never be overridden by
+                // a late audio.start.
+                if (!_running.value) return@withContext
                 audio.start(settings.alarmSoundUri.ifBlank { null }, settings.alarmVolume)
             }
-            vibration.start(settings.vibrationEnabled)
+            // v1.23.44 (AL-2): same guard for the inline half.
+            if (_running.value) vibration.start(settings.vibrationEnabled)
         }
         _running.value = true
         // v1.22.25 (audit 1.1): arm the safety cap.
@@ -450,7 +504,7 @@ class AlarmService : LifecycleService() {
             .onFailure { Log.w(tag, "Kid stop UI launch failed: ${it.message}") }
     }
 
-    private fun snoozeAlarm() {
+    private fun snoozeAlarm(snoozeIntent: Intent? = null) {
         // Stop the sound + vibration. The service then STOPS ENTIRELY (the
         // v1.22.25 stopSelfSafely below removes the foreground notification
         // too) — the re-fire is carried by the AlarmManager PendingIntent,
@@ -462,7 +516,17 @@ class AlarmService : LifecycleService() {
         // The FULL signal payload rides along so the re-fired alarm keeps its
         // original title / message / type — a snoozed alarm used to ring with
         // the generic "ALARM" title and an empty message.
-        val sig = currentSignal
+        // v1.23.44 (trio audit AL-5): a COLD-service snooze (fresh
+        // instance, currentSignal==null — the alarm screen outlived the
+        // service) reconstructs the signal from the payload the screen
+        // sent along, instead of re-firing a generic "ALARM" with an
+        // empty id (a later remote STOP / status then targeted a ghost)
+        // and a STALE TEST marker (currentIsTest still held the previous
+        // alarm's value across the cold start).
+        val warm = currentSignal
+        val sig = warm ?: signalFromSnoozeExtras(snoozeIntent)
+        val isTest = if (warm != null) currentIsTest
+            else snoozeIntent?.getBooleanExtra(Constants.EXTRA_TEST, false) ?: false
         val pending = AlarmActionReceiver.pendingIntent(
             this, Constants.ACTION_START_ALARM,
             signalId = sig?.signalId ?: "",
@@ -470,7 +534,7 @@ class AlarmService : LifecycleService() {
             message = sig?.message,
             signalType = sig?.type?.name,
             timestamp = sig?.createdAt ?: System.currentTimeMillis(),
-            isTest = currentIsTest,
+            isTest = isTest,
         )
         // v1.23.33 (audit I-15): the package's ONLY `!!` — getSystemService
         // is nullable and a stub/removed service would have crashed the
@@ -500,6 +564,29 @@ class AlarmService : LifecycleService() {
         cancelAutoStop()
         _running.value = false
         stopSelfSafely()
+    }
+
+    /** v1.23.44 (trio audit AL-5): rebuild the snoozed signal from the
+     *  payload a COLD snooze carried (see AlarmEngine.snooze). Null when
+     *  the intent carried nothing decodable — the legacy generic re-fire
+     *  (and its honest local_<ts> id fallback) is then unchanged. */
+    private fun signalFromSnoozeExtras(intent: Intent?): Signal? {
+        if (intent == null) return null
+        val id = intent.getStringExtra(Constants.EXTRA_SIGNAL_ID)
+        val title = intent.getStringExtra(Constants.EXTRA_TITLE)
+        if (id.isNullOrBlank() && title == null) return null
+        return Signal(
+            signalId = id ?: "",
+            type = SignalType.fromWire(intent.getStringExtra(Constants.EXTRA_SIGNAL_TYPE))
+                ?: SignalType.alarm,
+            title = title ?: getString(R.string.alarm_title),
+            message = intent.getStringExtra(Constants.EXTRA_MESSAGE) ?: "",
+            sender = intent.getStringExtra(Constants.EXTRA_SENDER),
+            createdAt = intent.getLongExtra(
+                Constants.EXTRA_TIMESTAMP, System.currentTimeMillis()
+            ),
+            targetDeviceId = "",
+        )
     }
 
     /**

@@ -34,6 +34,10 @@ class AlarmEngine(
             action = Constants.ACTION_START_ALARM
             removeExtra(Constants.EXTRA_TEST)
         }
+        // v1.23.44 (trio audit AL-1): stamp the dispatch so the pending-stop
+        // latch arms ONLY for a stop that can actually land on something
+        // (see AlarmService.notePendingStop).
+        AlarmService.noteStartDispatch()
         ContextCompat.startForegroundService(context, intent)
     }
 
@@ -52,6 +56,8 @@ class AlarmEngine(
             action = Constants.ACTION_START_ALARM
             putExtra(Constants.EXTRA_TEST, true)
         }
+        // v1.23.44 (trio audit AL-1): same dispatch stamp as startForSignal.
+        AlarmService.noteStartDispatch()
         ContextCompat.startForegroundService(context, intent)
     }
 
@@ -89,10 +95,37 @@ class AlarmEngine(
         }
     }
 
-    /** Snooze the running alarm (re-fires after SNOOZE_DURATION_MS). */
-    fun snooze() {
+    /**
+     * Snooze the running alarm (re-fires after SNOOZE_DURATION_MS).
+     *
+     * v1.23.44 (trio audit AL-5): [payload] carries the calling screen's
+     * alarm extras. A COLD-service snooze (service dead, the AlarmActivity
+     * still up — its SNOOZE button is the only snooze caller) used to land
+     * on a FRESH instance where currentSignal==null, so the re-fire rang as
+     * a generic "ALARM" with an EMPTY signalId (a later remote STOP / status
+     * write then targeted a ghost) and a stale TEST marker. The payload now
+     * rides this intent through to the re-fire PI (see
+     * AlarmService.signalFromSnoozeExtras).
+     */
+    fun snooze(payload: Intent? = null) {
         val snoozeIntent = Intent(context, AlarmService::class.java).apply {
             action = Constants.ACTION_SNOOZE_ALARM
+            // v1.23.44 (AL-5): the full alarm payload, mirroring
+            // baseStartIntent / AlarmActionReceiver.PAYLOAD_EXTRAS.
+            listOf(
+                Constants.EXTRA_SIGNAL_ID,
+                Constants.EXTRA_TITLE,
+                Constants.EXTRA_MESSAGE,
+                Constants.EXTRA_SIGNAL_TYPE,
+                Constants.EXTRA_SENDER,
+            ).forEach { key ->
+                payload?.getStringExtra(key)?.let { putExtra(key, it) }
+            }
+            val ts = payload?.getLongExtra(Constants.EXTRA_TIMESTAMP, -1L) ?: -1L
+            if (ts > 0) putExtra(Constants.EXTRA_TIMESTAMP, ts)
+            if (payload?.getBooleanExtra(Constants.EXTRA_TEST, false) == true) {
+                putExtra(Constants.EXTRA_TEST, true)
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             ContextCompat.startForegroundService(context, snoozeIntent)

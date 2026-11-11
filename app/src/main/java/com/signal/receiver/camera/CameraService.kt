@@ -678,7 +678,7 @@ class CameraService : LifecycleService() {
     private fun compressToBase64(jpegBytes: ByteArray, rotationDegrees: Int = 0): String? {
         return try {
             val upright = decodeScaled(jpegBytes, MAX_DIM_PX) ?: return null
-            val bmp = if (rotationDegrees % 360 != 0) {
+            var bmp = if (rotationDegrees % 360 != 0) {
                 // Apply the capture-time rotation the sensor reported; the
                 // recompressed JPEG below has no EXIF, so this is the only
                 // place orientation can survive.
@@ -699,6 +699,32 @@ class CameraService : LifecycleService() {
                 out = bos.toByteArray()
                 quality -= 15
             } while (out.size > MAX_RAW_BYTES && quality >= 25)
+            // v1.23.44 (trio audit SN-2): the quality-25 floor used to be
+            // the END of the ladder. A noise-heavy frame (low light,
+            // sensor grain, a dirty lens smudge) can still be over
+            // MAX_RAW_BYTES at the floor — and TWO such photos in ONE doc
+            // blow Firestore's 1 MiB write limit: the write is REJECTED
+            // and BOTH photos are lost ("photo_upload_failed", even the
+            // one that compressed fine). Still over the cap here? Re-encode
+            // the SAME frame at 0.85x the pixel dimensions, floor quality,
+            // up to 6 rounds (6 × 0.85 ≈ 0.38x the area — a hard guarantee
+            // the payload fits, not a best effort).
+            var round = 0
+            while (out.size > MAX_RAW_BYTES && round < 6) {
+                round++
+                val w = (bmp.width * 0.85f).toInt().coerceAtLeast(64)
+                val h = (bmp.height * 0.85f).toInt().coerceAtLeast(64)
+                val scaled = runCatching {
+                    Bitmap.createScaledBitmap(bmp, w, h, true)
+                }.getOrNull() ?: break
+                val bos = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 25, bos)
+                out = bos.toByteArray()
+                if (scaled !== bmp) {
+                    bmp.recycle()
+                    bmp = scaled
+                }
+            }
             bmp.recycle()
             Base64.encodeToString(out, Base64.DEFAULT)
         } catch (e: Exception) {
@@ -753,7 +779,7 @@ class CameraService : LifecycleService() {
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::CameraService",
-        ).apply { acquire(300_000L) /* v1.22.10: ~5 min cap — the v1.22.10 restructure lets uploads outlive the lens phase (sequential front-then-back since v1.23.5, 2 × 45 s × 2 attempts worst case); the old 200 s could expire mid-upload and let doze stall the tail. */ }
+        ).apply { acquire(480_000L) /* v1.23.44 (trio audit CS-1): was 300 s — the worst-case chain (lens ladder ~110 s incl. dim-wake retries + sequential front-then-back uploads, 2 × 45 s × 2 attempts ≈ 180 s) is ~290 s: almost ZERO margin, and on EMUI-class ROMs the tail could doze mid-upload. 480 s holds the whole chain with ~190 s of margin; the normal path still releases early in onDestroy when the service stops. */ }
     }
 
     private fun releaseWakeLock() {

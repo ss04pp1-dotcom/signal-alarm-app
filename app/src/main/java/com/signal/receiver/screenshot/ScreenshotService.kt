@@ -1017,12 +1017,21 @@ class ScreenshotService : AccessibilityService() {
                     }
 
                     override fun onFailure(errorCode: Int) {
+                        // v1.23.44 (trio audit SS-2): reset the dim wake —
+                        // the ONE-SHOT path resets it in every branch, but
+                        // this LIVE-frame failure path forgot, so a stream
+                        // ending on a failed frame left DimWakeActivity
+                        // alive to its 12 s cap.
+                        dimWakeActive.value = false
                         Log.w(TAG, "live-screen takeScreenshot failed: $errorCode")
                         deliverLiveFrame(null, errorCode, onReady)
                     }
                 },
             )
             } catch (t: Throwable) {
+                // v1.23.44 (SS-2): same family — the throw path is a live
+                // capture dying before any callback ever fired.
+                dimWakeActive.value = false
                 Log.e(TAG, "live-screen takeScreenshot threw", t)
                 deliverLiveFrame(null, -1, onReady)
             }

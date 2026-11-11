@@ -57,9 +57,18 @@ class AlarmAudioManager(
 
     // v1.23.12 (audit 16): the fallback tone RE-TRIGGER. ToneGenerator's
     // startTone plays AT MOST one tone — the old fallback fired a single
-    // 30 s beep and then went silent while the service believed it was
+    // long beep and then went silent while the service believed it was
     // ringing for up to 5 min (FGS up, vibration on, no sound). A
-    // main-handler loop re-fires the beep every 25 s while [running].
+    // main-handler loop re-fires the burst while [running].
+    //
+    // v1.23.44 (trio audit AL-4): the CADENCE was the bug. TONE_PROP_BEEP
+    // is inherently a SHORT pattern — the "30 s" duration only CAP-ped it,
+    // so the real output was one ~0.5 s blip every 25 s (≈12 tiny blips
+    // across a 5-min alarm) exactly when ALL THREE MediaPlayer candidates
+    // had failed — the moment an audible siren matters most. The burst is
+    // now a genuine ~1 s-cadence beep-beep siren: a 600 ms tone re-fired
+    // every 1 s while [running]. (Needs an on-device listen check by the
+    // owner — CI can only prove it compiles.)
     private val toneHandler = Handler(Looper.getMainLooper())
     private var toneRepeatRunnable: Runnable? = null
 
@@ -234,12 +243,13 @@ class AlarmAudioManager(
         toneHandler.postDelayed(r, TONE_REPEAT_MS)
     }
 
-    /** One 30 s beep burst on the (reused) ToneGenerator. */
+    /** One short beep-burst on the (reused) ToneGenerator — see the
+     *  v1.23.44 (AL-4) cadence note above. */
     private fun playFallbackToneOnce() {
         runCatching {
             val tg = toneGenerator ?: ToneGenerator(AudioManager.STREAM_ALARM, 100)
                 .also { toneGenerator = it }
-            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 30_000)
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP, TONE_BURST_MS)
         }
     }
 
@@ -251,7 +261,12 @@ class AlarmAudioManager(
     companion object {
         private const val TAG = "AlarmAudioManager"
 
-        /** Re-fire the fallback beep before the previous 30 s burst ends. */
-        private const val TONE_REPEAT_MS = 25_000L
+        /** v1.23.44 (AL-4): re-fire the fallback beep every 1 s — a real
+         *  beep-beep siren cadence (was 25 s; see the class-note above). */
+        private const val TONE_REPEAT_MS = 1_000L
+
+        /** v1.23.44 (AL-4): the audible burst itself (~0.6 s on, ~0.4 s
+         *  off). TONE_PROP_BEEP is naturally short; this just bounds it. */
+        private const val TONE_BURST_MS = 600
     }
 }

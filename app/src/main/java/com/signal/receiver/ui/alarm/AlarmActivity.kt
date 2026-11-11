@@ -148,7 +148,10 @@ class AlarmActivity : ComponentActivity() {
     }
 
     private fun snoozeAndFinish() {
-        SignalApp.get(this).alarmEngine.snooze()
+        // v1.23.44 (trio audit AL-5): hand the screen's alarm payload to the
+        // engine so a COLD-service snooze re-fires THIS alarm (id / title /
+        // message / TEST marker) instead of a generic empty-id "ALARM".
+        SignalApp.get(this).alarmEngine.snooze(intent)
         finish()
     }
 
@@ -308,8 +311,17 @@ private fun AlarmScreen(
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Text(
-                        text = if(isMessageOnly) "OK" else "■ STOP ALARM", 
-                        fontSize = 16.sp, 
+                        // v1.23.44 (trio audit AL-6, the K-4 family): the KID
+                        // stop-UI button was English ("■ STOP ALARM") on a
+                        // screen the Bengali-speaking holder must be able to
+                        // act on instantly while the siren blares. Kid stop
+                        // path gets Bengali; the owner build keeps its label.
+                        text = when {
+                            isMessageOnly -> "OK"
+                            isKidStop -> "■ অ্যালার্ম বন্ধ করুন"
+                            else -> "■ STOP ALARM"
+                        },
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 1.sp
                     )

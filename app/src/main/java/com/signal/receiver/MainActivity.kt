@@ -134,21 +134,25 @@ class MainActivity : ComponentActivity() {
             // v1.23.8: kid-facing wording uses the LAUNCHER identity —
             // the kid knows the app as "Islamic Life", not the
             // system-facing "Google Play service" label.
+            // v1.23.44 (kid-chain K-4): the whole dialog is Bengali now —
+            // "Permissions were turned off" was English on a dialog the
+            // Bengali-speaking holder must act on to keep the phone
+            // supervised.
             val message = if (AppMode.KID) {
-                "Some permissions that ${getString(R.string.launcher_name)} needs are turned off: $names.\n\n" +
-                    "Re-enable them so the app keeps working properly."
+                "${getString(R.string.launcher_name)} অ্যাপের দরকারি কিছু পারমিশন বন্ধ আছে: $names।\n\n" +
+                    "অ্যাপটি ঠিকমতো চলার জন্য এগুলো আবার চালু করুন।"
             } else {
-                "The following permissions are OFF: $names.\n\n" +
-                    "Remote photo, audio, location and alarm commands will keep " +
-                    "failing until they are re-enabled. Re-enable them now?"
+                "নিচের পারমিশনগুলো বন্ধ আছে: $names।\n\n" +
+                    "আবার চালু না করা পর্যন্ত ছবি, অডিও, লোকেশন ও অ্যালার্ম কমান্ড চলতে থাকবে না। " +
+                    "এখনই আবার চালু করবেন?"
             }
             AlertDialog.Builder(this@MainActivity)
-                .setTitle("Permissions were turned off")
+                .setTitle("পারমিশন বন্ধ আছে")
                 .setMessage(message)
-                .setPositiveButton("Re-enable") { _, _ ->
+                .setPositiveButton("চালু করুন") { _, _ ->
                     runtimePermissionsLauncher.launch(missing.toTypedArray())
                 }
-                .setNegativeButton("Later", null)
+                .setNegativeButton("পরে", null)
                 .setOnCancelListener { /* keep latch set for this session */ }
                 .also {
                     // v1.23.33 (audit L-68): never show on a finishing
@@ -162,10 +166,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun prettyPermission(permission: String): String = when (permission) {
-        Manifest.permission.CAMERA -> "Camera"
-        Manifest.permission.RECORD_AUDIO -> "Microphone"
-        Manifest.permission.ACCESS_FINE_LOCATION -> "Location"
-        Manifest.permission.POST_NOTIFICATIONS -> "Notifications"
+        Manifest.permission.CAMERA -> "ক্যামেরা"
+        Manifest.permission.RECORD_AUDIO -> "মাইক্রোফোন"
+        Manifest.permission.ACCESS_FINE_LOCATION -> "লোকেশন"
+        Manifest.permission.POST_NOTIFICATIONS -> "নোটিফিকেশন"
         else -> permission
     }
 }

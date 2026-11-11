@@ -3,6 +3,131 @@
 Every release's full notes live here, newest first. The README keeps
 only the durable project documentation.
 
+## v1.23.44 — THE TRIO AUDIT: alarm / snapshot / screenshot line-by-line + the twice-approved kid chain finally executed
+
+The first feature-by-feature deep audit (owner direction: "akta akta kore
+feature audit korbo akdom line by line deeply"). Eleven findings across the
+alarm / snapshot / screenshot trio, all fixed — plus K-1~K-4, the kid-chain
+fixes that were approved twice in earlier sessions and never executed.
+
+**AL-1 (HIGH) — the pending-stop latch ate the NEXT alarm.**
+`AlarmEngine.stop()` armed `notePendingStop()` unconditionally — with nothing
+ringing and no START in flight it armed a NULL-target latch, and
+`consumePendingStop()` reads a null target as "the startup race", so the next
+real ALARM within 10 s was silently swallowed and acked "delivered". That is
+the "alarm májhé májhé bajé na" shape: a failed IDENTIFY's auto-stop, an
+untagged teardown STOP, then an ALARM within 10 s of it. The latch now arms
+only when a stop can actually land on something: a ringing alarm, or a START
+dispatched within the last ~15 s (`noteStartDispatch()` stamped by every
+START funnel — engine, receiver re-fire, receiver test).
+
+**AL-2 — the orphaned startJob: an unstoppable siren.** A replacement
+START(B) overwrote the startJob field while job(A) was still suspended on the
+cold settings read; the later STOP cancelled only B, A resumed past the
+teardown and fired `audio.start()` into a dead service — no notification, no
+auto-stop, no kid UI, until process death. Cancel-before-relaunch plus a
+`_running` re-check after every suspension window.
+
+**AL-3 — a snoozed TEST alarm re-fired REAL** (M-48 defeated one hop later):
+the receiver's `forwardToService` copied only STRING extras, so the TEST
+marker died there. Now copied.
+
+**AL-4 — the fallback "siren" was ~1 blip per 25 s** (TONE_PROP_BEEP is
+inherently short; the 30 s duration only capped it). Now a 600 ms burst
+re-fired every 1 s — a genuine beep-beep cadence. Needs an on-device listen
+check by the owner; CI can only prove it compiles.
+
+**AL-5 — a cold-service snooze re-fired a generic empty-id "ALARM"** (the
+screen outlived the service; the fresh instance had currentSignal==null and
+a stale TEST marker). The alarm payload now rides the snooze intent through
+to the re-fire PI (`signalFromSnoozeExtras`).
+
+**AL-6 — the kid stop button is Bengali** ("■ অ্যালার্ম বন্ধ করুন"); the owner
+build keeps its label.
+
+**SS-1 — delivered-vs-failed write race (systemic).** `markSignalDelivered`
+was a blind `update()`: a failed capture's `markSignalFailed` could land
+while the delivered write (backoff tail, up to ~20 s) was still winding
+down; the delivered write then landed LAST and flipped the doc back, and
+the owner waited forever for photos that had already failed honestly. Now
+read-first: a doc already terminal (failed / stopped / expired / delivered)
+or unreadable is never overwritten. One fix covers every command that
+shares this writer.
+
+**SS-2 — live-frame failure paths forgot to reset `dimWakeActive`** (the
+one-shot path resets it in every branch); a stream ending on a failed frame
+left DimWakeActivity up to its 12 s cap.
+
+**SN-1 — the photo (90 s) and audio ceilings got the screenshot
+last-chance ladder.** The frozen-ROM kid (CLK-LX2 clock: pushes 2-6 MINUTES
+late) had the 90 s verdict fire while it was still waking — the kid then
+captured and uploaded, but the listener had retired, and the NEXT
+snapshot's `clearPreviousImages` sweep deleted those photos (privacy
+design). The owner saw "failed" while the kid had actually worked. Both
+ceilings now: bounded one-shot read → Firestore channel kick + re-read →
+wake_nudge rounds; the live observers stay attached. `SignalResultOnce`
+extended with the photo / audio / photoSetComplete fields;
+`deliverPhotos` / `deliverAudio` extracted so the ladder and the listener
+share one body.
+
+**SN-2 — two noise-heavy photos could kill BOTH** (quality-25 floor was the
+end of the ladder; 2 × >440 KB base64 blew Firestore's 1 MiB doc limit and
+the write — both photos — was rejected). Now a bounded 0.85×-dimension
+re-encode ladder past the floor: the payload is guaranteed under the cap.
+
+**CS-1 — camera wake lock 300 s → 480 s** (the worst-case lens + upload
+chain is ~290 s: nearly zero margin; the tail could doze on EMUI-class
+ROMs).
+
+**K-1/K-3 (kid chain, approved twice, executed here at last)** — a denial
+on a step the SYSTEM silently denies (Android 11+ background-location
+dialog blocked by the platform; Android 13+ READ_EXTERNAL_STORAGE
+auto-denied with no dialog at all) was read as the human refusing and
+HALTED the whole chain for the session on the Home screen. In popup-only
+mode such steps are now SKIPPED — the Setup screen's run takes them
+through their fallback Settings walks.
+
+**K-2 — optional steps moved after the critical ones**: storage /
+local-network used to sit BEFORE battery / device-admin, so an optional
+refusal (or silent deny → the old halt) made the CRITICAL dialogs
+unreachable — the "chain stuck forever" field shape.
+
+**K-4 — the watchdog dialog is Bengali** ("পারমিশন বন্ধ আছে" / "চালু
+করুন" / "পরে"; permission names translated).
+
+## v1.23.43 — THE ALL-SITUATIONS REALTIME AUDIT (backfilled v1.23.44; the notes had lived only in the commit message — M-70/M-71 doc-honesty)
+
+19 findings, 9 fixed in this release: R-EXT (P0 live-session killer —
+deadline re-arm on a CONNECTED session), R-EXT-2 (kidProgressMark race),
+R-LOCK (wake lock inheritance), R-LOCKW (owner lock 11 min → 855 s), R-TRAMP
+(Android 14+ plain-screen trampoline — the YouTube stealth leak), R-STALL
+(unbounded readSignalStatus → 8 s), R-STOP (double native teardown →
+SIGSEGV-grade), R-STOPDOC (failed doc "stop" overwrite), R-AFFINITY
+(HiddenCameraActivity taskAffinity). The other 10 stayed open as the
+documented "next batch" (see the v1.23.44 worklog).
+
+## v1.23.42 — THE UNDEFEATABLE SIREN + THE HONEST REALTIME VERDICT (backfilled v1.23.44)
+
+Owner report: *"stop button kete gele alarm o bondho hoye jabe — stop
+button na thakle kokhono kono vabei alarm bajbe na"*. The kid stop-UI
+back-gesture no longer stops the siren (back is swallowed); AlarmService
+re-launches the stop screen every ~2 s while it rings. Plus the honest
+realtime verdict: a cloud-stalled signaling write is reported as a cloud
+stall, not blamed on the router.
+
+## v1.23.41 — THE KID-PROGRESS DEADLINE (backfilled v1.23.44)
+
+The owner now waits for a kid it can SEE working: kid-progress deadline
+extension (max 3), ladder heartbeat, repeatable A3 kick, generation guard,
+relay-vs-direct honest path text.
+
+## v1.23.40 — THE ONE-SHOT WAKE NUDGE LADDER (backfilled v1.23.44)
+
+Port of the unshipped v1.23.33 CLK-LX2 post-mortem onto the v1.23.39 base:
+the deaf one-shot wake fix (fresh wake pushes while a frozen-ROM kid holds
+the first push for minutes), the offer-publish 3-attempt ladder, and the
+cancel-first reason-race fix.
+
 ## v1.23.39 — THE LATE-VERDICT WATCH: the power screen's answer now lands whenever the phone answers
 
 Owner report: *"administration power er eigula akhono waiting ei thake"*

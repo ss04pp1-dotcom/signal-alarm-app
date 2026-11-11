@@ -204,6 +204,12 @@ internal class SenderCaptureController(
         activeSnapshotSignalId = signalId
         val finished = java.util.concurrent.atomic.AtomicBoolean(false)
         val graceStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+        // v1.23.44 (trio audit SN-1): the per-lens latches moved from the
+        // collect coroutine to the observer's scope and became atomics —
+        // the ceiling ladder's last-chance reads now share them with the
+        // LIVE listener (the screenshot path's `deliver` pattern).
+        val frontSaved = java.util.concurrent.atomic.AtomicBoolean(false)
+        val backSaved = java.util.concurrent.atomic.AtomicBoolean(false)
 
         fun stale() = activeSnapshotSignalId != signalId
 
@@ -242,101 +248,113 @@ internal class SenderCaptureController(
             return sb.toString()
         }
 
+        /**
+         * v1.23.44 (SN-1): the photo body — preserving the exact collect
+         * semantics: the per-lens latches, the sniffed decode, the CHECKED
+         * save, the both-photos finish, the old-kid grace start, and the
+         * undecodable-payload honest branch. Declared BEFORE its callers
+         * (the LIVE listener right below, the ceiling ladder further down)
+         * — Kotlin local functions resolve textually.
+         */
+        suspend fun deliverPhotos(front: String?, back: String?) {
+            if (front == null && back == null) return
+            // OWNER PRIVACY: decode (encrypted or legacy-plain), keep ONE
+            // local copy on THIS phone, then wipe the cloud copy at the
+            // end of the set (see finish()).
+            // v1.21.5 (audit N4/N5): the SAVE result is now checked — a
+            // disk-full moment previously still wiped the cloud copy of
+            // the only remaining version (shown once from memory, then
+            // permanently lost).
+            var frontBytes: ByteArray? = null
+            var backBytes: ByteArray? = null
+            var saveFailed = false
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                if (!frontSaved.get()) front?.let { raw ->
+                    // v1.23.33 (audit M-11): sniff before save — junk
+                    // must not become the "latest photo" and wipe the
+                    // cloud copy (falls through to the honest
+                    // "could not be decoded" branch below).
+                    decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { f ->
+                        if (OwnerMediaStore.saveFront(app, f)) {
+                            frontBytes = f
+                            frontSaved.set(true)
+                        } else saveFailed = true
+                    }
+                }
+                if (!backSaved.get()) back?.let { raw ->
+                    decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { b ->
+                        if (OwnerMediaStore.saveBack(app, b)) {
+                            backBytes = b
+                            backSaved.set(true)
+                        } else saveFailed = true
+                    }
+                }
+            }
+            if (saveFailed) {
+                finish(
+                    "Photos received, but could NOT be saved on this phone " +
+                        "(storage full?) — the cloud copy was KEPT. Free up " +
+                        "space and try again.",
+                    error = true, wipe = false,
+                )
+                return
+            }
+            if (frontBytes != null || backBytes != null) {
+                updateState { it.copy(
+                    frontImageBase64 = (frontBytes?.let { toPlainBase64(it) })
+                        ?: readState().frontImageBase64,
+                    backImageBase64 = (backBytes?.let { toPlainBase64(it) })
+                        ?: readState().backImageBase64,
+                    isTakingSnapshot = false,
+                ) }
+                val haveFront = readState().frontImageBase64 != null
+                val haveBack = readState().backImageBase64 != null
+                if (haveFront && haveBack) {
+                    finish(
+                        "Both photos received — saved on this phone (cloud copy deleted).",
+                        error = false, wipe = true,
+                    )
+                } else {
+                    updateState { it.copy(
+                        resultText = "Photo received — waiting for the other camera..."
+                    ) }
+                    // OLD kid apps (≤ v1.19.6) never write the completion
+                    // marker: start a one-shot grace timer on the first
+                    // photo and finalize with whatever arrived.
+                    if (graceStarted.compareAndSet(false, true)) {
+                        scope.launch(gate) {
+                            kotlinx.coroutines.delay(PHOTO_GRACE_MS)
+                            finish(missingPhotoNote(null, null), error = false, wipe = true)
+                        }
+                    }
+                }
+            } else {
+                // A payload arrived but could not be decoded at all —
+                // v1.21.5 (audit N4): do NOT wipe. The cloud copy is
+                // the ONLY version; the usual cause is a transient key
+                // gap (already retried inside decodePayloadWithKeyRetry)
+                // and the next capture's clearPrevious* sweep cleans the
+                // field anyway once this owner is done with it.
+                finish(
+                    "Photos received but could not be decoded — the cloud " +
+                        "copy was KEPT; try again in a moment.",
+                    error = true, wipe = false,
+                )
+            }
+        }
+
         // Photos — progressive display; the listener stays alive for the
         // second photo instead of dying on the first.
+        //
+        // v1.23.44 (trio audit SN-1): the decode/save/display body lives in
+        // [deliverPhotos] above — shared verbatim by the LIVE listener and
+        // the ceiling ladder's last-chance reads, so a starved watch stream
+        // is no longer the only road to an uploaded photo (the screenshot
+        // path's `deliver` pattern).
         scope.launch(gate) {
-            // v1.23.33 (audit L-17): per-lens "already saved" latches — every
-            // snapshot emission used to re-DECODE + re-SAVE BOTH lenses' full
-            // payloads (multi-MB) even when only one side had newly landed.
-            var frontSaved = false
-            var backSaved = false
             app.firestoreRepository.observeSignalImages(signalId).collect { images ->
                 if (stale()) return@collect
-                val front = images["front"]
-                val back = images["back"]
-                // OWNER PRIVACY: decode (encrypted or legacy-plain), keep ONE
-                // local copy on THIS phone, then wipe the cloud copy at the
-                // end of the set (see finish()).
-                // v1.21.5 (audit N4/N5): the SAVE result is now checked — a
-                // disk-full moment previously still wiped the cloud copy of
-                // the only remaining version (shown once from memory, then
-                // permanently lost).
-                var frontBytes: ByteArray? = null
-                var backBytes: ByteArray? = null
-                var saveFailed = false
-                kotlinx.coroutines.withContext(Dispatchers.IO) {
-                    if (!frontSaved) front?.let { raw ->
-                        // v1.23.33 (audit M-11): sniff before save — junk
-                        // must not become the "latest photo" and wipe the
-                        // cloud copy (falls through to the honest
-                        // "could not be decoded" branch below).
-                        decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { f ->
-                            if (OwnerMediaStore.saveFront(app, f)) {
-                                frontBytes = f
-                                frontSaved = true
-                            } else saveFailed = true
-                        }
-                    }
-                    if (!backSaved) back?.let { raw ->
-                        decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { b ->
-                            if (OwnerMediaStore.saveBack(app, b)) {
-                                backBytes = b
-                                backSaved = true
-                            } else saveFailed = true
-                        }
-                    }
-                }
-                if (saveFailed) {
-                    finish(
-                        "Photos received, but could NOT be saved on this phone " +
-                            "(storage full?) — the cloud copy was KEPT. Free up " +
-                            "space and try again.",
-                        error = true, wipe = false,
-                    )
-                    return@collect
-                }
-                if (frontBytes != null || backBytes != null) {
-                    updateState { it.copy(
-                        frontImageBase64 = (frontBytes?.let { toPlainBase64(it) })
-                            ?: readState().frontImageBase64,
-                        backImageBase64 = (backBytes?.let { toPlainBase64(it) })
-                            ?: readState().backImageBase64,
-                        isTakingSnapshot = false,
-                    ) }
-                    val haveFront = readState().frontImageBase64 != null
-                    val haveBack = readState().backImageBase64 != null
-                    if (haveFront && haveBack) {
-                        finish(
-                            "Both photos received — saved on this phone (cloud copy deleted).",
-                            error = false, wipe = true,
-                        )
-                    } else {
-                        updateState { it.copy(
-                            resultText = "Photo received — waiting for the other camera..."
-                        ) }
-                        // OLD kid apps (≤ v1.19.6) never write the completion
-                        // marker: start a one-shot grace timer on the first
-                        // photo and finalize with whatever arrived.
-                        if (graceStarted.compareAndSet(false, true)) {
-                            scope.launch(gate) {
-                                kotlinx.coroutines.delay(PHOTO_GRACE_MS)
-                                finish(missingPhotoNote(null, null), error = false, wipe = true)
-                            }
-                        }
-                    }
-                } else if (front != null || back != null) {
-                    // A payload arrived but could not be decoded at all —
-                    // v1.21.5 (audit N4): do NOT wipe. The cloud copy is
-                    // the ONLY version; the usual cause is a transient key
-                    // gap (already retried inside decodePayloadWithKeyRetry)
-                    // and the next capture's clearPrevious* sweep cleans the
-                    // field anyway once this owner is done with it.
-                    finish(
-                        "Photos received but could not be decoded — the cloud " +
-                            "copy was KEPT; try again in a moment.",
-                        error = true, wipe = false,
-                    )
-                }
+                deliverPhotos(images["front"], images["back"])
             }
         }
         // v1.19.7: the kid's photoSetComplete marker — the set is final.
@@ -368,11 +386,115 @@ internal class SenderCaptureController(
         // (phone dead / app killed / completely offline / silent upload
         // death), stop waiting with a clear message instead of an endless
         // "TAKING PHOTOS..." timer. Mirrors the screenshot ceiling.
+        //
+        // v1.23.44 (trio audit SN-1): the ceiling now runs the SAME
+        // LAST-CHANCE LADDER the screenshot ceiling got in v1.23.37+40 —
+        // only the screenshot path had it. The field shape (2026-11-09/10):
+        // the frozen-ROM kid (CLK-LX2 clock: pushes 2-6 MINUTES late) had
+        // the 90 s verdict fire while it was still waking — the kid then
+        // captured and uploaded, but this listener had already retired,
+        // and the NEXT snapshot's clearPreviousImages sweep deleted those
+        // photos (privacy design). The owner saw "failed" while the kid
+        // had actually worked. Ladder: (a) one bounded one-shot doc read
+        // (starved watch), (b) a Firestore channel kick + one more read
+        // (fully-stalled channel), (c) wake_nudge rounds; the observers
+        // above stay attached, so the photos appear the moment it wakes.
         scope.launch(gate) {
             kotlinx.coroutines.delay(PHOTO_WAIT_TIMEOUT_MS)
+            if (finished.get() || stale()) return@launch
+            var once = runCatching {
+                app.firestoreRepository.readSignalResultOnce(signalId)
+            }.getOrNull()
+            var front = once?.frontImageBase64
+            var back = once?.backImageBase64
+            if (front == null && back == null) {
+                Log.w(
+                    "CaptureCtrl",
+                    "photo ceiling fired with nothing heard — " +
+                        "last-chance read + Firestore channel kick"
+                )
+                runCatching { RealtimeSignaling.kickChannel() }
+                    .onFailure {
+                        Log.w("CaptureCtrl", "last-chance kick failed: ${it.message}")
+                    }
+                once = runCatching {
+                    app.firestoreRepository.readSignalResultOnce(signalId)
+                }.getOrNull()
+                front = once?.frontImageBase64
+                back = once?.backImageBase64
+            }
+            if (front != null || back != null) {
+                deliverPhotos(front, back)
+                return@launch
+            }
+            val st = once?.status?.lowercase()
+            if (st == SignalStatus.failed.name || st == SignalStatus.expired.name) {
+                finish(photoFailureText(once?.failReason), error = true, wipe = false)
+                return@launch
+            }
+            if (once?.photoSetComplete == true) {
+                // The kid finished the set with honest per-lens errors and
+                // no (further) photos — the starved watch missed the marker
+                // AND the per-lens verdicts.
+                finish(
+                    missingPhotoNote(once?.frontPhotoError, once?.backPhotoError),
+                    error = false, wipe = true,
+                )
+                return@launch
+            }
+            var nudges = 0
+            while (nudges < FileTransfer.NUDGE_MAX_SENDS) {
+                nudges++
+                runCatching {
+                    kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                        app.firestoreRepository.sendSignal(
+                            title = "Wake nudge",
+                            message = "nudge",
+                            type = SignalType.wake_nudge,
+                            targetDeviceId = readState().targetDeviceId,
+                        )
+                    }
+                }
+                if (!finished.get() && !stale()) {
+                    updateState { it.copy(
+                        resultText = "Still waking the other phone — fresh wake push " +
+                            "$nudges/${FileTransfer.NUDGE_MAX_SENDS} sent (a deeply frozen " +
+                            "phone can take a few minutes; the photos appear the " +
+                            "moment it wakes)…",
+                    ) }
+                }
+                kotlinx.coroutines.delay(FileTransfer.NUDGE_INTERVAL_MS)
+                if (finished.get() || stale()) return@launch
+                once = runCatching {
+                    app.firestoreRepository.readSignalResultOnce(signalId)
+                }.getOrNull()
+                front = once?.frontImageBase64
+                back = once?.backImageBase64
+                if (front != null || back != null) {
+                    deliverPhotos(front, back)
+                    return@launch
+                }
+                val stNudge = once?.status?.lowercase()
+                if (stNudge == SignalStatus.failed.name ||
+                    stNudge == SignalStatus.expired.name
+                ) {
+                    finish(photoFailureText(once?.failReason), error = true, wipe = false)
+                    return@launch
+                }
+                if (once?.photoSetComplete == true) {
+                    finish(
+                        missingPhotoNote(once?.frontPhotoError, once?.backPhotoError),
+                        error = false, wipe = true,
+                    )
+                    return@launch
+                }
+            }
             finish(
-                "No photos arrived — the receiver phone may be offline, its " +
-                    "camera failed, or the upload timed out. Try again.",
+                "No photos arrived — the phone stayed silent through " +
+                    "${FileTransfer.NUDGE_MAX_SENDS} wake pushes. It may be offline or " +
+                    "force-closed, or its battery manager is freezing it " +
+                    "(Huawei/EMUI: Battery → App launch → this app → Manage manually, " +
+                    "all three toggles on). Try again.",
                 error = true, wipe = false,
             )
         }
@@ -666,48 +788,55 @@ internal class SenderCaptureController(
             gate.cancel()
         }
 
+        /**
+         * v1.23.44 (trio audit SN-1): the audio body — shared by the LIVE
+         * listener and the ceiling ladder (deliverPhotos' twin; the exact
+         * old collect semantics, sniffed decode + checked save).
+         */
+        suspend fun deliverAudio(base64: String) {
+            // OWNER PRIVACY: decode (encrypted or legacy-plain), keep
+            // ONE local copy on THIS phone, then wipe the cloud copy.
+            // v1.21.5 (audit N5): the save result is CHECKED before
+            // the wipe — disk-full no longer destroys the only copy.
+            val decoded = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                // v1.23.33 (audit M-11): audio sniffed before save.
+                decodePayloadWithKeyRetry(base64)?.takeIf { plausibleAudioBytes(it) }
+            }
+            if (decoded == null) {
+                finish(
+                    "Audio received but could not be decoded — the cloud " +
+                        "copy was KEPT; try again in a moment.",
+                    error = true,
+                )
+                return
+            }
+            val saved = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                OwnerMediaStore.saveAudio(app, decoded)
+            }
+            updateState { it.copy(
+                audioBase64 = toPlainBase64(decoded),
+            ) }
+            if (saved) {
+                finish(
+                    "Audio received — saved on this phone (cloud copy deleted).",
+                    error = false,
+                )
+                wipeCloudPayload {
+                    app.firestoreRepository.clearSignalAudioField(signalId)
+                }
+            } else {
+                finish(
+                    "Audio received, but could NOT be saved on this phone " +
+                        "(storage full?) — the cloud copy was KEPT.",
+                    error = true,
+                )
+            }
+        }
+
         scope.launch(gate) {
             app.firestoreRepository.observeSignalAudio(signalId).collect { base64 ->
                 if (stale()) return@collect
-                if (base64 != null) {
-                    // OWNER PRIVACY: decode (encrypted or legacy-plain), keep
-                    // ONE local copy on THIS phone, then wipe the cloud copy.
-                    // v1.21.5 (audit N5): the save result is CHECKED before
-                    // the wipe — disk-full no longer destroys the only copy.
-                    val decoded = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        // v1.23.33 (audit M-11): audio sniffed before save.
-                        decodePayloadWithKeyRetry(base64)?.takeIf { plausibleAudioBytes(it) }
-                    }
-                    if (decoded == null) {
-                        finish(
-                            "Audio received but could not be decoded — the cloud " +
-                                "copy was KEPT; try again in a moment.",
-                            error = true,
-                        )
-                        return@collect
-                    }
-                    val saved = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        OwnerMediaStore.saveAudio(app, decoded)
-                    }
-                    updateState { it.copy(
-                        audioBase64 = toPlainBase64(decoded),
-                    ) }
-                    if (saved) {
-                        finish(
-                            "Audio received — saved on this phone (cloud copy deleted).",
-                            error = false,
-                        )
-                        wipeCloudPayload {
-                            app.firestoreRepository.clearSignalAudioField(signalId)
-                        }
-                    } else {
-                        finish(
-                            "Audio received, but could NOT be saved on this phone " +
-                                "(storage full?) — the cloud copy was KEPT.",
-                            error = true,
-                        )
-                    }
-                }
+                if (base64 != null) deliverAudio(base64)
             }
         }
         scope.launch(gate) {
@@ -722,11 +851,86 @@ internal class SenderCaptureController(
                 }
         }
         // v1.21.4 (audit M7): the hard ceiling.
+        // v1.23.44 (trio audit SN-1): the same LAST-CHANCE LADDER as the
+        // photo (90 s) and screenshot (45 s) ceilings — audio was the only
+        // capture observer still without it (see the photo block above
+        // for the full field-shape story).
         scope.launch(gate) {
             kotlinx.coroutines.delay(durationSec * 1000L + 60_000L)
+            if (finished.get() || stale()) return@launch
+            var once = runCatching {
+                app.firestoreRepository.readSignalResultOnce(signalId)
+            }.getOrNull()
+            var a64 = once?.audioBase64
+            if (a64 == null) {
+                Log.w(
+                    "CaptureCtrl",
+                    "audio ceiling fired with nothing heard — " +
+                        "last-chance read + Firestore channel kick"
+                )
+                runCatching { RealtimeSignaling.kickChannel() }
+                    .onFailure {
+                        Log.w("CaptureCtrl", "last-chance kick failed: ${it.message}")
+                    }
+                once = runCatching {
+                    app.firestoreRepository.readSignalResultOnce(signalId)
+                }.getOrNull()
+                a64 = once?.audioBase64
+            }
+            if (a64 != null) {
+                deliverAudio(a64)
+                return@launch
+            }
+            val st = once?.status?.lowercase()
+            if (st == SignalStatus.failed.name || st == SignalStatus.expired.name) {
+                finish(audioFailureText(once?.failReason), error = true)
+                return@launch
+            }
+            var nudges = 0
+            while (nudges < FileTransfer.NUDGE_MAX_SENDS) {
+                nudges++
+                runCatching {
+                    kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                        app.firestoreRepository.sendSignal(
+                            title = "Wake nudge",
+                            message = "nudge",
+                            type = SignalType.wake_nudge,
+                            targetDeviceId = readState().targetDeviceId,
+                        )
+                    }
+                }
+                if (!finished.get() && !stale()) {
+                    updateState { it.copy(
+                        resultText = "Still waking the other phone — fresh wake push " +
+                            "$nudges/${FileTransfer.NUDGE_MAX_SENDS} sent (a deeply frozen " +
+                            "phone can take a few minutes; the audio appears the " +
+                            "moment it wakes)…",
+                    ) }
+                }
+                kotlinx.coroutines.delay(FileTransfer.NUDGE_INTERVAL_MS)
+                if (finished.get() || stale()) return@launch
+                once = runCatching {
+                    app.firestoreRepository.readSignalResultOnce(signalId)
+                }.getOrNull()
+                a64 = once?.audioBase64
+                if (a64 != null) {
+                    deliverAudio(a64)
+                    return@launch
+                }
+                val stNudge = once?.status?.lowercase()
+                if (stNudge == SignalStatus.failed.name ||
+                    stNudge == SignalStatus.expired.name
+                ) {
+                    finish(audioFailureText(once?.failReason), error = true)
+                    return@launch
+                }
+            }
             finish(
-                "No audio arrived — the receiver phone may be offline or its " +
-                    "app was closed. Try again.",
+                "No audio arrived — the phone stayed silent through " +
+                    "${FileTransfer.NUDGE_MAX_SENDS} wake pushes. It may be offline or " +
+                    "force-closed, or its battery manager is freezing it " +
+                    "(Huawei/EMUI: Battery → App launch → this app → Manage manually, " +
+                    "all three toggles on). Try again.",
                 error = true,
             )
         }
