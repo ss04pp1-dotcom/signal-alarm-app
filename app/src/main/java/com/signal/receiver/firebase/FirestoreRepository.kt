@@ -867,9 +867,23 @@ class FirestoreRepository(
      * before dispatching a live stream (see SignalHandler).
      */
     suspend fun readSignalStatus(signalId: String): SignalStatus? = runCatching {
-        val raw = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .get().await().getString(Constants.FS_FIELD_STATUS)
-        raw?.let { runCatching { SignalStatus.valueOf(it.lowercase()) }.getOrNull() }
+        // v1.23.43 (all-situations realtime audit, R-STALL): bounded. The
+        // seven SignalHandler cancel-guards call this before every
+        // live_/file_/alarm command, and on a silently-stalled gRPC channel
+        // (the CLK-LX2 cloud-stall class the v1.23.36/37 trains bounded on
+        // the realtime path) an unbounded get() parked the dispatch
+        // coroutine FOREVER: the command never ran, the doc never turned
+        // terminal, and the dedupe ring had already durably consumed the
+        // signalId — catch-up re-read it for 30 minutes only to be
+        // dedupe-ignored. Timeout = null = "not cancelled" — the command
+        // proceeds (the owner can still stop it; the guard re-checks on the
+        // next attempt). Reads are side-effect-free, so abandoning a stale
+        // one costs nothing.
+        withTimeoutOrNull(8_000L) {
+            val raw = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .get().await().getString(Constants.FS_FIELD_STATUS)
+            raw?.let { runCatching { SignalStatus.valueOf(it.lowercase()) }.getOrNull() }
+        }
     }.getOrNull()
 
     fun observeSignalStatus(signalId: String): kotlinx.coroutines.flow.Flow<SignalStatus> =

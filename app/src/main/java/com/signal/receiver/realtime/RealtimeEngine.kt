@@ -391,6 +391,19 @@ class RealtimeEngine(
     private var stopped = false
 
     /**
+     * v1.23.43 (all-situations realtime audit, R-STOP): the stop() single-shot
+     * latch. [stopped] above is a volatile FLAG (read by every callback
+     * guard), not a lock — the old `if (stopped) return; stopped = true`
+     * check-then-act let two concurrent stoppers (the session coroutine's
+     * finally on Dispatchers.IO and onDestroy on the main thread) BOTH pass
+     * the guard in the same window and double-enqueue the native teardown
+     * below — a second dispose() pass over already-freed natives
+     * (SIGSEGV-grade inside libjingle, which no CrashGuard can catch). The
+     * CAS guarantees exactly one enqueuer.
+     */
+    private val stopOnce = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
      * v1.22.3 (audit H14 — the RealtimeClient v1.14.0 pcEpoch port): the
      * SDP offer chain's callbacks arrive on WebRTC's signaling thread and
      * used to dereference the SHARED `pc` field (pc!!…) — after stop()
@@ -1248,7 +1261,7 @@ class RealtimeEngine(
 
     /** Tear everything down. Safe to call multiple times. */
     fun stop() {
-        if (stopped) return
+        if (!stopOnce.compareAndSet(false, true)) return
         stopped = true
         // v1.22.18: never let a pending frame-meter report fire after the
         // session is gone (it would sendText into a dead channel).
@@ -1261,7 +1274,7 @@ class RealtimeEngine(
         netReportTick = null
         // v1.23.33 (kid ANR batch): retire the monitor thread with the
         // engine (quitSafely — a tick already past the guards above drains
-        // first). stop() is single-shot (the stopped guard), so this runs
+        // first). stop() is single-shot (the stopOnce CAS), so this runs
         // exactly once per engine.
         runCatching { monitorThread.quitSafely() }
         // v1.22.3 (audit H14): invalidate in-flight SDP callbacks BEFORE

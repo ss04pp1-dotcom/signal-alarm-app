@@ -742,10 +742,25 @@ object SignalHandler {
                 // does NOT hard-require the overlay: without it the session
                 // still starts directly and runs screen-only, exactly as it
                 // did before v1.22.16 (see the needsForeground branch below).
+                // v1.23.43 (all-situations realtime audit, R-TRAMP): plain
+                // KIND_SCREEN is OFF the trampoline set. It ships no mic and
+                // no camera (dataSync FGS type) — the Android-14 while-in-use
+                // rule never applies to it — so the trampoline detour only
+                // ever COST: every 14+ screen-view resumed an invisible
+                // activity over the kid's foreground app (YouTube auto-PiP, a
+                // flash of home — the exact "camera chalu hole youtube ber
+                // hoye jay" stealth leak v1.22.27 eliminated BELOW Android
+                // 14, reintroduced above it). Screen now rides the else
+                // branch like KIND_CHECK always did: direct start first
+                // (legal in the FCM high-priority window), overlay-trampoline
+                // only as the FGS-refusal recovery for the fallback-listener
+                // path. KIND_SCREEN_AUDIO keeps the trampoline (its
+                // microphone genuinely needs the resumed-activity start on
+                // 14+), as does KIND_CONTROL (voice-vs-stealth trade,
+                // v1.22.16).
                 val needsForeground = kind == RealtimeService.KIND_AUDIO ||
                         kind == RealtimeService.KIND_CAMERA ||
                         kind == RealtimeService.KIND_CAM_AUDIO ||
-                        kind == RealtimeService.KIND_SCREEN ||
                         kind == RealtimeService.KIND_SCREEN_AUDIO ||
                         kind == RealtimeService.KIND_BACK_CAMERA ||
                         kind == RealtimeService.KIND_CONTROL

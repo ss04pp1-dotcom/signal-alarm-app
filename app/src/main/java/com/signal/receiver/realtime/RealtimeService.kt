@@ -1178,14 +1178,18 @@ class RealtimeService : LifecycleService() {
                 // the one service-side way to hold the display at its
                 // dimmest level for the session.
                 runCatching {
-                    if (controlDimWakeLock?.isHeld != true) {
-                        controlDimWakeLock = pm?.newWakeLock(
-                            PowerManager.SCREEN_DIM_WAKE_LOCK or
-                                PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                            "SignalReceiver::RtControlDim",
-                        )?.also {
-                            it.acquire(Realtime.RT_SESSION_MAX_MS + 30_000L)
-                        }
+                    // v1.23.43 (audit R-LOCK): fresh window per control session
+                    // — the old isHeld early-return inherited the PREVIOUS
+                    // session's expiry (see acquireWakeLock); back-to-back
+                    // control sessions could watch the display go dark
+                    // mid-drive when the OLD deadline ran out.
+                    runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
+                    controlDimWakeLock = pm?.newWakeLock(
+                        PowerManager.SCREEN_DIM_WAKE_LOCK or
+                            PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                        "SignalReceiver::RtControlDim",
+                    )?.also {
+                        it.acquire(Realtime.RT_SESSION_MAX_MS + 30_000L)
                     }
                 }.onFailure { Log.w(TAG, "control dim wake lock failed: ${it.message}") }
                 runCatching {
@@ -2075,7 +2079,21 @@ class RealtimeService : LifecycleService() {
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
+        // v1.23.43 (all-situations realtime audit, R-LOCK): this runs exactly
+        // once per NEW session start (after the duplicateWake guard). The old
+        // `if (wakeLock?.isHeld == true) return` was written for re-entry,
+        // but a REPLACING session reaches here while the OLD session's locks
+        // are still held (its generation-guarded finally never releases
+        // them) — session B then inherited session A's lock object whose
+        // RT_WAKE_LOCK_MS deadline started at A's launch: a 9-minute A
+        // followed by B left B's CPU lock dying ~2 minutes into B's session
+        // (and the Wi-Fi timer below was never re-armed either — the same
+        // early return skipped it) — on a screen-off ROM the stream froze
+        // mid-session with the status still "live". Release whatever is
+        // held and take a FRESH window every session; the Wi-Fi timer
+        // re-arms with a new generation below.
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
         val pm = getSystemService<PowerManager>() ?: return
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,

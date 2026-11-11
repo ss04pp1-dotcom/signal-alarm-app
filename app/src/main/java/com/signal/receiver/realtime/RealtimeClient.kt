@@ -343,6 +343,20 @@ class RealtimeClient(private val context: Context) {
      *  — the mid-stream link-loss watchdog below only applies from then on
      *  (a PRE-connect FAILED is the relay-retry path's business, unchanged). */
     @Volatile private var wasConnected = false
+    /**
+     * v1.23.43 (all-situations realtime audit, R-EXT): guards the
+     * kidProgressMark check-then-set — the 5/15 s poll net and the snapshot
+     * listener both run on Dispatchers.IO and could each observe the same
+     * kidDiag/candidates change and burn TWO of the three deadline
+     * extensions on one kid step (volatile gives visibility, not atomicity).
+     */
+    private val kidProgressLock = Any()
+    /**
+     * v1.23.43 (audit R-STOPDOC): the terminal session-doc status THIS client
+     * already wrote — stop(byOwner=true) after a failure must not overwrite
+     * the honest "failed" with "stop" (the autopsy loses its cause).
+     */
+    @Volatile private var terminalDocStatus: String? = null
 
     /** v1.23.13 (realtime re-audit): armed on a post-connect DISCONNECTED /
      *  FAILED, cancelled at the next CONNECTED — see
@@ -563,18 +577,33 @@ class RealtimeClient(private val context: Context) {
                 // and only after we have ANSWERED (before that the wake
                 // budget — not this deadline — owns the waiting). CONNECTED
                 // still cancels instantly via [cancelConnectDeadline].
-                if (answeredOffer != null && !stopped && !gotRtt) {
+                // v1.23.43 (audit R-EXT, two holes in the v1.23.41 extension
+                // fix itself):
+                //  (a) !wasConnected — a session that already reached CONNECTED
+                //      must never re-arm this deadline. The kid's
+                //      "connected / selected pair" diag write and a late
+                //      GATHER_CONTINUALLY candidate flush land AFTER our local
+                //      CONNECTED cancel (cloud latency); the old gate armed a
+                //      fresh 35 s timer over the LIVE session and its body
+                //      killed it — the "connects, goes live, dies ~35 s in"
+                //      shape of the field's "realtime bar bar failed".
+                //  (b) the mark check-then-set is now atomic (see
+                //      [kidProgressLock]) — one kid step must burn ONE
+                //      extension, not two.
+                if (answeredOffer != null && !stopped && !gotRtt && !wasConnected) {
                     val mark = (session.kidDiag ?: "") + "#" + session.kidCandidates.size
-                    if (mark != kidProgressMark) {
-                        kidProgressMark = mark
-                        if (deadlineExtensions.incrementAndGet() <= deadlineMaxExtensions) {
-                            Log.i(
-                                TAG,
-                                "kid progress (diag/candidates changed) — extending " +
-                                    "the connect deadline (" +
-                                    deadlineExtensions.get() + "/" + deadlineMaxExtensions + ")"
-                            )
-                            scheduleConnectDeadline()
+                    synchronized(kidProgressLock) {
+                        if (mark != kidProgressMark) {
+                            kidProgressMark = mark
+                            if (deadlineExtensions.incrementAndGet() <= deadlineMaxExtensions) {
+                                Log.i(
+                                    TAG,
+                                    "kid progress (diag/candidates changed) — extending " +
+                                        "the connect deadline (" +
+                                        deadlineExtensions.get() + "/" + deadlineMaxExtensions + ")"
+                                )
+                                scheduleConnectDeadline()
+                            }
                         }
                     }
                 }
@@ -1715,7 +1744,13 @@ class RealtimeClient(private val context: Context) {
     fun stop(byOwner: Boolean) {
         if (stopped && !byOwner) return
         stopped = true
-        if (byOwner) {
+        // v1.23.43 (audit R-STOPDOC): the owner leaving the screen after a
+        // FAILED session (onCleared -> ownerGone -> stop(byOwner=true)) used
+        // to overwrite the honest "failed" doc status with "stop" — the kid
+        // was already gone but the session autopsy lost its cause. Only a
+        // client that has not already written a terminal status may write
+        // "stop".
+        if (byOwner && terminalDocStatus == null) {
             val sid = sessionId
             if (sid != null) {
                 SignalApp.get(context).appScope.launch {
@@ -1729,6 +1764,7 @@ class RealtimeClient(private val context: Context) {
     private fun fail(message: String) {
         if (stopped) return
         stopped = true
+        terminalDocStatus = "failed"
         CrashGuard.crumb("realtime failed: ${message.take(80)}")
         listener?.onPhase("failed", message)
         val sid = sessionId
@@ -1764,7 +1800,21 @@ class RealtimeClient(private val context: Context) {
             delay(Realtime.RT_CONNECT_TIMEOUT_MS)
             if (stopped) return@launch
             if (gen != deadlineGen.get()) return@launch // superseded — stand down
+            // v1.23.43 (audit R-EXT): the belt the !wasConnected gate wears.
+            // If ANY path still re-arms this timer over a live pc (a kid diag
+            // write racing our CONNECTED cancel), the body must never shoot
+            // a CONNECTED session — the same re-check armLinkLossDeadline
+            // has carried since v1.23.13. The old body found stopped==false
+            // and a matching gen 35 s later and killed a session that was
+            // streaming fine, with the bogus "failed" verdict on top.
+            if (wasConnected ||
+                pc?.connectionState() == PeerConnection.PeerConnectionState.CONNECTED
+            ) {
+                Log.i(TAG, "connect deadline fired over a CONNECTED pc — standing down")
+                return@launch
+            }
             stopped = true
+            terminalDocStatus = "failed"
             // v1.23.42: the verdict no longer blanket-blames the router.
             // The 2026-11-10 field report (the owner's screenshot: kid
             // host=3 srflx=4 relay=18, owner host=3 srflx=2 relay=6 — relay
@@ -2496,10 +2546,13 @@ class RealtimeClient(private val context: Context) {
             val pm = context.applicationContext
                 .getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
             if (wakeLock?.isHeld != true) {
+                // v1.23.43 (audit R-LOCKW): the owner's window must cover the
+                // kid's late start (wake ladder up to ~195 s) PLUS the kid's
+                // 10-min cap — see Realtime.RT_OWNER_WAKE_LOCK_MS.
                 wakeLock = pm.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK,
                     "SignalReceiver::RtOwner",
-                ).apply { acquire(Realtime.RT_WAKE_LOCK_MS) }
+                ).apply { acquire(Realtime.RT_OWNER_WAKE_LOCK_MS) }
             }
         }.onFailure { Log.w(TAG, "owner wake lock failed: ${it.message}") }
         runCatching {
@@ -2519,7 +2572,7 @@ class RealtimeClient(private val context: Context) {
                 if (gen == wifiLockGeneration) {
                     runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
                 }
-            }, Realtime.RT_WAKE_LOCK_MS)
+            }, Realtime.RT_OWNER_WAKE_LOCK_MS)
         }.onFailure { Log.w(TAG, "owner wifi lock failed: ${it.message}") }
     }
 

@@ -967,8 +967,8 @@ android {
         //      Relay-vs-direct itself is unchanged (relay remains a
         //      fully working path, just honest-labeled since v1.23.41).
         // NO wire change, NO rules change, NO manifest change.
-        versionCode = 160
-        versionName = "1.23.42"
+        versionCode = 161
+        versionName = "1.23.43"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

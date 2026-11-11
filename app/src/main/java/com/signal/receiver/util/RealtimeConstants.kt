@@ -21,6 +21,19 @@ object Realtime {
      * still sending. Both sides now hold the pair for the whole session.
      */
     const val RT_WAKE_LOCK_MS = RT_SESSION_MAX_MS + 60_000L
+    /**
+     * v1.23.43 (all-situations realtime audit, R-LOCKW): the OWNER side's
+     * lock window. The kid's 10-minute cap runs from the KID's session
+     * start, and the wake ladder deliberately lets the kid start up to
+     * ~195 s late (the deep-doze FCM case the budget exists for) — so the
+     * owner's worst designed end is 195 s + 10 min + 60 s of teardown
+     * margin after the OWNER's start. The old single [RT_WAKE_LOCK_MS]
+     * (11 min) left the last ~2 min of a max-length late-started session
+     * running on a dozing owner phone (screen off, phone in the pocket —
+     * the classic nighttime live-audio case): audio froze while the card
+     * still said "live" over a link the frozen process could not receive.
+     */
+    const val RT_OWNER_WAKE_LOCK_MS = 855_000L
     /** Kid side: give up if the owner's SDP answer never arrives. */
     const val RT_ANSWER_TIMEOUT_MS = 40_000L
     /** Owner side: how long to wait for the kid to wake + offer (check +
