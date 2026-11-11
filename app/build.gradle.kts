@@ -1024,8 +1024,21 @@ android {
         //      bump must be compile-gated alone), F-44 the debug-sign
         //      fallback opt-in (-PallowDebugSignedRelease). LOW: a signal
         //      doc without createdAt now reads expired.
-        versionCode = 165
-        versionName = "1.23.47"
+        //
+        //      v1.23.48 (owner field report): F-38 REVERTED — the red
+        //      shield FAB is ONE-TAP again (v1.23.2's owner spec). The
+        //      v1.23.47 long-press gate was the audit's call, not the
+        //      owner's, and it broke the setup flow twice over: the tap
+        //      no longer opened the Setup screen, and with no
+        //      requestOwnerArm() from the tap, F-35's 10-minute arm
+        //      window never opened so the permission chain stopped
+        //      asking entirely ("Abar kono permission chasse na").
+        //      F-35/F-36/F-37 themselves stay — the arm window still
+        //      bounds the every-entry auto-fire (the arm now comes from
+        //      the working tap), and KidStatusScreen stays full-build
+        //      only.
+        versionCode = 166
+        versionName = "1.23.48"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
