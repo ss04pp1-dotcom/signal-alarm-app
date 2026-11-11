@@ -186,11 +186,8 @@ class SettingsStore(private val context: Context) {
                 is com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Decrypted ->
                     return r.bytes.takeIf { it.size == 32 }
                 com.signal.receiver.audio.PendingAudioCrypto.ReadResult.NotEncrypted ->
-                    // Sealed-key slot holding a legacy plaintext blob —
-                    // read it as base64 (migration shape from mid-upgrade).
-                    return runCatching {
-                        java.util.Base64.getDecoder().decode(String(r.bytes))
-                    }.getOrNull()?.takeIf { it.size == 32 }
+                    Unit // a non-marked ENC slot is not a key we ever wrote —
+                         // fall through to the plaintext twin below
                 com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt ->
                     return null // rotated Keystore key — re-derive at sign-in
             }

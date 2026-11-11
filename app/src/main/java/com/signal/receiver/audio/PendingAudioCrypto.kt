@@ -163,9 +163,10 @@ object PendingAudioCrypto {
     }.getOrNull()
 
     /** Open a sealed blob. NotEncrypted means the blob was NOT written by
-     *  [sealBytes] (the raw bytes ride back in the result so the caller can
-     *  apply its own legacy interpretation); Corrupt means a marked envelope
-     *  that will not open — a real failure, never paper over. */
+     *  [sealBytes] (a marked envelope it is not — the caller applies its
+     *  own legacy interpretation of the raw blob it still holds); Corrupt
+     *  means a marked envelope that will not open — a real failure, never
+     *  paper over. */
     fun openBytes(blob: ByteArray, keyAlias: String = KS_ALIAS): ReadResult = runCatching {
         val marked = blob.size > MARKER.size + IV_LEN &&
             blob.copyOfRange(0, MARKER.size).contentEquals(MARKER)
