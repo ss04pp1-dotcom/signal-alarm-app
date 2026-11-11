@@ -60,7 +60,24 @@ jobs:
           ls -la app/signing/release.keystore
 
       # Test-only debug compiles (never distributed) — D6 unit tests.
+      # v1.23.47 CI fix (run 43004980034): the F-44 keystore guard in
+      # app/build.gradle.kts throws at CONFIGURATION time whenever the
+      # release build type is configured without the real signing
+      # material — and Gradle evaluates the whole android {} block for
+      # ANY invocation, including debug unit tests. The keystore FILE is
+      # already on disk from the step above; this step was missing only
+      # the RELEASE_* env vars, so signingConfigs.create("releaseFromSecret")
+      # never ran and the guard killed the run before a single test
+      # executed. Rule from here on: EVERY ./gradlew invocation in this
+      # job carries the RELEASE_* env block. (Env, deliberately NOT
+      # -PallowDebugSignedRelease: with env, an accidental assemble in
+      # this step would still sign with the REAL release key; the -P
+      # flag would silently produce a debug-signed APK instead.)
       - name: Unit tests (both flavors)
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           ./gradlew testFullDebugUnitTest testKidDebugUnitTest --stacktrace
