@@ -13,7 +13,6 @@ import com.signal.receiver.util.CrashGuard
 import com.signal.receiver.util.SignalClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 /**
@@ -40,7 +39,23 @@ import kotlinx.coroutines.launch
 class FcmService : FirebaseMessagingService() {
 
     private val tag = "FcmService"
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CrashGuard.handler)
+    // v1.23.48 (audit F-18): the per-instance CoroutineScope is GONE. The
+    // system creates a NEW FcmService instance per delivery window and
+    // destroys it seconds later — every instance used to mint its own
+    // SupervisorJob scope that was NEVER cancelled (a new leak per push),
+    // while the in-flight coroutines it hosted had to OUTLIVE the service
+    // instance anyway (the FCM window keeps the PROCESS alive, not the
+    // service) — the worst of both worlds. The dispatch work now rides
+    // SignalApp's process-lifetime appScope (SupervisorJob + CrashGuard,
+    // exactly the semantics this class's scope had) with an explicit IO
+    // dispatcher; cancelling at onDestroy was NOT an option (it would kill
+    // in-flight signal handling the FCM window exists to protect).
+    // [scope] kept as a thin lazy alias so the launch sites read unchanged
+    // (it shares appScope's SupervisorJob — nothing new to cancel, the
+    // wrapper object dies with this service instance).
+    private val scope: CoroutineScope by lazy {
+        CoroutineScope(SignalApp.get(this).appScope.coroutineContext + Dispatchers.IO)
+    }
 
     override fun onMessageReceived(message: RemoteMessage) {
         val data = message.data

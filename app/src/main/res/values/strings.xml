@@ -59,12 +59,13 @@
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>
-    <string name="settings_alarm_sound">Alarm Sound</string>
-    <string name="settings_alarm_volume">Alarm Volume</string>
-    <string name="settings_test_volume">Test Volume</string>
+    <!-- v1.23.48 (audit F-05 cleanup): the Alarm Sound / Alarm Volume /
+         Test Volume / Full-Screen Message / Default Signal Behavior
+         strings removed with the placebo + dead-volume controls the
+         v1.23.46 fix deleted from SettingsScreen — they were the last
+         leftovers of that UI (verified unreferenced from code, layouts
+         and the manifest). -->
     <string name="settings_vibration">Vibration</string>
-    <string name="settings_fullscreen_message">Full-Screen Message</string>
-    <string name="settings_default_behavior">Default Signal Behavior</string>
     <string name="settings_device_id">Device ID</string>
     <string name="settings_fcm_status">FCM Registration</string>
     <string name="settings_permission_status">Permission Status</string>

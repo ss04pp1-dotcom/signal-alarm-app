@@ -1480,7 +1480,9 @@ object SignalHandler {
                 }
                 if (!ok) {
                     // v1.19.1: under the LOCKED rules an unlinked phone
-                    // cannot READ the signal doc (getSignalPayload denied)
+                    // cannot READ the signal doc (getSignalPayloadAndSender
+                    // denied — the v1.23.48 cleanup removed the dead
+                    // getSignalPayload twin the old comment named)
                     // — the direct path dies above. Fetch the same ciphertext
                     // through the WORKER pairing channel instead, which
                     // serves pending account_link docs to the anonymous

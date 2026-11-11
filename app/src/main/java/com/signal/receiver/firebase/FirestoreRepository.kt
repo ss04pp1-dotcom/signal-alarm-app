@@ -846,12 +846,12 @@ class FirestoreRepository(
         signalId
     }
 
-    /** Fetch the encrypted payload field of a signal doc (receiver side). */
-    suspend fun getSignalPayload(signalId: String): String? = runCatching {
-        val doc = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .get().await()
-        doc.getString("payload")?.takeIf { it.isNotBlank() }
-    }.getOrNull()
+    // v1.23.48 (audit F-13 leftover): getSignalPayload DELETED — it was
+    // dead code (zero callers; every reader went through the bounded
+    // getSignalPayloadAndSender long ago) and it carried the exact defect
+    // F-13 named: an UNBOUNDED .get().await() that could park a caller
+    // forever on a stalled Firestore channel. Dead + unbounded = delete,
+    // not bound.
 
     /**
      * v1.22.3 (audit H3): the account_link DIRECT path fetches the payload
@@ -891,16 +891,30 @@ class FirestoreRepository(
 
     /** Delete a signal doc outright (consumed credential — never let it linger). */
     suspend fun deleteSignal(signalId: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .delete()
-            .await()
+        // v1.23.48 (audit F-13 leftover): bounded — this delete is AWAITED
+        // by AccountLinker's consume path; a stalled channel used to park
+        // the linker's poll tick forever (the same stall-doctrine gap the
+        // six bounded RPCs of v1.23.47 closed). A timeout lands as
+        // Failure; the caller already re-tries a failed delete next tick.
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .delete()
+                .await()
+        }
     }
 
     /** Wipe ONLY the payload field of a signal doc (failure-path cleanup). */
     suspend fun clearSignalPayload(signalId: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update("payload", "")
-            .await()
+        // v1.23.48 (audit F-13 leftover): bounded — every AccountLinker
+        // failure-path caller awaits this wipe; a stalled channel must not
+        // park the linker's poll tick (same doctrine as the six v1.23.47
+        // bounds). A timeout lands as Failure; the credential doc keeps
+        // its TTL + the next poll tick retries the wipe.
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update("payload", "")
+                .await()
+        }
     }
 
     /**
@@ -952,9 +966,16 @@ class FirestoreRepository(
      */
     private suspend fun triggerPushBackend(backendUrl: String, signalId: String) {
         withContext(Dispatchers.IO) {
+            // v1.23.48 (audit F-18): conn is hoisted so disconnect() runs on
+            // EVERY path — the old body called it only after a successful
+            // responseCode, so an exception (connect timeout, DNS failure,
+            // a broken pipe mid-write) leaked the connection to the
+            // platform pool.
+            var conn: HttpURLConnection? = null
             runCatching {
                 val url = URL(backendUrl)
-                val conn = url.openConnection() as HttpURLConnection
+                val c = url.openConnection() as HttpURLConnection
+                conn = c
                 // v1.21.11 (connection audit): 3 s / 3 s (was 5 s / 5 s).
                 // This call is AWAITED by sendSignal, and every caller wraps
                 // the send in a 10 s budget (rtSetupOk et al.) — on a network
@@ -962,11 +983,11 @@ class FirestoreRepository(
                 // the WHOLE budget and the send reported failure although the
                 // Firestore doc (the thing that actually wakes the phone via
                 // the fallback listener / catch-up) was already written.
-                conn.connectTimeout = 3_000
-                conn.readTimeout = 3_000
-                conn.requestMethod = "POST"
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.doOutput = true
+                c.connectTimeout = 3_000
+                c.readTimeout = 3_000
+                c.requestMethod = "POST"
+                c.setRequestProperty("Content-Type", "application/json")
+                c.doOutput = true
                 // v1.18.0 (audit S6): authenticate the call with this phone's
                 // Firebase ID token — the backends verify it server-side and
                 // (once the grace window ends) reject anything without it.
@@ -974,18 +995,21 @@ class FirestoreRepository(
                     auth.currentUser?.getIdToken(false)?.await()?.token
                 }.getOrNull()
                 if (!idToken.isNullOrBlank()) {
-                    conn.setRequestProperty("Authorization", "Bearer $idToken")
+                    c.setRequestProperty("Authorization", "Bearer $idToken")
                 }
                 val json = JSONObject().apply { put("signalId", signalId) }
-                conn.outputStream.use { os ->
+                c.outputStream.use { os ->
                     os.write(json.toString().toByteArray())
                 }
-                val code = conn.responseCode
+                val code = c.responseCode
                 Log.d("FirestoreRepository", "Push backend trigger ($backendUrl) response: $code")
-                conn.disconnect()
             }.onFailure {
                 Log.e("FirestoreRepository", "Push backend trigger failed ($backendUrl)", it)
             }
+            // v1.23.48 (audit F-18): disconnect on every exit path — see the
+            // hoisted [conn] above. Best-effort (disconnect itself can throw
+            // on an already-broken socket; that must not mask anything).
+            runCatching { conn?.disconnect() }
         }
     }
 
@@ -1382,6 +1406,17 @@ class FirestoreRepository(
         fs.collection(Constants.FS_COLLECTION_SIGNALS)
             .document("${streamSignalId}__c$seq")
             .delete()
+            // v1.23.48 (audit F-18): the delete Task used to have NO
+            // failure listener — a failed cleanup was a silently dropped,
+            // unobserved Task (the SDK logs nothing). Log-only: the
+            // end-of-stream sweep (deleteAllLiveChunks) still catches any
+            // leftovers, so a single failed delete is cosmetic, not silent.
+            .addOnFailureListener { e ->
+                Log.w(
+                    "FirestoreRepository",
+                    "deleteLiveChunk $streamSignalId seq=$seq failed (sweep will catch it): ${e.message}"
+                )
+            }
     }
 
     /** End-of-stream cleanup: remove EVERY leftover chunk doc of this live
@@ -2100,9 +2135,17 @@ class FirestoreRepository(
      * it must not linger in the cloud any longer than the command needs).
      */
     suspend fun clearSignalMessageField(signalId: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .set(mapOf("message" to ""), com.google.firebase.firestore.SetOptions.merge())
-            .await()
+        // v1.23.48 (audit F-13 leftover): bounded at the source — both
+        // set_password scrub callers already wrap this in
+        // withTimeoutOrNull(4 s) (audit F-25), but a FUTURE caller that
+        // forgets the wrap would reintroduce the exact stall-doctrine gap
+        // F-13 closed on the six RPCs (an unbounded .await() parking a
+        // signal-handler coroutine forever on a stalled channel).
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .set(mapOf("message" to ""), com.google.firebase.firestore.SetOptions.merge())
+                .await()
+        }
     }
 
     companion object {

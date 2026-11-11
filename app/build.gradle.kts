@@ -1037,8 +1037,14 @@ android {
         //      bounds the every-entry auto-fire (the arm now comes from
         //      the working tap), and KidStatusScreen stays full-build
         //      only.
-        versionCode = 166
-        versionName = "1.23.48"
+        // v1.23.49 (audit round 2): F-18's four small concurrency/leak
+        //      items (the one P1 the v1.23.47 train missed), the F-41
+        //      remainder (Vercel App Check port), the F-13 leftover trio
+        //      (dead getSignalPayload deleted; deleteSignal /
+        //      clearSignalPayload / clearSignalMessageField bounded), and
+        //      the F-05 string-resource stragglers.
+        versionCode = 167
+        versionName = "1.23.49"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -40,6 +40,102 @@ const SEND_LIMIT = 30;
 // v1.19.11: ANON_LIMIT removed with the grace window.
 const SEND_WINDOW_MS = 5 * 60 * 1000;
 
+// ---------------------------------------------------------------------------
+// v1.23.48 (full-project audit F-41) — App Check verification, PORTED from
+// the Cloudflare Worker (worker.js appCheckOk, v1.21.1/v1.22.23/v1.23.33).
+// The Android app attaches "X-Firebase-AppCheck: <token>" to its backend
+// calls (Play Integrity on release builds); the Worker already verifies it
+// locally against Firebase's PUBLIC App Check JWKS — the Vercel twin was the
+// only push backend without it. Same rules as the Worker:
+//   header PRESENT  -> verified LOCALLY (RS256 against
+//                      https://firebaseappcheck.googleapis.com/v1/jwks — the
+//                      same public keys the Admin SDK uses; no IAM role
+//                      needed). Invalid + ENFORCE_APP_CHECK='1' -> 403;
+//                      invalid while NOT enforcing -> logged + allowed
+//                      (observation mode OBSERVES, never blocks honest
+//                      clients on a stale cached token).
+//   header ABSENT   -> allowed, EXCEPT when ENFORCE_APP_CHECK === '1'
+//                      (flip only after every phone runs v1.21.0+).
+// PROJECT_NUMBER (public — embedded in every APK, mirrors the Worker's
+// wrangler.toml [vars]) binds iss/aud to THIS project; missing -> the token
+// FAILS verification (fail closed, L-80 parity).
+// Node specifics: global fetch + globalThis.crypto.subtle (Node 18+, the
+// Vercel runtime), Buffer 'base64url' decoding.
+// ---------------------------------------------------------------------------
+
+let appCheckKeySet = null;
+let appCheckKeySetAt = 0;
+const APPCHECK_KEYS_TTL_MS = 60 * 60 * 1000; // 1 h
+
+async function appCheckKeys() {
+  if (appCheckKeySet && Date.now() - appCheckKeySetAt < APPCHECK_KEYS_TTL_MS) {
+    return appCheckKeySet;
+  }
+  const res = await fetch('https://firebaseappcheck.googleapis.com/v1/jwks');
+  if (!res.ok) throw new Error('jwks_failed: ' + res.status);
+  const set = await res.json();
+  if (!set || !Array.isArray(set.keys) || set.keys.length === 0) {
+    throw new Error('jwks_failed: no keys');
+  }
+  appCheckKeySet = set;
+  appCheckKeySetAt = Date.now();
+  return set;
+}
+
+async function verifyAppCheckToken(appToken) {
+  try {
+    const parts = String(appToken).split('.');
+    if (parts.length !== 3) return false;
+    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    if (header.alg !== 'RS256') return false;
+    const now = Math.floor(Date.now() / 1000);
+    // Fail CLOSED on a missing / non-numeric / stale exp (v1.22.23 parity).
+    if (typeof payload.exp !== 'number' || payload.exp < now - 30) return false;
+    const pn = process.env.PROJECT_NUMBER || '';
+    if (!pn) {
+      console.warn(
+        'appcheck: PROJECT_NUMBER env not set — cannot project-bind the token; failing verification'
+      );
+      return false;
+    }
+    if (payload.iss !== 'https://firebaseappcheck.googleapis.com/' + pn) return false;
+    // aud is a JSON ARRAY of "projects/<number>" forms (v1.22.23 parity).
+    const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+    if (!aud.includes('projects/' + pn) && !aud.includes(pn)) return false;
+    let set = await appCheckKeys();
+    let jwk = set.keys.find((k) => k.kid === header.kid);
+    if (!jwk) {
+      // kid rotation: one forced refetch, then give up.
+      appCheckKeySet = null;
+      set = await appCheckKeys();
+      jwk = set.keys.find((k) => k.kid === header.kid);
+    }
+    if (!jwk) return false;
+    const subtle = (globalThis.crypto && globalThis.crypto.subtle) || require('crypto').webcrypto.subtle;
+    const key = await subtle.importKey(
+      'jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+    const signed = Buffer.from(parts[0] + '.' + parts[1], 'utf8');
+    const sig = Buffer.from(parts[2], 'base64url');
+    return await subtle.verify('RSASSA-PKCS1-v1_5', key, sig, signed);
+  } catch (e) {
+    console.warn('appcheck verify error:', e && e.message);
+    return false;
+  }
+}
+
+async function appCheckOk(req) {
+  const h = req.headers || {};
+  const appToken = h['x-firebase-appcheck'] || h['X-Firebase-AppCheck'];
+  if (!appToken) return process.env.ENFORCE_APP_CHECK !== '1';
+  if (await verifyAppCheckToken(appToken)) return true;
+  if (process.env.ENFORCE_APP_CHECK !== '1') {
+    console.warn('appcheck observation-mode: token failed verification, allowing (ENFORCE_APP_CHECK off)');
+    return true;
+  }
+  return false;
+}
+
 let initError = null;
 if (!admin.apps.length) {
   const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
@@ -120,6 +216,14 @@ export default async function handler(req, res) {
     // sessions must never trigger the owner-only push channel.
     if (verdict.role === 'kid') {
       return res.status(403).json({ error: 'forbidden: kid session' });
+    }
+    // v1.23.48 (audit F-41): App Check parity with the Worker. Layered ON
+    // TOP of the owner auth above (defense in depth): a stolen owner ID
+    // token replayed from a non-app client still has to pass the App Check
+    // proof once ENFORCE_APP_CHECK flips to '1'; until then every failure
+    // is observed in the logs, exactly like the Worker's rollout.
+    if (!(await appCheckOk(req))) {
+      return res.status(403).json({ error: 'forbidden: app_check_failed' });
     }
     const identity = 'id:' + verdict.email;
     if (!allowRequest('send/' + identity, SEND_LIMIT, SEND_WINDOW_MS)) {

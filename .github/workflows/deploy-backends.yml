@@ -429,6 +429,18 @@ jobs:
           fi
           npx vercel@65.12.1 env rm OWNER_EMAIL production -y --token "$VERCEL_TOKEN" >/dev/null 2>&1 || true
           printf '%s' "$OWNER_EMAIL" | npx vercel@65.12.1 env add OWNER_EMAIL production --token "$VERCEL_TOKEN"
+          # v1.23.48 (audit F-41): App Check parity var — PROJECT_NUMBER is
+          # PUBLIC (embedded in every APK; mirrors the Worker's wrangler.toml
+          # [vars] value, kept in sync here) and binds the verified App Check
+          # token's iss/aud to this project. ENFORCE_APP_CHECK is deliberately
+          # NOT created: an ABSENT env var is the function's observation mode
+          # (a bad/absent token only LOGS), identical to the Worker's
+          # ENFORCE_APP_CHECK="". To flip to enforcement later: add
+          # ENFORCE_APP_CHECK='1' in the Vercel dashboard (Settings ->
+          # Environment Variables), only after every phone runs v1.21.0+ —
+          # exactly like the Worker's rollout step 3.
+          npx vercel@65.12.1 env rm PROJECT_NUMBER production -y --token "$VERCEL_TOKEN" >/dev/null 2>&1 || true
+          printf '%s' "1042705255107" | npx vercel@65.12.1 env add PROJECT_NUMBER production --token "$VERCEL_TOKEN"
           npx vercel@65.12.1 pull --yes --environment=production --token "$VERCEL_TOKEN" >/dev/null
           npx vercel@65.12.1 build --prod --token "$VERCEL_TOKEN" >/dev/null
           # v1.22.14 (audit C1): pipefail — see the Deploy Worker step.

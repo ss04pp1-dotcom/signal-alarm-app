@@ -23,6 +23,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.tasks.await
 import com.signal.receiver.util.Presence
 
@@ -82,6 +84,19 @@ object SignalsListener {
     @Volatile private var lastCatchUpAt = 0L
     @Volatile private var poked = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CrashGuard.handler)
+
+    /**
+     * v1.23.48 (audit F-18): the catch-up dispatch gate. The paginated
+     * catch-up can collect up to 150 non-terminal docs (3 pages x 50) and
+     * used to fire one unbounded scope.launch PER doc — a deeply backed-up
+     * queue (a phone frozen for hours coming back online) threw 150
+     * CONCURRENT SignalHandler.handle coroutines at once: 150 Firestore
+     * listeners, 150 capture-service start races, 150 notification posts.
+     * Eight concurrent dispatches bound the burst while keeping every
+     * doc dispatched (the semaphore is FIFO — nothing is dropped, and the
+     * catch-up is a recovery path, not a latency-critical one).
+     */
+    private val catchUpDispatchGate = Semaphore(8)
 
     /**
      * v1.21.4 (audit F1): doc ids this listener instance already dispatched.
@@ -392,10 +407,16 @@ object SignalsListener {
             }
             Log.i(TAG, "Catch-up dispatch of ${signal.type} signal ${signal.signalId}")
             scope.launch {
-                runCatching { SignalHandler.handle(app, signal) }
-                    .onFailure {
-                        Log.e(TAG, "Catch-up dispatch failed for ${signal.signalId}: ${it.message}")
-                    }
+                // v1.23.48 (audit F-18): bounded concurrency — see
+                // [catchUpDispatchGate]. The permit is held for the whole
+                // dispatch (handle is suspend), so at most 8 recovery
+                // dispatches run at once; the rest queue in FIFO order.
+                catchUpDispatchGate.withPermit {
+                    runCatching { SignalHandler.handle(app, signal) }
+                        .onFailure {
+                            Log.e(TAG, "Catch-up dispatch failed for ${signal.signalId}: ${it.message}")
+                        }
+                }
             }
         }
     }
