@@ -8,7 +8,7 @@ import time
 import urllib.request
 
 REPO = "ss04pp1-dotcom/signal-alarm-app"
-SHA = "PENDING_COMMIT"  # replaced after the push (see the run printout)
+SHA = "fbf239a"  # v1.23.45 — ran GREEN (run 42976738877): tests both flavors, both APKs built + verified + attached to the v1.23.45 release
 
 
 def token():
