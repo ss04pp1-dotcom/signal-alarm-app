@@ -169,6 +169,18 @@ class FileService : LifecycleService() {
         // REPLACED action leaked its lock until the 5-minute timeout; and
         // releasing the shared field would have killed the REPLACEMENT's
         // lock instead. The local reference releases exactly ours.
+        //
+        // v1.23.47 (full-project audit F-28): ACQUIRE BEFORE CAPTURE. The
+        // L-53 capture used to run BEFORE the coroutine's
+        // acquireWakeLock() — on the FIRST action myLock was null (the
+        // field was still empty), the finally released NOTHING, and the
+        // fresh 50-minute lease burned to its timeout with the field still
+        // pointing at the held lock. The lock is taken HERE (download/peek
+        // only — browse stays lock-free as before), so the capture below is
+        // guaranteed to see the object its own finally will release.
+        if (action == ACTION_DOWNLOAD || action == ACTION_PEEK) {
+            acquireWakeLock()
+        }
         val myLock = wakeLock
         // Download reads + uploads run on IO (the v1.11.0 lesson: never let
         // blocking file/network work near the main thread). Browse is quick
@@ -176,12 +188,10 @@ class FileService : LifecycleService() {
         workJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 if (action == ACTION_DOWNLOAD) {
-                    acquireWakeLock()
                     runDownload(signalId, path)
                 } else if (action == ACTION_PEEK) {
-                    // Decoding a 12-48 MP photo is real CPU work — same wake
-                    // lock protection as a download.
-                    acquireWakeLock()
+                    // Decoding a 12-48 MP photo is real CPU work — the wake
+                    // lock was already taken above (F-28).
                     runPeek(signalId, path)
                 } else {
                     runBrowse(signalId, path)

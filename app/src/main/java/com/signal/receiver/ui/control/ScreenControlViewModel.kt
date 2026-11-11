@@ -389,7 +389,15 @@ class ScreenControlViewModel(
         // v1.23.22: ending the session kills any unsaved recording —
         // the save dialog cannot be reached after this.
         discardRecording()
-        pendingAcks.values.forEach { it.cancel() }
+        // v1.23.47 (full-project audit F-21): complete("cancelled"), never
+        // cancel() — the L-28 fix UnlockReplayViewModel has carried since
+        // v1.23.33, un-ported here. cancel() KILLS the coroutine awaiting
+        // the ack (the CancellationException propagates out of
+        // ack.await()), so a mid-replay coroutine died between its own
+        // pendingAcks.remove and its UI update instead of observing the
+        // stop; "cancelled" is a VALUE the await already knows how to
+        // read (the replay loop counts it as "superseded still landed").
+        pendingAcks.values.forEach { it.complete("cancelled") }
         pendingAcks.clear()
         rtClient?.stop(byOwner = true)
         rtClient = null

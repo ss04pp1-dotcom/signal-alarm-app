@@ -48,6 +48,9 @@ object TurnCredentials {
 
     private const val TAG = "TurnCredentials"
     private const val CACHE_FILE = "turn_ice_servers.json"
+    /** v1.23.47 (full-project audit F-23): the Keystore alias that seals
+     *  the credential cache at rest. */
+    private const val TURN_CACHE_ALIAS = "turn_cred_wrap"
     private const val FETCH_TIMEOUT_MS = 4_000L
     /** v1.14.0: retries for one cold fetch (see [iceServersJson]). */
     private const val FETCH_ATTEMPTS = 3
@@ -146,7 +149,29 @@ object TurnCredentials {
     private fun readCache(context: Context): Pair<String, Long>? = runCatching {
         val f = File(context.filesDir, CACHE_FILE)
         if (!f.exists()) return null
-        val obj = JSONObject(f.readText())
+        // v1.23.47 (full-project audit F-23): the cache file is a SEALED
+        // envelope (MARKER+IV+GCM under [TURN_CACHE_ALIAS]). It used to be
+        // a plaintext JSON holding the live TURN username+credential for
+        // up to 10 h — a rooted-phone reader could burn the owner's TURN
+        // quota or redirect relay traffic the whole window. Legacy
+        // plaintext caches (pre-v1.23.47) still read; the next write
+        // seals them. A Corrupt envelope (rotated/lost Keystore key) drops
+        // the cache — the caller sees a plain cache miss and re-fetches.
+        val text = when (
+            val r = com.signal.receiver.audio.PendingAudioCrypto
+                .readEnvelope(f, TURN_CACHE_ALIAS)
+        ) {
+            is com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Decrypted ->
+                r.bytes.toString(Charsets.UTF_8)
+            com.signal.receiver.audio.PendingAudioCrypto.ReadResult.NotEncrypted ->
+                f.readText()
+            com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt -> {
+                Log.w(TAG, "TURN cache corrupt (Keystore key lost?) — refetching")
+                runCatching { f.delete() }
+                return null
+            }
+        }
+        val obj = JSONObject(text)
         val fetchedAt = obj.optLong("fetchedAt", 0L)
         val ttlMs = obj.optLong("ttlMs", CACHE_TTL_MS)
         val json = obj.optString("iceServers", "")
@@ -155,15 +180,22 @@ object TurnCredentials {
     }.getOrNull()
 
     private fun writeCache(context: Context, json: String, ttlMs: Long = CACHE_TTL_MS) {
-        runCatching {
-            File(context.filesDir, CACHE_FILE).writeText(
-                JSONObject()
-                    .put("fetchedAt", System.currentTimeMillis())
-                    .put("ttlMs", ttlMs)
-                    .put("iceServers", json)
-                    .toString()
-            )
-        }.onFailure { Log.w(TAG, "TURN cache write failed: ${it.message}") }
+        // v1.23.47 (audit F-23): sealed write (see readCache). A Keystore
+        // refusal drops the CACHE, never the session — the caller treats a
+        // cache miss as a plain re-fetch (~1 s), and the v1.23.45 R-1
+        // share-through-the-session-doc path still covers the kid.
+        val payload = JSONObject()
+            .put("fetchedAt", System.currentTimeMillis())
+            .put("ttlMs", ttlMs)
+            .put("iceServers", json)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        val ok = com.signal.receiver.audio.PendingAudioCrypto.writeEncrypted(
+            File(context.filesDir, CACHE_FILE), payload, TURN_CACHE_ALIAS
+        )
+        if (!ok) {
+            Log.w(TAG, "sealed TURN cache write failed — not caching this fetch (audit F-23)")
+        }
     }
 
     /**

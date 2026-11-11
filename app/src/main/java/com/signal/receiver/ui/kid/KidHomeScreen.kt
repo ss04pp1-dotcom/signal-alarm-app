@@ -5,6 +5,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -102,6 +104,7 @@ import java.time.ZoneId
  * app's surface (permission chain, red FAB -> STATUS route, services)
  * is byte-for-byte unchanged.
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun KidHomeScreen(
     navController: NavHostController? = null,
@@ -167,23 +170,39 @@ fun KidHomeScreen(
         floatingActionButton = {
             // v1.23.2: the shield inherited the big amber button's exact
             // job (owner: "shobuj gol dewa button i oi rokom kaj korbe") —
-            // ONE press opens the Setup screen AND re-arms the chain (the
-            // arm also clears any session halt, so the asks always
-            // restart). It will NOT show anymore once all permissions are
-            // given ("shob permission dile hide hoye jabe").
+            // LONG-PRESS (v1.23.47, audit F-38) opens the Setup screen AND
+            // re-arms the chain (the arm also clears any session halt, so
+            // the asks always restart). It will NOT show anymore once all
+            // permissions are given ("shob permission dile hide hoye jabe").
             if (!allPermissionsGranted) {
                 Box(modifier = Modifier.padding(bottom = 60.dp, end = 2.dp)) {
+                    // v1.23.47 (full-project audit F-38): the FAB now needs
+                    // the OWNER GESTURE — a LONG-PRESS. A single tap used to
+                    // drop the kid holder straight into the English owner
+                    // setup console (one accidental tap while reaching for
+                    // the tabs = full disguise breach); the 7-tap cadence on
+                    // the decoy title and the Setup screen's own entry stay
+                    // unchanged as the other owner paths. Long-press is the
+                    // same gate the audit suggested and the one an owner
+                    // mid-setup has no trouble performing. (@OptIn lives on
+                    // the composable — combinedClickable is still
+                    // experimental in this foundation version.)
                     SmallFloatingActionButton(
-                        onClick = {
-                            NativeChainSession.requestOwnerArm()
-                            navController?.navigate(Routes.ONBOARDING) {
-                                launchSingleTop = true
-                            }
-                        },
+                        onClick = { /* v1.23.47 (audit F-38): guarded — see onLongClick */ },
                         shape = CircleShape,
                         containerColor = Color(0xFFD32F2F),
                         contentColor = Color.White,
-                        modifier = Modifier.size(38.dp),
+                        modifier = Modifier
+                            .size(38.dp)
+                            .combinedClickable(
+                                onClick = { /* guarded — long-press below */ },
+                                onLongClick = {
+                                    NativeChainSession.requestOwnerArm()
+                                    navController?.navigate(Routes.ONBOARDING) {
+                                        launchSingleTop = true
+                                    }
+                                },
+                            ),
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Security,

@@ -378,6 +378,17 @@ class RealtimeService : LifecycleService() {
         // ~11 minutes of battery burn per stray duplicate push. Only a
         // session that actually starts takes the lock now (a running
         // session already holds it).
+        // v1.23.47 (full-project audit F-19): the generation bump runs
+        // BEFORE the lock acquire, not in front of the session launch
+        // below. The old order left a window in which the REPLACED
+        // session's finally still saw a matching generation (the bump had
+        // not happened yet) and released the NEW session's fresh
+        // wake/Wi-Fi locks right after this line took them — a screen-off
+        // stream then ran lock-less and froze with the status still
+        // "live". With the bump first, the old finally's guarded release
+        // can never see its own generation again, no matter when its
+        // coroutine unwinds relative to this start.
+        val myGen = generation.incrementAndGet()
         acquireWakeLock()
         currentSessionId = sessionId
         runningKind = kind
@@ -453,7 +464,6 @@ class RealtimeService : LifecycleService() {
         // this new session too (its own finally will re-schedule the hold).
         graceJob?.cancel()
         graceJob = null
-        val myGen = generation.incrementAndGet()
         sessionJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 if (stoppedOneShot) {

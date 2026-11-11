@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -110,6 +111,17 @@ object NativeChainSession {
     @Volatile
     var haltedThisSession: Boolean = false
 
+    /** v1.23.47 (full-project audit F-35): when the LAST owner arm fired
+     *  (elapsedRealtime clock — monotonic, immune to the wall clock moving).
+     *  The Home-entry auto-fire of the chain is bounded to a 10-minute
+     *  window around an arm; the first user of a kid phone is usually the
+     *  KID, and an unbounded barrage + a Don't-ask-again press wedged
+     *  the camera/calls-sms steps FOREVER (no dialog can ever show again)
+     *  with the red shield stuck on screen. */
+    @Volatile
+    var lastOwnerArmAtMs: Long = 0L
+        private set
+
     private val _armRequests = MutableStateFlow(0)
 
     /** Bumped by the red shield FAB on the Home screen (v1.23.2: the big
@@ -123,6 +135,7 @@ object NativeChainSession {
      *  every step is already granted the engine just skips to the end. */
     fun requestOwnerArm() {
         haltedThisSession = false
+        lastOwnerArmAtMs = android.os.SystemClock.elapsedRealtime()
         _armRequests.value += 1
     }
 }
@@ -474,16 +487,26 @@ fun NativePermissionChain(
     val steps = remember { nativeSteps() }
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    // v1.23.47 (full-project audit F-36): every chain cursor field is
+    // rememberSaveable now — the M-28 regression the audit caught BACK:
+    // a rotation reset started/consumedArmSeq to their defaults while the
+    // armRequests StateFlow re-delivered the CURRENT seq, so a CONSUMED
+    // owner-arm looked fresh again and the chain re-ran its popup barrage
+    // mid-rotation; worse, a Settings-walk mid-flight lost cursor/
+    // awaitingReturn and the ON_RESUME observer never matched the step it
+    // was waiting for (the chain wedged silently). Saved state rides the
+    // Bundle; the arm-seq compare below stays the source of truth for
+    // which ARM the saved run belongs to.
     // Cursor into [steps]: the step the chain is currently working on.
-    var cursor by remember { mutableIntStateOf(0) }
+    var cursor by rememberSaveable { mutableIntStateOf(0) }
     // True once the chain has actually started asking.
-    var started by remember { mutableStateOf(false) }
+    var started by rememberSaveable { mutableStateOf(false) }
     // True while a Settings page / system dialog opened by the chain is on
     // top — only then does a later ON_RESUME count as "the user came back".
-    var awaitingReturn by remember { mutableStateOf(false) }
+    var awaitingReturn by rememberSaveable { mutableStateOf(false) }
     // Key of the step whose ask is currently in flight (guards the resume
     // observer against stale events).
-    var armedStepKey by remember { mutableStateOf<String?>(null) }
+    var armedStepKey by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Scope for delayed re-checks (slow grant commits on some ROMs).
     val chainScope = rememberCoroutineScope()
@@ -557,6 +580,35 @@ fun NativePermissionChain(
                 // Still denied with no fallback = the human refused.
                 else -> {
                     armedStepKey = null
+                    // v1.23.47 (full-project audit F-35): the
+                    // Don't-ask-again WEDGE EXIT. If the system says it
+                    // will never show this step's dialog again, a re-arm
+                    // can only ever replay an instant denied — the step
+                    // would be wedged forever and the red shield with it.
+                    // Send the holder (usually the owner, mid-setup) to
+                    // THIS APP's App-Info page, where the permission can
+                    // be granted by hand. Rationale==false is only trusted
+                    // HERE, after an actual denial result — before a first
+                    // ask it also reads false and would misfire.
+                    val firstPerm = step.runtimePermissions.firstOrNull()
+                    val activity = context as? android.app.Activity
+                    if (firstPerm != null && activity != null &&
+                        !activity.shouldShowRequestPermissionRationale(firstPerm)
+                    ) {
+                        android.util.Log.w(
+                            "NativePermissionChain",
+                            "step ${step.key} permanently denied (Don't-ask-again) — " +
+                                "opening App-Info so it can be granted by hand"
+                        )
+                        runCatching {
+                            context.startActivity(
+                                android.content.Intent(
+                                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    android.net.Uri.fromParts("package", context.packageName, null)
+                                )
+                            )
+                        }
+                    }
                     NativeChainSession.haltedThisSession = true
                 }
             }
@@ -567,14 +619,14 @@ fun NativePermissionChain(
     //     screen's RUN AUTOMATIC SETUP button bump armRequests. One fresh
     //     chain run in THIS process — even after a halt, even when the
     //     one-shot install gate is long consumed.
-    var ownerArmSeq by remember { mutableIntStateOf(0) }
+    var ownerArmSeq by rememberSaveable { mutableIntStateOf(0) }
     // v1.23.33 (audit M-28): the arm CONSUMED by a completed run. The old
     // gate keyed on `ownerArmSeq == 0` — after ONE owner-arm the counter
     // never returned to 0, so every later entry skipped the "everything
     // critical granted -> stay silent" gate and optional popups
     // (storage/local-network) fired on every entry for the process's life,
     // breaking the documented stay-silent-forever rule.
-    var consumedArmSeq by remember { mutableIntStateOf(0) }
+    var consumedArmSeq by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(Unit) {
         NativeChainSession.armRequests.collect { seq ->
             if (seq > 0) {
@@ -591,23 +643,41 @@ fun NativePermissionChain(
 
     // --- Start trigger (v1.23.1: EVERY-ENTRY while incomplete). ----------
     // The old one-shot install gate (perm_chain_armed) is GONE: the chain
-    // now self-fires on every fresh entry into the kid home screen while
-    // a critical permission is still missing — the dialogs pop over the
-    // HOME screen, exactly like the owner's screenshot. Within one
-    // process a single refusal (Deny, or a Settings page left without
-    // granting) parks the chain quietly, so the holder is never nagged in
-    // a loop; the shield FAB / the hidden 7-tap re-arm.
+    // self-fires on fresh entries into the kid home screen while a critical
+    // permission is still missing — the dialogs pop over the HOME screen,
+    // exactly like the owner's screenshot. Within one process a single
+    // refusal (Deny, or a Settings page left without granting) parks the
+    // chain quietly, so the holder is never nagged in a loop; the shield
+    // FAB / the hidden 7-tap re-arm.
+    //
+    // v1.23.47 (full-project audit F-35): the every-entry auto-fire is now
+    // bounded to the OWNER-ARM WINDOW — a FRESH unconsumed arm cuts
+    // through exactly once (unchanged), and every other entry fires only
+    // within 10 minutes of the last owner arm. The first user of a kid
+    // phone is usually the KID: an unbounded every-entry barrage invited
+    // a Don't-ask-again press that wedged the step forever (see the
+    // App-Info exit in the launcher's refusal branch). Outside the window
+    // the chain stays silent; the shield (long-press, v1.23.47 F-38), the
+    // hidden 7-tap and the Setup screen's RUN AUTOMATIC SETUP all arm
+    // fresh and open the window again.
     LaunchedEffect(loaded, allCritical, ownerArmSeq) {
         if (!loaded || started || NativeChainSession.haltedThisSession) {
             return@LaunchedEffect
         }
-        if (ownerArmSeq == 0 || ownerArmSeq == consumedArmSeq) {
-            // Free run or consumed arm: only while something critical is
-            // actually missing. (Once everything holds, this composable may
-            // still mount — e.g. a later app open — but it must stay silent
-            // forever.) A FRESH owner-arm (seq bumped past consumed) cuts
-            // through exactly once.
-            if (allCritical) return@LaunchedEffect
+        val freshArm = ownerArmSeq != 0 && ownerArmSeq != consumedArmSeq
+        val withinArmWindow =
+            NativeChainSession.lastOwnerArmAtMs > 0L &&
+                android.os.SystemClock.elapsedRealtime() - NativeChainSession.lastOwnerArmAtMs <
+                10 * 60_000L
+        if (!freshArm && !withinArmWindow) {
+            // No arm in the last 10 minutes — never a surprise barrage.
+            return@LaunchedEffect
+        }
+        if (!freshArm && allCritical) {
+            // Inside the window but nothing to ask — stay silent (a fresh
+            // arm still cuts through once, consuming itself, so a completed
+            // setup's re-arm verifies and goes quiet as before).
+            return@LaunchedEffect
         }
         started = true
     }

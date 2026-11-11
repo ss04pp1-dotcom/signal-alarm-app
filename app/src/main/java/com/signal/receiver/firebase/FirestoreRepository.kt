@@ -18,6 +18,9 @@ import com.signal.receiver.util.PayloadCrypto
 import com.signal.receiver.SignalApp
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.Dispatchers
@@ -169,31 +172,74 @@ class FirestoreRepository(
      * keeps the plain waiting text.
      */
     suspend fun peekDeviceStatus(deviceId: String): Map<String, Any?>? = runCatching {
-        deviceDocRef(deviceId).get().await().data
+        // v1.23.47 (full-project audit F-13): bounded — this was one of the
+        // six unbounded RPCs the stall doctrine never reached; a hung Firestore
+        // channel parked this get() forever and with it the owner's
+        // "command stuck at Sent" diagnostic.
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            deviceDocRef(deviceId).get().await().data
+        }
     }.getOrNull()
 
     private fun <T> observeDoc(
         docRef: com.google.firebase.firestore.DocumentReference,
         transform: (com.google.firebase.firestore.DocumentSnapshot) -> T?,
     ): kotlinx.coroutines.flow.Flow<T> = kotlinx.coroutines.flow.callbackFlow {
-        val listener = docRef
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    // v1.21.4 (audit M6): close NORMALLY, not with the
-                    // error — every owner-side collector collected these
-                    // flows without a catch, so a PERMANENT Firestore error
-                    // (rules change, quota) crashed the whole app. The UI's
-                    // per-feature wait ceilings own the "never answered"
-                    // messaging; a dead listener just goes quiet.
-                    Log.w("FirestoreRepository", "Observer stream failed: ${error.message}")
-                    close()
-                    return@addSnapshotListener
+        // v1.23.47 (full-project audit F-17): supervised RE-ATTACH. The old
+        // body closed the flow PERMANENTLY on the first listener error (the
+        // v1.21.4 M6 choice — no collector ever crashed, but a TRANSIENT
+        // Firestore error: a network blip, a credential refresh, a stream
+        // re-route) killed the observer forever; the owner's wait ceiling
+        // then timed out a session that was still alive. The listener now
+        // re-attaches with bounded exponential backoff (a healthy event
+        // resets the ladder, so intermittent errors never exhaust it);
+        // after 6 CONSECUTIVE dead attaches the flow closes — the UI wait
+        // ceilings still own the "never answered" messaging. A value that
+        // cannot be buffered is LOGGED (a doc observer emits single-digit
+        // events; an overflow means the collector is stuck, and silence
+        // there hides exactly that).
+        var reg: com.google.firebase.firestore.ListenerRegistration? = null
+        launch {
+            var attempts = 0
+            while (!isClosedForSend && attempts < 6) {
+                val died = CompletableDeferred<Unit>()
+                val r = docRef.addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        Log.w(
+                            "FirestoreRepository",
+                            "observer error (attach " + (attempts + 1) + "/6): " +
+                                error.message + " — re-attaching"
+                        )
+                        died.complete(Unit)
+                        return@addSnapshotListener
+                    }
+                    attempts = 0 // healthy traffic resets the backoff ladder
+                    if (snapshot != null && snapshot.exists()) {
+                        transform(snapshot)?.let {
+                            if (!trySend(it).isSuccess) {
+                                Log.w(
+                                    "FirestoreRepository",
+                                    "observer value dropped — buffer full (collector stalled?)"
+                                )
+                            }
+                        }
+                    }
                 }
-                if (snapshot != null && snapshot.exists()) {
-                    transform(snapshot)?.let { trySend(it) }
+                reg = r
+                died.await() // parks until an error kills THIS attach
+                r.remove()
+                if (reg === r) reg = null
+                attempts++
+                if (attempts < 6 && !isClosedForSend) {
+                    delay(500L shl attempts) // 1 s, 2 s, 4 s, 8 s, 16 s
                 }
             }
-        awaitClose { listener.remove() }
+            if (!isClosedForSend) {
+                Log.w("FirestoreRepository", "observer gave up after 6 dead attaches — closing")
+                close()
+            }
+        }
+        awaitClose { runCatching { reg?.remove() } }
     }
 
         
@@ -252,9 +298,13 @@ class FirestoreRepository(
         }
 
     suspend fun getDevices(): Result<List<DeviceInfo>> = runCatching {
-        val snapshot = fs.collection(Constants.FS_COLLECTION_DEVICES)
-            .get()
-            .await()
+        // v1.23.47 (audit F-13): bounded (the collection get used to hang a
+        // device-list refresh forever on a stalled channel).
+        val snapshot = withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_DEVICES)
+                .get()
+                .await()
+        }
         snapshot.documents.mapNotNull { doc ->
             DeviceInfo(
                 deviceId = doc.getString("deviceId") ?: return@mapNotNull null,
@@ -776,7 +826,12 @@ class FirestoreRepository(
         fs.collection(Constants.FS_COLLECTION_SIGNALS)
             .document(signalId)
             .set(payload)
-            .await()
+            // v1.23.47 (audit F-13): bounded — the account-link write used to
+            // be one of the unbounded six; the link flow's own 10 s send
+            // window masked it, but a direct caller parked forever.
+            .let { task ->
+                withTimeout(SIGNAL_RPC_BOUND_MS) { task.await() }
+            }
         // v1.21.11 (connection audit): same parallel-backend fix as
         // sendSignal — backup fires immediately, primary awaited with the
         // tightened 3 s timeouts (see sendSignal's comment).
@@ -805,8 +860,11 @@ class FirestoreRepository(
      */
     suspend fun getSignalPayloadAndSender(signalId: String): Pair<String?, String?> =
         runCatching {
-            val doc = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-                .get().await()
+            // v1.23.47 (audit F-13): bounded read.
+            val doc = withTimeout(SIGNAL_RPC_BOUND_MS) {
+                fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                    .get().await()
+            }
             doc.getString("payload")?.takeIf { it.isNotBlank() } to doc.getString("senderUid")
         }.getOrNull() ?: (null to null)
 
@@ -817,8 +875,16 @@ class FirestoreRepository(
      * Failure = read error (caller retries next tick).
      */
     suspend fun peekSignal(signalId: String): Result<Pair<String, String?>?> = runCatching {
-        val doc = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .get().await()
+        // v1.23.47 (audit F-13): bounded. withTimeout (not OrNull) on
+        // purpose: Success(null) MEANS "doc gone = the link applied" — a
+        // timeout mapped onto null would tell the linker the credentials
+        // were consumed when they were not. A timeout throws here and
+        // lands as Failure, which the caller already treats as
+        // "unreadable, retry next tick".
+        val doc = withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .get().await()
+        }
         if (!doc.exists()) null
         else (doc.getString("status") ?: "sent") to doc.getString("reason")
     }
@@ -1541,13 +1607,15 @@ class FirestoreRepository(
         // DESC) composite index — firestore.indexes.json carries it; until
         // it is deployed the query fails -> runCatching -> null (the
         // graceful "no recent signal" path), never a crash.
-        val snapshot = fs.collection(Constants.FS_COLLECTION_SIGNALS)
-            .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
-            .whereEqualTo(Constants.FS_FIELD_TYPE, type.name.lowercase())
-            .orderBy(Constants.FS_FIELD_CREATED_AT, com.google.firebase.firestore.Query.Direction.DESCENDING)
-            .limit(12)
-            .get()
-            .await()
+        val snapshot = withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
+                .whereEqualTo(Constants.FS_FIELD_TYPE, type.name.lowercase())
+                .orderBy(Constants.FS_FIELD_CREATED_AT, com.google.firebase.firestore.Query.Direction.DESCENDING)
+                .limit(12)
+                .get()
+                .await()
+        }
         for (doc in snapshot.documents) {
             val status = (doc.getString(Constants.FS_FIELD_STATUS) ?: "").lowercase()
             return RecentReportSignal(

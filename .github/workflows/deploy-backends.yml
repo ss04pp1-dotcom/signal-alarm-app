@@ -436,15 +436,29 @@ jobs:
           npx vercel@65.12.1 deploy --prebuilt --prod --token "$VERCEL_TOKEN" | tee /tmp/vercel.log
           URL="$(grep -oE 'https://[a-z0-9.-]+\.vercel\.app' /tmp/vercel.log | head -1 || true)"
           echo "VERCEL_URL=$URL" >> "$GITHUB_ENV"
-      - name: Smoke-test the deployment (B6)
+      - name: Smoke-test the deployment (B6 + F-40)
         if: steps.vcheck.outputs.skip != '1'
         run: |
           URL="${VERCEL_URL:-https://signal-alarm-app-peach.vercel.app}"
           CODE="$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/send" --max-time 30 || true)"
           echo "GET /api/send -> $CODE (expect 405)"
           [ "$CODE" = "405" ] || { echo "::error::Vercel /api/send did not answer 405 ($CODE)."; exit 1; }
+          # v1.23.47 (full-project audit F-40): the /api/health probe from the
+          # Worker's audit C2, ported. The 405 above proves ROUTING only — a
+          # broken or missing FIREBASE_SERVICE_ACCOUNT used to deploy green
+          # and 500 on the first real push. /api/health mints the SA access
+          # token and fails closed on a missing OWNER_EMAIL, so a deploy that
+          # cannot send FAILS here instead of in the field. (No pipes with
+          # head — the v1.23.44 EPIPE lesson.)
+          HCODE="$(curl -s -o /tmp/vercel_health.json -w '%{http_code}' "$URL/api/health" --max-time 30 || true)"
+          echo "GET /api/health -> $HCODE (expect 200)"
+          if [ "$HCODE" != "200" ]; then
+            echo "::error::Vercel /api/health failed ($HCODE) — the service-account path is broken; the next real send would 500."
+            cat /tmp/vercel_health.json || true
+            exit 1
+          fi
           echo "### Vercel" >> "$GITHUB_STEP_SUMMARY"
-          echo "Deployed $URL from commit ${GITHUB_SHA::7}; smoke GET=405." >> "$GITHUB_STEP_SUMMARY"
+          echo "Deployed $URL from commit ${GITHUB_SHA::7}; smoke GET=405, health=200." >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
   # Firebase — LOCKED rules (+ best-effort legacy-function cleanup).

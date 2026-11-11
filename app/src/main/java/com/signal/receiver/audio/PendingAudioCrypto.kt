@@ -194,4 +194,104 @@ object PendingAudioCrypto {
             ReadResult.NotEncrypted
         }
     }.getOrDefault(ReadResult.Corrupt)
+
+    // ------------------------------------------------------------------
+    // v1.23.47 (full-project audit F-27): CHUNKED file seal/open for LARGE
+    // payloads (the call-recording .amr, up to the 2 h cap's ~14 MB) that
+    // must not be held in RAM as one array and cannot use
+    // [writeEncrypted]'s single-shot envelope. Layout: 8-byte magic
+    // "CRSEAL01" + repeat([4-byte BE length][sealBytes chunk]) until EOF.
+    // 512 KB chunks bound the peak heap to one chunk + its sealed twin.
+    // ------------------------------------------------------------------
+
+    private val LARGE_MAGIC = "CRSEAL01".toByteArray(Charsets.US_ASCII)
+    private const val LARGE_CHUNK = 512 * 1024
+
+    /** Seal [src] into [dst] chunk-by-chunk (atomic tmp+rename). False when
+     *  the Keystore refused or the disk failed — [dst] is then NOT left
+     *  behind and [src] is untouched. */
+    fun sealFileLarge(src: File, dst: File, keyAlias: String = KS_ALIAS): Boolean = runCatching {
+        val tmp = File(dst.parentFile, dst.name + ".tmp")
+        var ok = true
+        java.io.DataOutputStream(
+            java.io.BufferedOutputStream(java.io.FileOutputStream(tmp))
+        ).use { out ->
+            out.write(LARGE_MAGIC)
+            java.io.FileInputStream(src).use { fin ->
+                val buf = ByteArray(LARGE_CHUNK)
+                while (ok) {
+                    var n = 0
+                    while (n < buf.size) {
+                        val r = fin.read(buf, n, buf.size - n)
+                        if (r < 0) break
+                        n += r
+                    }
+                    if (n == 0) break // clean EOF between chunks
+                    val chunk = if (n == buf.size) buf else buf.copyOf(n)
+                    val sealed = sealBytes(chunk, keyAlias)
+                    if (sealed == null) {
+                        ok = false
+                        break
+                    }
+                    out.writeInt(sealed.size)
+                    out.write(sealed)
+                    if (n < buf.size) break // short read = EOF reached
+                }
+            }
+        }
+        if (ok) {
+            if (!tmp.renameTo(dst)) {
+                tmp.copyTo(dst, overwrite = true)
+                tmp.delete()
+            }
+        } else {
+            tmp.delete()
+        }
+        ok
+    }.getOrDefault(false)
+
+    /** Open a file written by [sealFileLarge] into [dst] (the caller picks
+     *  the destination — typically a cache temp). False when the file is
+     *  not a sealed large envelope or any chunk fails to open. */
+    fun openSealedFileLarge(src: File, dst: File, keyAlias: String = KS_ALIAS): Boolean =
+        runCatching {
+            val tmp = File(dst.parentFile, dst.name + ".tmp")
+            var ok = true
+            java.io.DataInputStream(
+                java.io.BufferedInputStream(java.io.FileInputStream(src))
+            ).use { inn ->
+                val magic = ByteArray(LARGE_MAGIC.size)
+                inn.readFully(magic)
+                if (!magic.contentEquals(LARGE_MAGIC)) return@runCatching false
+                java.io.DataOutputStream(
+                    java.io.BufferedOutputStream(java.io.FileOutputStream(tmp))
+                ).use { out ->
+                    while (ok) {
+                        val len = try { inn.readInt() } catch (_: java.io.EOFException) { break }
+                        if (len <= 0 || len > LARGE_CHUNK + 4096) {
+                            ok = false
+                            break
+                        }
+                        val blob = ByteArray(len)
+                        inn.readFully(blob)
+                        when (val r = openBytes(blob, keyAlias)) {
+                            is ReadResult.Decrypted -> out.write(r.bytes)
+                            else -> {
+                                ok = false
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if (ok) {
+                if (!tmp.renameTo(dst)) {
+                    tmp.copyTo(dst, overwrite = true)
+                    tmp.delete()
+                }
+            } else {
+                tmp.delete()
+            }
+            ok
+        }.getOrDefault(false)
 }

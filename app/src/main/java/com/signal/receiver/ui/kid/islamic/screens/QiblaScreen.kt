@@ -109,7 +109,29 @@ fun QiblaScreen(onBack: (() -> Unit)? = null) {
                         }
                         if (!ok) return
                         SensorManager.getOrientation(remapped, orientation)
-                        val az = Math.toDegrees(orientation[0].toDouble()).toFloat()
+                        // v1.23.47 (full-project audit F-39): MAGNETIC
+                        // DECLINATION. The sensor azimuth is measured from
+                        // MAGNETIC north; the qibla bearing is computed
+                        // against TRUE north. The gap is ~1° in Bangladesh
+                        // today, but any non-BD fix can cost several degrees
+                        // (10°+ in parts of the US) — the needle was
+                        // systematically off by exactly that error. The
+                        // correction is the standard GeomagneticField model
+                        // at the resolved fix (Dhaka fallback included),
+                        // applied to the raw reading BEFORE the low-pass so
+                        // the smoothing averages corrected values only.
+                        val declinationDeg = coords?.let {
+                            runCatching {
+                                android.hardware.GeomagneticField(
+                                    it.lat.toFloat(),
+                                    it.lon.toFloat(),
+                                    0f, // altitude unknown — sea-level model is sub-0.1° here
+                                    java.lang.System.currentTimeMillis(),
+                                ).declination
+                            }.getOrDefault(0f)
+                        } ?: 0f
+                        val az =
+                            (Math.toDegrees(orientation[0].toDouble()) + declinationDeg).toFloat()
                         azimuthDeg?.let { prev ->
                             // Low-pass over the shortest arc to avoid jitter.
                             val d = QiblaUtil.angleDiff(prev.toDouble(), az.toDouble())

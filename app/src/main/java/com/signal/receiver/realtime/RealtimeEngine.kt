@@ -1994,41 +1994,22 @@ class RealtimeEngine(
                     runCatching {
                         if (report == null) return
                         val stats = report.getStatsMap() as? Map<String, Any?> ?: return
-                        var pairId: String? = null
-                        var rttMs: Long? = null
-                        for (anyS in stats.values) {
-                            val s = anyS as? RTCStats ?: continue
-                            if (s.getType() != "candidate-pair") continue
-                            val m = s.getMembers() as? Map<String, Any?>
-                            val selected = m?.get("selected") as? Boolean
-                            val nominated = m?.get("nominated") as? Boolean
-                            val state = m?.get("state") as? String
-                            if (selected == true || (nominated == true && state == "succeeded")) {
-                                pairId = s.getId()
-                                (m?.get("currentRoundTripTime") as? Number)
-                                    ?.let { rttMs = (it.toDouble() * 1000).toLong() }
-                                break
-                            }
-                        }
-                        val pid = pairId ?: return
-                        val pair = stats[pid] as? RTCStats ?: return
-                        val pm = pair.getMembers() as? Map<String, Any?>
-                        val localId = pm?.get("localCandidateId") as? String
-                        val remoteId = pm?.get("remoteCandidateId") as? String
-                        fun cand(label: String, id: String?): String {
-                            val c = id?.let { stats[it] } as? RTCStats ?: return "$label:?"
-                            val cm = c.getMembers() as? Map<String, Any?>
-                            val typ = (cm?.get("candidateType") as? String) ?: "?"
-                            val url = cm?.get("url") as? String
-                            return if (typ == "relay" && url != null)
-                                "$label: relay via $url"
-                            else "$label: $typ"
-                        }
+                        // v1.23.47 (full-project audit F-24): the FOURTH
+                        // hand-rolled stats walker is GONE — this one
+                        // escaped the v1.23.33 L-06 consolidation (the
+                        // predicate and the candidate-label rendering had
+                        // already drifted once; the audit's point is that
+                        // every copy WILL drift). The ONE scanner now owns
+                        // the selected-pair predicate and the side labels;
+                        // this callback keeps only what it alone needs:
+                        // the diag line + the listener call.
+                        val sp = SelectedPairStats.scan(stats)
+                        if (sp.pairId == null) return
                         val info = buildString {
-                            append(cand(localLabel, localId))
+                            append(sp.describeSide(localLabel, local = true))
                             append("; ")
-                            append(cand(remoteLabel, remoteId))
-                            if (rttMs != null) append("; rtt ").append(rttMs).append(" ms")
+                            append(sp.describeSide(remoteLabel, local = false))
+                            sp.rttMs?.let { append("; rtt ").append(it.toLong()).append(" ms") }
                         }
                         Log.i(TAG, "selected pair: $info")
                         listener.onSelectedPair(info)

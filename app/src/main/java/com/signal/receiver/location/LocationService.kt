@@ -312,8 +312,15 @@ class LocationService : LifecycleService() {
             armCapTimer()
             return
         }
-        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 3000)
-            .setMinUpdateIntervalMillis(2000)
+        // v1.23.47 (full-project audit F-29): request interval 3 s -> 10 s
+        // (min 2 s -> 5 s). The upload floor has been 10 s + 25 m movement
+        // since forever — a 3 s HIGH_ACCURACY GPS request burned 3-5x the
+        // battery for fixes that were throttled away before anyone saw
+        // them. The 60-minute session cap and the owner's Live Tracking
+        // card are unaffected (they read the uploaded fixes, not the
+        // sensor rate).
+        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 10_000)
+            .setMinUpdateIntervalMillis(5_000)
             .build()
 
         try {

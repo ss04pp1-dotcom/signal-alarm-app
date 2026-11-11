@@ -26,9 +26,20 @@ data class Signal(
     val status: SignalStatus = SignalStatus.received,
     val receivedAt: Long = System.currentTimeMillis(),
 ) {
-    /** True if this signal is older than [Constants.SIGNAL_TTL_MS]. */
+    /**
+     * True if this signal is older than [Constants.SIGNAL_TTL_MS].
+     *
+     * v1.23.47 (full-project audit, LOW "TTL"): a doc with NO createdAt
+     * (<= 0 — a legacy/hand-written doc) used to NEVER expire: `now - 0`
+     * is huge but the sign flips when the wall clock is behind, and more
+     * importantly a createdAt of 0 on a clock-AHEAD phone made the signal
+     * look brand new forever. A missing createdAt is now EXPIRED, the
+     * honest verdict for a doc whose age cannot be judged — the catch-up
+     * and dedupe paths skip it instead of replaying it.
+     */
     fun isExpired(now: Long = System.currentTimeMillis()): Boolean =
-        now - createdAt > com.signal.receiver.util.Constants.SIGNAL_TTL_MS
+        createdAt <= 0L ||
+            now - createdAt > com.signal.receiver.util.Constants.SIGNAL_TTL_MS
 
     /** Short human label for the type. */
     val typeLabel: String get() = when (type) {

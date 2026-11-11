@@ -1,11 +1,13 @@
 # Firebase Setup
 
-This document covers everything you need to do in the Firebase Console and
-the Cloud Functions side to make the app actually receive remote signals.
+This document covers everything you need to do in the Firebase Console to
+make the app actually receive remote signals. (Push delivery itself runs on
+the Cloudflare Worker + Vercel backends — see `cloudflare-backend/README.md`;
+there is no Firebase Cloud Function in this project.)
 
 The 30-second version: create a project, add an Android app, drop the
-`google-services.json` into `app/`, deploy the Firestore rules, deploy the
-Cloud Function. The detailed version follows.
+`google-services.json` into `app/`, deploy the Firestore rules. The detailed
+version follows.
 
 ## 1. Create the Firebase project
 
@@ -17,7 +19,9 @@ Cloud Function. The detailed version follows.
 ## 2. Add the Android app
 
 1. In the project overview, click the Android icon to add an app.
-2. Set the package name to `com.signal.receiver` exactly.
+2. Set the package name to `com.self.signalalarm` exactly (that is the
+   `applicationId` in `app/build.gradle.kts` — the source namespace is
+   `com.signal.receiver`, but Firebase registers the APPLICATION id).
 3. (Optional) App nickname: `Signal Receiver`.
 4. (Optional but recommended for Auth) SHA-1 debug certificate fingerprint:
    ```bash
@@ -29,10 +33,14 @@ Cloud Function. The detailed version follows.
 6. On the next step, **Download `google-services.json`**.
 7. Drop the file at `app/google-services.json` in your repo.
 
-> **Do NOT commit `google-services.json` to a public repo.** It contains
-> your project's API key (which is safe in the bundle, but you may want to
-> rotate it). The file is in the default `.gitignore` shipped with Android
-> Studio.
+> **This project COMMITS `app/google-services.json`.** (v1.23.47, audit
+> F-42 — the old note said the opposite.) The Firebase web API key inside
+> is not a secret: it ships inside every APK by design, and the repo's
+> policy is that the file is committed so a fresh clone builds. The one
+> action that matters: in the console, open the key's restrictions and
+> make sure **Android app** restriction is enabled with both SHA-1
+> fingerprints (debug + release) — an unrestricted key can be replayed
+> against other Google APIs on the project's behalf.
 
 ## 3. Enable Firestore
 
@@ -55,10 +63,18 @@ firebase login
 # Associate this project with your Firebase project:
 firebase use --add
 # (pick your project from the list)
-
-# Deploy the rules:
-firebase deploy --only firestore:rules,storage:rules
 ```
+
+> **⚠️ NEVER run `firebase deploy --only firestore:rules` by hand on this
+> repo** (v1.23.47, audit F-42). `firestore-rules/firestore.rules` contains
+> the `__OWNER_EMAIL__` PLACEHOLDER — the deploy-backends workflow is the
+> only thing that substitutes it (from the `OWNER_EMAIL` secret), verifies
+> the deployed rules still grant access afterwards, and stamps
+> `DEPLOYED_RULES_VERSION`. A raw deploy with the placeholder left in makes
+> `isOwner()` match nobody and **locks the entire fleet out of Firestore**.
+> If the workflow's service account cannot deploy (403), paste the
+> substituted rules in the Firestore console's Rules editor instead — the
+> historical workaround — but never push the placeholder.
 
 The rules live at `firestore-rules/firestore.rules`. The key restrictions
 are:
@@ -82,33 +98,21 @@ The app uses **anonymous** sign-in by default (see
 `FirebaseAuthGate.silentSignIn()`). If you want stronger sender identity,
 replace that with `signInWithEmailAndPassword`.
 
-## 6. Deploy the Cloud Function
+## 6. Deploy the push backends (not a Cloud Function)
 
-The function lives at `functions/src/index.js`. It triggers on
-`/signals/{signalId}` document creation, looks up the target device's FCM
-token, and sends a high-priority FCM data message to it.
+There is no `functions/` directory and no Firebase Cloud Function in this
+project (no Blaze plan needed — v1.23.47, audit F-42; the old section
+described a `functions/src/index.js` that has not existed for many
+versions). Push delivery runs on:
 
-```bash
-cd SignalReceiver/functions
-
-# Install dependencies:
-npm install
-
-# (optional) test locally with the emulator:
-npm run serve
-
-# Deploy to production:
-cd ..
-firebase deploy --only functions
-```
-
-The function is configured with:
-- `region: "us-central1"` (match your Firestore region if different)
-- `memory: "256MiB"`
-- `timeoutSeconds: 20`
-
-After deploy, in the console go to **Functions**, and you should see
-`onSignalCreated` listed. The trigger type is `Firestore document onCreate`.
+- the **Cloudflare Worker** (`cloudflare-backend/`) — the primary. Deploy:
+  `npx wrangler secret put SERVICE_ACCOUNT && npx wrangler deploy`, with
+  `OWNER_EMAIL` bound as a secret. See `cloudflare-backend/README.md`.
+- the **Vercel function** (`vercel-backend/api/send.js`) — the backup,
+  deployed from the repo's `deploy-backends` workflow. Set
+  `FIREBASE_SERVICE_ACCOUNT` + `OWNER_EMAIL` in the Vercel dashboard; the
+  workflow's smoke probes `/api/health` to catch a broken service account
+  at deploy time.
 
 ## 7. (Optional) Enable App Check
 

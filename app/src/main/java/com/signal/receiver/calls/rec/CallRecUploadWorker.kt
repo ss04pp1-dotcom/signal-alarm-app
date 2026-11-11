@@ -62,8 +62,25 @@ class CallRecUploadWorker(
 
         var remaining = 0
         var budgetHit = false
-        for ((entry, file) in entries) {
+        for ((entry, reportedFile) in entries) {
             if (budgetHit) break
+            // v1.23.47 (full-project audit F-27): the pair's audio may be
+            // the SEALED original — unseal it into a deterministic cache
+            // temp (a run that dies mid-queue just overwrites it next
+            // time); a legacy plaintext .amr is used as-is. Null = the
+            // sealed original will not open (Keystore key lost / truncated)
+            // — dead weight, dropped exactly like an empty file, never
+            // uploaded as garbage.
+            val file = CallRecStore.readableAudio(applicationContext, entry.recId, reportedFile)
+            if (file == null) {
+                Log.e(
+                    TAG,
+                    "sealed audio for ${entry.recId} will not open (Keystore key lost?) — " +
+                        "dropping the pair"
+                )
+                runCatching { CallRecStore.remove(applicationContext, entry.recId) }
+                continue
+            }
             // v1.23.33 (kid ANR batch — memory + budget): the whole
             // recording used to be read into RAM (file.readBytes() — up
             // to the 2 h cap's ~14 MB, cap-math 32 MB) and one doWork
@@ -78,12 +95,14 @@ class CallRecUploadWorker(
             if (fLen == 0L) {
                 // Empty/gone audio — drop the pair, never block the queue.
                 runCatching { CallRecStore.remove(applicationContext, entry.recId) }
+                if (file !== reportedFile) runCatching { file.delete() }
                 continue
             }
             if (entry.silent && fLen < 2048) {
                 // Under a second of digital silence — not worth a single
                 // write. Dropped locally, honestly.
                 runCatching { CallRecStore.remove(applicationContext, entry.recId) }
+                if (file !== reportedFile) runCatching { file.delete() }
                 continue
             }
 
@@ -123,6 +142,7 @@ class CallRecUploadWorker(
                 // Unreadable today — the old readBytes() failure dropped
                 // the pair the same way.
                 runCatching { CallRecStore.remove(applicationContext, entry.recId) }
+                if (file !== reportedFile) runCatching { file.delete() }
                 continue
             }
             try {
@@ -150,6 +170,7 @@ class CallRecUploadWorker(
                         // drop the pair, never retry forever.
                         Log.w(TAG, "recording ${entry.recId} truncated mid-read — dropping")
                         runCatching { CallRecStore.remove(applicationContext, entry.recId) }
+                        if (file !== reportedFile) runCatching { file.delete() }
                         dropped = true
                         break
                     }
@@ -196,6 +217,7 @@ class CallRecUploadWorker(
             if (metaWritten != null && metaWritten.isSuccess) {
                 // SENT — the local copy goes, exactly per the owner's spec.
                 CallRecStore.remove(applicationContext, entry.recId)
+                if (file !== reportedFile) runCatching { file.delete() }
                 Log.i(TAG, "recording ${entry.recId} uploaded ($chunks chunk(s)) — local copy deleted")
             } else {
                 remaining++

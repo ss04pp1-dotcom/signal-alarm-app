@@ -240,8 +240,17 @@ fun AppNavHost() {
                     }
                 }) 
             }
-            composable(Routes.STATUS) {
-                KidStatusScreen(navController = navController)
+            // v1.23.47 (full-project audit F-37): the English monitoring-
+            // status console (KidStatusScreen) is FULL-BUILD ONLY now. It
+            // used to register in the KID NavHost too — nothing navigates
+            // to the route today, but a future deep link / refactor would
+            // have handed the kid holder a fully-decoyed English console
+            // (a total disguise breach for zero feature value). The stale
+            // "no navigator" comment above the kid branch is gone with it.
+            if (!AppMode.KID) {
+                composable(Routes.STATUS) {
+                    KidStatusScreen(navController = navController)
+                }
             }
         }
     }

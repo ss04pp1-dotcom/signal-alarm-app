@@ -96,6 +96,14 @@ class UnlockReplayViewModel(
     val liveFrame: StateFlow<Bitmap?> = _liveFrame
 
     private var rtClient: RealtimeClient? = null
+
+    /** v1.23.47 (full-project audit F-22): this VM's wake-loop session
+     *  token — the L-32 fix the control screen got in v1.23.33, un-ported
+     *  here. The loop below used to consult the SHARED `_ui.value.active`
+     *  flag, so a stop→start race let the OLD session's loop keep pushing
+     *  wakes for the NEW session; the loop now stops unless ITS session
+     *  is still the live one. */
+    @Volatile private var liveRtSessionId: String? = null
     private var userPickedTarget = false
 
     /** Monotonic command sequence — every control message carries one. */
@@ -222,6 +230,9 @@ class UnlockReplayViewModel(
                 runCatching { RealtimeSignaling.deleteSession(sid) }
                 return@launch
             }
+            // v1.23.47 (audit F-22): this session owns the wake loop from
+            // here until stopSession/onCleared.
+            liveRtSessionId = sid
             val phoneAnswered = java.util.concurrent.atomic.AtomicBoolean(false)
             val liveSignal = CompletableDeferred<Boolean>()
             val client = RealtimeClient(app)
@@ -391,6 +402,8 @@ class UnlockReplayViewModel(
                 runCatching { RealtimeSignaling.deleteSession(sid) }
                 return@launch
             }
+            // v1.23.47 (audit F-22): the pull session's wake-loop token too.
+            liveRtSessionId = sid
             // Ids this phone already holds — computed once, before the kid
             // can start streaming (the import path stays a pure lookup).
             // Concurrent set: the client's two channel lanes may deliver
@@ -570,6 +583,7 @@ class UnlockReplayViewModel(
         pendingAcks.clear()
         rtClient?.stop(byOwner = true)
         rtClient = null
+        liveRtSessionId = null
         _liveFrame.value = null   // L-33: no stale last frame after a stop
         _ui.update {
             it.copy(
@@ -585,6 +599,7 @@ class UnlockReplayViewModel(
         // instead of burning its 10-minute cap with the screen lit.
         rtClient?.stop(byOwner = true)
         rtClient = null
+        liveRtSessionId = null
         super.onCleared()
     }
 
@@ -601,26 +616,28 @@ class UnlockReplayViewModel(
     private fun newRtSessionId(): String =
         java.util.UUID.randomUUID().toString().replace("-", "").take(20)
 
-    /** Create the signaling doc + wake the kid. False = cannot even start. */
-    private suspend fun rtSetupOk(sessionId: String): Boolean {
-        val target = _ui.value.targetDeviceId
-        if (RealtimeSignaling.createSession(sessionId, RealtimeService.KIND_CONTROL, target).isFailure) {
-            return false
-        }
-        val sent = withTimeoutOrNull(10_000L) {
+    /** Create the signaling doc + wake the kid. False = cannot even start.
+     *  v1.23.47 (full-project audit F-22): the shared
+     *  RealtimeSignaling.setupWake — this used to be the last hand-rolled
+     *  copy (the M-27 drift class): it never got the isRpcTimeout/
+     *  kickChannel medicine, so a stalled Firestore channel failed every
+     *  replay/pull start forever on a long-idle phone (the exact shape
+     *  setupWake's kick was built to heal). */
+    private suspend fun rtSetupOk(sessionId: String): Boolean =
+        RealtimeSignaling.setupWake(
+            sessionId = sessionId,
+            kind = RealtimeService.KIND_CONTROL,
+            targetDeviceId = _ui.value.targetDeviceId,
+            wakeTitle = "Screen control session",
+            wakeType = com.signal.receiver.model.SignalType.rt_control,
+        ) { title, message, type, target ->
             app.firestoreRepository.sendSignal(
-                title = "Screen control session",
-                message = sessionId,
-                type = SignalType.rt_control,
-                targetDeviceId = _ui.value.targetDeviceId,
+                title = title,
+                message = message,
+                type = type,
+                targetDeviceId = target,
             )
         }
-        if (sent == null || sent.isFailure) {
-            runCatching { RealtimeSignaling.deleteSession(sessionId) }
-            return false
-        }
-        return true
-    }
 
     /**
      * The cold-wake retry loop (same pattern as every rt_* session): a
@@ -631,7 +648,10 @@ class UnlockReplayViewModel(
         while (pushes < FileTransfer.WAKE_RETRY_MAX_PUSHES) {
             delay(FileTransfer.WAKE_RETRY_INTERVAL_MS)
             if (answered()) return
-            if (!_ui.value.active) return
+            // v1.23.47 (audit F-22): session-scoped, not the shared active
+            // flag — the L-32 rule. A stop→start race can no longer keep
+            // the OLD session's loop pushing wakes at the NEW session.
+            if (liveRtSessionId != sessionId) return
             pushes++
             val sent = withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(

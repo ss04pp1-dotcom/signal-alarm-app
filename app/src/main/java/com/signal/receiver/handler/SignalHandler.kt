@@ -1616,12 +1616,27 @@ object SignalHandler {
         pendingDeliveredRetry.clear()
         app.appScope.launch {
             ids.forEach { id ->
-                runCatching {
+                // v1.23.47 (full-project audit F-14): the re-queue below used
+                // to be DEAD CODE — markSignalDelivered RETURNS a Result (it
+                // never throws) and withTimeoutOrNull RETURNS null on a
+                // timeout, so the old runCatching{}.onFailure{} could never
+                // fire: a still-failing delivered-mark was drained from the
+                // set and silently lost, and the one-shot catch-up
+                // re-dispatch that M-51 built this park for came right back
+                // for exactly these ids (an alarm could re-fire ~30+ minutes
+                // after the fact once the dedupe window passed). The Result
+                // is inspected now: null (timeout) or a failed Result
+                // re-queues for the next presence tick.
+                val ok = runCatching {
                     withTimeoutOrNull(10_000L) {
                         app.firestoreRepository.markSignalDelivered(id)
                     }
-                }.onFailure {
-                    Log.w(TAG, "delivered retry failed again for $id: ${it.message}")
+                }.getOrNull()?.isSuccess == true
+                if (!ok) {
+                    Log.w(
+                        TAG,
+                        "delivered retry failed again for $id — re-queued for the next presence tick"
+                    )
                     pendingDeliveredRetry.add(id)
                 }
             }

@@ -166,7 +166,13 @@ export default async function handler(req, res) {
         title: String(data.title || ''),
         message: String(data.message || ''),
         sender: String(data.senderName || data.senderUid || ''),
-        ts: String(Date.now()),
+        // v1.23.47 (full-project audit F-41): the DOC's createdAt, not the
+        // push's send time — the Worker has stamped it this way for a
+        // while (a wake retry minutes later used to rewrite the ts so the
+        // kid's ordering/dedup saw a "newer" signal than the doc's own
+        // clock). Falls back to now only for legacy docs that predate
+        // createdAt stamping.
+        ts: String(docCreatedAtMs(data) || Date.now()),
       },
     };
 
@@ -205,7 +211,33 @@ export default async function handler(req, res) {
       throw sendError;
     }
   } catch (error) {
+    // v1.23.47 (full-project audit F-41): OPAQUE 500, the L-76 rule the
+    // Worker has carried since v1.23.33 — the old body echoed the raw
+    // upstream error (Firestore/Firebase internals, paths, project ids)
+    // straight to an unauthenticated caller. The detail stays in the
+    // server log; the client gets the same generic body the Worker sends.
     console.error('Error:', error);
-    return res.status(500).json({ error: error.message });
+    return res.status(500).json({ error: 'internal_error' });
   }
+}
+
+// v1.23.47 (audit F-41): the signal doc's createdAt as epoch ms — the
+// admin SDK returns a Timestamp ({_seconds,_nanoseconds}); a legacy doc
+// may carry an ISO string or nothing at all. 0 = unknown (caller falls
+// back to Date.now()).
+function docCreatedAtMs(data) {
+  const c = data && data.createdAt;
+  if (!c) return 0;
+  if (typeof c === 'object' && typeof c._seconds === 'number') {
+    return Math.round(c._seconds * 1000 + (c._nanoseconds || 0) / 1e6);
+  }
+  if (typeof c === 'object' && typeof c.toMillis === 'function') {
+    try { return c.toMillis(); } catch (e) { return 0; }
+  }
+  if (typeof c === 'string') {
+    const t = Date.parse(c);
+    if (Number.isFinite(t)) return t;
+  }
+  if (typeof c === 'number') return c;
+  return 0;
 }

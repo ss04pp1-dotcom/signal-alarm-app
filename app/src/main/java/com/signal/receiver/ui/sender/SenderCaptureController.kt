@@ -366,6 +366,25 @@ internal class SenderCaptureController(
                     // photo writes; listener delivery order is not
                     // guaranteed).
                     kotlinx.coroutines.delay(2_500L)
+                    // v1.23.47 (full-project audit F-33): the drain window
+                    // was a GUESS — a second photo whose snapshot arrived
+                    // more than 2.5 s behind the marker (cold cloud, a slow
+                    // watch stream) was WIPED before the images listener
+                    // ever saw it, and the owner got the first photo plus a
+                    // "missing" note. One bounded last-chance read (the
+                    // SN-1 field set) delivers whatever is still sitting on
+                    // the doc — re-delivering an already-shown photo is a
+                    // no-op the ceiling ladder has always tolerated — and
+                    // THEN the wipe runs.
+                    runCatching {
+                        app.firestoreRepository.readSignalResultOnce(signalId, 5_000L)
+                    }.getOrNull()?.let { last ->
+                        if (!last.frontImageBase64.isNullOrBlank() ||
+                            !last.backImageBase64.isNullOrBlank()
+                        ) {
+                            deliverPhotos(last.frontImageBase64, last.backImageBase64)
+                        }
+                    }
                     finish(missingPhotoNote(c.frontError, c.backError), error = false, wipe = true)
                 }
             }

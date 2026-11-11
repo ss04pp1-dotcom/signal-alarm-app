@@ -51,10 +51,14 @@ Three reliability fixes that keep the device list honest:
 
 - **No more duplicate IDs after reinstall.** The device id is now derived
   from `Settings.Secure.ANDROID_ID` (stable across uninstall/reinstall on
-  Android 8+), and every build — CI included — is signed with the committed
-  `app/signing/pinned.keystore`, so a new APK installs *over* the previous
-  one instead of forcing an uninstall first. Reinstalling re-registers the
-  SAME Firestore `devices/{deviceId}` doc.
+  Android 8+). v1.22.4 (audit C1) ROTATED the release key — the old key
+  had been exposed in git history — so every build since is signed with
+  the GitHub Actions Secrets keystore (`RELEASE_KEYSTORE_B64` +
+  passwords; NOT committed — see [docs/BUILD_RELEASE.md](docs/BUILD_RELEASE.md)).
+  Crossing the v1.22.3 → v1.22.4 signature boundary needs ONE
+  uninstall → reinstall per phone; `ANDROID_ID` keeps the device doc
+  stable across that reinstall. The keystore is never committed to this
+  repo.
 - **Honest online status.** A `HeartbeatWorker` (WorkManager, every ~15 min,
   invisible) refreshes each device's `lastSeen`; every FCM delivery and every
   app open refresh it too. The sender's device picker shows "Active now" /
@@ -81,10 +85,11 @@ Three reliability fixes that keep the device list honest:
 ## At a glance
 
 
-- **Language:** Kotlin 2.0
+- **Language:** Kotlin (AGP 9 built-in Kotlin compiler)
 - **UI:** Jetpack Compose + Material 3
 - **Min SDK:** 26 (Android 8.0) — required for notification channels + foreground service
-- **Target SDK:** 34 (Android 14)
+- **Target SDK:** 37 (Android 17) — the kid flavor pins its own target per
+  the notes in `app/build.gradle.kts`
 - **Dependencies:** Firebase (FCM, Firestore, Auth, Installations), DataStore,
   kotlinx.serialization, WorkManager, Accompanist permissions
 - **No DI framework** — manual DI through the Application class keeps the
@@ -93,7 +98,10 @@ Three reliability fixes that keep the device list honest:
 ## What the app does
 
 
-1. Receives high-priority FCM data messages from a Cloud Function.
+1. Receives high-priority FCM data messages from the push backends
+   (the Cloudflare Worker is the primary, the Vercel function the backup —
+   no Firebase Cloud Function is used; there is no `functions/` directory
+   and no Blaze plan needed).
 2. Parses the payload (`signalId`, `type`, `title`, `message`, `sender`, `ts`).
 3. Deduplicates by `signalId` (5-minute window) so duplicate FCM delivery
    doesn't trigger the alarm twice.
@@ -150,9 +158,8 @@ SignalReceiver/
 │       │   └── util/                  ← Constants, Extensions
 │       └── res/
 ├── firestore-rules/          ← firestore.rules + storage.rules + indexes.json
-├── functions/                ← Cloud Functions (Node 20, Admin SDK)
-│   ├── package.json
-│   └── src/index.js          ← onSignalCreated trigger
+├── cloudflare-backend/       ← Cloudflare Worker (PRIMARY push backend, Node 20)
+├── vercel-backend/           ← Vercel serverless functions (BACKUP push backend)
 ├── docs/
 │   ├── SETUP.md
 │   ├── FIREBASE_SETUP.md
@@ -172,8 +179,10 @@ SignalReceiver/
 2. Follow [docs/FIREBASE_SETUP.md](docs/FIREBASE_SETUP.md) to:
    - Create the Firebase project
    - Drop your real `google-services.json` into `app/`
-   - Deploy the security rules
-   - Deploy the Cloud Function
+   - Deploy the security rules (via the deploy-backends workflow — never a
+     raw `firebase deploy` with the `__OWNER_EMAIL__` placeholder still in
+     the file, that locks the whole database out)
+   - Deploy the push backends (Cloudflare Worker + Vercel)
 3. Build and install the app on your receiver device.
 4. Run the onboarding flow (tappable from the Home screen) and grant each
    permission. **Everything is one-time** — once granted, nothing asks again:
@@ -229,8 +238,7 @@ can run simultaneously (the receiving phone dedupes double pushes):
 **Settings → Backend URL** — since v1.10.4 the app then fires BOTH backends
 for every signal (custom primary + the default Vercel backup, in parallel),
 so instant push survives one domain being blocked. No card needed at any
-step. The Firebase Cloud Function remains the strongest option (zero HTTP
-call) but needs the Blaze plan.
+step.
 
 `cloudflare-backend/test/smoke.mjs` runs the actual Worker handler against
 the real Firebase project (OAuth JWT mint + Firestore REST read) without

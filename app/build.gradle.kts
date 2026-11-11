@@ -990,8 +990,42 @@ android {
         //      enc1 window closed by awaitRealKey + loud logcat, F-15
         //      PBKDF2 600k + pre600 twins + Keystore-sealed DataStore keys
         //      + complete signOut clear, F-02 kid-role send rejection.
-        versionCode = 164
-        versionName = "1.23.46"
+        //
+        //      v1.23.47 (the full-project audit's MEDIUM train — "Full all
+        //      complete kore fix koro"): every remaining P1 finding,
+        //      verified one by one against this tree and fixed — F-13 the
+        //      six unbounded Firestore RPCs bounded, F-14 the dead
+        //      retryPendingDelivered re-queue made live (Result inspected),
+        //      F-16 the account-link key memory-only on wrap failure (no
+        //      plaintext PKCS#8), F-17 observeDoc supervised re-attach +
+        //      loud drop logging, F-19 the RealtimeService generation bump
+        //      moved BEFORE the lock acquire, F-20 the pong watchdog
+        //      epoch-guarded + teardown retires the pc generation, F-21
+        //      stopControl completes("cancelled") (the L-28 port), F-22 the
+        //      unlock-replay setupWake + session-token ports, F-23 the TURN
+        //      cache sealed at rest, F-24 the 4th stats walker consolidated
+        //      into SelectedPairStats + the owner flush settle pause, F-26
+        //      the pending-audio/callrec-meta drop+loud-log policy, F-27
+        //      the call-rec .amr sealed at rest (chunked GCM), F-28 the
+        //      FileService acquire-before-capture lock fix + AudioService
+        //      lock held through the upload tail, F-29 GPS request 3s->10s,
+        //      F-30 onCleared orphan stops (tracking + live), F-31 the
+        //      fresh-LIVE frame reset, F-32 the observeStatus 10-min
+        //      give-up + last-chance read, F-33 the photo drain-window
+        //      read-before-wipe, F-35 the permission chain bounded to the
+        //      owner-arm window + the App-Info wedge exit, F-36 the chain
+        //      state rememberSaveable, F-37 KidStatusScreen full-build
+        //      only, F-38 the red FAB long-press gate, F-39 the qibla
+        //      declination, F-40 the Vercel /api/health probe + CI smoke,
+        //      F-41 the Vercel opaque 500 + doc-createdAt ts, F-42 the
+        //      README/FIREBASE_SETUP/BUILD_RELEASE documentation pass, F-43
+        //      the vercel-backend exact pin + lockfile (the Android BOM
+        //      refresh rides its own train — no local SDK here, a Compose
+        //      bump must be compile-gated alone), F-44 the debug-sign
+        //      fallback opt-in (-PallowDebugSignedRelease). LOW: a signal
+        //      doc without createdAt now reads expired.
+        versionCode = 165
+        versionName = "1.23.47"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -1140,11 +1174,28 @@ android {
             )
             // v1.18.0 (A1/A3): release signs with the secret-provided key when
             // present (CI), else DEBUG signing for local builds only.
+            // v1.23.47 (full-project audit F-44): the silent debug-sign
+            // fallback is OPT-IN now. The old shape printed one line and
+            // shipped a debug-signed artifact named exactly like a
+            // distributable one — anyone running assembleRelease locally
+            // and sharing the output bricked update-installs on every
+            // phone (signature mismatch). Without the keystore the build
+            // now FAILS with the fix spelled out; the explicit
+            // -PallowDebugSignedRelease flag keeps the local-testing path
+            // for whoever knowingly wants it.
             signingConfig = if (signingConfigs.findByName("releaseFromSecret") != null) {
                 signingConfigs.getByName("releaseFromSecret")
-            } else {
-                println("v1.18.0 WARNING: assembleRelease using DEBUG signing (no secret keystore) — do not distribute.")
+            } else if (project.hasProperty("allowDebugSignedRelease")) {
+                println("v1.23.47 WARNING: assembleRelease using DEBUG signing (explicitly opted in via -PallowDebugSignedRelease) — do NOT distribute.")
                 signingConfigs.getByName("debug")
+            } else {
+                throw GradleException(
+                    "No release keystore found (signing/release.keystore + RELEASE_* env vars). " +
+                        "A silently debug-signed 'release' APK breaks update-installs when " +
+                        "distributed (signature mismatch — see the v1.22.4 key rotation). " +
+                        "CI provides the keystore from secrets. For a LOCAL-ONLY test build " +
+                        "pass -PallowDebugSignedRelease."
+                )
             }
         }
         debug {

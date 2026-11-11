@@ -12,69 +12,48 @@ sideloading on your own devices.
 > two-line change once a minified build has been exercised on a real
 > phone.
 
-## 1. Generate a release keystore
+## 1. The signing model (v1.23.47, audit F-42 — this section now matches the
+## build script)
 
-If you don't already have one:
+The signing material is **NOT in the repo and there is no
+`keystore.properties`**. `app/build.gradle.kts` reads exactly this:
+
+- the keystore file at `app/signing/release.keystore` (transient — CI
+  decodes it from the `RELEASE_KEYSTORE_B64` secret), and
+- the `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_PASSWORD` and
+  `RELEASE_KEY_ALIAS` (default `signalalarm`) environment variables.
+
+**CI (`build.yml`) is the canonical release builder**: it decodes the
+secrets, builds both flavors, verifies the signatures and attaches the
+APKs to the GitHub release. If you are the repo owner you normally never
+build a release by hand at all.
+
+**History you must know before generating any new key**: the v1.18.0-era
+key was exposed in git history and ROTATED in v1.22.4 (audit C1) — every
+phone needed ONE uninstall → reinstall to cross that boundary. Losing the
+current key or shipping a differently-signed APK repeats that pain on the
+whole fleet, which is why the silent debug-sign fallback is gone (below).
+
+## 2. Building a release locally
+
+Set the environment + place the keystore exactly as CI does, then build:
 
 ```bash
-keytool -genkeypair \
-  -keystore signal-receiver.keystore \
-  -alias signal-receiver \
-  -keyalg RSA -keysize 2048 \
-  -validity 10000 \
-  -storepass REPLACE_ME \
-  -keypass REPLACE_ME \
-  -dname "CN=Signal Receiver, OU=Personal, O=Personal, L=City, ST=State, C=US"
+export RELEASE_STORE_PASSWORD=...
+export RELEASE_KEY_PASSWORD=...
+export RELEASE_KEY_ALIAS=signalalarm
+cp /path/to/release.keystore app/signing/release.keystore
+./gradlew :app:assembleFullRelease :app:assembleKidRelease
 ```
 
-Store this file somewhere safe. If you lose it you cannot push an update
-that is recognized as the same app by the device.
+The APKs land at `app/build/outputs/apk/full/release/` and
+`app/build/outputs/apk/kid/release/`.
 
-## 2. Wire the keystore into Gradle
-
-For security, we don't commit the keystore password. Use a separate
-`keystore.properties` file in your project root (NOT committed to git):
-
-```properties
-# keystore.properties (do NOT commit this file!)
-storeFile=/absolute/path/to/signal-receiver.keystore
-storePassword=REPLACE_ME
-keyAlias=signal-receiver
-keyPassword=REPLACE_ME
-```
-
-Then uncomment the release signingConfig block in `app/build.gradle.kts`:
-
-```kotlin
-android {
-    // ...
-    signingConfigs {
-        create("release") {
-            val keystoreProps = java.util.Properties().apply {
-                load(java.io.FileInputStream(rootProject.file("keystore.properties")))
-            }
-            storeFile = file(keystoreProps.getProperty("storeFile"))
-            storePassword = keystoreProps.getProperty("storePassword")
-            keyAlias = keystoreProps.getProperty("keyAlias")
-            keyPassword = keystoreProps.getProperty("keyPassword")
-        }
-    }
-    buildTypes {
-        release {
-            // v1.22.7: minify off — matches the shipped config (see the
-            // note at the top of this file). Flip both to true only after
-            // a minified build has been verified on a real phone.
-            isMinifyEnabled = false
-            isShrinkResources = false
-            signingConfig = signingConfigs.getByName("release")
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
-        }
-    }
-}
-```
+> **⚠️ v1.23.47 (audit F-44): without the keystore + env vars,
+> `assembleRelease` now FAILS instead of silently debug-signing.** A
+> debug-signed artifact named like a release bricked update-installs
+> (signature mismatch). For a LOCAL-ONLY throwaway build pass
+> `-PallowDebugSignedRelease` — and never distribute that APK.
 
 ## 3. Add your SHA-1 to Firebase
 

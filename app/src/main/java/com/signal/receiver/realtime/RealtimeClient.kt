@@ -523,6 +523,17 @@ class RealtimeClient(private val context: Context) {
                                 "owner candidate flush failed 3x — carrying " +
                                     "${batch.size} candidates into the next flush"
                             )
+                            // v1.23.47 (audit F-24): the kid-side flush loop
+                            // (RealtimeService) has carried this bounded
+                            // settle pause since v1.22.5 — the audit caught
+                            // this copy drifting: without it a
+                            // persistently-offline owner hot-loops the
+                            // carry-retry cycle, one write burst per backoff
+                            // window against a dead channel. (The sid==null
+                            // carry below deliberately does NOT pause — it
+                            // paces on the 600 ms absorb window and exits the
+                            // moment the session doc exists.)
+                            delay(5_000L)
                         }
                         carried = batch.toList()
                     }
@@ -1820,6 +1831,18 @@ class RealtimeClient(private val context: Context) {
     private fun sendPing() {
         val dc = dataChannel ?: return
         if (dc.state() != DataChannel.State.OPEN) return
+        // v1.23.47 (full-project audit F-20): the pc generation THIS ping
+        // belongs to. The pong watchdog below used to deref the pc/
+        // dataChannel FIELDS after its 10 s delay — teardown() disposes the
+        // natives and nulls the fields inside one executor turn, and a
+        // watchdog resumed in the gap between pcLocal.dispose() and the
+        // field-null reached freed native memory (the audit's
+        // use-after-free window; teardown() bumps the epoch since this
+        // fix, so any post-teardown resumption stands down before touching
+        // a native). A relay-retry rebuild bumps it too — in that case the
+        // ping being guarded belongs to the DEAD pc and the new pc arms
+        // its own watchdog on its own DC-open.
+        val epochAtPing = pcEpoch.get()
         runCatching {
             dc.send(
                 DataChannel.Buffer(
@@ -1840,6 +1863,10 @@ class RealtimeClient(private val context: Context) {
             scope.launch {
                 delay(10_000L)
                 if (stopped || gotRtt) return@launch
+                // v1.23.47 (audit F-20): our pc was disposed (teardown) or
+                // replaced (rebuild) while we waited — stand down WITHOUT
+                // touching any native object.
+                if (pcEpoch.get() != epochAtPing) return@launch
                 if (dataChannel?.state() != DataChannel.State.OPEN) return@launch
                 if (pc?.connectionState() != PeerConnection.PeerConnectionState.CONNECTED) return@launch
                 // v1.23.33 (audit L-04): the old "if (elapsed - sentAt <
@@ -2599,6 +2626,11 @@ class RealtimeClient(private val context: Context) {
         // audit flags; RealtimeEngine got the same fix class as stopOnce).
         if (!teardownOnce.compareAndSet(false, true)) return
         tornDown = true
+        // v1.23.47 (audit F-20): retire the pc generation SYNCHRONONOUSLY,
+        // before the executor turn below disposes the natives — every
+        // epoch-checked watchdog (the pong timeout, the stats pollers)
+        // stands down instead of racing the dispose/null window.
+        pcEpoch.incrementAndGet()
         releaseSessionPower()
         // v1.23.41: gen-bumped cancel (see deadlineGen) — no leaked deadline
         // body may outlive the session.

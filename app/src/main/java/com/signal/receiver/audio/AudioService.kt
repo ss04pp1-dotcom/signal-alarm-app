@@ -306,10 +306,20 @@ class AudioService : LifecycleService() {
         } catch (e: Exception) {
             Log.e(TAG, "Error releasing recorder", e)
         }
-        releaseWakeLock()
+        // v1.23.47 (full-project audit F-28): the wake lock is NOT released
+        // here anymore. It used to drop BEFORE the upload tail below — on a
+        // screen-off phone the doze mode could stall the read+encode+60 s
+        // Firestore write mid-flight (the Camera/Screenshot services hold
+        // their lock through pendingOps for exactly this reason); the lock
+        // now covers the whole stop→upload→cleanup tail. It is a TIMEOUT
+        // lock (acquire at record start, ≤6 min), so even a destroyed
+        // service can never leak it past its own window.
 
         val app = application as SignalApp
-        val file = tempFile ?: return
+        val file = tempFile ?: run {
+            releaseWakeLock()
+            return
+        }
         val hasUsableAudio = file.exists() && (stoppedCleanly || file.length() > 2048)
 
         if (hasUsableAudio) {
@@ -352,14 +362,18 @@ class AudioService : LifecycleService() {
             reportFailure(signalId, "audio_recording_failed")
         }
         file.delete()
+        // v1.23.47 (audit F-28): the release that used to sit above the
+        // upload — see the comment at the recorder-release block.
+        releaseWakeLock()
         stopSelf()
     }
 
     /** Persist a failed upload so [com.signal.receiver.audio.PendingAudioWorker]
      *  can retry it when connectivity returns. v1.21.5: the queue file is
-     *  ENCRYPTED at rest (Keystore-wrapped AES-GCM — see PendingAudioCrypto);
-     *  a Keystore/disk refusal falls back to the old plaintext write — a
-     *  queued copy beats a lost recording. */
+     *  ENCRYPTED at rest (Keystore-wrapped AES-GCM — see PendingAudioCrypto).
+     *  v1.23.47 (audit F-26): a Keystore/disk refusal now DROPS the queued
+     *  copy with a loud log instead of writing plaintext (the H-16 policy
+     *  every other at-rest secret follows). */
     private fun queueForRetry(signalId: String, base64: String) {
         runCatching {
             val dir = File(filesDir, AmbientAudio.DIR_PENDING_AUDIO)
@@ -368,9 +382,25 @@ class AudioService : LifecycleService() {
             val ok = PendingAudioCrypto.writeEncrypted(
                 f, base64.toByteArray(Charsets.UTF_8)
             )
-            if (!ok) f.writeText(base64)
+            // v1.23.47 (full-project audit F-26): DROP + LOUD LOG, not the
+            // plaintext fallback. The kid notification buffer dropped this
+            // trade back in H-16; the policy is consistent now: a sealed
+            // write that the Keystore refuses means the queue stays EMPTY
+            // (the owner sees the honest upload-failure text; the audio is
+            // lost) rather than hours of recorded room audio sitting on
+            // disk in base64 anyone with file access can play. With
+            // v1.23.46's F-01 2.5 s real-key wait, reaching here means the
+            // Keystore itself is broken — the rare tail, by design.
+            if (!ok) {
+                Log.e(
+                    TAG,
+                    "pending audio seal FAILED for $signalId — NOT queued in plaintext " +
+                        "(audit F-26); the upload retry path is skipped for this recording"
+                )
+                return@runCatching
+            }
             PendingAudioWorker.enqueue(this)
-            Log.w(TAG, "Audio upload queued for retry ($signalId, encrypted=$ok)")
+            Log.w(TAG, "Audio upload queued for retry ($signalId, encrypted=true)")
         }.onFailure { Log.e(TAG, "Could not queue audio for retry", it) }
     }
 

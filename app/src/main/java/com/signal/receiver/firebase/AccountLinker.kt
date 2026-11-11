@@ -194,16 +194,29 @@ object AccountLinker {
                         .writeEncrypted(file, pk8, LINK_KEY_WRAP_ALIAS)
                 }.getOrDefault(false)
                 if (!wrappedOnRetry) {
-                    // LOUD now (it used to be silent): this is the
-                    // account-link PRIVATE key landing on disk in plaintext.
-                    // The next registration's NotEncrypted migration in the
-                    // read path above re-tries the wrap.
-                    Log.w(
+                    // v1.23.47 (full-project audit F-16): MEMORY-ONLY. The
+                    // old fallback wrote the RSA PRIVATE key (PKCS#8,
+                    // base64) to disk in PLAINTEXT whenever the Keystore
+                    // wrap failed twice — a raw filesystem copy of the app
+                    // directory then yielded the exact key that decrypts
+                    // every account-link credential ever sent to this
+                    // phone. The trade the audit orders instead: the keypair
+                    // is NOT persisted at all; the public key still gets
+                    // published and THIS process can link normally, but a
+                    // process restart generates a fresh keypair (the read
+                    // path above already treats an unreadable key file as
+                    // "generate fresh + re-link self-heals"). The owner's
+                    // next link attempt fetches the NEW public key from the
+                    // devices doc — a stale ciphertext sent to the dead key
+                    // is rejected by the hard-failure rule v1.23.46 (F-04)
+                    // added to the kid handler, never applied as garbage.
+                    Log.e(
                         TAG,
                         "Keystore wrap failed twice — account-link private key " +
-                            "written PLAINTEXT (audit L-12); next registration retries the wrap"
+                            "NOT persisted (memory-only for this process, audit F-16); " +
+                            "a restart will generate a fresh keypair and the next " +
+                            "link attempt self-heals"
                     )
-                    file.writeBytes(pk8)
                 }
             }
             val pubB64 = Base64.getEncoder().encodeToString(fresh.public.encoded)

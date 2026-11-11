@@ -1129,6 +1129,14 @@ init {
         liveWakeJob?.cancel()
         cancelLiveJobs()
         _liveAudioChunks.value = 0
+        // v1.23.47 (full-project audit F-31): a fresh LIVE session starts
+        // FRAME-LESS. The frame payload used to survive the previous
+        // session — the new session's card showed the OLD stream's last
+        // frame with a stale "Frames received" counter until the new kid
+        // sent its first frame (on a slow cold-wake that is MINUTES of the
+        // wrong picture). Same reset the unlock-replay screen does on its
+        // own frame flow.
+        _liveFrame.value = RtFramePayload()
         _ui.update { it.copy(
             sending = true, isError = false, resultText = "",
             live = LiveStreamUiState(active = true, kind = kind),
@@ -2107,6 +2115,43 @@ init {
         // docs left in the cloud are swept by the kid's late sweep).
         // v1.23.33 (audit H-21 phase 2): the jobs live in the controller.
         fileManager.cancelJobs()
+        // v1.23.47 (full-project audit F-30): the ORPHAN STOPS. Tracking
+        // and a LIVE broadcast used to survive this point as orphans — the
+        // kid kept GPS hot to its 60-minute cap and the mic to its
+        // 10-minute cap, streaming to a phone nobody was watching (this
+        // VM dies on tab-away, so its own observers cannot even display
+        // them). Best-effort stop signals ride the app scope (viewModelScope
+        // dies with this call); a failed send leaves the kid to its caps,
+        // exactly the pre-fix behavior.
+        val s = _ui.value
+        if (s.trackingActive) {
+            app.appScope.launch {
+                runCatching {
+                    withTimeoutOrNull(8_000L) {
+                        app.firestoreRepository.sendSignal(
+                            title = "Stop location tracking",
+                            message = "",
+                            type = SignalType.location_stop,
+                            targetDeviceId = s.targetDeviceId,
+                        )
+                    }
+                }
+            }
+        }
+        if (s.live.active) {
+            app.appScope.launch {
+                runCatching {
+                    withTimeoutOrNull(8_000L) {
+                        app.firestoreRepository.sendSignal(
+                            title = "Stop live",
+                            message = "Stopping live broadcast",
+                            type = SignalType.stop,
+                            targetDeviceId = s.targetDeviceId,
+                        )
+                    }
+                }
+            }
+        }
         super.onCleared()
     }
 
@@ -2131,6 +2176,53 @@ init {
         observedSignalId = signalId
         observedStatus = com.signal.receiver.model.SignalStatus.sent
         viewModelScope.launch(gate) {
+            // v1.23.47 (full-project audit F-32): the 10-minute GIVE-UP +
+            // LAST-CHANCE READ. This was the last ceiling-less observer on
+            // the screen: a listener that went silently dead (the very
+            // F-17 re-attach class, or a starved watch stream) left the
+            // amber "Sent — waiting…" card up FOREVER — every other path
+            // (capture, screenshots, photos) has had a hard ceiling since
+            // v1.23.37. The watchdog dies with the gate the moment any
+            // terminal status arrives; if it FIRES, one bounded one-shot
+            // read checks the doc directly, and the card finally says
+            // something honest either way.
+            launch {
+                delay(10 * 60_000L)
+                val last = runCatching {
+                    app.firestoreRepository.readSignalResultOnce(signalId, 5_000L)
+                }.getOrNull()
+                val st = last?.status?.lowercase()
+                val text: String
+                var err = false
+                when (st) {
+                    "delivered" -> text =
+                        "Delivered — confirmed by a late one-shot check " +
+                            "(the live status listener had gone quiet)."
+                    "failed" -> {
+                        text =
+                            "Failed — confirmed by a late one-shot check " +
+                                "(the live status listener had gone quiet)."
+                        err = true
+                    }
+                    "expired" -> {
+                        text =
+                            "Expired — the other phone never picked this up " +
+                                "(confirmed by a late one-shot check)."
+                        err = true
+                    }
+                    "stopped" -> text =
+                        "Stopped on the other phone (confirmed by a late one-shot check)."
+                    else -> {
+                        text =
+                            "Gave up waiting after 10 minutes — the other phone never " +
+                                "reported this command (it may be offline, or its app was " +
+                                "killed). Try again."
+                        err = true
+                    }
+                }
+                _ui.update { it.copy(resultText = text, isError = err) }
+                gate.cancel()
+            }
             // v1.23.30: the WITH-REASON observer — a failed location/message
             // command can now say the REAL machine cause (the kid writes
             // precise reasons: location_permission_missing,
