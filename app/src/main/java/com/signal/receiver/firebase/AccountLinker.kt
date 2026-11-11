@@ -239,6 +239,19 @@ object AccountLinker {
      * provider-default MGF1 digests can never mismatch between phones.
      */
     fun encryptForDevice(publicKeyB64: String, email: String, password: String): String {
+        val json = JSONObject().put("email", email).put("password", password).toString()
+        return encryptStringForDevice(publicKeyB64, json)
+    }
+
+    /**
+     * v1.23.46 (full-project audit F-04): the generic RSA-OAEP seal for any
+     * short secret bound for ONE device — the account_link credentials and
+     * (new) the set_password PIN share this exact cipher spec so both sides
+     * can never disagree on provider-default MGF1 digests. Bounded by
+     * RSA-2048/OAEP's ~190-byte plaintext ceiling (the PIN is 4-16 chars,
+     * the credential JSON ~100).
+     */
+    fun encryptStringForDevice(publicKeyB64: String, plaintext: String): String {
         val pub = KeyFactory.getInstance("RSA")
             .generatePublic(X509EncodedKeySpec(Base64.getDecoder().decode(publicKeyB64)))
         val cipher = Cipher.getInstance("RSA/ECB/OAEPPadding").apply {
@@ -247,8 +260,9 @@ object AccountLinker {
                 OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT),
             )
         }
-        val json = JSONObject().put("email", email).put("password", password).toString()
-        return Base64.getEncoder().encodeToString(cipher.doFinal(json.toByteArray(Charsets.UTF_8)))
+        return Base64.getEncoder().encodeToString(
+            cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -447,5 +461,36 @@ object AccountLinker {
         val email = json.optString("email").takeIf { it.isNotBlank() } ?: return null
         val password = json.optString("password").takeIf { it.isNotEmpty() } ?: return null
         return email to password
+    }
+
+    /**
+     * v1.23.46 (audit F-04): RSA-open a [encryptStringForDevice] payload
+     * with THIS phone's private key and return the plaintext — the
+     * set_password handler's PIN arrives this way ("rsa1:<b64>"). Null on
+     * any failure (no key, corrupt, wrong key). Shares the private-key
+     * load + cipher spec with the account_link decryptor.
+     */
+    fun decryptStringWithLocalKey(context: Context, payloadB64: String): String? {
+        val file = privateKeyFile(context)
+        if (!file.isFile) return null
+        val pk8: ByteArray = when (val r = com.signal.receiver.audio.PendingAudioCrypto
+            .readEnvelope(file, LINK_KEY_WRAP_ALIAS)
+        ) {
+            is com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Decrypted -> r.bytes
+            com.signal.receiver.audio.PendingAudioCrypto.ReadResult.NotEncrypted ->
+                file.readBytes() // legacy plaintext (pre-v1.22.3)
+            com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt ->
+                return null
+        }
+        val holder = loadPrivateKey(String(pk8))
+        val cipher = Cipher.getInstance("RSA/ECB/OAEPPadding").apply {
+            init(
+                Cipher.DECRYPT_MODE, holder.privateKey,
+                OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT),
+            )
+        }
+        return runCatching {
+            String(cipher.doFinal(Base64.getDecoder().decode(payloadB64)), Charsets.UTF_8)
+        }.getOrNull()
     }
 }

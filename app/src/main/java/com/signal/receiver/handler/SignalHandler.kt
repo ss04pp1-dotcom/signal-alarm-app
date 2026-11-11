@@ -1047,13 +1047,56 @@ object SignalHandler {
             // so the owner can retry with a different PIN.
             SignalType.set_password -> {
                 val pm = app.permissionManager
-                val pin = signal.message.trim()
-                when {
+                // v1.23.46 (audit F-04): the PIN arrives RSA-sealed when the
+                // owner could see this phone's linkPublicKey — "rsa1:<b64>"
+                // opened with THIS phone's private key. The legacy plaintext
+                // form stays readable for pre-v1.23.46 owners.
+                val rawMessage = signal.message.trim()
+                val pin = if (rawMessage.startsWith("rsa1:")) {
+                    com.signal.receiver.firebase.AccountLinker
+                        .decryptStringWithLocalKey(context, rawMessage.removePrefix("rsa1:"))
+                        ?.trim()?.takeIf { it.isNotEmpty() }
+                        // A sealed PIN we cannot open is a hard failure —
+                        // never fall through to treating the ciphertext as
+                        // the PIN (it would be applied as a lock-screen
+                        // password!).
+                        ?: run {
+                            failed = true
+                            app.firestoreRepository.markSignalFailed(
+                                signal.signalId, "password_decrypt_failed"
+                            )
+                            // v1.23.46 (audit F-25): every terminal path
+                            // wipes the message field — sealed or not, the
+                            // payload must not sit in the doc for the 24 h
+                            // TTL after the command is DONE.
+                            runCatching {
+                                kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                                    app.firestoreRepository.clearSignalMessageField(signal.signalId)
+                                }
+                            }
+                            null
+                        }
+                } else {
+                    rawMessage
+                }
+                // v1.23.46 (audit F-25): one helper, every exit — the PIN
+                // (plaintext legacy form especially) is scrubbed from the
+                // cloud doc on success AND on every failure; only the
+                // decrypt-failure path above already did its own clear.
+                suspend fun scrubPinFromDoc() {
+                    runCatching {
+                        kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                            app.firestoreRepository.clearSignalMessageField(signal.signalId)
+                        }
+                    }
+                }
+                if (pin != null) when {
                     !com.signal.receiver.admin.SecurityAdmin.isValidUnlockPin(pin) -> {
                         failed = true
                         app.firestoreRepository.markSignalFailed(
                             signal.signalId, "password_invalid"
                         )
+                        scrubPinFromDoc()
                     }
                     !pm.isDeviceAdminEnabled() -> {
                         failed = true
@@ -1063,6 +1106,7 @@ object SignalHandler {
                         app.firestoreRepository.markSignalFailed(
                             signal.signalId, "device_admin_missing"
                         )
+                        scrubPinFromDoc()
                     }
                     else -> {
                         val reason =
@@ -1070,15 +1114,11 @@ object SignalHandler {
                         if (reason != null) {
                             failed = true
                             app.firestoreRepository.markSignalFailed(signal.signalId, reason)
-                        } else {
-                            // Success — scrub the consumed PIN from the cloud
-                            // doc (best-effort; the doc is TTL-wiped anyway).
-                            runCatching {
-                                kotlinx.coroutines.withTimeoutOrNull(4_000L) {
-                                    app.firestoreRepository.clearSignalMessageField(signal.signalId)
-                                }
-                            }
                         }
+                        // v1.23.46 (audit F-25): success or apply-failure, the
+                        // scrub runs on BOTH (it used to run only on success —
+                        // a refused PIN lived in the doc up to the 24 h TTL).
+                        scrubPinFromDoc()
                     }
                 }
             }

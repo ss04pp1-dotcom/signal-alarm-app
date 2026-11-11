@@ -288,11 +288,12 @@ class PowerViewModel(
         viewModelScope.launch {
             _ui.update { it.copy(busy = true, isError = false, isWarning = false, resultText = "") }
             val result = withTimeoutOrNull(10_000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "Remote password change",
-                    message = pin,
-                    type = SignalType.set_password,
+                // v1.23.46 (audit F-04): RSA-sealed to the target's
+                // linkPublicKey by the repo helper (plaintext only as the
+                // old-phone compat fallback).
+                app.firestoreRepository.sendSetPinSignal(
                     targetDeviceId = dev.deviceId,
+                    pin = pin,
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             result.onSuccess { id ->

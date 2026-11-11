@@ -44,6 +44,21 @@ class FirebaseAuthGate(
      * decoding (it never encrypts anything new).
      */
     private suspend fun deriveAndPersistMediaKeys(password: String, email: String) {
+        // v1.23.46 (full-project audit F-15): PBKDF2 is 600k now — BEFORE
+        // the fresh derivation overwrites the persisted keys, stash the
+        // keys this phone derived at the OLD 120k count (if any) as the
+        // pre600 decode twins, so old enc2 blobs keep decoding after a
+        // re-sign-in.
+        runCatching {
+            val prev = settingsStore.data.first()
+            // Stash the CURRENT keys as the pre600 twins; when the current
+            // slots are somehow blank keep any existing (even older) stash.
+            val stashPrimary = prev.mediaKeyB64.ifBlank { prev.mediaKeyPre600B64 }
+            val stashLegacy = prev.mediaKeyLegacyB64.ifBlank { prev.mediaKeyLegacyPre600B64 }
+            if (stashPrimary.isNotBlank()) settingsStore.setMediaKeyPre600B64(stashPrimary)
+            if (stashLegacy.isNotBlank()) settingsStore.setMediaKeyLegacyPre600B64(stashLegacy)
+            PayloadCrypto.setPre600Twins(stashPrimary, stashLegacy)
+        }
         val keyBytes = PayloadCrypto.deriveKeyFromPassword(password, email)
         PayloadCrypto.setDerivedKey(keyBytes)
         settingsStore.setMediaKeyB64(Base64.getEncoder().encodeToString(keyBytes))
@@ -220,13 +235,24 @@ class FirebaseAuthGate(
         return e
     }
 
-    /** Sign out and clear local identity + derived media key. */
+    /** Sign out and clear local identity + derived media key.
+     *
+     *  v1.23.46 (audit F-15): the clear is COMPLETE now — the legacy twins
+     *  and the pre600 stash go too (every field the Keystore-sealed
+     *  DataStore slots + every in-memory copy in PayloadCrypto). A device
+     *  left at a lock screen after sign-out no longer holds any key that
+     *  opens old enc2 media; a re-sign-in re-derives what it needs. */
     suspend fun signOut() {
         runCatching { auth.signOut() }
         settingsStore.setOwnerUid(null)
         settingsStore.setAccountEmail("")
         settingsStore.setMediaKeyB64("")
+        settingsStore.setMediaKeyLegacyB64("")
+        settingsStore.setMediaKeyPre600B64("")
+        settingsStore.setMediaKeyLegacyPre600B64("")
         PayloadCrypto.setDerivedKey(null)
+        PayloadCrypto.setLegacyDerivedKey(null)
+        PayloadCrypto.setPre600Twins(null, null)
     }
 
     /**

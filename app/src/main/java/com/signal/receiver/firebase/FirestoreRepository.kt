@@ -197,27 +197,57 @@ class FirestoreRepository(
     }
 
         
+    // v1.23.46 (full-project audit F-06): the coordinates are CIPHERTEXT
+    // at rest now — one sealed "locEnc" field (PayloadCrypto envelope of
+    // "lat,lng") instead of the raw locationLat/locationLng doubles the
+    // rules and every doc reader could see. The plaintext fields are no
+    // longer WRITTEN; the owner's readers keep decoding them for old-kid
+    // docs (see [getDeviceLocation]). locationUpdatedAt stays plaintext
+    // metadata. A keyless phone skips the update rather than uploading
+    // plaintext coordinates (the awaitRealKey window normally covers it).
     suspend fun updateLocation(deviceId: String, lat: Double, lng: Double) = runCatching {
         if (!Extensions.isOnline(context)) return@runCatching
+        PayloadCrypto.awaitRealKey()
+        if (!PayloadCrypto.hasV3Key() && !PayloadCrypto.hasV2Key()) {
+            Log.w("FirestoreRepository", "location update skipped — no media key (audit F-06)")
+            return@runCatching
+        }
         fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
             .update(
-                "locationLat", lat,
-                "locationLng", lng,
-                "locationUpdatedAt", Timestamp.now()
+                "locEnc", PayloadCrypto.encryptToPayload("$lat,$lng".toByteArray(Charsets.UTF_8)),
+                "locationUpdatedAt", Timestamp.now(),
             )
             .await()
     }
 
     suspend fun getDeviceLocation(deviceId: String): kotlinx.coroutines.flow.Flow<Map<String, Any>> =
-        // v1.22.5 (audit dedup): shared [observeDoc] skeleton; the transform
-        // keeps the exact old semantics (emit only when BOTH coordinates
-        // exist on the device doc).
+        // v1.22.5 (audit dedup): shared [observeDoc] skeleton. v1.23.46
+        // (audit F-06): prefers the SEALED locEnc field (new kids); falls
+        // back to the plaintext locationLat/Lng pair for pre-v1.23.46 docs
+        // — old data keeps rendering, new data is ciphertext at rest.
         observeDoc(deviceDocRef(deviceId)) { snapshot ->
-            val lat = snapshot.getDouble("locationLat")
-            val lng = snapshot.getDouble("locationLng")
             val updated = snapshot.getTimestamp("locationUpdatedAt")
-            if (lat != null && lng != null) {
-                mapOf("lat" to lat, "lng" to lng, "updatedAt" to (updated?.toDate()?.time ?: 0L))
+            val latLng: Pair<Double, Double>? =
+                snapshot.getString("locEnc")?.let { enc ->
+                    PayloadCrypto.decodePayload(enc)
+                        ?.let { String(it, Charsets.UTF_8) }
+                        ?.split(',')
+                        ?.takeIf { it.size == 2 }
+                        ?.mapNotNull { it.trim().toDoubleOrNull() }
+                        ?.takeIf { it.size == 2 }
+                        ?.let { it[0] to it[1] }
+                }
+                ?: run {
+                    val lat = snapshot.getDouble("locationLat")
+                    val lng = snapshot.getDouble("locationLng")
+                    if (lat != null && lng != null) lat to lng else null
+                }
+            if (latLng != null) {
+                mapOf(
+                    "lat" to latLng.first,
+                    "lng" to latLng.second,
+                    "updatedAt" to (updated?.toDate()?.time ?: 0L),
+                )
             } else null
         }
 
@@ -256,9 +286,16 @@ class FirestoreRepository(
                 charging = doc.getBoolean("chg"),
                 net = doc.getString("net"),
                 wifiSsid = doc.getString("wifi")?.takeIf { it.isNotBlank() },
-                crumbs = com.signal.receiver.location.Breadcrumbs
-                    .parseCrumbs(doc.get("crumbs"))
-                    .takeIf { it.isNotEmpty() },
+                // v1.9.0 phone status (absent on old versions).
+                // v1.23.46 (audit F-06): the trail prefers the SEALED
+                // crumbsEnc envelope (new kids); the legacy plaintext array
+                // stays readable for pre-v1.23.46 docs.
+                crumbs = (
+                    com.signal.receiver.location.Breadcrumbs.parseCrumbsEnc(doc.getString("crumbsEnc"))
+                        .ifEmpty {
+                            com.signal.receiver.location.Breadcrumbs.parseCrumbs(doc.get("crumbs"))
+                        }
+                    ).takeIf { it.isNotEmpty() },
                 // v1.19.0 ACCOUNT LINK state (absent on older versions).
                 accountLinked = doc.getBoolean("accountLinked"),
                 linkPublicKey = doc.getString("linkPublicKey")?.takeIf { it.isNotBlank() },
@@ -567,6 +604,41 @@ class FirestoreRepository(
         }
     }
 
+    /**
+     * v1.23.46 (full-project audit F-04): the SET NEW UNLOCK PIN command,
+     * RSA-sealed to the target device's published linkPublicKey. The PIN
+     * used to ride the signal doc's message field as PLAINTEXT (readable
+     * by anyone with database read access for the doc's 24 h TTL, and
+     * never wiped on the failure paths — F-25). The message now carries
+     * "rsa1:<base64 RSA-OAEP ciphertext>"; only the target phone's private
+     * key opens it (the account_link machinery's exact cipher spec).
+     * Old-kid compatibility: a target with NO published linkPublicKey gets
+     * the old plaintext send (loud) so the command still works mid-fleet —
+     * every updated phone publishes the key at pairing/heartbeat.
+     */
+    suspend fun sendSetPinSignal(targetDeviceId: String, pin: String): Result<String> = runCatching {
+        val pub = runCatching {
+            fs.collection(Constants.FS_COLLECTION_DEVICES).document(targetDeviceId).get().await()
+                .getString("linkPublicKey")?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+        val message = if (pub != null) {
+            "rsa1:" + com.signal.receiver.firebase.AccountLinker.encryptStringForDevice(pub, pin)
+        } else {
+            Log.w(
+                "FirestoreRepository",
+                "set_password: target has no linkPublicKey — sending the legacy " +
+                    "plaintext PIN (audit F-04 compat); update that phone"
+            )
+            pin
+        }
+        sendSignal(
+            title = "Set new unlock PIN",
+            message = message,
+            type = SignalType.set_password,
+            targetDeviceId = targetDeviceId,
+        ).getOrThrow() // failure propagates as this command's failure
+    }
+
     /** Send a new signal from a sender device. Returns the signalId. */
     suspend fun sendSignal(
         title: String,
@@ -577,6 +649,17 @@ class FirestoreRepository(
     ): Result<String> = runCatching {
         val uid = auth.currentUser?.uid
             ?: error("Cannot send signal: not signed in")
+        // v1.23.46 (full-project audit F-02): a kid-role session must NEVER
+        // originate owner commands — the registerDevice gate (v1.21.4's
+        // audit F2) now guards the send path too. The Firestore rules
+        // already reject kid-role signal CREATES; this is the app-side twin
+        // (defense in depth for a tampered/rebuilt app holding a kid
+        // session).
+        val kidRole = runCatching {
+            auth.currentUser?.getIdToken(false)?.await()
+                ?.claims?.get("role") == "kid"
+        }.getOrDefault(false)
+        if (kidRole) error("kid-role sessions cannot send owner commands")
 
         val signalId = fs.collection(Constants.FS_COLLECTION_SIGNALS).document().id
         val payload = mapOf(
@@ -667,6 +750,12 @@ class FirestoreRepository(
     ): Result<String> = runCatching {
         val uid = auth.currentUser?.uid
             ?: error("Cannot link device: not signed in")
+        // v1.23.46 (audit F-02): same kid-role rejection as [sendSignal].
+        val kidRoleLink = runCatching {
+            auth.currentUser?.getIdToken(false)?.await()
+                ?.claims?.get("role") == "kid"
+        }.getOrDefault(false)
+        if (kidRoleLink) error("kid-role sessions cannot send owner commands")
         val signalId = fs.collection(Constants.FS_COLLECTION_SIGNALS).document().id
         val payload = mapOf(
             "signalId" to signalId,
@@ -945,6 +1034,9 @@ class FirestoreRepository(
         // PRIVACY: the audio is ENCRYPTED before it ever touches the cloud
         // (see PayloadCrypto) — a hacked database reveals only ciphertext,
         // and the owner's app deletes the field right after receiving it.
+        // v1.23.46 (audit F-01): bounded wait for a real key first — closes
+        // the enc1 weak-write window without losing the capture.
+        PayloadCrypto.awaitRealKey()
         val plain = Base64.decode(audioBase64, Base64.DEFAULT)
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update("audioBase64", PayloadCrypto.encryptToPayload(plain), "status", "delivered")
@@ -960,6 +1052,8 @@ class FirestoreRepository(
         // No isOnline guard — Firestore queues offline and syncs later.
         // Photos are encrypted before upload (owner-only privacy; the field
         // is wiped from the doc once the owner's app has saved them).
+        // v1.23.46 (audit F-01): bounded wait for a real key first.
+        PayloadCrypto.awaitRealKey()
         val updates = mutableMapOf<String, Any>("status" to "delivered")
         frontBase64?.let {
             updates["frontImageBase64"] =
@@ -990,6 +1084,8 @@ class FirestoreRepository(
         require(field == "frontImageBase64" || field == "backImageBase64") {
             "updateSignalPhoto: unexpected field '$field'"
         }
+        // v1.23.46 (audit F-01): bounded wait for a real key first.
+        PayloadCrypto.awaitRealKey()
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update(
                 field,
@@ -1059,6 +1155,8 @@ class FirestoreRepository(
     suspend fun updateSignalScreenshot(signalId: String, screenshotBase64: String) = runCatching {
         // No isOnline guard — Firestore queues offline and syncs later.
         // Encrypted before upload (owner-only privacy, wiped after receive).
+        // v1.23.46 (audit F-01): bounded wait for a real key first.
+        PayloadCrypto.awaitRealKey()
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update(
                 "screenshotBase64",

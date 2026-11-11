@@ -656,6 +656,29 @@ internal class SenderFileManager(
                 }
                 if (done == null) return@collect
 
+                // v1.23.46 (full-project audit F-09): reject an absurd
+                // done-marker BEFORE anything allocates. The download path
+                // got this ceiling in v1.23.32 (H-05, mirrored from
+                // FileService's own 64-chunk cap) but the PEEK path never
+                // did — a corrupt or hostile marker with chunks=200000
+                // sailed straight into the expectation-list allocation and
+                // OOM-killed the owner app. The kid's peek sender is capped
+                // at FILE_PEEK_MAX_BYTES (~15 chunks), so 64 rejects only
+                // garbage.
+                if (done.chunks < 0 || done.chunks > FileTransfer.FILE_DOWNLOAD_MAX_CHUNKS) {
+                    updateState { it.copy(
+                        filePeek = readState().filePeek.copy(
+                            active = false, isError = true,
+                            statusText = "The preview was lost in transit. Try again.",
+                        ),
+                    ) }
+                    wipeCloudPayload {
+                        app.firestoreRepository.clearSignalFileDoneField(signalId)
+                        runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
+                    }
+                    gate.cancel()
+                    return@collect
+                }
                 // v1.17.0: a metadata-only answer (audio without album art,
                 // or a video whose codec gave no frame) sends ZERO chunks by
                 // design — complete immediately with the facts and no image.
@@ -692,10 +715,18 @@ internal class SenderFileManager(
                 } == true
 
                 val assembled = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    // v1.23.46 (audit F-09): the settle verdict FIRST — the
+                    // old code built the (0 until done.chunks) expectation
+                    // list BEFORE consulting it, the exact H-05 shape the
+                    // download path fixed in v1.23.32 (with the ceiling
+                    // above this can no longer allocate anything huge, but
+                    // the order is wrong regardless: never build a list the
+                    // settle window has already rejected).
+                    if (!settled) return@withContext null
                     val expected = synchronized(peekLock) {
                         (0 until done.chunks).map { chunks[it] }
                     }
-                    if (!settled || expected.any { it == null } || expected.isEmpty()) null
+                    if (expected.any { it == null } || expected.isEmpty()) null
                     else {
                         // v1.22.3 (audit H9): pre-sized ByteArrayOutputStream
                         // instead of the O(n^2) reduce { acc + b }.

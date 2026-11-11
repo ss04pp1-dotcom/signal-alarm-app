@@ -62,7 +62,11 @@ object Breadcrumbs {
             // v1.23.33 (audit L-59): parse ONCE — the old code parsed the
             // same raw field twice and the second parse fed a full-field
             // RMW that could clobber a concurrent writer's crumb.
-            val crumbsNow = parseCrumbs(doc.get("crumbs"))
+            // v1.23.46 (audit F-06): the trail is SEALED — read the
+            // crumbsEnc envelope first (this phone can open its own blob),
+            // falling back to the legacy plaintext array.
+            val crumbsNow = parseCrumbsEnc(doc.getString("crumbsEnc"))
+                .ifEmpty { parseCrumbs(doc.get("crumbs")) }
             val last = crumbsNow.lastOrNull()
 
             val location = locate(context, now) ?: run {
@@ -85,9 +89,20 @@ object Breadcrumbs {
                 lat = location.latitude, lng = location.longitude, ts = now,
             )
             val updated = (crumbsNow + crumb).takeLast(Presence.CRUMB_MAX)
+            // v1.23.46 (audit F-06): CIPHERTEXT at rest — the whole ~10 h
+            // trail used to sit in the device doc as a plaintext array.
+            // Sealed into one crumbsEnc envelope now; a phone with no media
+            // key skips the write rather than uploading plaintext history
+            // (the awaitRealKey window normally covers the startup gap).
+            com.signal.receiver.util.PayloadCrypto.awaitRealKey()
+            val sealed = encodeCrumbsEnc(updated)
+            if (sealed == null) {
+                Log.w(TAG, "crumb skipped — no media key (audit F-06)")
+                return
+            }
             fs.collection(Constants.FS_COLLECTION_DEVICES)
                 .document(deviceId)
-                .update("crumbs", updated.map { crumbToMap(it) })
+                .update("crumbsEnc", sealed)
                 .await()
         }.onFailure {
             // Offline / permission hiccup / transient Firestore issue — the
@@ -95,6 +110,42 @@ object Breadcrumbs {
             Log.d(TAG, "crumb skipped: ${it.message}")
         }
     }
+
+    /**
+     * v1.23.46 (audit F-06): the sealed wire form — a JSON array of
+     * {lat,lng,ts} maps inside one PayloadCrypto envelope. Null when this
+     * phone has no real key (the caller skips rather than write plaintext).
+     */
+    fun encodeCrumbsEnc(list: List<com.signal.receiver.model.DeviceInfo.Crumb>): String? {
+        if (!com.signal.receiver.util.PayloadCrypto.hasV3Key() &&
+            !com.signal.receiver.util.PayloadCrypto.hasV2Key()
+        ) return null
+        val arr = org.json.JSONArray()
+        list.forEach { arr.put(org.json.JSONObject().put("lat", it.lat).put("lng", it.lng).put("ts", it.ts)) }
+        return com.signal.receiver.util.PayloadCrypto.encryptToPayload(arr.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    /**
+     * v1.23.46 (audit F-06): decode a crumbsEnc envelope back into rows.
+     * Empty on any failure (undecryptable for THIS phone / legacy / blank).
+     */
+    fun parseCrumbsEnc(raw: String?): List<com.signal.receiver.model.DeviceInfo.Crumb> = runCatching {
+        if (raw.isNullOrBlank()) return emptyList()
+        val bytes = com.signal.receiver.util.PayloadCrypto.decodePayload(raw)
+            ?: return emptyList()
+        val arr = org.json.JSONArray(String(bytes, Charsets.UTF_8))
+        val out = ArrayList<com.signal.receiver.model.DeviceInfo.Crumb>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val lat = o.optDouble("lat")
+            val lng = o.optDouble("lng")
+            val ts = o.optLong("ts", 0L)
+            if (lat.isFinite() && lng.isFinite() && ts > 0L) {
+                out.add(com.signal.receiver.model.DeviceInfo.Crumb(lat, lng, ts))
+            }
+        }
+        out
+    }.getOrDefault(emptyList())
 
     /** Wire format of one crumb inside the device doc. */
     private fun crumbToMap(c: com.signal.receiver.model.DeviceInfo.Crumb): Map<String, Any> =

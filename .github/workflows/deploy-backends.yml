@@ -319,23 +319,21 @@ jobs:
               if [ "$PROBE" = "200" ] || [ "$PROBE" = "201" ]; then
                 MINT_TOKEN="$CANDIDATE"
               else
-                echo "::warning::CF_TURN_TOKEN is set but Cloudflare REJECTS it (probe HTTP $PROBE) — NOT bound. Falling back to the deploy-level CLOUDFLARE_API_TOKEN for this deploy. Fix: create the token at Cloudflare dashboard -> My Profile -> API Tokens -> Create Token with permission Account / Calls / Edit, paste its VALUE (40+ chars) into the CF_TURN_TOKEN secret, then re-run."
+                echo "::error::CF_TURN_TOKEN is set but Cloudflare REJECTS it (probe HTTP $PROBE). Fix: create the token at Cloudflare dashboard -> My Profile -> API Tokens -> Create Token with permission Account / Calls / Edit, paste its VALUE (40+ chars) into the CF_TURN_TOKEN secret, then re-run."
               fi
             else
-              echo "::warning::CF_TURN_TOKEN secret not set — using the deploy-level CLOUDFLARE_API_TOKEN as the Worker runtime TURN mint key (account-wide privilege; audit H-03). Create a scoped token (Cloudflare dashboard -> My Profile -> API Tokens -> Create Token, limited to Account / Calls: Edit) and set it as the CF_TURN_TOKEN GitHub secret, then re-run this workflow."
+              echo "::error::CF_TURN_TOKEN secret not set. The account-wide CLOUDFLARE_API_TOKEN is NO LONGER bound into the Worker runtime (full-project audit F-12 — a compromised Worker env used to hold account-wide Cloudflare control). Fix: create a scoped token (Cloudflare dashboard -> My Profile -> API Tokens -> Create Token, limited to Account / Calls: Edit) and set it as the CF_TURN_TOKEN GitHub secret, then re-run this workflow. Until then realtime falls back to STUN-only and /api/turn answers 503."
             fi
+            # v1.23.46 (full-project audit F-12): the account-wide fallback
+            # bind is GONE — the step FAILS loudly instead, and the previous
+            # runtime secret (whatever it was) is left untouched. The
+            # Worker code itself deployed fine; only the TURN mint key
+            # refuses to ride an account-wide credential anymore.
             if [ -z "$MINT_TOKEN" ]; then
-              MINT_TOKEN="$(printf '%s' "$CLOUDFLARE_API_TOKEN" | tr -d '[:space:]')"
-              PROBE="$(curl -s -o /tmp/turn-probe.json -w '%{http_code}' -X POST \
-                -H "Authorization: Bearer $MINT_TOKEN" -H 'Content-Type: application/json' -d '{"ttl":600}' \
-                "https://rtc.live.cloudflare.com/v1/turn/keys/$TURN_KEY_ID/credentials/generate-ice-servers" || true)"
-              echo "TURN mint probe (deploy-level fallback): HTTP $PROBE"
+              exit 1
             fi
             printf '%s' "$TURN_KEY_ID" | npx wrangler secret put TURN_KEY_ID
             printf '%s' "$MINT_TOKEN" | npx wrangler secret put CF_API_TOKEN
-            if [ "$PROBE" != "200" ] && [ "$PROBE" != "201" ]; then
-              echo "::warning::TURN mint failed (HTTP $PROBE) — realtime falls back to STUN-only until the TURN secrets are fixed."
-            fi
           fi
 
       - name: Smoke-test the deployed Worker (B6)

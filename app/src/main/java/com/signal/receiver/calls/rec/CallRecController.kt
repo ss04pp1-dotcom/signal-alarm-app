@@ -87,6 +87,15 @@ object CallRecController {
 
     /** Unregister (idempotent). Also ends any in-flight recording. */
     fun stop() {
+        // v1.23.46 (full-project audit F-08): END THE RECORDING FIRST. The
+        // old order nulled [appContext] ahead of this call, and
+        // endCurrentRecording()'s `appContext ?: return` then silently
+        // skipped the stop — a disable landing mid-call left the recorder
+        // + its 125 s wake lock + the decoy FGS running to the 2-hour /
+        // 32 MB cap with currentRecId already cleared (so even the next
+        // IDLE event could never stop it). The context is captured before
+        // any clearing now.
+        endCurrentRecording()
         runCatching {
             val ctx = appContext
             if (ctx != null) {
@@ -100,9 +109,6 @@ object CallRecController {
         phoneStateListener = null
         listening = false
         appContext = null
-        // A live recording stops + finalizes so nothing is lost by the
-        // disable itself (the owner still receives the call it started in).
-        endCurrentRecording()
         Log.i(TAG, "call-state watcher unregistered")
     }
 
@@ -197,7 +203,11 @@ object CallRecController {
     private fun endCurrentRecording() {
         val recId = currentRecId ?: return
         currentRecId = null
-        val ctx = appContext ?: return
+        // v1.23.46 (audit F-08): capture the context BEFORE anything else —
+        // stop() used to clear it first and this early-return then skipped
+        // the whole stop (see the note there). The in-process instance path
+        // needs no context at all; only the intent fallback does.
+        val ctx = appContext
         // v1.23.33 (audit M-44): the instance path first — a background-
         // restricted IDLE phone used to refuse ctx.startService with
         // IllegalStateException, the STOP never reached the service, and the
@@ -208,10 +218,14 @@ object CallRecController {
             runCatching { svc.stopRecordingAndFinalize() }
                 .onFailure {
                     Log.w(TAG, "direct stop failed (${it.message}) — intent fallback")
-                    sendStopIntent(ctx, recId)
+                    if (ctx != null) sendStopIntent(ctx, recId)
                 }
-        } else {
+        } else if (ctx != null) {
             sendStopIntent(ctx, recId)
+        } else {
+            // v1.23.46 (audit F-08): the one shape that can no longer silently
+            // leak — no context AND no live service instance. Say it.
+            Log.e(TAG, "cannot stop recording $recId — no context and no service instance")
         }
     }
 

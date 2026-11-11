@@ -243,4 +243,61 @@ class PayloadCryptoTest {
         assertTrue(java.util.Arrays.equals(plain, PayloadCrypto.decodePayload(payload)))
         PayloadCrypto.resetForTest()
     }
+
+    // ------------------------------------------------------------------
+    // v1.23.46 (full-project audit F-15): the PBKDF2 iteration bump
+    // (120k -> 600k). A phone that re-signs-in after the bump derives NEW
+    // keys; the keys it derived at the OLD count ride along as the pre600
+    // decode twins so its old enc2 blobs keep reading.
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `F-15 old enc2 blobs still decode via the pre600 twins after the iteration bump`() {
+        PayloadCrypto.resetForTest()
+        // The phone's pre-bump key (whatever derivation produced it — the
+        // twin chain is the subject, not the KDF): registered as primary,
+        // a blob is written.
+        val oldKey = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("pre-600k key material".toByteArray())
+        PayloadCrypto.setDerivedKey(oldKey)
+        val plain = "pre-600k photo".toByteArray()
+        val oldPayload = PayloadCrypto.encryptToPayload(plain)
+        assertTrue(oldPayload.startsWith("enc2:"))
+        // Re-sign-in at 600k: a fresh primary takes over, the old key is
+        // stashed as the pre600 twin (the base64 form FirebaseAuthGate
+        // persists into SettingsStore).
+        val newKey = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("post-600k key material".toByteArray())
+        PayloadCrypto.setDerivedKey(newKey)
+        PayloadCrypto.setPre600Twins(
+            Base64.getEncoder().encodeToString(oldKey),
+            null,
+        )
+        val back = PayloadCrypto.decodePayload(oldPayload)
+        assertNotNull("old blob must still decode through the pre600 twin", back)
+        assertTrue(java.util.Arrays.equals(plain, back))
+        PayloadCrypto.resetForTest()
+    }
+
+    @Test
+    fun `F-15 pre600 twins never encrypt - a blob written after the bump opens with the primary only`() {
+        PayloadCrypto.resetForTest()
+        val oldKey = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("pre-600k key material".toByteArray())
+        val newKey = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("post-600k key material".toByteArray())
+        PayloadCrypto.setDerivedKey(newKey)
+        PayloadCrypto.setPre600Twins(Base64.getEncoder().encodeToString(oldKey), null)
+        val plain = "new-era photo".toByteArray()
+        val payload = PayloadCrypto.encryptToPayload(plain)
+        // Fresh writes use the NEW primary; drop it and the blob must NOT
+        // fall back to a pre600 twin as if it were current.
+        PayloadCrypto.setDerivedKey(oldKey)
+        PayloadCrypto.setPre600Twins(null, null)
+        assertNull(
+            "a post-bump blob must not decode under a stale key",
+            PayloadCrypto.decodePayload(payload),
+        )
+        PayloadCrypto.resetForTest()
+    }
 }

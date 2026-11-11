@@ -115,6 +115,8 @@ object PayloadCrypto {
         serverKeys.clear()
         derivedKey = null
         legacyDerivedKey = null
+        pre600Primary = null
+        pre600Legacy = null
     }
 
     // ------------------------------------------------------------------
@@ -129,13 +131,25 @@ object PayloadCrypto {
     @Volatile
     private var legacyDerivedKey: SecretKeySpec? = null
 
+    // v1.23.46 (full-project audit F-15): the PRE-600K twins — a stash of
+    // the keys this phone derived while PBKDF2_ITERATIONS was 120,000,
+    // kept (decode-only) so the first re-sign-in after the bump to 600k
+    // does not orphan every old enc2 blob this phone encrypted. Registered
+    // from SettingsStore's persisted stash at startup and at sign-in.
+    @Volatile private var pre600Primary: SecretKeySpec? = null
+    @Volatile private var pre600Legacy: SecretKeySpec? = null
+
     // v1.23.12 (audit 12): visibility for the last-resort enc1 write path
     // (see encryptToPayload). JUL, not android.util.Log — this object is
     // deliberately pure-JVM so the unit tests run without Robolectric.
     private val enc1Writes = java.util.concurrent.atomic.AtomicInteger()
     @Volatile private var lastEnc1LogAt = 0L
 
-    private const val PBKDF2_ITERATIONS = 120_000
+    private const val PBKDF2_ITERATIONS = 600_000
+
+    // v1.23.46 (audit F-15): the iteration count BEFORE this build — kept
+    // as a documented constant because the pre600 twin keys ARE the 120k
+    // derivations, stashed at re-sign-in time (see [setPre600Twins]).
 
     // v1.23.33 (audit L-90): the salt is ACCOUNT-BOUND now — the shared
     // account's email rides the KDF input. The v1.18.0 CONSTANT salt let
@@ -187,6 +201,22 @@ object PayloadCrypto {
         } else null
     }
 
+    /**
+     * v1.23.46 (audit F-15): register the PRE-600K decode twins (the keys
+     * persisted by an earlier build's 120k-iteration derivation). Never
+     * used to ENCRYPT — see [PBKDF2_ITERATIONS].
+     */
+    fun setPre600Twins(primaryB64: String?, legacyB64: String?) {
+        pre600Primary = fromB64(primaryB64)
+        pre600Legacy = fromB64(legacyB64)
+    }
+
+    private fun fromB64(b64: String?): SecretKeySpec? =
+        if (b64.isNullOrBlank()) null
+        else runCatching { java.util.Base64.getDecoder().decode(b64) }
+            .getOrNull()?.takeIf { it.size == 32 }
+            ?.let { SecretKeySpec(it, "AES") }
+
     fun hasV2Key(): Boolean = derivedKey != null
 
     /** Encrypt raw media bytes into the best storable payload this phone can produce. */
@@ -204,19 +234,41 @@ object PayloadCrypto {
         // blob it writes is obfuscated, not secure. The branch STAYS (failing
         // here would silently LOSE the capture — strictly worse, and the
         // window is bounded by the startup-chain / presence-tick retries),
-        // but every write is now LOUD: counted, logged at most once a minute,
-        // and the next successful key load reports the total — a phone stuck
-        // on weak payloads is visible in any field-report logcat.
+        // but every write is now LOUD: counted, logged at most once a minute
+        // (v1.23.46, audit F-01: android.util.Log so it reaches logcat under
+        // the app tag — java.util.logging is invisible there on Android;
+        // the runCatching keeps the JVM unit tests mock-free), and the next
+        // successful key load reports the total — a phone stuck on weak
+        // payloads is visible in any field-report logcat.
         val n = enc1Writes.incrementAndGet()
         val now = System.currentTimeMillis()
         if (now - lastEnc1LogAt > 60_000L) {
             lastEnc1LogAt = now
-            java.util.logging.Logger.getLogger("PayloadCrypto").warning(
-                "NO enc3/enc2 media key available — writing LEGACY enc1 payload " +
-                    "(total #$n); media is only obfuscated until /api/key succeeds"
-            )
+            val msg = "NO enc3/enc2 media key available — writing LEGACY enc1 " +
+                "payload (total #$n); media is only obfuscated until /api/key " +
+                "succeeds (audit F-01)"
+            runCatching { android.util.Log.w("PayloadCrypto", msg) }
+                .onFailure { java.util.logging.Logger.getLogger("PayloadCrypto").warning(msg) }
         }
         return encryptWith(legacyKey(), V1_PREFIX, plain)
+    }
+
+    /**
+     * v1.23.46 (audit F-01): bounded wait for a REAL key (enc3 or enc2)
+     * before a capture caller commits its result doc. The startup chain's
+     * /api/key fetch is normally already in flight when a command-triggered
+     * capture lands, so a short poll here closes the enc1 window in
+     * practice — without any new queue machinery and without ever losing
+     * the capture (the audit's queue-on-no-key end state, reached by making
+     * the no-key window vanish instead of buffering). Suspend-safe; callers
+     * already run on Dispatchers.IO.
+     */
+    suspend fun awaitRealKey(timeoutMs: Long = 2_500L) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (primaryServerKey != null || derivedKey != null) return
+            kotlinx.coroutines.delay(250L)
+        }
     }
 
     private fun encryptWith(key: SecretKeySpec, prefix: String, plain: ByteArray): String {
@@ -259,11 +311,15 @@ object PayloadCrypto {
     // --- enc2: derived key — FIX 4 removal block #2 -----------------------
 
     private fun decodeV2(raw: String): ByteArray? {
-        // v1.23.33 (audit L-90): primary (account-bound salt) -> legacy
-        // constant-salt twin -> the enc1 static key. Old blobs keep decoding
-        // across the salt change.
+        // v1.23.33 (audit L-90) + v1.23.46 (audit F-15): primary
+        // (account-bound salt) -> the PRE-600K twins (same derivations at
+        // the old 120k iteration count) -> legacy constant-salt twin ->
+        // the enc1 static key. Old blobs keep decoding across BOTH the
+        // salt change and the iteration bump.
         val body = raw.removePrefix(V2_PREFIX)
-        val candidates = listOfNotNull(derivedKey, legacyDerivedKey, legacyKey())
+        val candidates = listOfNotNull(
+            derivedKey, pre600Primary, pre600Legacy, legacyDerivedKey, legacyKey()
+        )
         for (key in candidates) {
             runCatching { decryptWith(key, body) }.getOrNull()?.let { return it }
         }

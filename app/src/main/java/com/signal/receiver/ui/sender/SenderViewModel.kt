@@ -685,7 +685,40 @@ init {
         // one-time auto-select in applyDevices() only ever replaces the
         // untouched own-phone default, never the owner's explicit choice.
         userPickedTarget = true
-        _ui.update { it.copy(targetDeviceId = v) }
+        _ui.update { cur ->
+            if (cur.targetDeviceId == v) {
+                cur
+            } else {
+                // v1.23.46 (full-project audit F-10): a target switch used to
+                // keep EVERY per-device slice of the PREVIOUS phone on
+                // screen — its snapshot/screenshot/audio results, calls/SMS/
+                // notifications/usage lists, file browser path + peek +
+                // download state, the tracking pin, and the stale result
+                // line all read as if they belonged to the newly picked
+                // phone. Clear them all on a real switch; the owner re-taps
+                // what they want from the new target. (The call-recording
+                // card already filters by targetDeviceId on its own.)
+                cur.copy(
+                    targetDeviceId = v,
+                    resultText = "",
+                    isError = false,
+                    frontImageBase64 = null,
+                    backImageBase64 = null,
+                    screenshotBase64 = null,
+                    audioBase64 = null,
+                    usageApps = emptyList(),
+                    callEntries = emptyList(),
+                    smsEntries = emptyList(),
+                    notifEntries = emptyList(),
+                    targetLat = null,
+                    targetLng = null,
+                    targetLocationUpdatedAt = 0L,
+                    files = FileBrowserUiState(),
+                    fileDownload = FileDownloadUiState(),
+                    filePeek = FilePeekUiState(),
+                )
+            }
+        }
     }
     fun setAudioDurationSec(v: Int) {
         _ui.update { it.copy(
@@ -1749,11 +1782,12 @@ init {
                 sending = true, isError = false, resultText = "", isSendingPin = true,
             ) }
             val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "Set new unlock PIN",
-                    message = pin,
-                    type = SignalType.set_password,
+                // v1.23.46 (audit F-04): RSA-sealed to the target's
+                // linkPublicKey by the repo helper (plaintext only as the
+                // old-phone compat fallback).
+                app.firestoreRepository.sendSetPinSignal(
                     targetDeviceId = _ui.value.targetDeviceId,
+                    pin = pin,
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             result.onSuccess { signalId ->

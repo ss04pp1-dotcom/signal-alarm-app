@@ -266,7 +266,14 @@ class RealtimeClient(private val context: Context) {
      *  (The old `pc == null` check raced against the slow factory init.) */
     @Volatile private var stopped = false
     @Volatile private var gotRtt = false
+    // v1.23.46 (full-project audit F-07): the teardown latch is a CAS now —
+    // teardown() is reachable from the observer coroutine, fail()/stop(),
+    // AND the WebRTC signaling thread; the old volatile check-then-set let
+    // two callers through and the second one double-ran the body (native
+    // dispose included). [tornDown] stays as the readable "session is dead"
+    // flag; [teardownOnce] is the only gate.
     @Volatile private var tornDown = false
+    private val teardownOnce = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** v1.17.3 (audit F1): at least one binary DataChannel message (a
      *  screen frame) has arrived — see [startScreenFramesWatchdog]. Screen
@@ -2584,7 +2591,13 @@ class RealtimeClient(private val context: Context) {
     }
 
     private fun teardown() {
-        if (tornDown) return
+        // v1.23.46 (audit F-07): compare-and-set — exactly one caller ever
+        // runs this body, no matter how many threads race here. The
+        // check-then-set on a volatile could interleave (both callers pass
+        // the read before either writes), double-running the whole teardown
+        // including the native dispose ladder (the SIGSEGV-grade shape the
+        // audit flags; RealtimeEngine got the same fix class as stopOnce).
+        if (!teardownOnce.compareAndSet(false, true)) return
         tornDown = true
         releaseSessionPower()
         // v1.23.41: gen-bumped cancel (see deadlineGen) — no leaked deadline

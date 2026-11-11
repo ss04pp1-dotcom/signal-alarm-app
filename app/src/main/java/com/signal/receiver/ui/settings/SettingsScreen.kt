@@ -24,7 +24,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -54,7 +53,6 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import com.signal.receiver.model.SignalType
 import com.signal.receiver.ui.theme.Amber
 import com.signal.receiver.ui.theme.DarkCard
 import com.signal.receiver.ui.theme.Error
@@ -129,33 +127,21 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
             ) { Text("Select Sound") }
         }
 
-        // --- Volume ---
-        SettingsCard("Alarm Volume (${state.alarmVolume}%)") {
-            Slider(
-                value = state.alarmVolume.toFloat(),
-                onValueChange = { viewModel.setVolume(it.toInt()) },
-                valueRange = 0f..100f,
-            )
-            Text(
-                "This sets the saved preference. The actual alarm stream volume is the device-level STREAM_ALARM — " +
-                    "set it in your device's sound settings.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-
         // --- Toggles ---
         SettingsCard("Behavior") {
             ToggleRow("Vibration", state.vibrationEnabled) { viewModel.setVibration(it) }
-            ToggleRow("Full-Screen Message", state.fullscreenMessageEnabled) { viewModel.setFullscreen(it) }
         }
 
-        // --- Default behavior ---
-        SettingsCard("Default Signal Behavior") {
-            BehaviorRow("Message Only", SignalType.message, state.defaultBehavior, viewModel::setDefaultBehavior)
-            BehaviorRow("Alarm Only", SignalType.alarm, state.defaultBehavior, viewModel::setDefaultBehavior)
-            BehaviorRow("Message + Alarm", SignalType.both, state.defaultBehavior, viewModel::setDefaultBehavior)
-        }
+        // v1.23.46 (full-project audit F-05): the Alarm Volume slider, the
+        // Full-Screen Message toggle and the Default Signal Behavior card
+        // are REMOVED — all three persisted values nothing ever consumed
+        // (the sender always sends the type its own picker shows; the kid
+        // dispatches by the signal's own type; message notifications are a
+        // no-op on kid builds by design; and since the M-49 change the
+        // volume percent is deliberately not applied to the alarm stream —
+        // a muted stream is lifted to ~1/3, anything else is the holder's
+        // own choice). Their DataStore keys stay as unread orphans on
+        // upgraded phones (the perm_chain_armed precedent — harmless).
 
         // --- Device info ---
         SettingsCard("Device") {
@@ -440,22 +426,6 @@ private fun ToggleRow(label: String, value: Boolean, onChange: (Boolean) -> Unit
 }
 
 @Composable
-private fun BehaviorRow(
-    label: String,
-    type: SignalType,
-    selected: SignalType,
-    onSelect: (SignalType) -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        androidx.compose.material3.RadioButton(selected = selected == type, onClick = { onSelect(type) })
-        Text(label, color = MaterialTheme.colorScheme.onSurface)
-    }
-}
-
-@Composable
 private fun InfoRow(k: String, v: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -501,8 +471,7 @@ private fun AccountSection() {
             initial = com.signal.receiver.storage.AppSettings(
                 deviceId = "", deviceName = "", fcmToken = "", fcmRegistered = false,
                 fcmError = "", ownerUid = null, alarmSoundUri = "", alarmVolume = 70,
-                vibrationEnabled = true, fullscreenMessageEnabled = true,
-                defaultBehavior = SignalType.both, onboardingDone = false,
+                vibrationEnabled = true, onboardingDone = false,
             )
         )
 

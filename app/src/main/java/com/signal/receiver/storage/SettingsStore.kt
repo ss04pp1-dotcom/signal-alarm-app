@@ -4,12 +4,12 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.byteArrayPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.signal.receiver.model.SignalType
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -53,8 +53,21 @@ class SettingsStore(private val context: Context) {
         val ALARM_SOUND_URI = stringPreferencesKey("alarm_sound_uri")
         val ALARM_VOLUME = intPreferencesKey("alarm_volume")     // 0-100 (we map to 0-7 stream volume)
         val VIBRATION_ENABLED = booleanPreferencesKey("vibration_enabled")
-        val FULLSCREEN_MESSAGE_ENABLED = booleanPreferencesKey("fullscreen_message_enabled")
-        val DEFAULT_BEHAVIOR = stringPreferencesKey("default_behavior")
+        // v1.23.46 (audit F-05): FULLSCREEN_MESSAGE_ENABLED and DEFAULT_BEHAVIOR
+        // keys removed with their placebo UI — values already persisted on
+        // upgraded phones stay as unread orphans (harmless).
+        // v1.23.46 (audit F-15): the media keys move to Keystore-wrapped
+        // byte envelopes (MEDIA_KEY_ENC…); the old plaintext string keys stay
+        // readable for migration (first write after upgrade removes them).
+        val MEDIA_KEY_ENC = byteArrayPreferencesKey("media_key_enc")
+        val MEDIA_KEY_LEGACY_ENC = byteArrayPreferencesKey("media_key_legacy_enc")
+        val MEDIA_KEY_PRE600_ENC = byteArrayPreferencesKey("media_key_pre600_enc")
+        val MEDIA_KEY_LEGACY_PRE600_ENC = byteArrayPreferencesKey("media_key_legacy_pre600_enc")
+        // v1.23.46 (audit F-15): the PRE-UPGRADE plaintext twins of the
+        // pre600 stash — written by FirebaseAuthGate at the first re-sign-in
+        // on this build, read back here only until the sealed write lands.
+        val MEDIA_KEY_PRE600 = stringPreferencesKey("media_key_pre600")
+        val MEDIA_KEY_LEGACY_PRE600 = stringPreferencesKey("media_key_legacy_pre600")
         val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
         // v1.21.0 security hardening: kid-session pairing marker.
         val PAIRED = booleanPreferencesKey("kid_paired")
@@ -100,15 +113,23 @@ class SettingsStore(private val context: Context) {
             fcmRegistered = p[Keys.FCM_REGISTERED] ?: false,
             fcmError = p[Keys.FCM_ERROR] ?: "",
             ownerUid = p[Keys.OWNER_UID],
-            mediaKeyB64 = p[Keys.MEDIA_KEY] ?: "",
-            mediaKeyLegacyB64 = p[Keys.MEDIA_KEY_LEGACY] ?: "",
+            // v1.23.46 (audit F-15): the media keys read from the
+            // Keystore-sealed byte envelopes first, falling back to the
+            // pre-upgrade plaintext string keys (auto-migration: the next
+            // write re-seals and removes the plaintext twin).
+            mediaKeyB64 = unwrapKey(p[Keys.MEDIA_KEY_ENC], p[Keys.MEDIA_KEY]) ?: "",
+            mediaKeyLegacyB64 = unwrapKey(p[Keys.MEDIA_KEY_LEGACY_ENC], p[Keys.MEDIA_KEY_LEGACY]) ?: "",
+            // v1.23.46 (audit F-15): the pre-600k-iteration twins — stash of
+            // the keys a phone derived BEFORE this build (120k PBKDF2), kept
+            // so old enc2 blobs keep decoding after a re-sign-in derives the
+            // stronger keys.
+            mediaKeyPre600B64 = unwrapKey(p[Keys.MEDIA_KEY_PRE600_ENC], p[Keys.MEDIA_KEY_PRE600]) ?: "",
+            mediaKeyLegacyPre600B64 = unwrapKey(p[Keys.MEDIA_KEY_LEGACY_PRE600_ENC], p[Keys.MEDIA_KEY_LEGACY_PRE600]) ?: "",
             accountEmail = p[Keys.ACCOUNT_EMAIL] ?: "",
             paired = p[Keys.PAIRED] ?: false,
             alarmSoundUri = p[Keys.ALARM_SOUND_URI] ?: "", // "" = system default
             alarmVolume = p[Keys.ALARM_VOLUME].takeIf { it in 0..100 } ?: 70,
             vibrationEnabled = p[Keys.VIBRATION_ENABLED] ?: true,
-            fullscreenMessageEnabled = p[Keys.FULLSCREEN_MESSAGE_ENABLED] ?: true,
-            defaultBehavior = SignalType.fromWire(p[Keys.DEFAULT_BEHAVIOR]) ?: SignalType.both,
             onboardingDone = p[Keys.ONBOARDING_DONE] ?: false,
             // v1.22.3 (audit LOW): lastSignalAt removed — dead since it was
             // never written; the Home screen's "last signal" readout reads
@@ -131,35 +152,140 @@ class SettingsStore(private val context: Context) {
         if (uid == null) it.remove(Keys.OWNER_UID) else it[Keys.OWNER_UID] = uid
     }
 
+    // ------------------------------------------------------------------
+    // v1.23.46 (audit F-15): Keystore-sealed persistence for the media
+    // keys. The M-58 “unwrapped in DataStore” limitation is closed: every
+    // value is sealed into a MARKER+IV+GCM envelope under the Android
+    // Keystore alias below; the pre-upgrade plaintext string keys stay
+    // READABLE for migration and are REMOVED by the next sealed write.
+    // A lost/rotated Keystore key (envelope that will not open) reads as
+    // “no key” — the account screen re-derives at the next sign-in,
+    // the documented recovery path.
+    // ------------------------------------------------------------------
+    private val mediaKeyWrapAlias = "settings_media_key_wrap"
+
+    /** Seal raw key bytes; null when the Keystore refused (caller falls
+     *  back to the plaintext twin so a working key never gets LOST). */
+    private fun sealKey(raw: ByteArray): ByteArray? =
+        com.signal.receiver.audio.PendingAudioCrypto.sealBytes(raw, mediaKeyWrapAlias)
+
+    /** Open a sealed envelope; falls back to base64-decoding the plaintext
+     *  twin (pre-v1.23.46 files). Returns the BASE64 STRING form the
+     *  AppSettings fields carry; null when neither path yields 32 bytes. */
+    private fun unwrapKey(sealed: ByteArray?, plainB64: String?): String? =
+        unwrapKeyBytes(sealed, plainB64)?.let {
+            java.util.Base64.getEncoder().encodeToString(it)
+        }
+
+    /** The byte-level core of [unwrapKey]. */
+    private fun unwrapKeyBytes(sealed: ByteArray?, plainB64: String?): ByteArray? {
+        if (sealed != null) {
+            when (val r = com.signal.receiver.audio.PendingAudioCrypto.openBytes(
+                sealed, mediaKeyWrapAlias
+            )) {
+                is com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Decrypted ->
+                    return r.bytes.takeIf { it.size == 32 }
+                com.signal.receiver.audio.PendingAudioCrypto.ReadResult.NotEncrypted ->
+                    // Sealed-key slot holding a legacy plaintext blob —
+                    // read it as base64 (migration shape from mid-upgrade).
+                    return runCatching {
+                        java.util.Base64.getDecoder().decode(String(r.bytes))
+                    }.getOrNull()?.takeIf { it.size == 32 }
+                com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt ->
+                    return null // rotated Keystore key — re-derive at sign-in
+            }
+        }
+        if (plainB64.isNullOrBlank()) return null
+        return runCatching {
+            java.util.Base64.getDecoder().decode(plainB64)
+        }.getOrNull()?.takeIf { it.size == 32 }
+    }
+
+    /** Decode a b64 key value into raw bytes (32) or null. */
+    private fun b64ToKey(b64: String): ByteArray? =
+        if (b64.isBlank()) null
+        else runCatching { java.util.Base64.getDecoder().decode(b64) }
+            .getOrNull()?.takeIf { it.size == 32 }
+
     // v1.18.0 (audit S4): the derived media key, persisted app-privately.
+    // v1.23.46 (audit F-15): SEALED under the Keystore now (M-58 closed).
+    // When sealing is impossible (Keystore refusal) the plaintext twin is
+    // still written — a working key beats a lost one, and the refusal is
+    // loud in logcat exactly like H-16's PII buffer policy.
     suspend fun setMediaKeyB64(b64: String) = context.dataStore.edit {
-        if (b64.isBlank()) it.remove(Keys.MEDIA_KEY) else {
-            it[Keys.MEDIA_KEY] = b64
-            // v1.23.33 (audit M-58): one loud WARN per process — this key
-            // is stored UNWRAPPED in the private DataStore (the Keystore
-            // wrap covers only the v1.21.0 per-device key cache, not this
-            // legacy enc2 key). Known at-rest limitation; wrapping it too
-            // is the planned follow-up migration. Nobody used to know the
-            // encryption was in a downgraded state.
-            if (!warnedPlaintextKey) {
-                warnedPlaintextKey = true
+        if (b64.isBlank()) {
+            it.remove(Keys.MEDIA_KEY)
+            it.remove(Keys.MEDIA_KEY_ENC)
+        } else {
+            val raw = b64ToKey(b64)
+            val sealed = raw?.let { sealKey(it) }
+            if (sealed != null) {
+                it[Keys.MEDIA_KEY_ENC] = sealed
+                it.remove(Keys.MEDIA_KEY)
+            } else {
                 android.util.Log.w(
                     "SettingsStore",
-                    "media_key_b64 stored UNWRAPPED in the private DataStore " +
-                        "(enc2 at-rest limitation — audit M-58)"
+                    "media key could NOT be Keystore-sealed — persisting the " +
+                        "plaintext fallback this once (F-15)"
                 )
+                it[Keys.MEDIA_KEY] = b64
             }
         }
     }
 
     /**
      * v1.23.33 (audit L-90): persist the LEGACY constant-salt twin (decode
-     * compat for enc2 blobs written before the account-bound salt). Same
-     * unwrapped-at-rest caveat as [setMediaKeyB64] — see the M-58 warn.
+     * compat for enc2 blobs written before the account-bound salt).
+     * v1.23.46 (audit F-15): sealed like the primary.
      */
     suspend fun setMediaKeyLegacyB64(b64: String) = context.dataStore.edit {
-        if (b64.isBlank()) it.remove(Keys.MEDIA_KEY_LEGACY) else {
-            it[Keys.MEDIA_KEY_LEGACY] = b64
+        if (b64.isBlank()) {
+            it.remove(Keys.MEDIA_KEY_LEGACY)
+            it.remove(Keys.MEDIA_KEY_LEGACY_ENC)
+        } else {
+            val raw = b64ToKey(b64)
+            val sealed = raw?.let { sealKey(it) }
+            if (sealed != null) {
+                it[Keys.MEDIA_KEY_LEGACY_ENC] = sealed
+                it.remove(Keys.MEDIA_KEY_LEGACY)
+            } else {
+                it[Keys.MEDIA_KEY_LEGACY] = b64
+            }
+        }
+    }
+
+    /** v1.23.46 (audit F-15): the PRE-600K stash — the keys this phone
+     *  derived before the PBKDF2 bump, kept as decode twins. Sealed when
+     *  possible; the plaintext string twins are the write fallback. */
+    suspend fun setMediaKeyPre600B64(b64: String) = context.dataStore.edit {
+        if (b64.isBlank()) {
+            it.remove(Keys.MEDIA_KEY_PRE600)
+            it.remove(Keys.MEDIA_KEY_PRE600_ENC)
+        } else {
+            val raw = b64ToKey(b64)
+            val sealed = raw?.let { sealKey(it) }
+            if (sealed != null) {
+                it[Keys.MEDIA_KEY_PRE600_ENC] = sealed
+                it.remove(Keys.MEDIA_KEY_PRE600)
+            } else {
+                it[Keys.MEDIA_KEY_PRE600] = b64
+            }
+        }
+    }
+
+    suspend fun setMediaKeyLegacyPre600B64(b64: String) = context.dataStore.edit {
+        if (b64.isBlank()) {
+            it.remove(Keys.MEDIA_KEY_LEGACY_PRE600)
+            it.remove(Keys.MEDIA_KEY_LEGACY_PRE600_ENC)
+        } else {
+            val raw = b64ToKey(b64)
+            val sealed = raw?.let { sealKey(it) }
+            if (sealed != null) {
+                it[Keys.MEDIA_KEY_LEGACY_PRE600_ENC] = sealed
+                it.remove(Keys.MEDIA_KEY_LEGACY_PRE600)
+            } else {
+                it[Keys.MEDIA_KEY_LEGACY_PRE600] = b64
+            }
         }
     }
 
@@ -174,10 +300,8 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[Keys.ALARM_VOLUME] = vol.coerceIn(0, 100) }
     suspend fun setVibrationEnabled(enabled: Boolean) =
         context.dataStore.edit { it[Keys.VIBRATION_ENABLED] = enabled }
-    suspend fun setFullscreenMessageEnabled(enabled: Boolean) =
-        context.dataStore.edit { it[Keys.FULLSCREEN_MESSAGE_ENABLED] = enabled }
-    suspend fun setDefaultBehavior(type: SignalType) =
-        context.dataStore.edit { it[Keys.DEFAULT_BEHAVIOR] = type.wire }
+    // v1.23.46 (audit F-05): setFullscreenMessageEnabled / setDefaultBehavior
+    // removed with their placebo UI.
     suspend fun setOnboardingDone(done: Boolean) =
         context.dataStore.edit { it[Keys.ONBOARDING_DONE] = done }
 
@@ -270,11 +394,16 @@ data class AppSettings(
     val alarmSoundUri: String,
     val alarmVolume: Int,             // 0..100
     val vibrationEnabled: Boolean,
-    val fullscreenMessageEnabled: Boolean,
-    val defaultBehavior: SignalType,
+    // v1.23.46 (audit F-05): fullscreenMessageEnabled / defaultBehavior
+    // removed — nothing ever consumed them (see the SettingsScreen note).
     val onboardingDone: Boolean,
     val mediaKeyB64: String = "",
     val mediaKeyLegacyB64: String = "",
+    // v1.23.46 (audit F-15): the pre-600k-iteration decode twins (base64
+    // of the raw key bytes) — see SettingsStore's F-15 block for the
+    // sealed-at-rest story.
+    val mediaKeyPre600B64: String = "",
+    val mediaKeyLegacyPre600B64: String = "",
     val accountEmail: String = "",
     /** v1.21.0: true once this kid phone swapped its session for the
      *  paired custom token (role:"kid"). Survives restarts; cleared with

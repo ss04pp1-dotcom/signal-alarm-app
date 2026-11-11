@@ -55,6 +55,18 @@ class AlarmAudioManager(
     private var toneGenerator: ToneGenerator? = null
     @Volatile private var running = false
 
+    // v1.23.46 (full-project audit F-11): the prepare-race generation.
+    // audio.start() runs on an IO coroutine; STOP (and a replacement
+    // START) can land on the main thread WHILE MediaPlayer.prepare() is
+    // blocked in native code. The old code assigned the player field
+    // only AFTER prepare()+start(), so the concurrent stopInternal()
+    // released a null and the finished-prepare player kept ringing with
+    // no owner — no notification, no auto-stop, no kid stop UI (the
+    // exact audit shape). Every start()/stop() now bumps this counter;
+    // a player that comes out of prepare() belonging to an older
+    // generation self-releases and is never published to the field.
+    @Volatile private var generation = 0
+
     // v1.23.12 (audit 16): the fallback tone RE-TRIGGER. ToneGenerator's
     // startTone plays AT MOST one tone — the old fallback fired a single
     // long beep and then went silent while the service believed it was
@@ -88,8 +100,15 @@ class AlarmAudioManager(
      *  behavior for callers that pass nothing.
      */
     fun start(preferredUri: String? = null, volumePercent: Int = 100) {
+        // v1.23.46 (audit F-11): declared OUTSIDE the try so the catch can
+        // consult it (0 = the failure happened before the ladder armed).
+        var myGen = 0
         try {
-            stopInternal()
+            stopInternal() // bumps the generation — see [generation]
+            // v1.23.46 (audit F-11): THIS ladder's generation, read by
+            // playWith after its blocking prepare(): a stop() or a newer
+            // start() that lands mid-prepare supersedes the player.
+            myGen = ++generation
             applyAlarmStreamVolume(volumePercent)
             // v1.22.25 (audit 1.6): a stale/deleted custom ringtone URI used
             // to fall STRAIGHT to the 30 s ToneGenerator beep — the system
@@ -112,17 +131,23 @@ class AlarmAudioManager(
             for (uri in candidates) {
                 if (uri == null) continue
                 try {
-                    playWith(uri)
+                    playWith(uri, myGen)
                     started = true
                     break
                 } catch (t: Throwable) {
                     Log.w(TAG, "alarm source $uri failed (${t.message}) — trying next candidate")
                 }
             }
+            // v1.23.46 (audit F-11): superseded mid-ladder (a stop() or a
+            // newer start() moved the world on) — do NOT fire the fallback
+            // tone either; the newer owner decides what sounds now.
+            if (myGen != generation) return
             if (!started) fallbackTone()
         } catch (t: Throwable) {
             Log.e(TAG, "start() failed: ${t.message}")
-            fallbackTone()
+            // v1.23.46 (audit F-11): only the CURRENT generation may fire
+            // the fallback tone — a stop() or newer start() owns the world.
+            if (myGen != 0 && myGen == generation) fallbackTone()
         }
     }
 
@@ -135,6 +160,9 @@ class AlarmAudioManager(
 
     private fun stopInternal() {
         running = false
+        // v1.23.46 (audit F-11): invalidate every in-flight prepare() —
+        // see [generation].
+        generation++
         cancelToneRepeat()
         runCatching { player?.stop() }
         runCatching { player?.release() }
@@ -199,31 +227,47 @@ class AlarmAudioManager(
     }.getOrNull()
 
     /** Prepare + start the looping MediaPlayer for ONE candidate URI.
-     *  Throws on failure so the caller can try the next candidate. */
-    private fun playWith(uri: Uri) {
+     *  Throws on failure so the caller can try the next candidate.
+     *
+     *  v1.23.46 (audit F-11): the error listener attaches BEFORE prepare()
+     *  (it used to attach after start() — an async error in that window
+     *  hit a listener-less player), and the generation check after
+     *  prepare() guarantees a STOP (or newer START) that landed while we
+     *  were blocked in native code cannot leave this player orphaned and
+     *  ringing: superseded players self-release and never reach the field
+     *  (a cross-thread release DURING prepare is exactly the native-crash
+     *  shape we avoid by self-releasing after it returns). */
+    private fun playWith(uri: Uri, myGen: Int) {
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_ALARM)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
-        val mp = MediaPlayer().apply {
-            setAudioAttributes(attrs)
-            setDataSource(context, uri)
-            isLooping = true
-            setVolume(1f, 1f)
-            prepare()
-            start()
-            setOnErrorListener { failed, what, extra ->
-                Log.w(TAG, "MediaPlayer error what=$what extra=$extra — switching to ToneGenerator")
-                // v1.23.12 (audit 16): the erroring player used to linger
-                // held (error state) until the next stop() — stop/release it
-                // NOW and drop the field reference so stopInternal() cannot
-                // double-release a live one by mistake.
-                runCatching { failed.stop() }
-                runCatching { failed.release() }
-                if (player === failed) player = null
-                fallbackTone()
-                true
-            }
+        val mp = MediaPlayer()
+        mp.setOnErrorListener { failed, what, extra ->
+            Log.w(TAG, "MediaPlayer error what=$what extra=$extra — switching to ToneGenerator")
+            // v1.23.12 (audit 16): the erroring player used to linger
+            // held (error state) until the next stop() — stop/release it
+            // NOW and drop the field reference so stopInternal() cannot
+            // double-release a live one by mistake.
+            runCatching { failed.stop() }
+            runCatching { failed.release() }
+            if (player === failed) player = null
+            fallbackTone()
+            true
+        }
+        mp.setAudioAttributes(attrs)
+        mp.setDataSource(context, uri)
+        mp.isLooping = true
+        mp.setVolume(1f, 1f)
+        mp.prepare()
+        mp.start()
+        if (myGen != generation) {
+            // Superseded while preparing — release quietly; the caller's
+            // own generation check stops the candidate ladder and the
+            // fallback tone.
+            runCatching { mp.stop() }
+            runCatching { mp.release() }
+            return
         }
         player = mp
         running = true

@@ -3,7 +3,6 @@ package com.signal.receiver.ui.settings
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.signal.receiver.SignalApp
-import com.signal.receiver.model.SignalType
 import com.signal.receiver.permission.PermissionManager
 import com.signal.receiver.storage.AppSettings
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,8 +21,6 @@ data class SettingsUiState(
     val alarmSoundUri: String = "",
     val alarmVolume: Int = 70,
     val vibrationEnabled: Boolean = true,
-    val fullscreenMessageEnabled: Boolean = true,
-    val defaultBehavior: SignalType = SignalType.both,
     val permNotifications: Boolean = false,
     val permFullScreen: Boolean = false,
     val permDnd: Boolean = false,
@@ -74,8 +71,6 @@ class SettingsViewModel(
                 alarmSoundUri = s.alarmSoundUri,
                 alarmVolume = s.alarmVolume,
                 vibrationEnabled = s.vibrationEnabled,
-                fullscreenMessageEnabled = s.fullscreenMessageEnabled,
-                defaultBehavior = s.defaultBehavior,
                 permNotifications = p.permNotifications,
                 permFullScreen = p.permFullScreen,
                 permDnd = p.permDnd,
@@ -111,9 +106,8 @@ class SettingsViewModel(
         }
     }
     fun setVibration(v: Boolean) = viewModelScope.launch { app.settingsStore.setVibrationEnabled(v) }
-    fun setFullscreen(v: Boolean) = viewModelScope.launch { app.settingsStore.setFullscreenMessageEnabled(v) }
-    fun setVolume(v: Int) = viewModelScope.launch { app.settingsStore.setAlarmVolume(v) }
-    fun setDefaultBehavior(t: SignalType) = viewModelScope.launch { app.settingsStore.setDefaultBehavior(t) }
+    // v1.23.46 (audit F-05): setFullscreen / setVolume / setDefaultBehavior
+    // removed with their placebo UI — nothing ever consumed the values.
     fun setAlarmSound(uri: String) = viewModelScope.launch { app.settingsStore.setAlarmSoundUri(uri) }
 
     fun testNotification() { app.notificationHelper.postTestNotification() }

@@ -81,26 +81,79 @@ object UnlockGestureStore {
     private fun fileFor(context: Context, id: String): File? =
         if (isValidGestureId(id)) File(dir(context), "$id.json") else null
 
+    /**
+     * v1.23.46 (full-project audit F-03): the at-rest wrap alias for the
+     * gesture store. The recorded trail IS the phone's unlock PIN/pattern
+     * (digit annotations + positions + the digits embedded in the kid's
+     * trail names) — it used to sit in filesDir as PLAINTEXT JSON a
+     * filesystem copy read straight off. Every file is now a Keystore-
+     * sealed envelope (PendingAudioCrypto's MARKER+IV+GCM shape, hardware-
+     * backed where available). On the JVM (unit tests) the Keystore is
+     * absent and the seal/open degrade gracefully to plaintext — the JSON
+     * logic stays testable.
+     */
+    private const val WRAP_ALIAS = "unlock_gesture_wrap"
+
+    /** Read one gesture file: sealed envelope -> legacy plaintext JSON.
+     *  A legacy plaintext file that decodes is RE-SEALED in place
+     *  (migration on first read). Null = unreadable/corrupt/undecodable. */
+    private fun readGestureFile(f: File): UnlockGesture? {
+        val raw = runCatching { f.readBytes() }.getOrNull() ?: return null
+        var plain: ByteArray? = null
+        var wasLegacy = false
+        when (val r = com.signal.receiver.audio.PendingAudioCrypto
+            .openBytes(raw, WRAP_ALIAS)) {
+            is com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Decrypted ->
+                plain = r.bytes
+            com.signal.receiver.audio.PendingAudioCrypto.ReadResult.NotEncrypted -> {
+                plain = raw // pre-v1.23.46 plaintext JSON
+                wasLegacy = true
+            }
+            com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt ->
+                return null // rotated Keystore key / truncated — same skip
+                                 // shape as the old malformed-JSON skip
+        }
+        val g = plain?.let { runCatching { decode(String(it, Charsets.UTF_8)) }.getOrNull() }
+        // Migration: seal the legacy plaintext the moment it proves readable.
+        if (g != null && wasLegacy) {
+            com.signal.receiver.audio.PendingAudioCrypto
+                .sealBytes(plain!!, WRAP_ALIAS)
+                ?.let { sealed ->
+                    runCatching {
+                        com.signal.receiver.storage.AtomicWrite.writeBytes(f, sealed)
+                    }
+                }
+        }
+        return g
+    }
+
     /** All saved gestures, newest first. Malformed files are skipped. */
     fun list(context: Context): List<UnlockGesture> {
         val files = runCatching { dir(context).listFiles() }.getOrNull() ?: return emptyList()
         return files.filter { it.isFile && it.name.endsWith(".json") }
-            .mapNotNull { f -> runCatching { decode(f.readText()) }.getOrNull() }
+            .mapNotNull { f -> readGestureFile(f) }
             .sortedByDescending { it.createdAtMs }
     }
 
     /**
      * Persist one gesture ATOMICALLY (tmp + rename — a half-written file
-     * must never shadow an older good one), then prune beyond MAX_SAVED.
+     * must never shadow an older good one), SEALED under the Keystore
+     * (v1.23.46, audit F-03 — see [WRAP_ALIAS]; the plaintext write only
+     * survives a Keystore refusal), then prune beyond MAX_SAVED.
      */
     fun save(context: Context, gesture: UnlockGesture) {
         // v1.23.33 (audit M-22): a rejected id is a REJECTED save — never a
         // fallback path outside the store dir.
         val f = fileFor(context, gesture.id) ?: return
-        // v1.23.33 (audit M-62): the shared atomic write (this copy's old
-        // fallback was copy+delete — the direct-write last resort covers
-        // the same cross-filesystem edge).
-        com.signal.receiver.storage.AtomicWrite.write(f, encode(gesture))
+        val plain = encode(gesture).toByteArray(Charsets.UTF_8)
+        val sealed = com.signal.receiver.audio.PendingAudioCrypto.sealBytes(plain, WRAP_ALIAS)
+        if (sealed != null) {
+            com.signal.receiver.storage.AtomicWrite.writeBytes(f, sealed)
+        } else {
+            // JVM tests + a refused Keystore: plaintext still beats a lost
+            // recording (the H-16 refusal policy shape).
+            com.signal.receiver.storage.AtomicWrite.write(f, encode(gesture))
+        }
         prune(context)
     }
 
@@ -115,12 +168,12 @@ object UnlockGestureStore {
             // sort disagreed with the listing order whenever the two clocks
             // diverged (restored backups, adb pushes), deleting the WRONG
             // "oldest" entry.
+            // v1.23.46 (audit F-03): the read is envelope-aware now (the
+            // files are sealed); a corrupt entry prunes at 0 — the eldest.
             val files = dir(context).listFiles()
                 ?.filter { it.isFile && it.name.endsWith(".json") }
                 ?.mapNotNull { f ->
-                    val at = runCatching {
-                        JSONObject(f.readText()).optLong("createdAt", 0L)
-                    }.getOrDefault(0L)
+                    val at = readGestureFile(f)?.createdAtMs ?: 0L
                     (f to at)
                 }
                 ?.sortedByDescending { it.second }

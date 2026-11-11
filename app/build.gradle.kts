@@ -979,8 +979,19 @@ android {
         //      command for 30 min (R-7), the FcmService dead main-thread
         //      singleton touch removed (R-8), and the realtime teardown
         //      LIVE-active audio-route mirror guard (R-9).
-        versionCode = 163
-        versionName = "1.23.45"
+        // v1.23.46 — the FULL-PROJECT AUDIT'S TWELVE HIGH FINDINGS, every
+        //      one verified against this tree and fixed: F-08 callrec stop
+        //      order, F-07 teardown CAS, F-09 peek chunk ceiling +
+        //      settle-order, F-11 alarm prepare-race generation, F-05 the
+        //      placebo settings removed, F-12 CI refuses the account-wide
+        //      CF token, F-10 device-switch state reset, F-03 gesture store
+        //      Keystore-sealed, F-04/F-25 PIN RSA-sealed + scrubbed on
+        //      every terminal, F-06 location + breadcrumbs sealed, F-01
+        //      enc1 window closed by awaitRealKey + loud logcat, F-15
+        //      PBKDF2 600k + pre600 twins + Keystore-sealed DataStore keys
+        //      + complete signOut clear, F-02 kid-role send rejection.
+        versionCode = 164
+        versionName = "1.23.46"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

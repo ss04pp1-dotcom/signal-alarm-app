@@ -307,6 +307,12 @@ class SignalApp : Application(), Configuration.Provider {
                 com.signal.receiver.util.PayloadCrypto.setLegacyDerivedKey(bytes)
             }.onFailure { Log.w(TAG, "Legacy media key restore failed: ${it.message}") }
         }
+        // v1.23.46 (full-project audit F-15): the PRE-600K twins — the keys
+        // this phone derived before the PBKDF2 iteration bump, stashed at
+        // the last re-sign-in. Decode-only, same restore shape as above.
+        com.signal.receiver.util.PayloadCrypto.setPre600Twins(
+            s0.mediaKeyPre600B64, s0.mediaKeyLegacyPre600B64,
+        )
 
         // (3) v1.22.23 (audit): registration FIRST — ensureRegistered is
         // what CREATES this install's deviceId (ensureDeviceId inside), so

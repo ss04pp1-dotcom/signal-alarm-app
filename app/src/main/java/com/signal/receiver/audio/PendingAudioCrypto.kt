@@ -145,4 +145,52 @@ object PendingAudioCrypto {
     )
     fun readDecrypted(file: File, keyAlias: String = KS_ALIAS): ByteArray? =
         (readEnvelope(file, keyAlias) as? ReadResult.Decrypted)?.bytes
+
+    // ------------------------------------------------------------------
+    // v1.23.46 (full-project audit F-15): byte-level seal/open — the same
+    // MARKER+IV+GCM envelope as the file API, for callers that persist the
+    // sealed value somewhere other than a file (SettingsStore's
+    // Keystore-wrapped DataStore slots).
+    // ------------------------------------------------------------------
+
+    /** Seal raw bytes; null when the Keystore refused (caller decides its
+     *  own fallback). Same marker as file writes. */
+    fun sealBytes(plain: ByteArray, keyAlias: String = KS_ALIAS): ByteArray? = runCatching {
+        val k = key(keyAlias) ?: return null
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, k)
+        MARKER + c.iv + c.doFinal(plain)
+    }.getOrNull()
+
+    /** Open a sealed blob. NotEncrypted means the blob was NOT written by
+     *  [sealBytes] (the raw bytes ride back in the result so the caller can
+     *  apply its own legacy interpretation); Corrupt means a marked envelope
+     *  that will not open — a real failure, never paper over. */
+    fun openBytes(blob: ByteArray, keyAlias: String = KS_ALIAS): ReadResult = runCatching {
+        val marked = blob.size > MARKER.size + IV_LEN &&
+            blob.copyOfRange(0, MARKER.size).contentEquals(MARKER)
+        val k = key(keyAlias)
+        if (marked) {
+            if (k == null) return@runCatching ReadResult.Corrupt
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(
+                Cipher.DECRYPT_MODE, k,
+                GCMParameterSpec(GCM_TAG_BITS, blob.copyOfRange(MARKER.size, MARKER.size + IV_LEN)),
+            )
+            ReadResult.Decrypted(c.doFinal(blob.copyOfRange(MARKER.size + IV_LEN, blob.size)))
+        } else if (k != null && blob.size > IV_LEN) {
+            // Marker-less envelope (the pre-v1.22.13 shape) — try it, then
+            // fall through to NotEncrypted carrying the raw bytes.
+            runCatching {
+                val c = Cipher.getInstance("AES/GCM/NoPadding")
+                c.init(
+                    Cipher.DECRYPT_MODE, k,
+                    GCMParameterSpec(GCM_TAG_BITS, blob.copyOfRange(0, IV_LEN)),
+                )
+                ReadResult.Decrypted(c.doFinal(blob.copyOfRange(IV_LEN, blob.size)))
+            }.getOrDefault(ReadResult.NotEncrypted)
+        } else {
+            ReadResult.NotEncrypted
+        }
+    }.getOrDefault(ReadResult.Corrupt)
 }
