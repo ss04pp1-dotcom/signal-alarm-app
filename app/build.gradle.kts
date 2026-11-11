@@ -967,8 +967,20 @@ android {
         //      Relay-vs-direct itself is unchanged (relay remains a
         //      fully working path, just honest-labeled since v1.23.41).
         // NO wire change, NO rules change, NO manifest change.
-        versionCode = 162
-        versionName = "1.23.44"
+        // v1.23.45 — the REALTIME REPORT-ONLY NINE, completed (the v1.23.43
+        //      audit's deferred items): ownerIce publish ladder (R-1),
+        //      old-kid answer-receipt fallback markers (R-2), terminal-doc
+        //      snapshot race — kid grace + owner Missing-detection belt
+        //      (R-3), control command seq dedupe kid-side + ack dedupe
+        //      owner-side (R-4), screen-session uplink telemetry (R-5),
+        //      clock-skew-safe 24 h TTL on every delivery path (R-6), the
+        //      two-phase in-progress/confirmed dedupe — a mid-dispatch
+        //      process death now re-fires in ~90 s instead of losing the
+        //      command for 30 min (R-7), the FcmService dead main-thread
+        //      singleton touch removed (R-8), and the realtime teardown
+        //      LIVE-active audio-route mirror guard (R-9).
+        versionCode = 163
+        versionName = "1.23.45"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

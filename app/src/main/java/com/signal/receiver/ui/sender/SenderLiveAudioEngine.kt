@@ -176,6 +176,12 @@ internal class LiveAudioEngine(
             if (!routeApplied) {
                 routeApplied = true
                 RtAudioRoute.apply(appContext, speakerOn())
+                // v1.23.45 (audit R-9): LIVE now owns this route — a
+                // REALTIME session tearing down at the same moment must NOT
+                // restore() the phone to normal while this stream is still
+                // playing (RealtimeClient.teardown reads this flag, the
+                // mirror of our realtimeOwnsRoute() check in stop()).
+                RtAudioRoute.liveSessionActive = true
             }
             runCatching { t.play() }
             try {
@@ -222,6 +228,10 @@ internal class LiveAudioEngine(
         // session still owns the route (its own teardown restores then).
         if (routeApplied) {
             routeApplied = false
+            // v1.23.45 (audit R-9): LIVE no longer owns the route — cleared
+            // BEFORE the restore decision so a realtime teardown racing this
+            // stop sees the honest owner.
+            RtAudioRoute.liveSessionActive = false
             if (!realtimeOwnsRoute()) RtAudioRoute.restore(appContext)
         }
     }

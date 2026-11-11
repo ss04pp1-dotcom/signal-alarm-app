@@ -172,13 +172,19 @@ object SignalHandler {
         val app = SignalApp.get(context)
         val processed: ProcessedSignalsStore = app.processedStore
 
-        // 1. De-duplicate. NOTE (v1.23.34): this and the history write below
-        // are deliberately OUTSIDE the crash guard — if the DEDUPE itself
-        // throws (disk full during persist, DataStore corruption) the id was
-        // NOT durably consumed, so the wake-path catch-up gets to retry the
-        // signal later. The exception propagates to the caller's runCatching
-        // exactly as before.
-        val isNew = processed.markProcessed(signal.signalId)
+        // 1. De-duplicate — TWO-PHASE (v1.23.45, audit R-7). NOTE
+        //    (v1.23.34): this and the history write below are deliberately
+        //    OUTSIDE the crash guard — if the DEDUPE itself throws (disk full
+        //    during persist, DataStore corruption) the id was NOT durably
+        //    consumed, so the wake-path catch-up gets to retry the signal
+        //    later. The exception propagates to the caller's runCatching
+        //    exactly as before. markInProgress (not the old one-shot
+        //    markProcessed) writes an UNCONFIRMED entry: if THIS process
+        //    dies mid-dispatch below, the entry never gets confirmed and a
+        //    re-delivery past the 90 s grace re-dispatches the command —
+        //    the old code lost it for the full 30-min window and re-fired
+        //    it half an hour late.
+        val isNew = processed.markInProgress(signal.signalId)
         if (!isNew) {
             Log.i(TAG, "Duplicate signal ${signal.signalId} — ignoring.")
             return
@@ -220,6 +226,10 @@ object SignalHandler {
         try {
             dispatchSignal(app, context, signal)
         } catch (ce: kotlinx.coroutines.CancellationException) {
+            // v1.23.45 (audit R-7): rethrow WITHOUT confirming — the
+            // dispatch was cancelled mid-run, the command may not have
+            // landed, and the 90 s grace deliberately lets the next
+            // re-delivery re-dispatch it.
             throw ce
         } catch (t: Throwable) {
             Log.e(
@@ -236,6 +246,11 @@ object SignalHandler {
                 Log.w(TAG, "crash-terminal write also failed: ${it.message}")
             }
         }
+        // v1.23.45 (audit R-7): latch the COMPLETED dispatch (delivered,
+        // failed, or crash-guarded with its terminal write) to the full
+        // 30-min window. Only the cancellation path above and a hard
+        // process death skip this line — deliberately.
+        processed.confirmProcessed(signal.signalId)
     }
 
     /** v1.23.34: the dispatch body of the old [handle] — dedupe and history

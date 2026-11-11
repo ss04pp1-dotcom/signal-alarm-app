@@ -44,6 +44,20 @@ object RtAudioRoute {
 
     private const val TAG = "RtAudioRoute"
 
+    /**
+     * v1.23.45 (audit R-9): true while a LIVE (Firestore-relayed) audio
+     * session is PLAYING through this route. The LIVE teardown has guarded
+     * against a still-live REALTIME session since v1.14.0
+     * (LiveAudioEngine.stop consults realtimeOwnsRoute()); the MIRROR was
+     * missing — a REALTIME teardown called restore() unconditionally and put
+     * the phone back to MODE_NORMAL + pre-session volumes while a LIVE
+     * stream was still playing (live audio went silent/quiet mid-listen).
+     * RealtimeClient.teardown now consults this flag first. Set/cleared by
+     * LiveAudioEngine around its AudioTrack's lifetime; in-memory only,
+     * same process as apply/restore.
+     */
+    @Volatile var liveSessionActive: Boolean = false
+
     /** v1.21.10 (audit G): the pre-session volumes — saved by the FIRST
      *  apply() (before anything is raised) and restored by restore().
      *  In-memory only: apply/restore run in the same owner-app process. */

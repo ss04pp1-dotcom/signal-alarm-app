@@ -3,6 +3,103 @@
 Every release's full notes live here, newest first. The README keeps
 only the durable project documentation.
 
+## v1.23.45 — THE REPORT-ONLY NINE: every deferred realtime audit item, fixed
+
+The v1.23.43 all-situations audit fixed 9 of its 19 findings and deferred
+nine as report-only. This release implements all nine — the owner's fresh
+2026-11-11 screenshot (CHECK REALTIME: "network is blocking the
+connection", kid host=6 srflx=5 relay=18 vs owner host=3 srflx=2 relay=5)
+is exactly the failure class several of them target: two phones holding
+healthy TURN allocations that still never paired, with a verdict that
+could not tell WHICH half of the link died.
+
+* **R-1 — the ownerIce publish ladder (RealtimeClient).** The owner's
+  TURN-credential share (`ownerIce`) was ONE fire-and-forget write; when
+  it silently failed and the kid's own fetch also failed, the kid gathered
+  ZERO relay candidates and the session died as "network is blocking"
+  while the fix never landed on the doc. The share now runs OFF the
+  answer's critical path (the kid only reads ownerIce when its own fetch
+  already failed) with the 3-attempt 2 s/4 s backoff + channel KICK the
+  candidate flush loop has had since v1.23.33.
+* **R-2 — old-kid answer-receipt fallback (RealtimeClient).** The
+  v1.23.42 honest verdict latched on the "answer received" diag line —
+  written only since v1.23.26. A healthy OLD kid (≤v1.23.25) that took
+  the answer and then genuinely failed ICE was misread as "never received
+  the answer" and blamed for a cloud-link stall. The latch now also
+  accepts the post-answer diag lines every kid since v1.15.0 writes
+  ("…after the answer…", "attempt 2 started", "selected pair").
+* **R-3 — the terminal-doc snapshot race, BOTH sides.** The kid's teardown
+  deleted the session doc immediately after the terminal write; a
+  snapshot listener could coalesce write-then-delete into one "vanished"
+  event and the owner's card hung on "live". The kid now holds the doc
+  1.5 s (`RT_TERMINAL_SNAPSHOT_GRACE_MS`) so the terminal snapshot
+  delivers; the owner's 5/15 s poll gained the tri-state belt — a
+  CONFIRMED missing doc (read OK, doc gone) after we had seen it once now
+  ends the session honestly instead of waiting for the pc watchdogs.
+* **R-4 — control commands are exactly-once (kid + owner).** The kid's
+  gesture dispatch had no seq memory: the same `ctl:` message delivered
+  twice would inject the same tap / PIN digit TWICE. A bounded per-session
+  seq→ack memory now re-acks a duplicate with its stored outcome verbatim
+  and never injects it again (ugrec chunks were already deduped by the
+  assembler since v1.23.33). The owner side symmetrically drops duplicate
+  acks (seq 0 exempt) so no consumer ever sees one seq twice.
+* **R-5 — screen-session uplink telemetry.** Camera sessions get
+  sent/dropped/bytes stats from WebRTC for free; the data-channel screen
+  pump reported NOTHING — a frozen feed could not tell "the kid's uplink
+  died" from "my downlink died". The pump now counts frames sent /
+  dropped-for-backpressure / bytes and writes an `uplink: N frames sent
+  (X KB), M dropped` kidDiag line every 15 s, so the session autopsy
+  names the right half of the link.
+* **R-6 — the 24 h TTL no longer trusts the kid's clock.** Every delivery
+  path compared the owner-written `createdAt` against the KID's wall
+  clock: a kid clock >24 h ahead silently dropped its ENTIRE command
+  stream as "expired". The FCM path now compares `createdAt` against the
+  FCM server's `sentTime` — both ends of that comparison are server-side
+  clocks. The doc paths (fallback listener + catch-up sweep) compare
+  against the new `SignalClock`: the newest FCM server-time sample
+  extrapolated on the monotonic clock, which IS the plain local clock
+  before the first sample (healthy phones behave exactly as before).
+  (The realtime wake path went clock-free in v1.19.3; signals now match.)
+* **R-7 — a mid-dispatch process death no longer loses the command for
+  30 min.** `markProcessed` durably consumed the signalId BEFORE the
+  dispatch ran: a process death mid-dispatch (OOM kill, force-stop, power
+  loss — no catch executes, no failed write lands) left the cloud doc
+  non-terminal while the dedupe ring blocked every re-delivery for 30
+  min; the command was lost, then re-fired half an hour late by the next
+  catch-up pass. The ring's entries are now two-phase:
+  `markInProgress` writes a 90 s in-progress entry — a re-delivery past
+  that grace re-dispatches (the one-shot ladders re-read every ~75 s, so
+  a crashed command re-fires within ~2–3 min, not 30) — and
+  `confirmProcessed` latches the full 30 min window on every dispatch
+  exit (delivered, failed, or crash-guarded terminal write). Only a
+  mid-run coroutine CANCELLATION deliberately stays unconfirmed, so its
+  re-fire is timely too. Old ring files parse as confirmed (field
+  default) and old APKs ignore the new field — compatible both ways.
+* **R-8 — the FcmService main-thread "singleton touch" removed.** The
+  `app.alarmEngine // touch singletons early (init on the main thread)`
+  line was a dead field read (every singleton is constructed in
+  Application.onCreate) whose comment implied init work happens in the
+  FCM window. Gone.
+* **R-9 — the realtime teardown LIVE-active audio-route mirror guard.**
+  The LIVE audio teardown has guarded against a still-live realtime
+  session since v1.14.0 (`realtimeOwnsRoute()`); the mirror was missing —
+  ending a realtime session put the phone back to MODE_NORMAL + original
+  volumes while a LIVE stream was still playing, silencing it
+  mid-listen. `RtAudioRoute.liveSessionActive` is set for exactly the
+  LIVE track's lifetime and the realtime teardown now defers restore()
+  while it is up; the last session out restores.
+
+NO wire change, NO rules change, NO manifest change, NO Worker change —
+every fix is inside the two realtime classes, the sender's live-audio
+engine, the two delivery listeners, the dedupe store + signal handler,
+and RtAudioRoute. Old owner + new kid and new owner + old kid both keep
+working (R-2's fallback markers only LOOSEN a verdict; R-3's owner belt
+only adds a terminal path; R-4's dedupe is invisible to a well-behaved
+peer; R-7's in-progress entries are invisible to an old APK).
+
+`scripts/verify_v1_23_45.py` — structural checks. versionCode 163 — a
+plain update-over for both phones (same pinned key).
+
 ## v1.23.44 — THE TRIO AUDIT: alarm / snapshot / screenshot line-by-line + the twice-approved kid chain finally executed
 
 The first feature-by-feature deep audit (owner direction: "akta akta kore

@@ -10,6 +10,7 @@ import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.CrashGuard
+import com.signal.receiver.util.SignalClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -59,12 +60,41 @@ class FcmService : FirebaseMessagingService() {
             )
             return
         }
-        if (signal.isExpired()) {
+        // v1.23.45 (audit R-6): CLOCK-SKEW-SAFE expiry. Signal.isExpired()
+        // compares the OWNER-side createdAt against THIS phone's wall clock —
+        // a kid clock set >24 h ahead (clock skew is seen in the wild on
+        // these phones; the realtime path already went clock-free in
+        // v1.19.3 for exactly this class) made now - createdAt > TTL true
+        // for EVERY freshly sent signal, and this phone silently dropped
+        // its whole command stream as "expired". RemoteMessage.sentTime is
+        // the FCM SERVER's clock stamped when the push was accepted — the
+        // comparison's two ends (owner-written createdAt, server sentTime)
+        // are both healthy clocks, and THIS phone's clock is removed from
+        // the verdict entirely. Every sample also re-anchors [SignalClock]
+        // so the doc-driven paths (fallback listener + catch-up) can
+        // estimate true time the same way. sentTime <= 0 (never in
+        // practice) falls back to the anchor-corrected local estimate,
+        // which is the plain local clock before the first sample.
+        if (message.sentTime > 0L) {
+            SignalClock.onServerTime(message.sentTime)
+        }
+        val expired = if (message.sentTime > 0L) {
+            message.sentTime - signal.createdAt > Constants.SIGNAL_TTL_MS
+        } else {
+            SignalClock.nowMs() - signal.createdAt > Constants.SIGNAL_TTL_MS
+        }
+        if (expired) {
             Log.w(tag, "Signal ${signal.signalId} expired; dropping.")
             return
         }
         val app = SignalApp.get(this)
-        app.alarmEngine // touch singletons early (init on the main thread)
+        // v1.23.45 (audit R-8): the old "touch singletons early (init on the
+        // main thread)" line read app.alarmEngine HERE, on the main thread
+        // of a system-instantiated service — but every singleton has been
+        // constructed in SignalApp.onCreate() for years, so the touch was a
+        // dead field read whose comment implied main-thread init work
+        // happens in the FCM window. Removed; everything below already runs
+        // on the IO scope.
         // Any FCM delivery proves this device is online RIGHT NOW → refresh
         // presence. Separate coroutine so it never delays signal dispatch.
         scope.launch {

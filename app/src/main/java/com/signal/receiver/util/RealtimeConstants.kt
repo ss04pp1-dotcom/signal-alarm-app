@@ -134,4 +134,27 @@ object Realtime {
      * costs only the cheap foreground service.
      */
     const val RT_WARM_HOLD_MS = 240_000L
+    /**
+     * v1.23.45 (audit R-3): the kid-side grace between the terminal
+     * session-doc write (status=stop/failed + stopReason) and the doc's
+     * DELETE. The owner's snapshot listener can coalesce a rapid
+     * write-then-delete into a single "vanished" event — the terminal
+     * snapshot never arrived and (before the owner-side tri-state belt)
+     * the live card hung on "live" over a dead session. Holding the doc
+     * for this long guarantees the terminal snapshot is deliverable; the
+     * delete still lands well inside any observer's patience. Best-effort
+     * only: a process death inside the window leaves the doc for the TTL
+     * cron, exactly as a failed delete always has.
+     */
+    const val RT_TERMINAL_SNAPSHOT_GRACE_MS = 1_500L
+    /**
+     * v1.23.45 (audit R-5): how often the kid's screen-frame pump reports
+     * its UPLINK telemetry (frames sent / dropped / bytes) through kidDiag.
+     * CAMERA sessions get this for free from WebRTC's own stats (the owner
+     * reads them through the net monitor) — the data-channel screen pump
+     * had NOTHING: a frozen owner feed could not distinguish "the kid's
+     * uplink died" from "my downlink died". ~40 small writes over a full
+     * 10-minute session, the same order as the A3 poll's reads.
+     */
+    const val RT_UPLINK_DIAG_MS = 15_000L
 }

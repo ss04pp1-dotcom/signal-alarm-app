@@ -229,7 +229,7 @@ object SignalsListener {
             }
             if (alreadySeen) continue
             val signal = parse(doc.id, doc.data) ?: continue
-            if (signal.isExpired()) {
+            if (isExpiredSkewSafe(signal)) {
                 Log.i(TAG, "Fallback signal ${signal.signalId} expired — ignored")
                 continue
             }
@@ -343,7 +343,7 @@ object SignalsListener {
             // extract it once, null-safe.
             val data = doc.data ?: continue
             val signal = parse(doc.id, data) ?: continue
-            if (signal.isExpired()) continue
+            if (isExpiredSkewSafe(signal)) continue
             // v1.19.3: the old `now - createdAt > CATCHUP_SCAN_MS` BREAK
             // assumed this phone's clock matches the owner's. On a skewed
             // clock (hours off — seen in the wild) the very first doc broke
@@ -405,6 +405,22 @@ object SignalsListener {
     private fun isLinkedSession(): Boolean = runCatching {
         FirebaseAuth.getInstance().currentUser?.isAnonymous == false
     }.getOrDefault(false)
+
+    /**
+     * v1.23.45 (audit R-6): CLOCK-SKEW-SAFE 24 h TTL verdict for
+     * doc-delivered signals. The old signal.isExpired() compared the
+     * owner-written createdAt against THIS phone's wall clock — a kid clock
+     * >24 h ahead discarded every doc-delivered signal as "expired" too
+     * (the same class the FCM path's sentTime check now covers).
+     * [SignalClock.nowMs] extrapolates the newest FCM server-time sample
+     * with the monotonic clock; before any sample exists it IS the plain
+     * local clock, so healthy phones behave exactly as before. Used at
+     * both doc delivery sites: the live fallback listener and the
+     * catch-up sweep.
+     */
+    private fun isExpiredSkewSafe(signal: Signal): Boolean =
+        com.signal.receiver.util.SignalClock.nowMs() - signal.createdAt >
+            Constants.SIGNAL_TTL_MS
 
     /** Current deviceId from settings ("" while registration hasn't run). */
     private suspend fun currentDeviceId(app: SignalApp): String = try {

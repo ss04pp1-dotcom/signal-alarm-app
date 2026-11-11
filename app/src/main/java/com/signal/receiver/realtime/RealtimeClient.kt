@@ -184,6 +184,22 @@ class RealtimeClient(private val context: Context) {
     /** v1.23.27: re-assembles the kid's ugrec: chunks into complete trails. */
     private val ugrecAssembler = com.signal.receiver.ui.control.UnlockGestureStore.WireAssembler()
 
+    /**
+     * v1.23.45 (audit R-4): seqs the kid has already acked THIS session —
+     * bounded (last 64). A duplicate ctl_ok/ctl_cancel/ctl_fail is consumed
+     * silently instead of re-firing [Listener.onControlAck]: the consumers
+     * are already idempotent (CompletableDeferred.complete), but the UI's
+     * last-action line and any future resend logic must never see the same
+     * seq twice. seq 0 (the kid's bad_message refusal) is EXEMPT — several
+     * malformed messages each deserve their honest fail line. Synchronized:
+     * both channel observers ("rt" + "rtc") run on different WebRTC threads
+     * and route their acks through the same choke point.
+     */
+    private val ackedSeqs = object : LinkedHashMap<Long, Unit>(16, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Unit>) =
+            size > 64
+    }
+
     /** v1.21.5 (audit N1): submit a task to the client executor WITHOUT the
      *  RejectedExecutionException risk. The doc collector runs on
      *  Dispatchers.IO and only suspends at await points — a snapshot
@@ -530,8 +546,45 @@ class RealtimeClient(private val context: Context) {
                         // are not IP-bound and live 12 h, so the kid can use our
                         // copy verbatim. Same trust domain as the SDP/candidates
                         // already on this auth-gated, random-id doc.
-                        runCatching { RealtimeSignaling.setOwnerIce(sessionId, json) }
-                            .onFailure { Log.w(TAG, "ownerIce share failed: ${it.message}") }
+                        //
+                        // v1.23.45 (audit R-1): the share is no longer ONE
+                        // attempt and no longer sits on the ANSWER's critical
+                        // path. A single setOwnerIce that silently failed (a
+                        // Firestore write loss / a stalled channel) left the
+                        // kid with NO fallback when its own fetch also failed
+                        // — that session died as "network is blocking" while
+                        // the fix (our credential copy) never landed on the
+                        // doc. The publish now runs in its OWN coroutine
+                        // (credsJob.join() gates the ANSWER, and the share is
+                        // not answer-critical: the kid only reads ownerIce
+                        // when its own fetch already failed, ~13 s in) with
+                        // the same 3-attempt 2 s/4 s backoff the candidate
+                        // flush loop has had since v1.23.33, plus one channel
+                        // KICK between attempts when a try timed out — a
+                        // plain retry over a silently-stalled gRPC channel
+                        // fails the same way (see setupWake's rationale).
+                        scope.launch {
+                            var shareAttempt = 0
+                            while (shareAttempt < 3) {
+                                val res = RealtimeSignaling.setOwnerIce(sessionId, json)
+                                if (res.isSuccess) return@launch
+                                shareAttempt++
+                                Log.w(
+                                    TAG,
+                                    "ownerIce share attempt $shareAttempt/3 failed: " +
+                                        "${res.exceptionOrNull()?.message}"
+                                )
+                                if (RealtimeSignaling.isRpcTimeout(res)) {
+                                    runCatching { RealtimeSignaling.kickChannel() }
+                                }
+                                if (shareAttempt < 3) delay(2_000L * shareAttempt)
+                            }
+                            Log.e(
+                                TAG,
+                                "ownerIce share failed after 3 attempts — a kid whose own " +
+                                    "credential fetch fails will gather ZERO relay candidates"
+                            )
+                        }
                     }
                 }
             }
@@ -556,10 +609,26 @@ class RealtimeClient(private val context: Context) {
                 // v1.23.42: latch the answer-receipt marker the moment any
                 // snapshot carries it (kidDiag is a rolling REPLACED field —
                 // see kidSawAnswerEver).
-                if (!kidSawAnswerEver &&
-                    session.kidDiag?.contains("answer received") == true
-                ) {
-                    kidSawAnswerEver = true
+                if (!kidSawAnswerEver) {
+                    val d = session.kidDiag ?: ""
+                    // v1.23.45 (audit R-2): FALLBACK MARKERS for OLD kids.
+                    // "answer received — negotiating ICE" is a v1.23.26+ diag
+                    // line; kids on v1.23.25 and older NEVER write it, so a
+                    // healthy OLD kid that took the answer and then genuinely
+                    // failed ICE was misread as "never received the answer"
+                    // and the connect deadline blamed a cloud-link stall that
+                    // did not exist. The lines below only exist AFTER an
+                    // answer was applied (the relay retry arms post-answer
+                    // since v1.17.2; "selected pair" fires post-connect since
+                    // v1.15.0), so any one of them is honest answer-receipt
+                    // evidence on every kid since diag existed.
+                    if (d.contains("answer received") ||
+                        d.contains("after the answer") ||
+                        d.contains("attempt 2 started") ||
+                        d.contains("selected pair")
+                    ) {
+                        kidSawAnswerEver = true
+                    }
                 }
                 // v1.23.41 (the CLK-LX2 stall train, part 3): KID-PROGRESS
                 // DEADLINE EXTENSION. The 35 s connect deadline used to
@@ -768,8 +837,47 @@ class RealtimeClient(private val context: Context) {
                 while (!stopped) {
                     delay(if (answeredOffer == null) 5_000L else 15_000L)
                     if (stopped) break
-                    runCatching { RealtimeSignaling.readSession(sessionId) }
-                        .getOrNull()?.let { consumeSnapshot(it) }
+                    val snap = runCatching { RealtimeSignaling.readSession(sessionId) }
+                        .getOrNull()
+                    if (snap != null) {
+                        consumeSnapshot(snap)
+                        continue
+                    }
+                    // v1.23.45 (audit R-3): readSession returned null for BOTH
+                    // "unreadable right now" AND "the doc is GONE" — and GONE
+                    // is terminal news: the kid's teardown deletes the session
+                    // doc right after its terminal status write, and a
+                    // snapshot listener that missed the terminal write (a
+                    // stalled stream, a re-attach landing after the delete)
+                    // saw only the vanishing — the old code treated that as
+                    // "nothing new" and the live card hung until the pc-level
+                    // watchdogs or the user's STOP. Distinguish with the
+                    // tri-state read: ONLY a CONFIRMED missing doc (the read
+                    // succeeded and the doc does not exist) ends the session,
+                    // and only when we had already SEEN the doc once
+                    // (lastSession != null — a doc we never saw is the
+                    // never-started case the wake timeout already owns).
+                    // Unknown (offline / permission / stall) stays "nothing
+                    // new", exactly as before.
+                    if (lastSession != null) {
+                        val st = runCatching {
+                            RealtimeSignaling.readSessionDocStatus(sessionId)
+                        }.getOrNull()
+                        if (st == RealtimeSignaling.SessionDocStatus.Missing && !stopped) {
+                            Log.i(
+                                TAG,
+                                "session doc vanished without a terminal snapshot — " +
+                                    "treating the session as ended by the other phone"
+                            )
+                            consumeSnapshot(
+                                RtSession(
+                                    status = "stop",
+                                    stopReason = "the receiver phone ended the session " +
+                                        "and cleaned up its record",
+                                )
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1550,6 +1658,19 @@ class RealtimeClient(private val context: Context) {
     private fun handleControlAckMessage(message: String): Boolean {
         val parsed = ControlProtocol.parseAck(message) ?: return false
         val (seq, ack) = parsed
+        // v1.23.45 (audit R-4): duplicate acks for an already-acked seq are
+        // consumed silently (see [ackedSeqs]) — seq 0 stays exempt.
+        if (seq != 0L) {
+            val fresh = synchronized(ackedSeqs) {
+                val isNew = !ackedSeqs.containsKey(seq)
+                if (isNew) ackedSeqs[seq] = Unit
+                isNew
+            }
+            if (!fresh) {
+                Log.i(TAG, "duplicate ctl ack seq=$seq — dropped")
+                return true
+            }
+        }
         val outcome = when (ack) {
             ControlProtocol.Ack.Ok -> "ok"
             ControlProtocol.Ack.Cancelled -> "cancelled"
@@ -2475,7 +2596,21 @@ class RealtimeClient(private val context: Context) {
         linkLossDeadline?.cancel()
         linkLossDeadline = null
         if (routedAudio) {
-            runCatching { RtAudioRoute.restore(context) }
+            // v1.23.45 (audit R-9): the MIRROR GUARD the LIVE teardown has
+            // carried since v1.14.0 (LiveAudioEngine.stop ->
+            // realtimeOwnsRoute()). This teardown used to restore() the phone
+            // to MODE_NORMAL + pre-session volumes UNCONDITIONALLY — when the
+            // owner ran a LIVE (Firestore-relayed) audio session at the same
+            // time, ending the realtime session yanked the route out from
+            // under the still-playing LIVE stream (live audio went silent /
+            // quiet until someone noticed). LIVE now marks the route busy in
+            // RtAudioRoute.liveSessionActive for exactly its track's
+            // lifetime; the last session out (either side) restores.
+            if (!RtAudioRoute.liveSessionActive) {
+                runCatching { RtAudioRoute.restore(context) }
+            } else {
+                Log.i(TAG, "audio route left in place — a LIVE session is still playing")
+            }
             routedAudio = false
         }
         dcWatchdog?.cancel()

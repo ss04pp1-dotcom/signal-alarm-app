@@ -743,6 +743,24 @@ class RealtimeService : LifecycleService() {
             kotlinx.coroutines.channels.Channel.CONFLATED,
         )
 
+        // v1.23.45 (audit R-4): per-session CONTROL-COMMAND MEMORY — seq ->
+        // the exact ack line the kid already sent for it (bounded, last 64).
+        // The dispatch path below is the ONE place a gesture is injected
+        // into this phone's display; it had no seq memory, so the same
+        // ctl: message delivered twice (a lane fallback mid-stream, any
+        // future owner-side resend-on-timeout) would have injected the SAME
+        // tap / PIN digit / swipe TWICE — the double-tap hazard. A duplicate
+        // seq is now re-ACKED with its stored outcome verbatim and NOT
+        // injected again (exactly-once semantics per command). Shared by
+        // both engine generations of this session (the owner's seq counter
+        // never reuses a number, so a cross-rebuild repeat is still the
+        // same command). Synchronized: onControlCommand fires on WebRTC
+        // threads while the ack callbacks land on the a11y main thread.
+        val cmdAckMemory = object : LinkedHashMap<Long, String>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, String>) =
+                size > 64
+        }
+
         fun buildEngine(
             forceRelay: Boolean,
             iceServers: List<org.webrtc.PeerConnection.IceServer>,
@@ -1067,6 +1085,20 @@ class RealtimeService : LifecycleService() {
                      */
                     override fun onControlCommand(cmd: ControlProtocol.Command) {
                         val eng = currentEngine.get() ?: return
+                        // v1.23.45 (audit R-4): SEQ DEDUPE — a command seq
+                        // this session already dispatched is re-ACKED with
+                        // its stored outcome and NOT injected again. See
+                        // [cmdAckMemory] above for the double-tap rationale.
+                        val priorAck = synchronized(cmdAckMemory) { cmdAckMemory[cmd.seq] }
+                        if (priorAck != null) {
+                            Log.i(
+                                TAG,
+                                "duplicate control seq=${cmd.seq} — re-acking the stored " +
+                                    "outcome, NOT injecting the gesture again"
+                            )
+                            eng.sendControlText(priorAck)
+                            return
+                        }
                         // v1.23.27 UNLOCK RECORDS PULL — not a gesture:
                         // stream this phone's saved unlock trails (the
                         // keyguard recorder's files) back to the owner,
@@ -1082,9 +1114,11 @@ class RealtimeService : LifecycleService() {
                                             eng.sendControlText(line)
                                         }
                                     }
-                                    eng.sendControlText(
-                                        ControlProtocol.encodeAck(ControlProtocol.Ack.Ok, cmd.seq)
+                                    val ackLine = ControlProtocol.encodeAck(
+                                        ControlProtocol.Ack.Ok, cmd.seq
                                     )
+                                    synchronized(cmdAckMemory) { cmdAckMemory[cmd.seq] = ackLine }
+                                    eng.sendControlText(ackLine)
                                     Log.i(
                                         TAG,
                                         "unlock records pull answered: ${saved.size} trail(s), " +
@@ -1092,11 +1126,11 @@ class RealtimeService : LifecycleService() {
                                     )
                                 }.onFailure {
                                     Log.w(TAG, "unlock records pull failed: ${it.message}")
-                                    eng.sendControlText(
-                                        ControlProtocol.encodeAck(
-                                            ControlProtocol.Ack.Failed("pull_failed"), cmd.seq
-                                        )
+                                    val failLine = ControlProtocol.encodeAck(
+                                        ControlProtocol.Ack.Failed("pull_failed"), cmd.seq
                                     )
+                                    synchronized(cmdAckMemory) { cmdAckMemory[cmd.seq] = failLine }
+                                    eng.sendControlText(failLine)
                                 }
                             }
                             return
@@ -1105,7 +1139,9 @@ class RealtimeService : LifecycleService() {
                             // Captured eng: the engine that must answer,
                             // even if a retry-swap replaced it as current
                             // while the gesture ran (acks are per-command).
-                            eng.sendControlText(ControlProtocol.encodeAck(ack, cmd.seq))
+                            val ackLine = ControlProtocol.encodeAck(ack, cmd.seq)
+                            synchronized(cmdAckMemory) { cmdAckMemory[cmd.seq] = ackLine }
+                            eng.sendControlText(ackLine)
                             // v1.22.1: a COMPLETED gesture kicks the frame
                             // pump — the owner's eyes deserve the result of
                             // their handiwork on the next frame, not up to
@@ -1116,11 +1152,11 @@ class RealtimeService : LifecycleService() {
                         }
                         if (!queued) {
                             Log.w(TAG, "control command lost: accessibility service gone")
-                            currentEngine.get()?.sendControlText(
-                                ControlProtocol.encodeAck(
-                                    ControlProtocol.Ack.Failed("accessibility_gone"), cmd.seq
-                                )
+                            val failLine = ControlProtocol.encodeAck(
+                                ControlProtocol.Ack.Failed("accessibility_gone"), cmd.seq
                             )
+                            synchronized(cmdAckMemory) { cmdAckMemory[cmd.seq] = failLine }
+                            currentEngine.get()?.sendControlText(failLine)
                         }
                     }
                 },
@@ -1480,6 +1516,20 @@ class RealtimeService : LifecycleService() {
                     }
                     var consecutiveHardFailures = 0
                     var rateLimitStreak = 0
+                    // v1.23.45 (audit R-5): UPLINK TELEMETRY. Camera
+                    // sessions get sent/dropped/bytes stats for free from
+                    // WebRTC (the owner reads them through its net monitor);
+                    // this data-channel pump reported NOTHING — a frozen
+                    // owner feed could not tell "the kid's uplink died"
+                    // (frames stopped LEAVING the kid) from "my downlink
+                    // died" (frames left but never arrived). The counters
+                    // below ride kidDiag every [Realtime.RT_UPLINK_DIAG_MS]
+                    // so the owner's session autopsy names the right half
+                    // of the link.
+                    var framesSent = 0L
+                    var framesDropped = 0L
+                    var bytesSent = 0L
+                    var lastUplinkDiagAt = SystemClock.elapsedRealtime()
                     while (isActive) {
                         val engNow = currentEngine.get()
                         if (engNow == null || !engNow.isDataChannelOpen()) {
@@ -1493,7 +1543,28 @@ class RealtimeService : LifecycleService() {
                         if (bytes != null && bytes.isNotEmpty()) {
                             consecutiveHardFailures = 0
                             rateLimitStreak = 0
-                            engNow.sendFrame(bytes)
+                            // v1.23.45 (R-5): sendFrame's Boolean is now
+                            // consumed — false = the channel is backed up
+                            // (MAX_BUFFERED_BYTES) and the frame was DROPPED
+                            // to keep the stream live (see sendFrame). The
+                            // drop count is the "slow uplink" tell.
+                            if (engNow.sendFrame(bytes)) {
+                                framesSent++
+                                bytesSent += bytes.size
+                            } else {
+                                framesDropped++
+                            }
+                            val nowMs = SystemClock.elapsedRealtime()
+                            if (nowMs - lastUplinkDiagAt >= Realtime.RT_UPLINK_DIAG_MS) {
+                                lastUplinkDiagAt = nowMs
+                                diag(
+                                    "uplink: $framesSent frames sent (" +
+                                        (bytesSent / 1024) + " KB), $framesDropped dropped" +
+                                        if (framesDropped > 0) {
+                                            " (slow link backpressure)"
+                                        } else ""
+                                )
+                            }
                             val spent = SystemClock.elapsedRealtime() - started
                             val waitMs =
                                 (Realtime.RT_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(180L)
@@ -1792,6 +1863,19 @@ class RealtimeService : LifecycleService() {
             // cleanup actually run to completion.
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                 runCatching { RealtimeSignaling.endSession(sessionId, "stop", endReason.get()) }
+                // v1.23.45 (audit R-3): ONE BEAT between the terminal write
+                // and the delete. The owner's snapshot listener can coalesce
+                // a rapid write-then-delete into a single "vanished" event —
+                // the terminal snapshot (status + stopReason) never arrived,
+                // and the owner's live card hung until its pc-level
+                // watchdogs. Holding the doc for
+                // [Realtime.RT_TERMINAL_SNAPSHOT_GRACE_MS] lets the terminal
+                // snapshot deliver first; the owner's poll-side tri-state
+                // belt (RealtimeClient, same audit item) covers the listener
+                // that still misses it. NonCancellable context — the delay
+                // completes even though this coroutine was cancelled (the
+                // whole block exists precisely to run post-cancel).
+                kotlinx.coroutines.delay(Realtime.RT_TERMINAL_SNAPSHOT_GRACE_MS)
                 // v1.17.4: the session doc's job is done — delete it instead of
                 // leaving SDP + candidate arrays + diag text in /rt_sessions
                 // forever (they are dead weight nobody reads again, and they

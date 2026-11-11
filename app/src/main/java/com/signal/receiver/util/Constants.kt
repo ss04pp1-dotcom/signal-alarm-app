@@ -73,6 +73,17 @@ object Constants {
     // re-triggering the alarm / capture. signalIds are always fresh Firestore
     // doc IDs, so a wider window can never suppress a legitimate signal.
     const val DEDUP_WINDOW_MS = 30 * 60 * 1000L          // 30 min
+    // v1.23.45 (audit R-7): the IN-PROGRESS grace. markInProgress writes an
+    // unconfirmed dedupe entry; a re-delivery of the same signalId is blocked
+    // only for this long. Past the grace, an entry that was never
+    // confirmProcessed is proof the dispatch DIED mid-run (OOM kill,
+    // force-stop, cancellation) and the re-delivery re-dispatches — the
+    // one-shot ladders re-read every ~75 s and the catch-up sweep runs on
+    // every cold start, so a crashed command re-fires within ~2-3 min
+    // instead of being lost for the old 30-min window. 90 s is comfortably
+    // above handle()'s bounded-RPC duration (the dispatch routes a service
+    // start and returns; it does not wait for the command's async body).
+    const val DEDUP_IN_PROGRESS_GRACE_MS = 90 * 1000L     // 90 s
     // v1.23.33 (audit M-61): renamed from DEDUP_KEEP_N — the old name lied
     // twice: it is not only the processed-id ring's cap, it ALSO caps the
     // persisted history list (SignalHistoryStore). One cap, both rings,
