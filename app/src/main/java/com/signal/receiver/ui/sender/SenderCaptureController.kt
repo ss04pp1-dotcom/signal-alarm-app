@@ -26,11 +26,23 @@ private const val SCREENSHOT_WAIT_TIMEOUT_MS = 45_000L
  */
 private const val PHOTO_WAIT_TIMEOUT_MS = 90_000L
 
-/** v1.23.33 (audit L-16): the 30 s second-photo grace timer — old kid
+/** v1.23.33 (audit L-16): the second-photo grace timer — old kid
  *  apps (≤ v1.19.6) never write the photoSetComplete marker, so the
  *  observer finalizes with whatever arrived. Moved here with the capture
- *  controller (its only caller). */
-private const val PHOTO_GRACE_MS = 30_000L
+ *  controller (its only caller).
+ *  v1.23.50 (snapshot audit SN-N2): 30 s -> 60 s. The grace races the
+ *  kid's BACK-photo upload window — a single attempt is bounded at 45 s
+ *  (v1.22.10 raised it from 30 s precisely because a ~440 KB field write
+ *  legitimately takes 30-40 s on a slow uplink), so a 30 s grace finalized
+ *  "Back camera photo did not arrive" + WIPED the cloud fields while the
+ *  photo was still in flight; the kid's late write then landed on a doc
+ *  nobody listened to (an orphaned encrypted photo in the cloud until the
+ *  next sweep / the 26 h TTL — a privacy-contract window AND a lost photo).
+ *  60 s covers the single-attempt case; a second attempt only happens
+ *  after a genuine failure, which is the 90 s ceiling + nudge ladder's
+ *  job. The last-chance read at fire time (see the grace timer) catches
+ *  the landed-but-starved-listener shape too. */
+private const val PHOTO_GRACE_MS = 60_000L
 
 /**
  * =============================================================================
@@ -135,8 +147,17 @@ internal class SenderCaptureController(
                 // the send succeeded, the new doc exists and is excluded, so
                 // only genuinely OLD audio docs go; a FAILED send destroys
                 // nothing.
-                runCatching { app.firestoreRepository.clearPreviousAudio(readState().targetDeviceId, excludeSignalId = signalId) }
+                // v1.23.50 (snapshot audit SN-N3): observers first, sweep
+                // concurrently — same reordering as the snapshot path
+                // (clearPreviousAudio's query is bounded now too).
                 observeAudioResult(signalId, duration)
+                scope.launch {
+                    runCatching {
+                        app.firestoreRepository.clearPreviousAudio(
+                            readState().targetDeviceId, excludeSignalId = signalId
+                        )
+                    }
+                }
             }.onFailure { t ->
                 updateState { it.copy(sending = false, isError = true, isRecordingAudio = false, resultText = "Failed to send signal: ${t.message}") }
             }
@@ -172,10 +193,24 @@ internal class SenderCaptureController(
                     sending = false,
                     resultText = "Signal sent. Waiting for photos..." + unlinkedTargetNote(),
                 ) }
-                // v1.23.32 (audit H-08): cloud sweep AFTER the send succeeded;
-                // the live doc (signalId) is excluded from deletion.
-                runCatching { app.firestoreRepository.clearPreviousImages(readState().targetDeviceId, excludeSignalId = signalId) }
+                // v1.23.50 (snapshot audit SN-N3): the result observers attach
+                // FIRST — the old order ran the privacy sweep (a Firestore
+                // query that can park for its full 8 s bound, or longer on a
+                // slow link) BEFORE observeSnapshotResult in this same
+                // coroutine, delaying (and on a stalled channel, blocking)
+                // the very listeners this capture exists to feed. The sweep
+                // is best-effort privacy cleanup that EXCLUDES the live doc
+                // (H-08), so it can safely run concurrently off the critical
+                // path; the next capture's sweep and the 26 h TTL cron still
+                // clean up anything it misses.
                 observeSnapshotResult(signalId)
+                scope.launch {
+                    runCatching {
+                        app.firestoreRepository.clearPreviousImages(
+                            readState().targetDeviceId, excludeSignalId = signalId
+                        )
+                    }
+                }
             }.onFailure { t ->
                 updateState { it.copy(sending = false, isError = true, isTakingSnapshot = false, resultText = "Failed to send signal: ${t.message}") }
             }
@@ -324,6 +359,36 @@ internal class SenderCaptureController(
                     if (graceStarted.compareAndSet(false, true)) {
                         scope.launch(gate) {
                             kotlinx.coroutines.delay(PHOTO_GRACE_MS)
+                            // v1.23.50 (snapshot audit SN-N2): LAST-CHANCE
+                            // READ before the grace finalizes — the exact
+                            // pattern the completion-marker path (F-33) and
+                            // the 90 s ceiling ladder (SN-1) already use. The
+                            // missing photo may have LANDED while this timer
+                            // was running but the (starved) images listener
+                            // never fired; finalizing now would wipe the
+                            // cloud copy and orphan it. One bounded read; if
+                            // the photo (or the kid's completion marker) is
+                            // on the doc, deliver it instead of declaring it
+                            // missing. Re-delivering an already-shown photo
+                            // is a no-op the per-lens latches absorb.
+                            if (finished.get() || stale()) return@launch
+                            val last = runCatching {
+                                app.firestoreRepository.readSignalResultOnce(signalId, 5_000L)
+                            }.getOrNull()
+                            if (finished.get() || stale()) return@launch
+                            val lateFront = last?.frontImageBase64
+                            val lateBack = last?.backImageBase64
+                            if (lateFront != null || lateBack != null) {
+                                deliverPhotos(lateFront, lateBack)
+                                return@launch
+                            }
+                            if (last?.photoSetComplete == true) {
+                                finish(
+                                    missingPhotoNote(last.frontPhotoError, last.backPhotoError),
+                                    error = false, wipe = true,
+                                )
+                                return@launch
+                            }
                             finish(missingPhotoNote(null, null), error = false, wipe = true)
                         }
                     }
@@ -548,10 +613,17 @@ internal class SenderCaptureController(
                     sending = false,
                     resultText = "Signal sent. Waiting for screenshot..." + unlinkedTargetNote(),
                 ) }
-                // v1.23.32 (audit H-08): cloud sweep AFTER the send succeeded;
-                // the live doc (signalId) is excluded from deletion.
-                runCatching { app.firestoreRepository.clearPreviousImages(readState().targetDeviceId, excludeSignalId = signalId) }
+                // v1.23.50 (snapshot audit SN-N3): observers first, sweep
+                // concurrently — same reordering as the snapshot path above
+                // (the sweep is bounded but still off the critical path).
                 observeScreenshotResult(signalId)
+                scope.launch {
+                    runCatching {
+                        app.firestoreRepository.clearPreviousImages(
+                            readState().targetDeviceId, excludeSignalId = signalId
+                        )
+                    }
+                }
             }.onFailure { t ->
                 updateState { it.copy(sending = false, isError = true, isTakingScreenshot = false, resultText = "Failed to send signal: ${t.message}") }
             }

@@ -31,6 +31,16 @@ internal fun photoFailureText(reason: String?): String = when (reason) {
     "camera_service_start_failed" ->
         "Photos failed — the receiver phone could not start its camera " +
             "service. Try again."
+    // v1.23.50 (snapshot audit SN-N4): the two reasons CameraService's
+    // launch ladder actually writes that had no mapping — they used to fall
+    // to the generic else text, hiding the real cause from the owner.
+    "foreground_service_refused" ->
+        "Photos failed — the receiver phone's OS refused the camera " +
+            "foreground service (a ROM battery manager likely froze the " +
+            "app; see its Battery → App launch settings)."
+    "camera_launch_failed" ->
+        "Photos failed — the receiver phone refused the camera launch " +
+            "from the background. Try again in a moment."
     "overlay_permission_missing" ->
         "Photos failed — enable 'Display over other apps' for the app on the " +
             "receiver phone."

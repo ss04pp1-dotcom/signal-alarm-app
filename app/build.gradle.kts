@@ -1043,8 +1043,15 @@ android {
         //      (dead getSignalPayload deleted; deleteSignal /
         //      clearSignalPayload / clearSignalMessageField bounded), and
         //      the F-05 string-resource stragglers.
-        versionCode = 167
-        versionName = "1.23.49"
+        // v1.23.50 (snapshot full-flow audit): SN-N1 the push trigger now
+        //      attaches X-Firebase-AppCheck (the ENFORCE_APP_CHECK flip
+        //      would have 403'd every push); SN-N3 the capture privacy
+        //      sweeps bounded + moved off the observer-attach critical
+        //      path (snapshot / screenshot / audio); SN-N2 the 30 s
+        //      second-photo grace -> 60 s + a bounded last-chance doc read
+        //      before finalizing (slow-link back photo no longer orphaned).
+        versionCode = 168
+        versionName = "1.23.50"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -997,6 +997,22 @@ class FirestoreRepository(
                 if (!idToken.isNullOrBlank()) {
                     c.setRequestProperty("Authorization", "Bearer $idToken")
                 }
+                // v1.23.50 (snapshot audit SN-N1): the push trigger was the
+                // ONLY Worker/Vercel call without the X-Firebase-AppCheck
+                // header — PairingGate, MediaKeyStore and TurnCredentials all
+                // attach it, and both /api/send twins verify it. Harmless
+                // while ENFORCE_APP_CHECK stays off (observation mode allows
+                // an absent header), but the documented rollout flip to '1'
+                // would 403 EVERY push trigger from every phone: the
+                // high-priority FCM wake dies silently for every command
+                // (snapshot / alarm / live), and only the ~15-min catch-up
+                // path would remain. Best-effort, exactly like the other
+                // three call sites — a missing/failed token never blocks the
+                // trigger itself.
+                runCatching {
+                    com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
+                        .getAppCheckToken(false).await().token
+                }.getOrNull()?.let { c.setRequestProperty("X-Firebase-AppCheck", it) }
                 val json = JSONObject().apply { put("signalId", signalId) }
                 c.outputStream.use { os ->
                     os.write(json.toString().toByteArray())
@@ -1492,11 +1508,15 @@ class FirestoreRepository(
         runCatching {
             // Equality-only query: Firestore merges the two single-field
             // indexes automatically — no composite index needed.
-            val snapshot = fs.collection(Constants.FS_COLLECTION_SIGNALS)
-                .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
-                .whereEqualTo(Constants.FS_FIELD_TYPE, SignalType.record_audio.wire)
-                .get()
-                .await()
+            // v1.23.50 (snapshot audit SN-N3): BOUNDED like
+            // clearPreviousImages above — same stall class, same recovery.
+            val snapshot = withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) {
+                fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                    .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
+                    .whereEqualTo(Constants.FS_FIELD_TYPE, SignalType.record_audio.wire)
+                    .get()
+                    .await()
+            } ?: return@runCatching
             snapshot.documents
                 .filter { it.contains("audioBase64") }
                 .forEach { doc ->
@@ -1547,11 +1567,23 @@ class FirestoreRepository(
     suspend fun clearPreviousImages(targetDeviceId: String, excludeSignalId: String? = null) {
         runCatching {
             listOf(SignalType.snapshot, SignalType.screenshot).forEach { t ->
-                val snapshot = fs.collection(Constants.FS_COLLECTION_SIGNALS)
-                    .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
-                    .whereEqualTo(Constants.FS_FIELD_TYPE, t.wire)
-                    .get()
-                    .await()
+                // v1.23.50 (snapshot audit SN-N3): the sweep query is BOUNDED
+                // now — the F-13 stall doctrine covered the six command-path
+                // RPCs but these privacy sweeps kept an unbounded .get():
+                // on a silently-stalled Firestore channel the query parked
+                // forever, and since the capture controllers run the sweep
+                // BEFORE attaching their result observers (same coroutine),
+                // the observers never started and the capture was lost even
+                // though the kid worked. Timeout = the sweep quietly skips
+                // this round (best-effort privacy cleanup — the 26 h TTL
+                // sweep and the NEXT capture's sweep still clean up).
+                val snapshot = withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) {
+                    fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                        .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
+                        .whereEqualTo(Constants.FS_FIELD_TYPE, t.wire)
+                        .get()
+                        .await()
+                } ?: return@forEach
                 snapshot.documents
                     .filter {
                         it.contains("frontImageBase64") || it.contains("backImageBase64") ||
