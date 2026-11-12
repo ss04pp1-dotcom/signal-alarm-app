@@ -1934,8 +1934,8 @@ init {
             ) }
             // Slow path first (the callrec_toggle discipline): the device-doc
             // field survives a kid that is offline right now.
-            val fieldOk = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                runCatching {
+            val fieldOk = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                     app.firestoreRepository.setDevicePhoneMuted(deviceId, mute)
                 }
             }.getOrNull()?.isSuccess == true
