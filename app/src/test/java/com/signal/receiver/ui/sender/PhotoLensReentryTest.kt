@@ -38,7 +38,7 @@ class PhotoLensReentryTest {
     }
 
     @Test
-    fun `both lenses already latched is nothing-new (drain / ceiling re-reads)`() {
+    fun `both lenses already latched is nothing-new (drain and ceiling re-reads)`() {
         assertFalse(hasNewPhotoLens(front, back, frontSaved = true, backSaved = true))
     }
 
