@@ -758,6 +758,30 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     // whose-net / DIRECT-vs-TURN). Tapping anywhere still
                     // exits, and the full numbers stay under the SMALL card
                     // video for anyone who wants them.
+                    // v1.23.56 LOCAL MUTE CHIP: the ONE extra control the
+                    // owner asked for — silence this phone while watching
+                    // fullscreen ("shudhu dekhbo"). Only on the video-call
+                    // session (the sole sound-carrying kind that reaches
+                    // BIG VIEW — CAMERA/BACK camera send no audio track).
+                    // Its own click is consumed here, so it never triggers
+                    // the tap-anywhere-to-exit around it.
+                    if (state.rt.kind == RealtimeService.KIND_CAM_AUDIO) {
+                        Text(
+                            if (state.rt.muted) "SOUND MUTED" else "SOUND ON",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(14.dp)
+                                .background(
+                                    if (state.rt.muted) Error else Color(0xFF2E7D32),
+                                    RoundedCornerShape(18.dp),
+                                )
+                                .clickable { viewModel.setRtAudioMuted(!state.rt.muted) }
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                        )
+                    }
                 }
             }
         }
@@ -1527,42 +1551,17 @@ private fun LiveViewTab(
                     }
                 }
                 Spacer(modifier = Modifier.height(8.dp))
-                // v1.23.55 REMOTE MUTE — in the place the two camera
-                // buttons used to occupy. Silences the other phone's
-                // music / ring / notifications; the ALERT alarm is exempt
-                // (it still rings at full volume — the owner's rule).
-                val muteTarget = state.devices.find { it.deviceId == state.targetDeviceId }
-                val phoneMuted = muteTarget?.phoneMuted == true
-                Button(
-                    onClick = { viewModel.toggleMutePhone(state.targetDeviceId, !phoneMuted) },
-                    enabled = state.targetDeviceId.isNotBlank() && !state.sending,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (phoneMuted) Error else MaterialTheme.colorScheme.primary,
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().height(52.dp),
-                ) {
-                    Text(
-                        when {
-                            state.isSendingMute -> if (phoneMuted) "UNMUTING…" else "MUTING…"
-                            phoneMuted -> "PHONE MUTED — UNMUTE"
-                            else -> "MUTE PHONE"
-                        },
-                        color = Color.White, fontWeight = FontWeight.Bold,
-                    )
-                }
-                Text(
-                    if (phoneMuted)
-                        "That phone is silent (videos, ringtones, notifications). " +
-                            "Only the ALERT alarm still rings at full volume."
-                    else
-                        "Silence that phone's videos, ringtones and notifications. " +
-                            "The ALERT alarm always rings at full volume.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 6.dp),
-                )
-                Spacer(modifier = Modifier.height(8.dp))
+                // v1.23.56: the v1.23.55 "MUTE PHONE" button that stood here
+                // is GONE — it was a misread of the owner's ask. What the
+                // owner asked for ("realtim video chola kalin jodi chai kono
+                // shobdo dhunbo na shudhu dekhbo — tokhon jeno mute hoy") is
+                // a LOCAL playback mute DURING the live session: the video
+                // keeps playing, only THIS phone's speaker goes silent. That
+                // toggle now lives INSIDE the active session below (and in
+                // FULLSCREEN) where it is actually usable. The kid-side
+                // mute_toggle handler stays for wire compat; the owner UI
+                // for it is retired ("realtime e hudai eto feature er
+                // dorkar nai" — fewer buttons, the right ones).
                 // v1.7.4 VIDEO-CALL MODE: camera + microphone together.
                 Button(
                     onClick = { viewModel.rtStart(RealtimeService.KIND_CAM_AUDIO) },
@@ -2071,6 +2070,39 @@ private fun LiveViewTab(
                         if (state.speakerOn)
                             "MAIN SPEAKER (volume capped) — switch to earpiece any time."
                         else "EARPIECE — private listening. Switch back to the loud speaker any time.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    // v1.23.56 LOCAL PLAYBACK MUTE — the owner's clarified
+                    // ask, in the owner's words: "realtim video chola kalin
+                    // jodi chai kono shobdo dhunbo na shudhu dekhbo tokhon
+                    // jeno mute hoy" (while the realtime video plays, if I
+                    // don't want to hear anything and just watch — it must
+                    // mute then). One tap silences THIS phone; the video,
+                    // the session and the other phone's sending are all
+                    // untouched. The speaker/earpiece choice above survives
+                    // an unmute; a NEW session always starts audible.
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { viewModel.setRtAudioMuted(!state.rt.muted) },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            if (state.rt.muted)
+                                "SOUND: MUTED — tap to hear again"
+                            else "MUTE SOUND — watch without hearing",
+                            fontWeight = FontWeight.Bold,
+                            color = if (state.rt.muted) Error else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    Text(
+                        if (state.rt.muted)
+                            "You are watching silently — the session is still " +
+                                "running and the other phone keeps sending."
+                        else
+                            "Turns the sound OFF on THIS phone only — the video " +
+                                "keeps playing and the session keeps running.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

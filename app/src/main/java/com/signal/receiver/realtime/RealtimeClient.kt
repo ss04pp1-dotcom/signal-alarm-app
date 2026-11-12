@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
@@ -334,6 +335,25 @@ class RealtimeClient(private val context: Context) {
 
     /** True once [RtAudioRoute] was applied for an audio-bearing session. */
     private var routedAudio = false
+
+    /**
+     * v1.23.56: LOCAL playback mute — the owner's clarified ask ("realtim
+     * video chola kalin jodi chai kono shobdo dhunbo na shudhu dekhbo —
+     * tokhon jeno mute hoy"). This phone's OWN speaker goes silent while
+     * the session (video included) keeps running; the other phone keeps
+     * sending, unaware. The REMOTE phone-mute shipped in v1.23.55 silenced
+     * the KID's ringer — a different thing entirely; this field is the
+     * local-listening half. Applied to every remote AudioTrack as it
+     * ARRIVES (a relay-retry rebuild swaps tracks underneath the user —
+     * the mute must survive that) and re-applied on toggle.
+     */
+    @Volatile private var remoteMuted = false
+
+    /** v1.23.56: the remote AudioTracks currently attached to the live
+     *  (or being-negotiated) pc. CopyOnWriteArrayList — written from the
+     *  WebRTC signaling thread (onTrack), read/toggled from Main. */
+    private val remoteAudioTracks =
+        java.util.concurrent.CopyOnWriteArrayList<AudioTrack>()
 
     /** v1.14.0: not-CONNECTED-within-[Realtime.RT_CONNECT_TIMEOUT_MS]
      *  watchdog. Covers BOTH the first attempt and the relay retry, and it
@@ -1476,6 +1496,16 @@ class RealtimeClient(private val context: Context) {
                 val track = transceiver?.receiver?.track() ?: return
                 if (track is VideoTrack) {
                     listener?.onVideoTrack(track)
+                } else if (track is AudioTrack) {
+                    // v1.23.56 LOCAL MUTE: remember the inbound audio track
+                    // so the owner can silence it on THIS phone at any moment
+                    // (see [setRemoteAudioMuted]). The mute state is applied
+                    // HERE, at arrival — a relay-retry rebuild that swaps the
+                    // track mid-session must not blast sound through a mute
+                    // the user set a minute ago.
+                    track.setEnabled(!remoteMuted)
+                    track.setVolume(if (remoteMuted) 0.0 else 1.0)
+                    remoteAudioTracks.add(track)
                 }
             }
 
@@ -1483,6 +1513,14 @@ class RealtimeClient(private val context: Context) {
                 if (!current()) return
                 val track = receiver?.track()
                 if (track is VideoTrack) listener?.onVideoTrack(track)
+                else if (track is AudioTrack) {
+                    // v1.23.56: same capture on the legacy callback — which
+                    // one fires depends on the negotiator's mood; both must
+                    // guard the mute.
+                    track.setEnabled(!remoteMuted)
+                    track.setVolume(if (remoteMuted) 0.0 else 1.0)
+                    remoteAudioTracks.add(track)
+                }
             }
 
             override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState) {}
@@ -1984,6 +2022,32 @@ class RealtimeClient(private val context: Context) {
     fun setLoudspeaker(on: Boolean) {
         speakerPref = on
         if (routedAudio && !stopped) RtAudioRoute.apply(context, on)
+    }
+
+    /**
+     * v1.23.56: LOCAL playback mute for the live session — the owner's
+     * clarified request. [muted]=true silences THIS phone's playback of the
+     * other phone's sound (video keeps rendering, the session keeps
+     * running, the other side keeps sending); false restores hearing.
+     *
+     * Implementation: disable + zero the volume of every remote AudioTrack
+     * — the belt-and-braces pair, so even a WebRTC build where setEnabled
+     * on a remote track is advisory still goes silent via the volume. The
+     * state is remembered in [remoteMuted] so tracks arriving LATER (the
+     * kid's relay-retry rebuild) are muted at arrival (see onTrack).
+     * Speaker/earpiece routing is deliberately untouched — that choice
+     * must survive an unmute instead of resetting to the default.
+     */
+    fun setRemoteAudioMuted(muted: Boolean) {
+        remoteMuted = muted
+        for (track in remoteAudioTracks) {
+            runCatching {
+                track.setEnabled(!muted)
+                track.setVolume(if (muted) 0.0 else 1.0)
+            }
+        }
+        Log.i(TAG, "remote audio ${if (muted) "MUTED" else "unmuted"} " +
+            "(${remoteAudioTracks.size} track(s), local playback only)")
     }
 
     /**
@@ -2713,6 +2777,11 @@ class RealtimeClient(private val context: Context) {
         }
         dcWatchdog?.cancel()
         dcWatchdog = null
+        // v1.23.56: drop the remote-audio references with the session —
+        // the tracks die with the pc below; a stale reference would keep a
+        // disposed native object reachable and let a late toggle touch
+        // freed memory.
+        remoteAudioTracks.clear()
         executor.execute {
             // v1.23.32 (audit H-06): capture the CURRENT references, then
             // null the FIELDS in the same executor turn that disposes them.

@@ -75,6 +75,12 @@ data class ControlUiState(
      *  recorded trails — the GUIDE overlay draws these instead of the
      *  approximate grid for every digit it knows. */
     val guideDigits: Map<String, Pair<Double, Double>> = emptyMap(),
+    /** v1.23.56: LOCAL playback mute — the control session carries the
+     *  other phone's microphone (kid v1.22.16+), and the owner's clarified
+     *  rule is "I may want to watch without hearing". true = THIS phone's
+     *  speaker is silent while the session (feed + driving) keeps running.
+     *  Defaults false; every NEW session starts audible. */
+    val muted: Boolean = false,
 )
 
 class ScreenControlViewModel(
@@ -190,6 +196,19 @@ class ScreenControlViewModel(
         _ui.update { it.copy(pinGuide = !it.pinGuide) }
     }
 
+    /**
+     * v1.23.56: LOCAL playback mute for the control session — the owner's
+     * clarified rule applied to the one other screen that plays the other
+     * phone's sound ("jodi chai kono shobdo dhunbo na shudhu dekhbo"):
+     * silence THIS phone's speaker while the feed and the driving keep
+     * running. The kid keeps sending; the speaker/earpiece route choice
+     * survives; a NEW session always starts audible.
+     */
+    fun setMuted(muted: Boolean) {
+        _ui.update { it.copy(muted = muted) }
+        rtClient?.setRemoteAudioMuted(muted)
+    }
+
     /** Append one landed command to the recording (called on send success). */
     private fun recordStep(build: (dtMs: Long) -> RecordedStep) {
         if (!_ui.value.recording) return
@@ -261,6 +280,9 @@ class ScreenControlViewModel(
                 active = true, phase = "connecting", error = false,
                 statusText = "Waking the other phone (push 1/${FileTransfer.WAKE_RETRY_MAX_PUSHES}) and connecting directly…",
                 frame = null, lastAction = "", pullStatus = "", guideDigits = emptyMap(),
+                // v1.23.56: every NEW session starts audible — the previous
+                // session's mute must not leak into the next one.
+                muted = false,
             )
         }
         viewModelScope.launch {

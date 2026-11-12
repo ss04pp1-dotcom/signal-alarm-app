@@ -1738,6 +1738,19 @@ init {
         }
     }
 
+    /**
+     * v1.23.56: LOCAL playback mute for the realtime session — the owner's
+     * CLARIFIED ask ("realtim video chola kalin jodi chai kono shobdo
+     * dhunbo na shudhu dekhbo — tokhon jeno mute hoy"): watching the live
+     * video with THIS phone's speaker silent. The session, the video and
+     * the other phone's sending are untouched; the speaker/earpiece route
+     * choice survives; a NEW session always starts audible again.
+     */
+    fun setRtAudioMuted(muted: Boolean) {
+        _ui.update { cur -> cur.copy(rt = cur.rt.copy(muted = muted)) }
+        realtime.setRtMuted(muted)
+    }
+
     // =====================================================================
     // v1.7.0 REALTIME — direct phone-to-phone (WebRTC) sessions.
     // v1.23.33 (audit H-21 phase 3): the whole feature area — the CHECK

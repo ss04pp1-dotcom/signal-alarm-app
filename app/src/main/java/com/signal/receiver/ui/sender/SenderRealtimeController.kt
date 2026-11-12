@@ -67,6 +67,18 @@ internal class SenderRealtimeController(
         rtClient?.setLoudspeaker(speakerOn)
     }
 
+    /**
+     * v1.23.56: LOCAL playback mute — silence THIS phone's playback of the
+     * live session's sound without touching the session (the owner's
+     * clarified ask: watch the realtime video without hearing it). A no-op
+     * between sessions; each NEW session starts audible (RtUiState.muted
+     * defaults false), and the client re-applies the state to any track
+     * that arrives later (relay-retry rebuild).
+     */
+    fun setRtMuted(muted: Boolean) {
+        rtClient?.setRemoteAudioMuted(muted)
+    }
+
     /** v1.21.10 (audit A): the VM's onCleared teardown — end any live
      *  session BY OWNER so the kid tears down within its observer latency
      *  instead of keeping its MIC/CAMERA hot until the 10-minute cap. */

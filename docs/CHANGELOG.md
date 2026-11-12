@@ -3,6 +3,49 @@
 Every release's full notes live here, newest first. The README keeps
 only the durable project documentation.
 
+## v1.23.56 — the mute, CORRECTED: local playback mute during the live session (versionCode 174)
+
+The owner's 2026-11-12 clarification, verbatim: "Ami bolesilam realtim
+video chola kalin jodi chai kono shobdo dhunbo na shudhu dekhbo tokhon
+jeno mute hoy sheita… Ar control ta akbar ektu deikho kono shomosha
+ase naki." What v1.23.55 shipped as "REMOTE MUTE" silenced the KID
+phone's ringer — a misread. What the owner asked for is the OPPOSITE
+direction: while watching the realtime video, silence THIS (owner)
+phone and just watch. Two changes, exactly that:
+
+**1 — SOUND ON/OFF DURING THE LIVE SESSION (the corrected mute).** A
+full-width toggle on every live sound-carrying realtime session
+(AUDIO / VIDEO CALL / SCREEN CAST), right under the SPEAKER/EARPIECE
+row: "MUTE SOUND — watch without hearing" flips to red
+"SOUND: MUTED — tap to hear again". Only THIS phone's playback goes
+silent — the video keeps rendering, the session keeps running, the
+other phone keeps sending, and the speaker/earpiece choice survives an
+unmute. In FULLSCREEN the same toggle is a small SOUND ON / SOUND
+MUTED chip on the bottom-right corner (its tap is consumed, so it
+never triggers tap-anywhere-to-exit). Implementation: every inbound
+WebRTC AudioTrack is captured at arrival and disabled + volume-zeroed
+(the belt-and-braces pair); the state is remembered in the client so a
+relay-retry rebuild that swaps the track mid-session re-applies the
+mute at arrival instead of blasting sound through it. Every NEW
+session starts audible.
+
+**2 — the CONTROL screen gets the same SOUND toggle** (the "control ta
+deikho" review's finding): the Screen Control session also plays the
+other phone's microphone, but had NO way to silence this phone — a
+SOUND: ON/OFF button now sits in the TOUCH/DRAW/GUIDE row. Inert
+against a pre-v1.22.16 kid (no audio track exists); harmless.
+
+**THE REVIEW ITSELF** ("kono shomosha ase naki") — the LIVE VIEW and
+Control control surfaces were re-read end to end. Findings: the
+v1.23.55 "MUTE PHONE" button was the misread above (REMOVED — the
+owner UI for the kid-side phone-mute is retired; the `mute_toggle`
+wire, the kid-side handler and `toggleMutePhone()` stay for compat,
+same pattern as the removed camera buttons); SPEAKER/EARPIECE
+enabled-states, the FLIP/WIDE buttons, the control screen's
+TOUCH/DRAW/GUIDE/REC/keys/AUTO-UNLOCK/PULL/END flow and the
+tap/drag/draw gesture plumbing were all checked and are sound; no
+other defect found.
+
 ## v1.23.55 — THE OWNER'S FOUR: fewer realtime buttons, REMOTE MUTE, alarm-only-full-volume, and the stuck-recordings cure (versionCode 173)
 
 The owner's 2026-11-12 19:22/19:25 field reports, verbatim: "Realtime e

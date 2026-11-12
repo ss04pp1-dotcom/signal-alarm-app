@@ -246,6 +246,20 @@ fun ScreenControlScreen(
                         onClick = { vm.togglePinGuide() },
                         enabled = !ui.pinGuide,
                     ) { Text("GUIDE") }
+                    // v1.23.56 LOCAL MUTE — the owner's clarified rule on
+                    // the control screen too ("shudhu dekhbo" — watch the
+                    // feed without hearing the room). Silences THIS phone
+                    // only; the feed, the driving and the mic sending all
+                    // keep running. Harmless on a pre-v1.22.16 kid (no
+                    // audio track exists — the button is just inert).
+                    OutlinedButton(onClick = { vm.setMuted(!ui.muted) }) {
+                        Text(
+                            if (ui.muted) "SOUND: OFF" else "SOUND: ON",
+                            fontWeight = FontWeight.Bold,
+                            color = if (ui.muted) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
             }
             item {

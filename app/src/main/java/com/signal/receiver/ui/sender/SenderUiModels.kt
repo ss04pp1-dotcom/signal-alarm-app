@@ -132,6 +132,12 @@ data class RtUiState(
      *  netinfo via= member describe the same pair and agree; either may
      *  land first and the newest wins. */
     val netViaRelay: Boolean? = null,
+    /** v1.23.56 LOCAL PLAYBACK MUTE: true = the owner silenced THIS
+     *  phone's playback of the session's sound (watch without hearing —
+     *  the video and the session keep running, the other phone keeps
+     *  sending). The owner's clarified mute; defaults false (audible) and
+     *  every NEW session starts audible. */
+    val muted: Boolean = false,
 )
 
 /** One row of the remote APP USAGE report (label, minutes, last used). */
