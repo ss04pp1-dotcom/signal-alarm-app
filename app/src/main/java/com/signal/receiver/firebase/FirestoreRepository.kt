@@ -374,6 +374,10 @@ class FirestoreRepository(
                 callRecPending = (doc.get("callRecPending") as? Long)?.toInt()
                     ?: (doc.get("callRecPending") as? Int),
                 callRecMuted = doc.getBoolean("callRecMuted"),
+                // v1.23.55 REMOTE MUTE (absent on old versions): owner-written
+                // desired mute state (music/ring/notification silenced,
+                // alarm untouched).
+                phoneMuted = doc.getBoolean("phoneMuted"),
                 // v1.23.19 SECURITY POWERS (absent on old versions):
                 // owner-written camera-block desired state + kid-reported
                 // watch-login telemetry.
@@ -2126,10 +2130,14 @@ class FirestoreRepository(
     /**
      * Kid side: report the recorder's live state into THIS phone's device
      * doc (merge): queue depth + ROM-mute diagnostic, so the owner's Call
-     * Recordings card can show "3 waiting on phone" honestly. Never throws.
+     * Recordings card can show "3 waiting on phone" honestly. Never
+     * throws. v1.23.55: returns whether the direct write ACKED — the
+     * caller escalates to the /api/rec-bridge HTTPS path when it did not
+     * (the BD-NAT gRPC stall that froze this badge at "2 waiting" forever
+     * while the recordings were actually stuck).
      */
-    suspend fun mergeCallRecState(deviceId: String, pending: Int, muted: Boolean) {
-        runCatching {
+    suspend fun mergeCallRecState(deviceId: String, pending: Int, muted: Boolean): Boolean {
+        return runCatching {
             fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
                 .set(
                     mapOf(
@@ -2139,12 +2147,39 @@ class FirestoreRepository(
                     com.google.firebase.firestore.SetOptions.merge(),
                 )
                 .await()
-        }.onFailure { Log.w(TAG, "callRec state merge failed: ${it.message}") }
+            true
+        }.getOrElse {
+            Log.w(TAG, "callRec state merge failed: ${it.message}")
+            false
+        }
     }
 
     // =========================================================================
     // v1.23.19 — SECURITY POWERS (Find Hub parity + camera block + unlock watch)
     // =========================================================================
+
+    /**
+     * v1.23.55 REMOTE MUTE — owner side: flip the desired mute state for
+     * ONE kid phone (field "phoneMuted" on its device doc). The exact
+     * setDeviceCallRecOn shape: merge-write, so nothing else in the doc
+     * moves; the kid applies it at its next heartbeat even when it never
+     * saw the mute_toggle signal.
+     */
+    suspend fun setDevicePhoneMuted(deviceId: String, on: Boolean): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .set(mapOf("phoneMuted" to on), com.google.firebase.firestore.SetOptions.merge())
+            .await()
+    }
+
+    /**
+     * v1.23.55 REMOTE MUTE — kid side: read the owner's desired mute state
+     * from THIS phone's device doc. Null when the owner never toggled it /
+     * the doc is unreadable — the caller then keeps its local flag.
+     */
+    suspend fun readDevicePhoneMuted(deviceId: String): Boolean? = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .get().await().getBoolean("phoneMuted")
+    }.getOrNull()
 
     /**
      * Owner side: flip the camera-block desired state for ONE kid phone

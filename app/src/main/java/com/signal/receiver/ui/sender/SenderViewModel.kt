@@ -1914,6 +1914,110 @@ init {
      *  SenderVmDecoders.kt (pure). */
 
     // =====================================================================
+    // v1.23.55 REMOTE MUTE — silence the kid phone's music / ring /
+    // notification streams from the LIVE VIEW card. Rides the exact
+    // command/ack machinery the lock uses (sendSignal -> Worker push ->
+    // kid handler -> status observer -> the pinned LastCommandBar), plus
+    // the callrec_toggle slow path: the phoneMuted device-doc field is
+    // merge-written FIRST so a toggle the kid missed while offline still
+    // applies at its next heartbeat. The alarm stream is never touched.
+    // =====================================================================
+
+    /** Mute (or unmute) the OTHER phone. [mute]=true silences its music /
+     *  ring / notification; the ALERT alarm still rings at full volume. */
+    fun toggleMutePhone(deviceId: String, mute: Boolean) {
+        if (deviceId.isBlank()) return
+        if (ui.value.sending || ui.value.isSendingMute) return
+        viewModelScope.launch {
+            _ui.update { it.copy(
+                sending = true, isError = false, resultText = "", isSendingMute = true,
+            ) }
+            // Slow path first (the callrec_toggle discipline): the device-doc
+            // field survives a kid that is offline right now.
+            val fieldOk = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                runCatching {
+                    app.firestoreRepository.setDevicePhoneMuted(deviceId, mute)
+                }
+            }.getOrNull()?.isSuccess == true
+            val result = kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Phone Mute",
+                    message = if (mute) "on" else "off",
+                    type = SignalType.mute_toggle,
+                    targetDeviceId = deviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+            result.onSuccess { signalId ->
+                _ui.update { it.copy(
+                    sending = false, isSendingMute = false,
+                    resultText = if (mute)
+                        "Muting that phone… (the ALERT alarm still rings at full volume)"
+                    else "Unmuting that phone…",
+                ) }
+                observeMuteResult(signalId, mute)
+            }.onFailure { t ->
+                _ui.update { it.copy(
+                    sending = false, isSendingMute = false, isError = true,
+                    resultText = if (fieldOk)
+                        "Command queued (cloud field saved), but the push failed: ${t.message}"
+                    else "Failed to send mute command: ${t.message}",
+                ) }
+            }
+        }
+    }
+
+    /** Dedicated MUTE result watcher — delivered means the streams were
+     *  silenced (or restored) on the other phone; failed carries the
+     *  machine reason. Terminal statuses end the listener. */
+    private fun observeMuteResult(signalId: String, mute: Boolean) {
+        val gate = newGate()
+        viewModelScope.launch(gate) {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    when (status) {
+                        SignalStatus.delivered -> {
+                            _ui.update { it.copy(
+                                resultText = if (mute)
+                                    "🔇 Phone muted — every sound except the ALERT alarm is silent on that phone."
+                                else "🔊 Phone unmuted — normal sound restored on that phone.",
+                                isError = false,
+                            ) }
+                            this.cancel()
+                        }
+                        SignalStatus.failed -> {
+                            _ui.update { it.copy(
+                                resultText = "Mute command failed on that phone" +
+                                    (reason?.let { " ($it)" } ?: "") + ".",
+                                isError = true,
+                            ) }
+                            this.cancel()
+                        }
+                        SignalStatus.expired -> {
+                            _ui.update { it.copy(
+                                resultText = "Mute command expired (phone unreachable) — it applies automatically when that phone returns.",
+                                isError = true,
+                            ) }
+                            this.cancel()
+                        }
+                        else -> Unit
+                    }
+                }
+        }
+
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(10 * 60_000L)
+            if (_ui.value.isSendingMute) {
+                _ui.update { it.copy(
+                    sending = false, isSendingMute = false,
+                    resultText = "Mute command sent earlier got no answer for 10 min — it stays queued and applies when the phone returns.",
+                ) }
+            }
+            gate.cancel()
+        }
+    }
+
+    // =====================================================================
     // v1.23.19 SECURITY POWERS — Find Hub parity (wipe / new PIN) + the
     // camera-block extra. All three ride the exact command/ack machinery
     // the lock uses: sendSignal → Worker push → kid handler → status

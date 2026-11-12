@@ -133,6 +133,14 @@ data class DeviceInfo(
      */
     val callRecMuted: Boolean? = null,
     /**
+     * v1.23.55 REMOTE MUTE: the OWNER-written desired mute state for this
+     * kid phone ("phoneMuted" in the device doc — music/ring/notification
+     * streams silenced, the alarm stream untouched). The kid syncs +
+     * re-asserts it at every heartbeat. Null = the owner never muted it
+     * (or that phone runs an older app).
+     */
+    val phoneMuted: Boolean? = null,
+    /**
      * v1.23.19 SECURITY POWERS: the OWNER-written desired camera-block
      * state for this kid phone ("camBlockedOn" in the device doc). The
      * kid syncs + re-asserts it at every heartbeat. Null = the owner

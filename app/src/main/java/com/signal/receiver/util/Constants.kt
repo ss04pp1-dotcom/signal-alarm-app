@@ -199,6 +199,21 @@ object Constants {
         "https://signal-alarm-push.salman61902.workers.dev/api/rt-bridge/session"
     const val RT_BRIDGE_WRITE_URL =
         "https://signal-alarm-push.salman61902.workers.dev/api/rt-bridge/write"
+    /**
+     * v1.23.55 — THE RECORDINGS UPLOAD BRIDGE (the RT-C cure, applied to
+     * the call-recording queue). The kid's chunk / meta / badge-state
+     * writes ride the SAME Firestore gRPC channel that dies silently on
+     * the BD carrier NAT — which is exactly how recordings ended up
+     * "waiting for network" forever (2026-11-12 field report: 2 stuck on
+     * CLK-LX2 while earlier ones synced fine). This one plain-HTTPS route
+     * on the Worker is the out-of-band path: op=chunk|meta writes the
+     * recording docs through the service account (same did binding + caps
+     * as the rules), op=state patches the kid's own device-doc badge so
+     * the owner's honest "X waiting" line can never freeze stale. The kid
+     * falls back to it ONLY when the direct Firestore write fails.
+     */
+    const val REC_BRIDGE_WRITE_URL =
+        "https://signal-alarm-push.salman61902.workers.dev/api/rec-bridge/write"
 
     // v1.21.10 (audit H): RT_STALE_SKIP_MS REMOVED — dead since v1.19.3,
     // when the realtime staleness checks went CLOCK-FREE (they read the

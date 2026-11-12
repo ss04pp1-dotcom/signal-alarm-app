@@ -117,21 +117,32 @@ object CallRecController {
 
     /**
      * The every-wake-path hook (SignalApp.presenceTick, kid flavor):
-     *  1. sync the local flag from the owner's callRecOn device-doc field
-     *     (the slow path that survives a missed/offline toggle signal);
-     *  2. (un)register the watcher accordingly;
-     *  3. nudge the upload worker (it also self-re-arms on its own
-     *     network constraint, this catches fresh files);
+     *  1. nudge the upload worker FIRST (v1.23.55 reorder — it is local +
+     *     idempotent, so a stalled device-doc read below can no longer
+     *     eat the tick's whole 20 s budget and starve the upload re-arm);
+     *  2. sync the local flag from the owner's callRecOn device-doc field
+     *     (the slow path that survives a missed/offline toggle signal —
+     *     v1.23.55: the read is BOUNDED at 8 s, the BD-NAT stall class);
+     *  3. (un)register the watcher accordingly;
      *  4. report the queue depth + ROM-mute diagnostic into the device doc
-     *     so the owner's Call Recordings card stays honest.
+     *     so the owner's Call Recordings card stays honest — with the
+     *     /api/rec-bridge HTTPS fallback when the direct write stalls
+     *     (the badge-freeze half of the 2026-11-12 stuck-recording report).
      * Never throws; bounded by the caller's withTimeoutOrNull.
      */
     suspend fun ensure(app: SignalApp, deviceId: String) {
         if (!AppMode.KID) return
         runCatching {
-            // (1) owner's desired state — applied only when the field is
-            // present; absent means the owner never toggled it.
-            val desired = app.firestoreRepository.readDeviceCallRecOn(deviceId)
+            // (1) upload nudge FIRST — cheap, local, always safe.
+            val enabledBefore = app.settingsStore.data.first().callRecEnabled
+            if (enabledBefore) CallRecUploadWorker.enqueue(app)
+
+            // (2) owner's desired state — applied only when the field is
+            // present; absent means the owner never toggled it. Bounded so
+            // a black-holed read cannot starve steps (3)+(4).
+            val desired = kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                app.firestoreRepository.readDeviceCallRecOn(deviceId)
+            }
             if (desired != null) {
                 val s = app.settingsStore.data.first()
                 if (s.callRecEnabled != desired) {
@@ -141,20 +152,20 @@ object CallRecController {
             }
             val enabled = app.settingsStore.data.first().callRecEnabled
 
-            // (2) watcher state follows the flag.
+            // (3) watcher state follows the flag.
             if (enabled) start(app) else stop()
 
             if (enabled) {
-                // (3) upload nudge — the worker is network-constrained and
-                // idempotent, so this is always safe.
+                // (1-again) upload nudge — idempotent; covers the case the
+                // flag just flipped on.
                 CallRecUploadWorker.enqueue(app)
-                // (4) honest state for the owner's card.
+                // (4) honest state for the owner's card (direct-then-bridge).
                 val pending = CallRecStore.pendingCount(app)
                 CallRecStore.sweepOrphans(app)
                 // v1.23.33 (audit M-43): pref-backed (a fresh process used
                 // to reset the badge to "not muted" until the next call).
                 lastMuted = mutedFromPrefs(app)
-                app.firestoreRepository.mergeCallRecState(deviceId, pending, lastMuted)
+                RecBridge.mergeStateResilient(app, deviceId, pending, lastMuted)
             }
         }.onFailure {
             Log.w(TAG, "ensure failed (non-fatal): ${it.message}")

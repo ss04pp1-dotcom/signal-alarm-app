@@ -15,8 +15,8 @@ import com.signal.receiver.SignalApp
 import com.signal.receiver.util.CallRec
 import com.signal.receiver.util.PayloadCrypto
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.RandomAccessFile
 
@@ -175,10 +175,17 @@ class CallRecUploadWorker(
                         break
                     }
                     val payload = PayloadCrypto.encryptToPayload(buf)
-                    val written = withTimeoutOrNull(60_000L) {
-                        app.firestoreRepository.writeCallRecChunk(entry.recId, seq, payload)
-                    }
-                    if (written == null || written.isFailure) {
+                    // v1.23.55: DIRECT-THEN-BRIDGE (the RT-C cure for this
+                    // queue). The old plain 60 s write rode the shared
+                    // Firestore gRPC channel — the exact channel the
+                    // realtime post-mortems proved dies silently on this
+                    // carrier's NAT — so a stuck recording burned every
+                    // attempt and stayed "waiting for network" forever.
+                    // The resilient wrapper tries the direct write first
+                    // (healthy path pays nothing) and escalates to the
+                    // Worker's plain-HTTPS /api/rec-bridge on failure.
+                    val written = RecBridge.writeChunkResilient(app, entry.recId, seq, payload)
+                    if (written.isFailure) {
                         failed = true
                         break
                     }
@@ -211,10 +218,8 @@ class CallRecUploadWorker(
                 src = entry.src,
                 createdAt = System.currentTimeMillis(),
             )
-            val metaWritten = withTimeoutOrNull(60_000L) {
-                app.firestoreRepository.createCallRecMeta(meta)
-            }
-            if (metaWritten != null && metaWritten.isSuccess) {
+            val metaWritten = RecBridge.createMetaResilient(app, meta)
+            if (metaWritten.isSuccess) {
                 // SENT — the local copy goes, exactly per the owner's spec.
                 CallRecStore.remove(applicationContext, entry.recId)
                 if (file !== reportedFile) runCatching { file.delete() }
@@ -224,6 +229,21 @@ class CallRecUploadWorker(
                 Log.w(TAG, "meta upload failed for ${entry.recId} — will retry (chunks are idempotent)")
             }
         }
+        // v1.23.55: the honest badge refresh after EVERY pass (direct
+        // write, bridge fallback inside). The 2026-11-12 field report's
+        // "2 recordings still waiting" line was a STALE badge: the kid
+        // had already uploaded them once the bridge existed, but the
+        // badge write rode the dead channel and the owner's card never
+        // learned. Best-effort — a failure here only delays the badge to
+        // the next presence tick.
+        runCatching {
+            val myDid = app.settingsStore.data.first().deviceId
+            if (myDid.isNotBlank()) {
+                val pendingNow = CallRecStore.pendingCount(applicationContext)
+                val mutedNow = CallRecController.mutedFromPrefs(applicationContext)
+                RecBridge.mergeStateResilient(app, myDid, pendingNow, mutedNow)
+            }
+        }.onFailure { Log.w(TAG, "post-pass badge refresh failed: ${it.message}") }
         return@withContext if (remaining == 0) Result.success() else Result.retry()
     }
 

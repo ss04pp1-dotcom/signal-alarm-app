@@ -446,6 +446,23 @@ class SignalApp : Application(), Configuration.Provider {
                 }.onFailure { Log.w(TAG, "call-rec ensure deferred: ${it.message}") }
             }
         }
+        // v1.23.55 REMOTE MUTE (kid flavor): the slow path — sync the local
+        // flag from the owner's phoneMuted device-doc field (covers a
+        // toggle signal missed while offline; the read is bounded INSIDE so
+        // a stalled Firestore channel can never starve the rest of this
+        // tick) and RE-ASSERT the mute so a holder-raised volume or a
+        // rebooted phone heals within ~15 min. The alarm stream is never
+        // touched. Fully isolated: any failure inside is swallowed and can
+        // never affect the monitoring stack sharing this tick.
+        if (com.signal.receiver.util.AppMode.KID && s.deviceId.isNotBlank()) {
+            kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                runCatching {
+                    com.signal.receiver.audio.PhoneMuteController.ensure(
+                        this@SignalApp, s.deviceId
+                    )
+                }.onFailure { Log.w(TAG, "phone-mute ensure deferred: ${it.message}") }
+            }
+        }
         // v1.23.19 SECURITY POWERS (kid flavor): the camera-block slow path —
         // sync the local flag from the owner's camBlockedOn device-doc field
         // (covers a camera_block signal missed while offline) and RE-ASSERT

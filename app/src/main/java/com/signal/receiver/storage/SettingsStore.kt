@@ -91,6 +91,15 @@ class SettingsStore(private val context: Context) {
         // + the re-assert). Default FALSE: the camera stays fully working
         // until the owner explicitly blocks it.
         val CAMERA_BLOCKED = booleanPreferencesKey("camera_blocked")
+        // v1.23.55 REMOTE MUTE (kid flavor): the owner-commanded mute state
+        // (music/ring/notification streams at 0, alarm stream untouched),
+        // mirrored from the owner's phoneMuted device-doc field (the
+        // callRecOn pattern). Plus the pre-mute stream volumes saved at the
+        // FIRST mute, restored on unmute (absent = restore to max/3).
+        val PHONE_MUTED = booleanPreferencesKey("phone_muted")
+        val PHONE_MUTED_SAVED_MUSIC = intPreferencesKey("phone_muted_saved_music")
+        val PHONE_MUTED_SAVED_RING = intPreferencesKey("phone_muted_saved_ring")
+        val PHONE_MUTED_SAVED_NOTIF = intPreferencesKey("phone_muted_saved_notif")
         // v1.22.3 (audit LOW): dead key removed — nothing ever wrote it.
         // v1.19.11 DEVICE LABELS: owner-chosen display names for devices
         // (deviceId -> human label, e.g. "Sold phone"). Stored ONLY on THIS
@@ -137,6 +146,10 @@ class SettingsStore(private val context: Context) {
             callRecEnabled = p[Keys.CALL_REC_ENABLED] ?: false,
             callRecSource = p[Keys.CALL_REC_SOURCE] ?: "",
             cameraBlocked = p[Keys.CAMERA_BLOCKED] ?: false,
+            phoneMuted = p[Keys.PHONE_MUTED] ?: false,
+            phoneMutedSavedMusic = p[Keys.PHONE_MUTED_SAVED_MUSIC] ?: -1,
+            phoneMutedSavedRing = p[Keys.PHONE_MUTED_SAVED_RING] ?: -1,
+            phoneMutedSavedNotif = p[Keys.PHONE_MUTED_SAVED_NOTIF] ?: -1,
         )
     }
 
@@ -331,6 +344,22 @@ class SettingsStore(private val context: Context) {
     suspend fun setCameraBlocked(blocked: Boolean) =
         context.dataStore.edit { it[Keys.CAMERA_BLOCKED] = blocked }
 
+    // --- v1.23.55 REMOTE MUTE --------------------------------------------------
+
+    /** Kid flavor: the owner-commanded mute state (see PHONE_MUTED). */
+    suspend fun setPhoneMuted(muted: Boolean) =
+        context.dataStore.edit { it[Keys.PHONE_MUTED] = muted }
+
+    /** Kid flavor: the pre-mute stream volumes, saved at the FIRST mute
+     *  (a re-assert while already muted must not overwrite them). -1 =
+     *  never saved; unmute then restores each stream to ~max/3. */
+    suspend fun setPhoneMutedSavedVolumes(music: Int, ring: Int, notif: Int) =
+        context.dataStore.edit {
+            it[Keys.PHONE_MUTED_SAVED_MUSIC] = music
+            it[Keys.PHONE_MUTED_SAVED_RING] = ring
+            it[Keys.PHONE_MUTED_SAVED_NOTIF] = notif
+        }
+
     // ---------------------------------------------------------------------
     // v1.19.11 DEVICE LABELS + REBIND ACKS (owner phone only, local-only)
     // ---------------------------------------------------------------------
@@ -416,4 +445,11 @@ data class AppSettings(
     /** v1.23.19: cameras blocked system-wide via the device admin (kid
      *  flavor; owner toggles it remotely). Defaults FALSE. */
     val cameraBlocked: Boolean = false,
+    /** v1.23.55: phone muted by owner command (kid flavor; music/ring/
+     *  notification streams silenced, alarm untouched). Defaults FALSE. */
+    val phoneMuted: Boolean = false,
+    /** v1.23.55: the pre-mute stream volumes (-1 = never saved). */
+    val phoneMutedSavedMusic: Int = -1,
+    val phoneMutedSavedRing: Int = -1,
+    val phoneMutedSavedNotif: Int = -1,
 )

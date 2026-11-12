@@ -337,6 +337,8 @@ data class SenderUiState(
     val notifEntries: List<NotifEntry> = emptyList(),
     /** v1.9.0 remote LOCK feedback ("locking…" while the command travels). */
     val isSendingLock: Boolean = false,
+    /** v1.23.55 REMOTE MUTE feedback ("muting…" while the command travels). */
+    val isSendingMute: Boolean = false,
     val targetLat: Double? = null,
     val targetLng: Double? = null,
     /** v1.19.11: owner-chosen display names (deviceId -> label), local-only. */

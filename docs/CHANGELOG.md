@@ -3,6 +3,101 @@
 Every release's full notes live here, newest first. The README keeps
 only the durable project documentation.
 
+## v1.23.55 — THE OWNER'S FOUR: fewer realtime buttons, REMOTE MUTE, alarm-only-full-volume, and the stuck-recordings cure (versionCode 173)
+
+The owner's 2026-11-12 19:22/19:25 field reports, verbatim: "Realtime e
+hudai eto feature er dorkar nai… 2 camera option bad deu akbare
+remove… bad diye mute option jog koro… ar shudhu matro alarm er sound
+jor kore full hobe ar kono sound full hobe na… recording e dekho akhono
+pending ase." Four changes, exactly that.
+
+**1 — CAMERA (RT) and BACK CAM (RT) REMOVED from the LIVE VIEW card.**
+The two camera-only realtime buttons are gone ("remove akbare"). No
+capability was lost: VIDEO CALL still carries the front camera, and its
+FLIP CAMERA control reaches the back lens mid-call; the kid's
+`KIND_CAMERA` / `KIND_BACK_CAMERA` engine branches and the
+`rt_camera` / `rt_back_camera` wire types stay for old-owner compat.
+
+**2 — REMOTE MUTE (in their place).** A new `mute_toggle` signal (the
+callrec_toggle shape: message "on"/"off", device-doc field `phoneMuted`
+as the slow-path source of truth, presence-tick ensure + re-assert so a
+missed signal or a raised volume heals within ~15 min) zeroes the kid
+phone's MUSIC / RING / NOTIFICATION streams. The ALARM stream is never
+touched, and in-call volume is untouched — the holder can still hear
+their calls. The button lives exactly where the camera buttons were,
+shows live state from the device doc ("PHONE MUTED — UNMUTE" in red
+when active), and rides the lockNow command/ack machinery with a
+dedicated 10-min observer.
+
+**3 — ONLY THE ALERT ALARM PLAYS AT FULL VOLUME.**
+`AlarmAudioManager.applyAlarmStreamVolume` now forces STREAM_ALARM to
+max on every alarm (pre-alarm level saved and restored on stop — the
+v1.22.25 plumbing). This reverses v1.23.33's M-49 "lift a silenced
+stream to 1/3" policy by explicit owner order; LIMITATIONS §9
+rewritten. On the other side of the rule, `RtAudioRoute.apply` no
+longer forces STREAM_VOICE_CALL + STREAM_MUSIC to MAX in speaker mode
+— both routes now cap at voice 90% / music 60% (the earpiece ratios),
+and the two "MAIN SPEAKER at full volume" UI texts now say "(volume
+capped)". Kid-side Quran playback, recording playback and notification
+sounds never forced volume and stay as they were.
+
+**4 — THE STUCK-RECORDINGS CURE: /api/rec-bridge (RT-C's cure, applied
+to the call-recording queue).** The 19:25 report's "2 recordings still
+on that phone, waiting for network" was the realtime disease in a
+different organ: every chunk / meta / badge write rides the SAME
+Firestore gRPC channel that dies silently on the BD carrier NAT, so a
+stuck recording burned every 60 s attempt forever, WorkManager's
+CONNECTED constraint never re-armed (the carrier link is up), and the
+honest badge write died with the channel — the owner's line stayed
+stale even after a fix. v1.23.55 gives the queue the out-of-band
+escape v1.23.54 gave realtime: `RecBridge` (kid side) tries the direct
+write first (healthy path pays nothing, 30 s bound) and escalates to
+one plain-HTTPS call to the Worker's new `/api/rec-bridge/write`
+(`op=chunk|meta|state`). The Worker re-implements the rules because the
+service account bypasses them: kid role + did claim required, the did
+stamped from the TOKEN (a forged body did is ignored), chunk doc ids
+pinned to `^{recId}__c{seq}$`, data < 900k, every meta field capped
+exactly like `recMetaForKid()`, `status` pinned to 'ready' server-side,
+and `op=state` can only patch `callRecPending`/`callRecMuted` on the
+caller's OWN device doc. 300 req/5 min per did + App Check + the route
+ceiling. Kid-side wiring: the upload worker's chunk/meta writes and the
+badge merges are all direct-then-bridge now; `CallRecController.ensure`
+enqueues the upload worker FIRST (a stalled device-doc read can no
+longer starve the re-arm) and bounds its flag read at 8 s; the worker
+refreshes the badge after every pass. Owner side: a manual SYNC NOW
+with something waiting fires a `wake_nudge` push (FCM high priority ->
+presence tick -> upload re-arm, bridge handles the dead channel) and
+then re-pulls in a bounded loop (5 passes x 30 s) so the owner does not
+have to hammer the button. The 2 stuck CLK-LX2 recordings drain on the
+kid app's next wake after both phones update.
+
+Tests: +13 worker (rec-bridge.mjs: role gate, token did-stamping vs
+forged body did, chunk/meta/state caps + shapes, pinned status, own-doc
+state patch, same-shape 404) +5 JVM (RecBridgeBodyTest: wire contracts
+and the client-side caps mirroring the rules); rec-bridge added to the
+CI deploy gate.
+
+Also shipped: the SYNC NOW button no longer lies about a stale badge
+(badge writes are resilient), and the LIVE fallback audio rides the
+same capped route as realtime (one `RtAudioRoute` change covers both).
+
+## v1.23.54 — RT-C: the HTTPS signaling bridge (versionCode 172)
+
+The 17:32 field report closed the loop on v1.23.53: the SAME "never
+received this phone's connection answer" verdict with kidDiag frozen at
+its first line while 27 relay candidates were WRITTEN — the kid's
+Firestore gRPC channel died mid-handshake on the BD carrier NAT, and
+every cure (kick ladder, honest diag, terminal status) rode the same
+dead transport. RT-C adds the out-of-band path: two plain-HTTPS Worker
+endpoints (`/api/rt-bridge/session` reads the session doc with the same
+did-binding as the rules; `/api/rt-bridge/write` accepts ONLY the
+kid's kidDiag / status / stopReason at the kid-aware-9 caps) and five
+resilient wrappers on the kid side (`readSessionResilient`,
+`getOwnerIceResilient`, `setKidDiagResilient`, `setStatusResilient`,
+`endSessionResilient`) — direct Firestore first, ONE bridge call on
+failure, all 20 RealtimeService call sites switched. Full rationale in
+the v1.23.54 commit message.
+
 ## v1.23.53 — RT-A + RT-B: the field root cause and the 10-minute cap
 
 Two changes the owner's 2026-11-12 field reports demanded directly, on

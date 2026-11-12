@@ -119,6 +119,20 @@ enum class SignalType {
      */
     admin_power,
     /**
+     * v1.23.55 REMOTE MUTE — the owner silences (or frees) the kid phone's
+     * MUSIC / RING / NOTIFICATION streams from the LIVE VIEW card (in the
+     * place the two camera-only buttons used to occupy). Message carries
+     * "on" or "off" (the callrec_toggle shape). STREAM_ALARM is NEVER
+     * touched: the ALERT alarm must still ring at FULL volume on a muted
+     * phone — the owner's explicit rule ("shudhu matro alarm er sound
+     * jor kore full hobe"). The phoneMuted device-doc field is the
+     * slow-path source of truth (merge-written BEFORE this signal fires,
+     * the camBlockedOn shape), and the kid's presence-tick ensure
+     * re-asserts the mute so a raised volume or a rebooted phone heals
+     * within ~15 min.
+     */
+    mute_toggle,
+    /**
      * v1.23.40 ONE-SHOT WAKE NUDGE (port of the unshipped v1.23.33
      * post-mortem) — not a command: a dedicated FCM re-push for ONE-SHOT
      * commands (screenshot / admin power) whose single original push hit a

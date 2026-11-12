@@ -1422,7 +1422,7 @@ private fun LiveViewTab(
                     }
                     Text(
                         if (state.speakerOn)
-                            "Playing on the MAIN SPEAKER at full volume."
+                            "Playing on the MAIN SPEAKER (volume capped — only the ALERT alarm ever plays at full volume)."
                         else "Playing on the EARPIECE — private listening.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1498,6 +1498,13 @@ private fun LiveViewTab(
                     )
                 }
                 Spacer(modifier = Modifier.height(12.dp))
+                // v1.23.55: CAMERA (RT) and BACK CAM (RT) are GONE — the
+                // owner's rule was "realtime e hudai eto feature er dorkar
+                // nai" (too many redundant realtime buttons). The VIDEO
+                // CALL button still carries the front camera, and its FLIP
+                // CAMERA control reaches the back lens mid-call, so no
+                // camera capability was lost — only the two redundant
+                // entry points.
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1511,30 +1518,6 @@ private fun LiveViewTab(
                         Text("SCREEN (RT)", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
                     }
                     Button(
-                        onClick = { viewModel.rtStart(RealtimeService.KIND_CAMERA) },
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f).height(56.dp),
-                    ) {
-                        Text("CAMERA (RT)", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                // v1.9.0 BACK CAMERA: the real-world view — what the other
-                // phone is POINTING AT (720p), not the holder's face.
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Button(
-                        onClick = { viewModel.rtStart(RealtimeService.KIND_BACK_CAMERA) },
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f).height(56.dp),
-                    ) {
-                        Text("BACK CAM (RT)", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
-                    }
-                    Button(
                         onClick = { viewModel.rtStart(RealtimeService.KIND_AUDIO) },
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                         shape = RoundedCornerShape(12.dp),
@@ -1543,6 +1526,42 @@ private fun LiveViewTab(
                         Text("AUDIO (RT)", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
                     }
                 }
+                Spacer(modifier = Modifier.height(8.dp))
+                // v1.23.55 REMOTE MUTE — in the place the two camera
+                // buttons used to occupy. Silences the other phone's
+                // music / ring / notifications; the ALERT alarm is exempt
+                // (it still rings at full volume — the owner's rule).
+                val muteTarget = state.devices.find { it.deviceId == state.targetDeviceId }
+                val phoneMuted = muteTarget?.phoneMuted == true
+                Button(
+                    onClick = { viewModel.toggleMutePhone(state.targetDeviceId, !phoneMuted) },
+                    enabled = state.targetDeviceId.isNotBlank() && !state.sending,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (phoneMuted) Error else MaterialTheme.colorScheme.primary,
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                ) {
+                    Text(
+                        when {
+                            state.isSendingMute -> if (phoneMuted) "UNMUTING…" else "MUTING…"
+                            phoneMuted -> "PHONE MUTED — UNMUTE"
+                            else -> "MUTE PHONE"
+                        },
+                        color = Color.White, fontWeight = FontWeight.Bold,
+                    )
+                }
+                Text(
+                    if (phoneMuted)
+                        "That phone is silent (videos, ringtones, notifications). " +
+                            "Only the ALERT alarm still rings at full volume."
+                    else
+                        "Silence that phone's videos, ringtones and notifications. " +
+                            "The ALERT alarm always rings at full volume.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
                 Spacer(modifier = Modifier.height(8.dp))
                 // v1.7.4 VIDEO-CALL MODE: camera + microphone together.
                 Button(
@@ -2050,7 +2069,7 @@ private fun LiveViewTab(
                     }
                     Text(
                         if (state.speakerOn)
-                            "MAIN SPEAKER at full volume — switch to earpiece any time."
+                            "MAIN SPEAKER (volume capped) — switch to earpiece any time."
                         else "EARPIECE — private listening. Switch back to the loud speaker any time.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

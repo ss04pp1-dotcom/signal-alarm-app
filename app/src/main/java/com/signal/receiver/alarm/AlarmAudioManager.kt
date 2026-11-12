@@ -33,9 +33,11 @@ import com.signal.receiver.util.Constants
  *
  * KNOWN LIMITATIONS (documented in docs/LIMITATIONS.md):
  *
- * - v1.22.3: the alarm stream volume is set from the owner's persisted
- *   Alarm Volume setting on every alarm (default 100% = the old forced-MAX
- *   behavior). A setting of 0% is honored as a deliberately silent alarm.
+ * - v1.23.55 (the owner's rule): the alarm stream is forced to MAX on
+ *   every alarm and restored to the pre-alarm level on stop. This is the
+ *   ONE sound the app ever forces loud — every other app sound is capped
+ *   below max (see RtAudioRoute). The v1.22.3..v1.23.33 percent / floor
+ *   behaviors are gone by explicit owner order.
  * - On devices running a vendor ROM that silently kills background services,
  *   playback may stop. Battery optimization exemption + DND access reduce but
  *   do not eliminate this.
@@ -186,17 +188,16 @@ class AlarmAudioManager(
     }
 
     /**
-     * v1.23.33 (audit M-49): the DOCUMENTED §9 policy, implemented at last.
-     * LIMITATIONS.md has promised since v1.22.x that the app "does NOT
-     * raise the alarm volume to maximum silently — only from 0 to ~1/3 of
-     * max on the first alarm". The code did the opposite: it set the alarm
-     * stream to the owner's percent (default 70) on EVERY alarm,
-     * overriding the holder's explicit alarm-stream choice (and LOWERING
-     * it when they kept it high). Now: a SILENCED (0) stream is lifted to
-     * ~1/3 of max — audible, never max, never the owner percent; any
-     * non-zero configured level is the user's own choice and stands.
-     * [volumePercent] stays in the signature (the Settings slider) but no
-     * longer overrides a configured level.
+     * v1.23.55 (THE OWNER'S RULE): the ALERT alarm is the ONE sound this
+     * app ever forces to FULL volume — "shudhu matro alarm er sound
+     * jor kore full hobe, ar kono sound full hobe na". The M-49
+     * "only lift a silenced stream to ~1/3" compromise is REVERSED by
+     * explicit owner order: the alarm stream goes to MAX on every alarm
+     * so a muted or low-volume phone still hears the siren. The pre-alarm
+     * level is still saved here and restored on stop (v1.22.25), so a
+     * normal phone ends up exactly where it started.
+     * [volumePercent] stays in the signature (call-site compat) but no
+     * longer tempers anything: full means full.
      */
     private fun applyAlarmStreamVolume(volumePercent: Int) {
         val am = audioManager
@@ -208,15 +209,12 @@ class AlarmAudioManager(
             am.getStreamVolume(AudioManager.STREAM_ALARM)
         }.getOrDefault(-1)
         savedStreamVolume = current
-        if (current == 0) {
-            val floor = (max / 3).coerceAtLeast(1).coerceAtMost(max)
-            runCatching {
-                am.setStreamVolume(
-                    AudioManager.STREAM_ALARM,
-                    floor,
-                    0, // no UI flag (silent)
-                )
-            }
+        runCatching {
+            am.setStreamVolume(
+                AudioManager.STREAM_ALARM,
+                max, // FULL — the owner's rule; only the alarm ever gets this
+                0, // no UI flag (silent)
+            )
         }
     }
 

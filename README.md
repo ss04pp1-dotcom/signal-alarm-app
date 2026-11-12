@@ -211,7 +211,7 @@ SignalReceiver/
 | NOTIFICATION REPORT (48 H) (v1.9.0) | WhatsApp / Messenger / every app's notifications from a local 48 h buffer, encrypted, cloud copy wiped after receive |
 | APP USAGE (24 H) | top 20 apps by foreground minutes (Usage access) |
 | LIVE AUDIO / VIDEO / SCREEN | near-live chunked streams |
-| REALTIME SCREEN / CAMERA / BACK CAM / AUDIO / VIDEO CALL / SCREEN CAST | direct WebRTC P2P sessions (~0.2 s latency) |
+| REALTIME SCREEN / AUDIO / VIDEO CALL / SCREEN CAST + REMOTE MUTE | direct WebRTC P2P sessions (~0.2 s latency) + silence the phone (music/ring/notifications; alarm exempt) |
 
 If a command fails on the receiver (permission revoked, accessibility service
 off, Android < 11 for screenshots), the sender shows a failed status instead of

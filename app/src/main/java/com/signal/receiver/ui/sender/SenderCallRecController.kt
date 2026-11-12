@@ -44,7 +44,11 @@ internal class SenderCallRecController(
     // =====================================================================
 
     /** Auto pass on open: receive + save every cloud recording, then wipe
-     *  the cloud copies. Manual SYNC runs the exact same code. */
+     *  the cloud copies. Manual SYNC runs the exact same code — and, since
+     *  v1.23.55, also unsticks the kid side: when recordings are still
+     *  waiting, it fires a wake_nudge push (the kid's FCM -> presence tick
+     *  -> upload re-arm with the HTTPS bridge fallback) and then re-pulls
+     *  in a bounded loop, so the owner does not have to hammer SYNC NOW. */
     fun syncCallRecordings(manual: Boolean = false) {
         if (readState().callRecSyncing) return
         if (!manual && readState().callRecs.isNotEmpty()) {
@@ -53,10 +57,9 @@ internal class SenderCallRecController(
         }
         scope.launch {
             updateState { it.copy(callRecSyncing = true) }
-            runCatching {
+            try {
                 val res = com.signal.receiver.calls.rec.CallRecSync.syncOnce(app)
                 updateState { it.copy(
-                    callRecSyncing = false,
                     callRecCloudWaiting = res.waiting,
                     callRecs = com.signal.receiver.calls.rec.OwnerCallRecStore.list(app),
                     resultText = if (manual || res.received > 0 || res.cleanedOnly > 0) {
@@ -67,12 +70,66 @@ internal class SenderCallRecController(
                     } else readState().resultText,
                     isError = false,
                 ) }
-            }.onFailure {
+
+                // v1.23.55 — the kid-side unstick. "Waiting" means the meta's
+                // last chunk never arrived (a stalled direct upload on the
+                // kid) and/or the device-doc badge still counts files there.
+                // A manual SYNC NOW now (a) tells the kid phone to upload
+                // RIGHT NOW (wake_nudge: pure high-priority push, presence
+                // tick, upload re-arm — the bridge handles the dead gRPC
+                // channel) and (b) re-pulls in a bounded loop until the
+                // queue drains or the passes run out. Older kid apps just
+                // wake + retry their direct path — harmless either way.
+                val targetId = readState().targetDeviceId
+                val pendingBadge = readState().devices
+                    .find { it.deviceId == targetId }?.callRecPending ?: 0
+                if (manual && targetId.isNotBlank() && (res.waiting > 0 || pendingBadge > 0)) {
+                    runCatching {
+                        kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                            app.firestoreRepository.sendSignal(
+                                title = "Recording sync",
+                                message = "nudge",
+                                type = SignalType.wake_nudge,
+                                targetDeviceId = targetId,
+                            )
+                        }
+                    }.onFailure {
+                        android.util.Log.w("SenderCallRec", "sync nudge failed: ${it.message}")
+                    }
+                    updateState { it.copy(
+                        resultText = "Told the other phone to upload its waiting recording(s) now — receiving…",
+                        isError = false,
+                    ) }
+                    // The kid needs the FCM + its stalled 30 s direct
+                    // attempt + the bridge hop; one pass every 30 s, max 5.
+                    var passes = 0
+                    while (passes < 5) {
+                        kotlinx.coroutines.delay(30_000L)
+                        passes++
+                        val again = runCatching {
+                            com.signal.receiver.calls.rec.CallRecSync.syncOnce(app)
+                        }.getOrNull() ?: continue
+                        updateState { it.copy(
+                            callRecCloudWaiting = again.waiting,
+                            callRecs = com.signal.receiver.calls.rec.OwnerCallRecStore.list(app),
+                            resultText = if (again.waiting == 0 && again.received == 0)
+                                "Recording queue on the other phone is clear."
+                            else if (again.waiting == 0)
+                                "All recordings received — the other phone's queue is clear."
+                            else
+                                "Still waiting on ${again.waiting} recording(s) from the other phone…",
+                            isError = false,
+                        ) }
+                        if (again.waiting == 0) break
+                    }
+                }
+            } catch (t: Throwable) {
                 updateState { it.copy(
-                    callRecSyncing = false,
-                    resultText = "Call recording sync failed: ${it.message ?: "unknown error"}",
+                    resultText = "Call recording sync failed: ${t.message ?: "unknown error"}",
                     isError = true,
                 ) }
+            } finally {
+                updateState { it.copy(callRecSyncing = false) }
             }
         }
     }

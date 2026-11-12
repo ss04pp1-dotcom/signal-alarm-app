@@ -488,6 +488,21 @@ async function fsPatchFields(projectId, token, path, fields) {
   }
 }
 
+/** v1.23.55: create-or-replace a document (the SDK set() semantics — no
+ *  updateMask, the given fields become the WHOLE doc; creates when the
+ *  doc is absent). Used by /api/rec-bridge for the kid's idempotent
+ *  recording chunk + meta writes. */
+async function fsSetDoc(projectId, token, path, fields) {
+  const res = await fetch(fsBase(projectId) + '/' + path, {
+    method: 'PATCH',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields }),
+  });
+  if (!res.ok) {
+    throw new Error('firestore_set_failed: ' + res.status + ' ' + (await res.text()).slice(0, 200));
+  }
+}
+
 /**
  * v1.19.1 — run a Firestore structured query (equality filters only in our
  * usage, so the auto single-field indexes serve it — no composite index
@@ -2281,6 +2296,186 @@ async function handleRtBridgeWrite(request, env) {
 }
 
 // ---------------------------------------------------------------------------
+// v1.23.55 — /api/rec-bridge/write: THE RECORDINGS UPLOAD BRIDGE (the
+// RT-C cure, applied to the call-recording queue).
+//
+// THE FIELD PROBLEM (2026-11-12, CLK-LX2): the owner's MONITOR card froze
+// at "2 recordings still on that phone, waiting for network" while
+// earlier recordings synced fine. The kid's chunk / meta / badge writes
+// all ride the shared Firestore gRPC channel — the same channel the
+// realtime post-mortems proved dies silently mid-flow on this carrier's
+// NAT. A dead channel turns each write into a 60 s timeout -> infinite
+// backoff, the CONNECTED constraint never re-arms (the carrier link is
+// up; only the long-lived gRPC flow is black-holed), and the honest
+// badge write dies with it, so the owner's line stays stale forever.
+//
+// THE CURE: plain HTTPS out-of-band, one fresh request per call. The kid
+// calls this ONLY after the direct write failed (the healthy path pays
+// nothing).
+//
+// SECURITY (the rules re-implemented, because the service account
+// bypasses them — exactly the rt-bridge discipline):
+//   • caller MUST be a paired kid session (role:"kid") with a did claim;
+//   • the did is stamped by the WORKER FROM THE TOKEN — the body never
+//     supplies one, so a kid can only ever write ITS OWN docs;
+//   • op=chunk: doc id pinned to ^{recId}__c{seq}$, recId in the id-safe
+//     alphabet, data capped at the rules' 900k chars, seq 0..4095;
+//   • op=meta: doc id == recId, every field capped exactly like
+//     recMetaForKid() (number<64, name<120, dir whitelist, durSec
+//     0..14400, bytes 0..64MB, chunkCount 0..4096, format<8, src<32),
+//     status pinned to 'ready' (meta presence = complete recording);
+//   • op=state: ONLY callRecPending (0..999) + callRecMuted on the
+//     caller's OWN device doc (path did == token did), and only when that
+//     doc exists — the merge patch never touches identity fields;
+//   • App Check + per-did rate limit (300 / 5 min — generous for a burst
+//     backfill of ~28-chunk 2 h recordings, still bounded) + the
+//     route-global ceiling.
+// ---------------------------------------------------------------------------
+
+const REC_BRIDGE_LIMIT = 300; // per 5 min per did (a 2 h recording is ~28 chunks)
+const REC_BRIDGE_WINDOW_MS = 5 * 60 * 1000;
+const REC_BRIDGE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+function recBridgeStr(v, cap) {
+  return typeof v === 'string' && v.length > 0 && v.length < cap;
+}
+
+async function handleRecBridgeWrite(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+  if (verdict.role !== 'kid' || !verdict.did) {
+    return json({ error: 'forbidden: not a paired kid session' }, 403);
+  }
+  if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
+  if (!(await allowRequest(env, 'recbridge/' + verdict.did, REC_BRIDGE_LIMIT, REC_BRIDGE_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  const did = verdict.did;
+  const op = body && body.op;
+  try {
+    const token = await getAccessToken(sa);
+    const pid = sa.project_id;
+    const now = new Date().toISOString();
+
+    if (op === 'chunk') {
+      const recId = body.recId;
+      const seq = body.seq;
+      const data = body.data;
+      if (!recId || typeof recId !== 'string' || !REC_BRIDGE_ID_RE.test(recId)) {
+        return json({ error: 'Invalid recId' }, 400);
+      }
+      if (!Number.isInteger(seq) || seq < 0 || seq > 4095) {
+        return json({ error: 'Invalid seq' }, 400);
+      }
+      if (!data || typeof data !== 'string' || data.length >= 900000) {
+        return json({ error: 'Invalid data' }, 400);
+      }
+      // Idempotent create-or-replace, deterministic id — a retried chunk
+      // just re-pushes the same bytes (the app's exact set() semantics).
+      await fsSetDoc(pid, token, 'call_recordings/' + encodeURIComponent(recId) + '__c' + seq, {
+        did: { stringValue: did },
+        recId: { stringValue: recId },
+        seq: { integerValue: String(seq) },
+        data: { stringValue: data },
+        createdAt: { timestampValue: now },
+      });
+      return json({ ok: true }, 200);
+    }
+
+    if (op === 'meta') {
+      const recId = body.recId;
+      if (!recId || typeof recId !== 'string' || !REC_BRIDGE_ID_RE.test(recId)) {
+        return json({ error: 'Invalid recId' }, 400);
+      }
+      if (!recBridgeStr(body.number, 64) || !recBridgeStr(body.name, 120)) {
+        return json({ error: 'bad_field: number/name' }, 400);
+      }
+      if (!['in', 'out', 'unknown'].includes(body.dir)) {
+        return json({ error: 'bad_field: dir' }, 400);
+      }
+      const durSec = body.durSec;
+      const bytes = body.bytes;
+      const chunkCount = body.chunkCount;
+      if (!Number.isInteger(durSec) || durSec < 0 || durSec > 14400) {
+        return json({ error: 'bad_field: durSec' }, 400);
+      }
+      if (!Number.isInteger(bytes) || bytes < 0 || bytes > 67108864) {
+        return json({ error: 'bad_field: bytes' }, 400);
+      }
+      if (!Number.isInteger(chunkCount) || chunkCount < 0 || chunkCount > 4096) {
+        return json({ error: 'bad_field: chunkCount' }, 400);
+      }
+      if (!recBridgeStr(body.format, 8) || !recBridgeStr(body.src, 32)) {
+        return json({ error: 'bad_field: format/src' }, 400);
+      }
+      if (typeof body.silent !== 'boolean') {
+        return json({ error: 'bad_field: silent' }, 400);
+      }
+      // Meta LAST is the app's protocol (its presence = a complete
+      // recording); status is pinned to 'ready' server-side so the bridge
+      // can never fabricate another state.
+      await fsSetDoc(pid, token, 'call_recordings/' + encodeURIComponent(recId), {
+        did: { stringValue: did },
+        recId: { stringValue: recId },
+        status: { stringValue: 'ready' },
+        createdAt: { timestampValue: now },
+        callAt: { integerValue: String(Number.isInteger(body.callAt) && body.callAt >= 0 ? body.callAt : 0) },
+        number: { stringValue: body.number },
+        name: { stringValue: body.name },
+        dir: { stringValue: body.dir },
+        durSec: { integerValue: String(durSec) },
+        bytes: { integerValue: String(bytes) },
+        chunkCount: { integerValue: String(chunkCount) },
+        format: { stringValue: body.format },
+        silent: { booleanValue: body.silent },
+        src: { stringValue: body.src },
+        appVersion: {
+          stringValue: typeof body.appVersion === 'string' ? body.appVersion.slice(0, 31) : '',
+        },
+      });
+      return json({ ok: true }, 200);
+    }
+
+    if (op === 'state') {
+      const pending = body.pending;
+      const muted = body.muted;
+      if (!Number.isInteger(pending) || pending < 0 || pending > 999) {
+        return json({ error: 'bad_field: pending' }, 400);
+      }
+      if (typeof muted !== 'boolean') {
+        return json({ error: 'bad_field: muted' }, 400);
+      }
+      // The caller's OWN device doc only, and only when it exists (the
+      // registration oracle stays closed — same-shape 404 for missing).
+      const dev = await fsGetDoc(pid, token, 'devices/' + encodeURIComponent(did));
+      if (!dev) return json({ error: 'not_found' }, 404);
+      await fsPatchFields(pid, token, 'devices/' + encodeURIComponent(did), {
+        callRecPending: { integerValue: String(pending) },
+        callRecMuted: { booleanValue: muted },
+      });
+      return json({ ok: true }, 200);
+    }
+
+    return json({ error: 'unknown_op' }, 400);
+  } catch (error) {
+    console.error('rec-bridge/write error:', error && error.message);
+    return json({ error: 'internal_error' }, 500);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // /api/health — v1.22.14 (audit C2): a side-effect-free probe that actually
 // exercises the SERVICE_ACCOUNT path. The CI smoke's /api/send probe always
 // stopped at the auth gate (401), so a broken SERVICE_ACCOUNT secret could
@@ -2367,6 +2562,11 @@ export default {
     }
     if (path === '/api/rt-bridge/write') {
       return handleRtBridgeWrite(request, env);
+    }
+    // v1.23.55: the kid's out-of-band RECORDINGS upload bridge (the RT-C
+    // cure applied to the call-recording queue — see the handler block).
+    if (path === '/api/rec-bridge/write') {
+      return handleRecBridgeWrite(request, env);
     }
     if (request.method !== 'POST') {
       return json({ error: 'Method not allowed' }, 405);

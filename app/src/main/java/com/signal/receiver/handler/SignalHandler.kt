@@ -1254,6 +1254,27 @@ object SignalHandler {
                 }
             }
 
+            // v1.23.55 REMOTE MUTE — the owner silenced (or freed) this
+            // phone's music / ring / notification streams. Message carries
+            // "on" or "off" (the callrec_toggle shape). The ALARM stream is
+            // NEVER touched: the ALERT alarm must still ring at FULL volume
+            // on a muted phone (the owner's explicit rule). The phoneMuted
+            // device-doc field is the slow-path source of truth synced at
+            // every heartbeat, so a signal missed while offline still
+            // applies the moment the phone reconnects.
+            SignalType.mute_toggle -> {
+                val on = !signal.message.lowercase().contains("off")
+                runCatching {
+                    com.signal.receiver.audio.PhoneMuteController.apply(app, on)
+                }.onFailure {
+                    Log.e(TAG, "mute_toggle handler failed: ${it.message}")
+                    failed = true
+                    app.firestoreRepository.markSignalFailed(
+                        signal.signalId, "mute_toggle_failed"
+                    )
+                }
+            }
+
             // v1.9.0 NOTIFICATIONS — kid returns the notifications it captured
             // (WhatsApp / Messenger / everything, local 48 h buffer, encrypted
             // into this signal doc; the owner's app displays it and wipes the

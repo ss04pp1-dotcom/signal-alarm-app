@@ -27,10 +27,11 @@ import android.util.Log
  *  - API 26-30: the classic isSpeakerphoneOn route (still works, just
  *    deprecated on 31+).
  *  - Volume: in communication mode WebRTC output follows STREAM_VOICE_CALL
- *    (and the LIVE AudioTrack's media stream on the same route), so both
- *    are pushed up — speaker mode goes to MAX (the "louder" the user asked
- *    for; the volume keys still work live during the session), earpiece
- *    mode sits just under max so it is comfortable, not blasting.
+ *    (and the LIVE AudioTrack's media stream on the same route). v1.23.55
+ *    (the owner's rule — "ar kono sound full hobe na"): BOTH routes cap
+ *    below max — voice at 90%, music at 60% — because ONLY the ALERT alarm
+ *    is ever allowed at full volume. The volume keys still work live
+ *    during the session.
  *
  * [restore] puts the phone back to MODE_NORMAL when the last session ends,
  * so ringtones/media on the owner phone behave normally afterwards.
@@ -69,8 +70,10 @@ object RtAudioRoute {
 
     /**
      * Route live session audio. [speakerOn]=true (default) = loud main
-     * speaker at max volume; false = earpiece at a comfortable level.
-     * Safe to call repeatedly (idempotent).
+     * speaker; false = earpiece. Safe to call repeatedly (idempotent).
+     * v1.23.55: BOTH routes are volume-capped below max (voice 90%, music
+     * 60%) — the owner's rule is that ONLY the ALERT alarm ever plays at
+     * full volume; live-session audio is plenty loud at these levels.
      */
     fun apply(context: Context, speakerOn: Boolean) {
         val audio = am(context) ?: return
@@ -101,12 +104,14 @@ object RtAudioRoute {
 
             // Loudness. In communication mode the WebRTC output follows
             // STREAM_VOICE_CALL; the LIVE AudioTrack (USAGE_MEDIA) can follow
-            // either stream depending on the OEM — raise BOTH, then the
-            // volume keys stay live for the user to fine-tune.
+            // either stream depending on the OEM — cap BOTH below max in BOTH
+            // routes (v1.23.55, the owner's rule: only the ALERT alarm is
+            // ever full volume), then the volume keys stay live for the user
+            // to fine-tune.
             val maxVoice = audio.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
             val maxMusic = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            val voiceTarget = if (speakerOn) maxVoice else (maxVoice * 9 / 10).coerceAtLeast(1)
-            val musicTarget = if (speakerOn) maxMusic else (maxMusic * 6 / 10).coerceAtLeast(1)
+            val voiceTarget = (maxVoice * 9 / 10).coerceAtLeast(1)
+            val musicTarget = (maxMusic * 6 / 10).coerceAtLeast(1)
             // v1.21.10 (audit G): remember the ORIGINAL levels once, BEFORE
             // the first raise — re-asserts (route re-assert at CONNECTED,
             // speaker toggles mid-session) must not overwrite the baseline.

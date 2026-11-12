@@ -94,16 +94,21 @@ Therefore, **if the user denies notification permission, the alarm will not
 play past a few seconds**. The onboarding flow strongly recommends granting
 this permission.
 
-## 9. Alarm stream volume is a per-device setting
+## 9. Alarm stream volume — the owner's rule (v1.23.55)
 
-If the user has set the alarm stream volume to 0 in system settings, no
-sound will play. The app does NOT raise the alarm volume to maximum
-silently — that would override the user's explicit choice. The app only
-raises it from 0 to ~1/3 of max on the first alarm (so an alarm on a device
-the user has never configured still produces some audible output).
+The ALERT alarm is the ONE sound this app ever forces to FULL volume:
+the alarm stream is set to max on every alarm and restored to the
+pre-alarm level when it stops, so a muted, low-volume or silenced phone
+still hears the siren. Every OTHER sound the app produces is capped
+below max (live-session audio: voice 90% / music 60% on both speaker
+and earpiece routes), and the remote MUTE zeroes music / ring /
+notification while never touching the alarm stream.
 
-For the app to use the alarm stream reliably, the user should verify the
-alarm volume in Settings → Sound → Alarms.
+(History: v1.22.3 applied the owner's percent setting; v1.23.33's M-49
+changed that to "only lift a silenced stream to ~1/3" — the documented
+"never silently max" policy. v1.23.55 reverses that by explicit owner
+order: "shudhu matro alarm er sound jor kore full hobe, ar kono sound
+full hobe na" — only the alarm is forced full, nothing else.)
 
 ## 10. SNOOZE uses `setExactAndAllowWhileIdle`
 
