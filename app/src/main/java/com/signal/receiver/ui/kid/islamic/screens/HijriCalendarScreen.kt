@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,9 +32,17 @@ import java.time.LocalDate
 /** Hijri calendar tab: today's date card + upcoming Islamic events. */
 @Composable
 fun HijriCalendarScreen(onBack: (() -> Unit)? = null) {
-    val today = remember { LocalDate.now() }
-    val hijri = remember { HijriUtil.today(today) }
-    val events = remember { HijriUtil.upcomingEvents(6, today) }
+    // v1.23.57 (full audit I-4): re-evaluate across midnight instead of
+    // freezing at composition time (the today-card + event list used to
+    // show yesterday until an unrelated recomposition).
+    val today by produceState(LocalDate.now()) {
+        while (true) {
+            kotlinx.coroutines.delay(60_000L)
+            value = LocalDate.now()
+        }
+    }
+    val hijri = remember(today) { HijriUtil.today(today) }
+    val events = remember(today) { HijriUtil.upcomingEvents(6, today) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         KidTopBar(title = "ইসলামিক ক্যালেন্ডার", onBack = onBack)

@@ -7,7 +7,10 @@ import com.google.firebase.firestore.Source
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
@@ -103,7 +106,11 @@ object RealtimeSignaling {
     private fun rpcTimeout(): TimeoutException =
         TimeoutException("signaling rpc timed out (Firestore channel stalled?)")
 
-    /** v1.23.34: run one signaling WRITE with a hard deadline. */
+    /** v1.23.34: run one signaling WRITE with a hard deadline.
+     *  v1.23.57 (full audit R-4): caller cancellation is RETHROWN, not
+     *  folded into a failure — the old `catch (Throwable)` swallowed it,
+     *  so a cancelled caller kept running its ladder one more step on a
+     *  dead coroutine. */
     private suspend fun runBounded(
         ms: Long = RPC_BOUND_MS,
         block: suspend () -> Unit,
@@ -112,6 +119,7 @@ object RealtimeSignaling {
             ?.let { Result.success(Unit) }
             ?: Result.failure(rpcTimeout())
     } catch (t: Throwable) {
+        if (t is CancellationException) throw t
         Result.failure(t)
     }
 
@@ -123,7 +131,9 @@ object RealtimeSignaling {
         block: suspend () -> T?,
     ): T? = try {
         withTimeoutOrNull(ms) { block() }
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        // v1.23.57 (full audit R-4): caller cancellation propagates.
+        if (t is CancellationException) throw t
         null
     }
 
@@ -561,6 +571,11 @@ object RealtimeSignaling {
             com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
                 .getAppCheckToken(false)?.await()?.token
         }.getOrNull()?.takeIf { it.isNotBlank() }
+        // v1.23.57 (full audit R-4): the M-02 gate this function's own comment
+        // promised — a caller cancelled mid-token-await must not fire the
+        // blocking, auth-less HTTPS request afterwards (up to 8 s of socket
+        // timeouts on an IO thread for the Worker to reject).
+        currentCoroutineContext().ensureActive()
         return runCatching {
             val conn = URL(url).openConnection() as HttpURLConnection
             try {

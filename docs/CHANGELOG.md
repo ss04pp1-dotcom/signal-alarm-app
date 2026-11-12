@@ -3,6 +3,158 @@
 Every release's full notes live here, newest first. The README keeps
 only the durable project documentation.
 
+## v1.23.57 — the full-project line-by-line audit: 40 fixes across app, Worker and rules (versionCode 175)
+
+The owner's order: "Akhon full project er every file er every line audit
+kore dekho kono lukiye thaka bug ase kina... thakle dhore fix koro."
+Eight parallel audit passes covered 100% of the 62K-line Kotlin tree, the
+2.7K-line Worker, the Firestore rules, both manifests and the CI
+workflows; every finding below was hand-verified against the cited lines
+before fixing. Highest-impact first:
+
+NATIVE-CRASH / RELIABILITY (realtime core)
+- R-1 RealtimeEngine.stop() now NULLS every native field (pc, channels,
+  factory, sources, capturer) in the same executor turn that disposes
+  them — the unlock-records pull loop (appScope, survives teardown) and
+  the a11y gesture acks kept calling sendControlText for seconds after a
+  stop, and a state()/send() on freed native memory is a SIGSEGV no
+  runCatching can catch (the RealtimeClient H-06 pattern, applied to the
+  engine).
+- R-2 the owner's SDP answer is only LATCHED as applied when the engine
+  actually took it (onRemoteAnswer now returns Boolean; a retry-path
+  answer landing in the buildEngine->set->start window used to read as
+  "applied", retire the 40 s answer watchdog and leave capture hot until
+  the 5-minute orphan belt).
+- R-3 the screen-frames watchdog was the one failure path that never set
+  terminalDocStatus (an owner leaving the failed screen rewrote the doc
+  to "stop", destroying the autopsy cause); all three owner-side
+  watchdog writes now ride appScope so they survive teardown+cancel.
+- R-4 bridgePost gained the ensureActive() gate its own comment promised
+  (a cancelled caller fired an auth-less HTTPS request for up to 8 s);
+  runBounded/readBounded rethrow caller cancellation.
+- R-5/R-6/R-7 routedAudio, sessionJob and the three power-lock fields
+  are @Volatile (cross-thread reads could skip RtAudioRoute.restore or
+  drop a remote STOP); onTrack/onAddTrack re-check the epoch before
+  adding remote audio tracks (no disposed native reachable for a late
+  mute toggle).
+
+WRONG-PHONE / WRONG-DATA (owner UI)
+- S-1 a picker switch mid-tracking now stops the OLD phone's session and
+  drops its listener (handleTargetSwitch) — the still-attached GPS
+  collector used to refill the cleared map with the OLD phone's live
+  position presented as the NEWLY picked child's location; the onCleared
+  orphan stop targets trackingDeviceId, not the picker.
+- S-4 the LIVE session records the device it started on (liveDeviceId) —
+  STOP LIVE, the wake retries and the onCleared orphan stop used to
+  re-read the picker and could silence the WRONG phone while the real
+  one's mic burned to its cap.
+- S-2 the four 10-minute give-up texts (LOCK / MUTE / PIN / WIPE) were
+  dead code (the flag they checked was always false by then) — an
+  unreachable kid left "waiting..." forever; every terminal branch now
+  cancels the gate and the watchdog writes the honest text, gated so a
+  newer command's verdict is never clobbered (S-8).
+- S-5 the BIG VIEW fullscreen re-sinks on a mid-session track rebuild
+  (relay-retry swaps used to leave it permanently black); S-6/S-7 the
+  still-image and LIVE-frame decodes keep the last GOOD frame through a
+  corrupt payload.
+- U-1/U-4 PULL FROM THAT PHONE freezes its own target (a stale replay's
+  targetDeviceId used to tag imported trails with the WRONG phone —
+  wrong-phone replay against the wrong keyguard, or the UG-1 refusal on
+  the right one) and resets pullExpectedTotal (no fabricated "trails
+  lost" warnings).
+- U-2 the Power Console can no longer fire admin powers (including
+  FACTORY RESET) at the OWNER'S OWN phone — selectedDevice() refuses the
+  own device for all five actions; the old guard only caught the
+  no-device case and the default target IS the own phone.
+- U-3 the GUIDE overlay is a real toggle again (was one-way: once on,
+  permanently disabled) and resets per session; U-5 a mid-replay END
+  SESSION no longer regresses the phase to "live" with instructions
+  pointing at a gone feed; U-6 the onboarding-done write rides the app
+  scope (navigation used to cancel the DataStore commit, leaving the
+  permission watchdog suppressed forever); U-7 control/replay feed
+  frames decode in arrival order (fair mutex).
+
+KID-SIDE SERVICES
+- A-1 LiveStreamService bumps its generation at the very TOP of
+  onStartCommand — a remote STOP interleaving the old teardown window
+  recorded the OLD generation and the just-launched stream survived as a
+  mic/camera zombie (the LV-1 residual).
+- A-2 the alarm's MediaPlayer error listener is generation-guarded — an
+  error event queued past stop() used to resurrect an unstoppable ~1 s
+  beep loop on STREAM_ALARM from a dead service; A-3 a STOP racing a
+  START can no longer leave STREAM_ALARM stuck at MAX forever
+  (generation-tagged restore).
+- A-4 CameraService.onDestroy salvages an honest camera_service_killed
+  failure write when the OS kills the FGS mid-capture (the AudioService
+  B9 pattern — the owner's card used to wait for its ceiling).
+- K-1 a rapid redial no longer kills the NEXT call's recording: the
+  finalize coroutine gates releaseWakeLock/stopSelf on !isRecording and
+  snapshots the audio file (the old shared-field read could promote the
+  new call's file as the old one's); K-2 caller cancellation propagates
+  (no more false "ROM muted the mic" badges from a pure race); K-3 the
+  FGS contract is entered synchronously in onStartCommand.
+- K-4 a SecurityException in the location start now fails the signal and
+  stops the service (a stranded forever-foreground "tracking" service
+  was the old behavior); K-5 the message-notification id math no longer
+  walks into the alarm/test/permission id ranges (0x7FFD > 0x7003);
+  K-6 the orphan sweep also reaps *.amr.enc.tmp seal temps (~32 MB
+  ciphertext leaks per crash); K-7 BootReceiver re-arms the
+  exact-alarm heartbeat BEFORE the network work (the M12 lesson).
+
+CLOUD LAYER
+- F-1 the presence path is fully deadline-bounded now (registerDevice's
+  write, the registration pre-read, the catch-up query) — one
+  silently-stalled gRPC channel used to park startup/heartbeat/catch-up
+  behind the startup mutex until process death ("permanently Offline");
+  F-3 eight more interactive reads/writes got the same 8 s bound
+  (set-PIN pre-read, markSignalFailed, readFailReason, listHistory,
+  call-rec metas/chunks, pingDevice, getOwnerLabel).
+- F-2 pair-link expiry is skew-safe server-side (expiresAt still rides
+  the owner's wall clock; an owner >= 24 h behind made every fresh link
+  look expired and pairing silently never worked — the server-stamped
+  createdAt is now the tie-breaker in /api/pair/poll).
+- F-4/F-5/F-6/F-7/F-8/F-9 the media-key cold-start persist merges under
+  the cache mutex; a caller-timeout no longer removes an in-flight link
+  apply (no double service / racing sign-ins); AtomicWrite keeps a .bak
+  of the last good file instead of delete-first (disk-full mid-ladder
+  used to lose EVERYTHING); findRecentReportSignal walks the window for
+  a payload-bearing doc; AccountLinker's RSA cast is null-safe; two HTTP
+  response-body readers close.
+- B-1 /api/rec-bridge is CREATE-ONLY (commit with
+  currentDocument{exists:false}) — the old create-or-replace PATCH
+  re-opened evidence tampering the rules reserve to the owner: a
+  compromised kid could overwrite its uploaded chunks with junk / forge
+  meta before the owner downloaded, and a crafted recId could clobber
+  ANOTHER device's docs (retries stay idempotent-200, foreign docs 403).
+- B-2 EMPTY number/name are legal on the bridge (a nameless call on a
+  black-holed channel was hard-400'd — the exact case the bridge exists
+  for); B-4 appType 'full' is reserved for the OWNER EMAIL (any
+  attacker-created account used to register as an owner and receive the
+  watchdog's kid-silence alerts); B-6 unknown POST paths 404 instead of
+  falling into the /api/send flow; B-7 the watchdog logs when its caps
+  truncate an alert pass; B-5 the per-isolate pair-serve counter is
+  documented as a known limit (KV would be just as approximate).
+- B-3 (rules, kid-aware-10) mediaFieldsBounded() now also bounds
+  callsReport / notifReport / fileList / fileDone — the report +
+  file-transfer payloads were missing from the SNR-5c list.
+
+KID DECOY UI
+- I-1 the permission chain's arm collector only resets on a GENUINELY
+  NEW arm (the StateFlow re-emission after every re-composition used to
+  wipe the saveable recovery state — the F-36 fix was dead code in every
+  real recovery path); I-2 the next-prayer highlight rolls to tomorrow's
+  Fajr after Isha (was simply gone every evening); I-3 a dhikr reset
+  during a tap burst no longer resurrects the old count; I-4 the Profile
+  checks, the Hijri today-card and the greeting/ayah/hadith cards roll
+  at midnight; I-5 one dua reference loses its stray ")".
+
+Tests: rec-bridge.mjs gained the create-only/idempotency/foreign-doc/
+empty-name pins (all pass locally, 16/16); smoke.mjs pins the new
+exact-match routing; every other Worker suite (ttl, watchdog, mint,
+media-key-race, pair-rebind, pair-report, rt-bridge) passes locally
+unchanged; the rules emulator suite (83 tests) runs in CI on the
+kid-aware-10 deploy.
+
 ## v1.23.56 — the mute, CORRECTED: local playback mute during the live session (versionCode 174)
 
 The owner's 2026-11-12 clarification, verbatim: "Ami bolesilam realtim

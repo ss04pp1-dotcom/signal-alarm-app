@@ -794,6 +794,20 @@ class CameraService : LifecycleService() {
 
     override fun onDestroy() {
         instance = null
+        // v1.23.57 (full audit A-4, the AudioService B9 pattern): the OS
+        // killing this FGS mid-capture (battery saver, memory pressure)
+        // used to leave the signal doc with NO terminal write — the doc was
+        // already marked "delivered", so the owner's photo card sat waiting
+        // until its own client-side ceiling. Salvage an honest failure on a
+        // scope that survives this service; photos already uploaded remain
+        // visible to the owner's listener either way.
+        val dyingSignalId = activeSignalId
+        val jobStillActive = captureJob?.isActive == true
+        if (dyingSignalId != null && jobStillActive) {
+            SignalApp.get(this).appScope.launch {
+                runCatching { reportFailure(dyingSignalId, "camera_service_killed") }
+            }
+        }
         captureJob?.cancel()
         runCatching { cameraLifecycle.destroy() }
         releaseWakeLock()

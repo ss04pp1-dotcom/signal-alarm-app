@@ -333,8 +333,13 @@ class RealtimeClient(private val context: Context) {
      *  See [RtAudioRoute] — the earpiece-only complaint this fixes. */
     @Volatile private var speakerPref = true
 
-    /** True once [RtAudioRoute] was applied for an audio-bearing session. */
-    private var routedAudio = false
+    /** True once [RtAudioRoute] was applied for an audio-bearing session.
+     *  v1.23.57 (full audit R-5): written on the client executor, read from
+     *  Main (setLoudspeaker), the WebRTC signaling thread (CONNECTED re-apply)
+     *  and whichever thread runs teardown() — volatile like every other
+     *  cross-thread field here; a stale false in teardown skips
+     *  RtAudioRoute.restore() and leaves the phone in MODE_IN_COMMUNICATION. */
+    @Volatile private var routedAudio = false
 
     /**
      * v1.23.56: LOCAL playback mute — the owner's clarified ask ("realtim
@@ -1505,7 +1510,11 @@ class RealtimeClient(private val context: Context) {
                     // the user set a minute ago.
                     track.setEnabled(!remoteMuted)
                     track.setVolume(if (remoteMuted) 0.0 else 1.0)
-                    remoteAudioTracks.add(track)
+                    // v1.23.57 (full audit R-8): re-check the epoch RIGHT
+                    // before the add — a callback that passed the check above
+                    // can still land after teardown()'s clear(), leaving a
+                    // disposed native reachable for a later mute toggle.
+                    if (current()) remoteAudioTracks.add(track)
                 }
             }
 
@@ -1519,7 +1528,9 @@ class RealtimeClient(private val context: Context) {
                     // guard the mute.
                     track.setEnabled(!remoteMuted)
                     track.setVolume(if (remoteMuted) 0.0 else 1.0)
-                    remoteAudioTracks.add(track)
+                    // v1.23.57 (full audit R-8): same epoch re-check as
+                    // onTrack — never add past a teardown's clear().
+                    if (current()) remoteAudioTracks.add(track)
                 }
             }
 
@@ -2136,7 +2147,11 @@ class RealtimeClient(private val context: Context) {
             listener?.onPhase("failed", verdict + failureDiag())
             val sid = sessionId
             if (sid != null) {
-                runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                // v1.23.57 (full audit R-3): appScope, not this client's scope
+                // — the terminal write must survive teardown + scope.cancel().
+                SignalApp.get(context).appScope.launch {
+                    runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                }
             }
             teardown()
         }
@@ -2319,7 +2334,11 @@ class RealtimeClient(private val context: Context) {
             )
             val sid = sessionId
             if (sid != null) {
-                runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                // v1.23.57 (full audit R-3): appScope, not this client's scope
+                // — the terminal write must survive teardown + scope.cancel().
+                SignalApp.get(context).appScope.launch {
+                    runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                }
             }
             teardown()
         }
@@ -2390,6 +2409,11 @@ class RealtimeClient(private val context: Context) {
                 PeerConnection.PeerConnectionState.CONNECTED
             if (!stillLive) return@launch
             stopped = true
+            // v1.23.57 (full audit R-3): honest "failed" is terminal — see
+            // stop(); this was the one failure path that never set it, so a
+            // later owner-side stop() could rewrite the doc to "stop" and
+            // destroy the autopsy cause (the exact RT-1 regression class).
+            terminalDocStatus = "failed"
             listener?.onPhase(
                 "failed",
                 "Connected, but no screen frames arrived from the other phone — " +
@@ -2398,7 +2422,12 @@ class RealtimeClient(private val context: Context) {
             )
             val sid = sessionId
             if (sid != null) {
-                runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                // v1.23.57 (full audit R-3): route through appScope like every
+                // other terminal write — it must survive this client's
+                // teardown + scope.cancel().
+                SignalApp.get(context).appScope.launch {
+                    runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                }
             }
             teardown()
         }

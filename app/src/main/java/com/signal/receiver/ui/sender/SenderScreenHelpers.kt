@@ -309,15 +309,26 @@ internal fun OutlinedButtonCompact(
  * shared by every still-image site: decode off the main thread, keep the
  * last bitmap until the new one is ready (no flash of empty card), and
  * auto-cancel a stale decode when the payload changes.
+ *
+ * v1.23.57 (full audit S-6): the "keep the last bitmap" half of that doc
+ * never actually held — produceState(initialValue, key) RESETS to the
+ * initial value on every key change, so the card flashed empty for the
+ * decode window on every payload swap. The last GOOD bitmap now rides a
+ * remember that survives the key change (LaunchedEffect still auto-cancels
+ * a stale decode), and a null payload clears it.
  */
 @Composable
 internal fun decodedStillBitmap(base64: String?): android.graphics.Bitmap? {
-    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, base64) {
+    val lastGood = remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(base64) {
         if (base64 != null) {
-            value = withContext(Dispatchers.Default) { decodeBase64Bitmap(base64) }
+            val decoded = withContext(Dispatchers.Default) { decodeBase64Bitmap(base64) }
+            if (decoded != null) lastGood.value = decoded
+        } else {
+            lastGood.value = null
         }
     }
-    return bitmap
+    return lastGood.value
 }
 
 internal fun decodeBase64Bitmap(base64: String?): android.graphics.Bitmap? {

@@ -39,6 +39,10 @@ class LocationService : LifecycleService() {
 
     private lateinit var fusedLocationClient: FusedLocationProviderClient
     private var isTracking = false
+
+    /** v1.23.57 (full audit K-4): the signal this session serves — for the
+     *  late-SecurityException failure path inside startTracking. */
+    private var activeSignalId: String? = null
     private val TAG = "LocationService"
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -245,6 +249,9 @@ class LocationService : LifecycleService() {
         }
 
         acquireWakeLock()
+        // v1.23.57 (full audit K-4): remember the signal this session serves
+        // so startTracking's late SecurityException can fail it honestly.
+        activeSignalId = signalId
         startTracking()
 
         return START_STICKY
@@ -353,6 +360,16 @@ class LocationService : LifecycleService() {
             seedFromLastLocation()
         } catch (e: SecurityException) {
             Log.e(TAG, "Missing location permissions", e)
+            // v1.23.57 (full audit K-4): the permission vanished between
+            // onStartCommand's check and this call (revoked mid-flight, or an
+            // Android-14 while-in-use refusal on an OEM ROM) — the old path
+            // only logged, leaving a foreground "Live Location Active"
+            // service running forever, tracking nothing. Fail the signal and
+            // stop, exactly like every other early-exit here.
+            reportFailure(activeSignalId, "location_permission_missing")
+            isTracking = false
+            releaseWakeLock()
+            stopSelf()
         }
     }
 

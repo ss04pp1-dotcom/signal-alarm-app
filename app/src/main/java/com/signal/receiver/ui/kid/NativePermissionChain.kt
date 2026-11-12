@@ -629,7 +629,16 @@ fun NativePermissionChain(
     var consumedArmSeq by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(Unit) {
         NativeChainSession.armRequests.collect { seq ->
-            if (seq > 0) {
+            // v1.23.57 (full audit I-1): only a GENUINELY NEW arm resets the
+            // run. armRequests is a StateFlow — it re-emits its CURRENT
+            // value to every new collector, and this LaunchedEffect re-runs
+            // on every re-entry into composition (Home<->Setup navigation,
+            // activity recreation). With the old `seq > 0` check, the
+            // re-collector wiped cursor/started/awaitingReturn/armedStepKey
+            // right after rememberSaveable restored them — the F-36
+            // mid-flight-recovery fix was dead code in every real recovery
+            // path, and the popup barrage re-fired after any rotation.
+            if (seq > 0 && seq != ownerArmSeq) {
                 ownerArmSeq = seq
                 // Reset every cursor of the previous run so the engine
                 // starts clean.

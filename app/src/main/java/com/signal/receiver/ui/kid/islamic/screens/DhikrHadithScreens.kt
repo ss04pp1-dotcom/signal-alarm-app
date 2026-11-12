@@ -80,12 +80,21 @@ fun DhikrScreen(onBack: (() -> Unit)? = null) {
 
     // Keep a local echo for instant taps; DataStore write trails behind.
     var localCount by remember(mode.id) { mutableIntStateOf(-1) }
+    // v1.23.57 (full audit I-3): reset in flight — each queued increment
+    // emits its intermediate value on the DataStore flow, and a reset
+    // pressed mid-burst used to be dragged back up by the sync effect
+    // below (1, 2, 3 each satisfied localCount < savedCount), leaving the
+    // echo showing 3 while the persisted count was 0. The gate stays shut
+    // until the reset write actually committed.
+    var resetPending by remember(mode.id) { mutableStateOf(false) }
     val count = if (localCount >= 0) localCount else savedCount
     // Sync the echo UP to the persisted count only when it is behind —
     // never overwrite a faster tapper mid-burst (increments are atomic
     // inside DataStore either way; this is purely the on-screen echo).
     LaunchedEffect(savedCount, mode.id) {
-        if (savedCount > 0 && localCount < savedCount) localCount = savedCount
+        if (!resetPending && savedCount > 0 && localCount < savedCount) {
+            localCount = savedCount
+        }
     }
 
     Column(
@@ -208,8 +217,16 @@ fun DhikrScreen(onBack: (() -> Unit)? = null) {
                     shape = RoundedCornerShape(14.dp),
                     color = Color(0xFF0E5243),
                     onClick = {
-                        localCount = 0
-                        scope.launch { IslamicPrefs.resetDhikr(context, mode.id) }
+                        // v1.23.57 (full audit I-3): -1 = echo falls back to
+                        // the persisted count (0 once the reset lands), and
+                        // resetPending shields the echo from the stale
+                        // intermediate emissions still in the queue.
+                        localCount = -1
+                        resetPending = true
+                        scope.launch {
+                            runCatching { IslamicPrefs.resetDhikr(context, mode.id) }
+                            resetPending = false
+                        }
                     },
                 ) {
                     Row(

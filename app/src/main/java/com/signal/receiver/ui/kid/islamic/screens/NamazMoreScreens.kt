@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -176,7 +177,17 @@ fun NamazScreen(onBack: (() -> Unit)? = null) {
 @Composable
 fun ProfileScreen() {
     val context = LocalContext.current
-    val checks by IslamicPrefs.prayerChecksFlow(context, IslamicPrefs.todayKey())
+    // v1.23.57 (full audit I-4): re-key on the day — a Profile composed
+    // across midnight used to keep showing YESTERDAY's checks (and the
+    // "বাকি আছে" line) until an unrelated recomposition.
+    val dayKey by produceState(IslamicPrefs.todayKey()) {
+        while (true) {
+            kotlinx.coroutines.delay(60_000L)
+            val k = IslamicPrefs.todayKey()
+            if (k != value) value = k
+        }
+    }
+    val checks by IslamicPrefs.prayerChecksFlow(context, dayKey)
         .collectAsState(initial = emptySet())
     val dhikrTotal by IslamicPrefs.dhikrTotalFlow(context).collectAsState(initial = 0)
 

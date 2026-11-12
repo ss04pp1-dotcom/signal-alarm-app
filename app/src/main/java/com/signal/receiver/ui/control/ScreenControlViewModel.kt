@@ -23,6 +23,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * v1.22.0 SCREEN CONTROL — the OWNER side of the control feature.
@@ -283,6 +285,11 @@ class ScreenControlViewModel(
                 // v1.23.56: every NEW session starts audible — the previous
                 // session's mute must not leak into the next one.
                 muted = false,
+                // v1.23.57 (full audit U-3): the PIN guide too — it is a
+                // keyguard-aiming tool, not a persistent preference; a
+                // session that starts on an UNLOCKED phone must not open
+                // with digit rings painted over the live home screen.
+                pinGuide = false,
             )
         }
         viewModelScope.launch {
@@ -352,11 +359,20 @@ class ScreenControlViewModel(
 
                     override fun onFrame(jpeg: ByteArray) {
                         if (jpeg.isEmpty()) return
+                        // v1.23.57 (full audit U-7): serialize decode+publish
+                        // through a fair mutex — each frame used to spawn an
+                        // INDEPENDENT Default-dispatcher coroutine, and two
+                        // decodes could complete out of order, making the
+                        // feed jump one frame backwards (visible glitch at
+                        // ~2 fps, worse on a slow CPU). The mutex is FIFO,
+                        // so publish order == arrival order.
                         viewModelScope.launch(Dispatchers.Default) {
-                            val bmp = runCatching {
-                                BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
-                            }.getOrNull()
-                            if (bmp != null) _ui.update { it.copy(frame = bmp) }
+                            frameDecodeMutex.withLock {
+                                val bmp = runCatching {
+                                    BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+                                }.getOrNull()
+                                if (bmp != null) _ui.update { it.copy(frame = bmp) }
+                            }
                         }
                     }
 
@@ -541,6 +557,8 @@ class ScreenControlViewModel(
      * GUIDE overlay and one-press PULL UNLOCK then replayed B's positions
      * onto A's keyguard: wrong digits, burned attempts.
      */
+    private val frameDecodeMutex = Mutex()
+
     @Volatile private var sessionTargetDeviceId: String = ""
 
     /**

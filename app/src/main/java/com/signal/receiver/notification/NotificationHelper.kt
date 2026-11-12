@@ -247,7 +247,13 @@ class NotificationHelper(
         // increment could walk the id out of the message range into the
         // alarm/notification ranges and CANCEL one of their live
         // notifications on a busy day.
-        return Constants.NID_MESSAGE_BASE + (positive % 0x0FFF) + (counter.getAndIncrement() % 0x6000)
+        // v1.23.57 (full audit K-5): the old 0x6000 modulus was WRONG —
+        // 0x1000 + 0xFFE + 0x5FFF = 0x7FFD walks right over
+        // NID_ALARM_FOREGROUND (0x7001) / NID_TEST_NOTIFICATION (0x7002) /
+        // NID_PERMISSION_ALERT (0x7003). 0x2000 keeps the ceiling at
+        // 0x3FFD, safely below every fixed range (8,192 ids per hash slot
+        // still cycle — the same practical uniqueness as before).
+        return Constants.NID_MESSAGE_BASE + (positive % 0x0FFF) + (counter.getAndIncrement() % 0x2000)
     }
 
     /** Quickly check the high-level intent permission (used by UI). */

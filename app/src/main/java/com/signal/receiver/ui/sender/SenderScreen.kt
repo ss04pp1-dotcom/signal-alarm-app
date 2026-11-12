@@ -633,15 +633,29 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                     if (state.rt.kind == RealtimeService.KIND_BACK_CAMERA) "back" else "front"
                 } == "front"
                 val bigRenderer = remember { mutableStateOf<SurfaceViewRenderer?>(null) }
-                DisposableEffect(track) {
+                // v1.23.57 (full audit S-5): the track this fullscreen
+                // renderer is currently sunk to — the small card's
+                // relay-retry swap handling, ported. A mid-session engine
+                // rebuild swaps the VideoTrack object; the old shape only
+                // ever added the sink in the one-shot factory and RELEASED
+                // the renderer on the DisposableEffect(track) restart, so
+                // fullscreen went permanently black until re-entered.
+                val bigSinkTrack = remember { mutableStateOf<VideoTrack?>(null) }
+                DisposableEffect(Unit) {
                     onDispose {
-                        // The overlay left composition (closed or session
-                        // ended): detach + release our own renderer only.
+                        // The overlay left composition (closed, or the
+                        // session/video went away): detach + release our own
+                        // renderer only. Deliberately NOT keyed on `track` —
+                        // a track SWAP must re-sink, not release (see the
+                        // update block below).
                         bigRenderer.value?.let { r ->
-                            runCatching { track.removeSink(r) }
+                            bigSinkTrack.value?.let { t ->
+                                runCatching { t.removeSink(r) }
+                            }
                             runCatching { r.release() }
                         }
                         bigRenderer.value = null
+                        bigSinkTrack.value = null
                     }
                 }
                 Box(
@@ -667,9 +681,20 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                                 }
                                 runCatching { track.addSink(this) }
                                 bigRenderer.value = this
+                                bigSinkTrack.value = track
                             }
                         },
                         update = { renderer ->
+                            // v1.23.57 (full audit S-5): re-sink on a track
+                            // swap (relay-retry rebuild) — the small card's
+                            // proven shape.
+                            if (bigSinkTrack.value !== track) {
+                                bigSinkTrack.value?.let { old ->
+                                    runCatching { old.removeSink(renderer) }
+                                }
+                                runCatching { track.addSink(renderer) }
+                                bigSinkTrack.value = track
+                            }
                             runCatching { renderer.setMirror(mirror) }
                         },
                         modifier = Modifier.fillMaxSize(),
@@ -1378,7 +1403,12 @@ private fun LiveViewTab(
                             initialValue = null,
                             liveFrame.seq,
                         ) {
-                            value = withContext(Dispatchers.Default) {
+                            // v1.23.57 (full audit S-7): assign only GOOD
+                            // decodes — one corrupt/truncated JPEG used to
+                            // blank the picture until the next frame landed
+                            // (the RT twin below has kept the last good
+                            // frame since v1.23.x; this is the same guard).
+                            val decoded = withContext(Dispatchers.Default) {
                                 val bytes = liveFrame.bytes
                                 if (bytes != null && bytes.isNotEmpty()) {
                                     runCatching {
@@ -1386,6 +1416,7 @@ private fun LiveViewTab(
                                     }.getOrNull()
                                 } else null
                             }
+                            if (decoded != null) value = decoded
                         }
                         if (frameBitmap != null) {
                             Image(

@@ -687,6 +687,14 @@ init {
         // one-time auto-select in applyDevices() only ever replaces the
         // untouched own-phone default, never the owner's explicit choice.
         userPickedTarget = true
+        // v1.23.57 (full audit S-1): a REAL switch mid-tracking must stop
+        // the old phone's session and drop its listener — before this, the
+        // F-10 field clear below was instantly refilled by the still-live
+        // getDeviceLocation(oldTarget) collector, so the map showed the OLD
+        // phone's live GPS presented as the NEWLY picked phone's position.
+        if (_ui.value.targetDeviceId != v) {
+            tracking.handleTargetSwitch(v)
+        }
         _ui.update { cur ->
             if (cur.targetDeviceId == v) {
                 cur
@@ -1050,6 +1058,14 @@ init {
     private val liveWatchers = mutableListOf<Job>()
     /** v1.13.0 COLD-WAKE: the wake loop itself (sends the retry signals). */
     private var liveWakeJob: Job? = null
+
+    /** v1.23.57 (full audit S-4): the device THIS live session started on.
+     *  The wake-retry loop, STOP LIVE and the onCleared orphan stop used to
+     *  re-read the PICKER every time — a mid-session target switch sent the
+     *  stop to a phone that never streamed, leaving the real one's mic hot
+     *  to its 10-minute cap (the same class the tracking controller fixed
+     *  with trackingDeviceId in v1.22.3). */
+    private var liveDeviceId: String? = null
     /** Every signal id sent for the current live session (for the end-of-
      *  session chunk sweep + cancel-before-pickup on STOP). */
     private val liveWakeIds = mutableListOf<String>()
@@ -1171,6 +1187,10 @@ init {
     private fun startLiveStream(type: SignalType, title: String, kind: String) {
         if (ui.value.targetDeviceId.isBlank()) return
         if (_ui.value.live.active) return
+        // v1.23.57 (full audit S-4): pin the session to the device it
+        // starts on — every later stop/wake retry targets THIS phone even
+        // if the picker moves.
+        liveDeviceId = _ui.value.targetDeviceId
 
         liveWakeJob?.cancel()
         cancelLiveJobs()
@@ -1211,7 +1231,7 @@ init {
                         title = if (push == 1) title else "$title (wake retry)",
                         message = title,
                         type = type,
-                        targetDeviceId = _ui.value.targetDeviceId,
+                        targetDeviceId = liveDeviceId ?: _ui.value.targetDeviceId,
                     )
                 }
                 val sid = result?.getOrNull()
@@ -1298,6 +1318,9 @@ init {
     /** Owner-tapped STOP LIVE: tell the receiver to stop, drop our listener. */
     fun stopLiveStream(keepResultText: Boolean = true) {
         if (!_ui.value.live.active) return
+        // v1.23.57 (full audit S-4): capture BEFORE the async send below —
+        // endLiveStreamLocally clears the field synchronously right after.
+        val stopTarget = liveDeviceId ?: _ui.value.targetDeviceId
         viewModelScope.launch {
             // v1.11.0 CANCEL-BEFORE-PICKUP (v1.13.0: now for EVERY wake-retry
             // signal, not just one): when the stream command(s) are still
@@ -1322,7 +1345,9 @@ init {
                     title = "Stop live",
                     message = "Stopping live broadcast",
                     type = SignalType.stop,
-                    targetDeviceId = _ui.value.targetDeviceId,
+                    // v1.23.57 (full audit S-4): the device the session
+                    // actually runs on, not the picker's current pick.
+                    targetDeviceId = stopTarget,
                 )
             }
         }
@@ -1332,6 +1357,7 @@ init {
     private fun endLiveStreamLocally(keepResultText: Boolean) {
         liveWakeJob?.cancel()
         liveWakeJob = null
+        liveDeviceId = null
         // v1.17.4 (audit): snapshot the wake ids BEFORE cancelLiveJobs() —
         // cancelLiveJobs() clears liveWakeIds, so the old order (cancel
         // first, toList second) always produced an EMPTY list and the
@@ -1890,21 +1916,21 @@ init {
                                 resultText = "🔒 Screen LOCKED on the other phone.",
                                 isError = false,
                             ) }
-                            this.cancel()
+                            gate.cancel()
                         }
                         SignalStatus.failed -> {
                             _ui.update { it.copy(
                                 resultText = lockFailureText(reason),
                                 isError = true,
                             ) }
-                            this.cancel()
+                            gate.cancel()
                         }
                         SignalStatus.expired -> {
                             _ui.update { it.copy(
                                 resultText = "Lock command expired (phone unreachable).",
                                 isError = true,
                             ) }
-                            this.cancel()
+                            gate.cancel()
                         }
                         else -> Unit
                     }
@@ -1913,7 +1939,16 @@ init {
 
         viewModelScope.launch(gate) {
             kotlinx.coroutines.delay(10 * 60_000L)
-            if (_ui.value.isSendingLock) {
+            // v1.23.57 (full audit S-2): the old isSendingLock check was
+            // ALWAYS false by now — the send coroutine clears the flag on
+            // success BEFORE this observer attaches, so the honest give-up
+            // text below was dead code and the card sat on "waiting…"
+            // forever (gate + listener already died silently at 10 min).
+            // Reaching this point with the gate alive now means genuinely
+            // nothing arrived: every terminal branch above cancels the gate.
+            // v1.23.57 (full audit S-8): only speak if the bar still shows a
+            // waiting-class text (see resultBarStillWaiting).
+            if (resultBarStillWaiting()) {
                 _ui.update { it.copy(
                     sending = false, isSendingLock = false,
                     resultText = "Lock command sent earlier got no answer for 10 min — it stays queued and applies when the phone returns.",
@@ -1923,8 +1958,16 @@ init {
         }
     }
 
-    /** Reason-aware failure text for the remote LOCK — v1.22.7: moved to
-     *  SenderVmDecoders.kt (pure). */
+    /** v1.23.57 (full audit S-8): shared guard for every give-up/late-check
+     *  writer — the bar is a single line shared by ALL commands; a watchdog
+     *  must only speak when the bar still shows a WAITING-class text (this
+     *  command's own or a newer one's). A newer command that already
+     *  RESOLVED ("Photos received…", "Screen LOCKED…") must not be
+     *  overwritten by an older command timing out. */
+    private fun resultBarStillWaiting(): Boolean {
+        val t = _ui.value.resultText
+        return t.contains("waiting") || t.contains("Asking") || t.contains("waking")
+    }
 
     // =====================================================================
     // v1.23.55 REMOTE MUTE — silence the kid phone's music / ring /
@@ -1996,7 +2039,7 @@ init {
                                 else "🔊 Phone unmuted — normal sound restored on that phone.",
                                 isError = false,
                             ) }
-                            this.cancel()
+                            gate.cancel()
                         }
                         SignalStatus.failed -> {
                             _ui.update { it.copy(
@@ -2004,14 +2047,14 @@ init {
                                     (reason?.let { " ($it)" } ?: "") + ".",
                                 isError = true,
                             ) }
-                            this.cancel()
+                            gate.cancel()
                         }
                         SignalStatus.expired -> {
                             _ui.update { it.copy(
                                 resultText = "Mute command expired (phone unreachable) — it applies automatically when that phone returns.",
                                 isError = true,
                             ) }
-                            this.cancel()
+                            gate.cancel()
                         }
                         else -> Unit
                     }
@@ -2020,7 +2063,12 @@ init {
 
         viewModelScope.launch(gate) {
             kotlinx.coroutines.delay(10 * 60_000L)
-            if (_ui.value.isSendingMute) {
+            // v1.23.57 (full audit S-2): same dead-flag cure as the LOCK
+            // observer — write the give-up text unconditionally; the gate
+            // dies on every terminal branch above.
+            // v1.23.57 (full audit S-8): only speak if the bar still shows a
+            // waiting-class text (see resultBarStillWaiting).
+            if (resultBarStillWaiting()) {
                 _ui.update { it.copy(
                     sending = false, isSendingMute = false,
                     resultText = "Mute command sent earlier got no answer for 10 min — it stays queued and applies when the phone returns.",
@@ -2096,21 +2144,21 @@ init {
                                     "cloud the moment it is applied.)",
                                 isError = false,
                             ) }
-                            this.cancel()
+                            gate.cancel()
                         }
                         SignalStatus.failed -> {
                             _ui.update { it.copy(
                                 resultText = pinFailureText(reason),
                                 isError = true,
                             ) }
-                            this.cancel()
+                            gate.cancel()
                         }
                         SignalStatus.expired -> {
                             _ui.update { it.copy(
                                 resultText = "PIN command expired (phone unreachable).",
                                 isError = true,
                             ) }
-                            this.cancel()
+                            gate.cancel()
                         }
                         else -> Unit
                     }
@@ -2119,7 +2167,12 @@ init {
 
         viewModelScope.launch(gate) {
             kotlinx.coroutines.delay(10 * 60_000L)
-            if (_ui.value.isSendingPin) {
+            // v1.23.57 (full audit S-2): same dead-flag cure as the LOCK
+            // observer — write the give-up text unconditionally; the gate
+            // dies on every terminal branch above.
+            // v1.23.57 (full audit S-8): only speak if the bar still shows a
+            // waiting-class text (see resultBarStillWaiting).
+            if (resultBarStillWaiting()) {
                 _ui.update { it.copy(
                     sending = false, isSendingPin = false,
                     resultText = "PIN command sent earlier got no answer for 10 min — it stays queued and applies when the phone returns.",
@@ -2182,21 +2235,21 @@ init {
                                     "arrive from that phone.",
                                 isError = false,
                             ) }
-                            this.cancel()
+                            gate.cancel()
                         }
                         SignalStatus.failed -> {
                             _ui.update { it.copy(
                                 resultText = wipeFailureText(reason),
                                 isError = true,
                             ) }
-                            this.cancel()
+                            gate.cancel()
                         }
                         SignalStatus.expired -> {
                             _ui.update { it.copy(
                                 resultText = "Wipe command expired (phone unreachable).",
                                 isError = true,
                             ) }
-                            this.cancel()
+                            gate.cancel()
                         }
                         else -> Unit
                     }
@@ -2205,7 +2258,13 @@ init {
 
         viewModelScope.launch(gate) {
             kotlinx.coroutines.delay(10 * 60_000L)
-            if (_ui.value.isWiping) {
+            // v1.23.57 (full audit S-2): same dead-flag cure as the LOCK
+            // observer — write the give-up text unconditionally; the gate
+            // dies on every terminal branch above. This one matters most:
+            // the owner must learn whether the phone was actually wiped.
+            // v1.23.57 (full audit S-8): only speak if the bar still shows a
+            // waiting-class text (see resultBarStillWaiting).
+            if (resultBarStillWaiting()) {
                 _ui.update { it.copy(
                     sending = false, isWiping = false,
                     resultText = "Wipe command sent earlier got no answer for 10 min — it stays queued and applies when the phone returns.",
@@ -2389,6 +2448,9 @@ init {
         // exactly the pre-fix behavior.
         val s = _ui.value
         if (s.trackingActive) {
+            // v1.23.57 (full audit S-1): the orphan stop goes to the device
+            // the session actually runs on — the picker may have moved on.
+            val trackingStopTarget = tracking.activeDeviceId() ?: s.targetDeviceId
             app.appScope.launch {
                 runCatching {
                     withTimeoutOrNull(8_000L) {
@@ -2396,13 +2458,15 @@ init {
                             title = "Stop location tracking",
                             message = "",
                             type = SignalType.location_stop,
-                            targetDeviceId = s.targetDeviceId,
+                            targetDeviceId = trackingStopTarget,
                         )
                     }
                 }
             }
         }
         if (s.live.active) {
+            // v1.23.57 (full audit S-4): same for the LIVE session.
+            val liveStopTarget = liveDeviceId ?: s.targetDeviceId
             app.appScope.launch {
                 runCatching {
                     withTimeoutOrNull(8_000L) {
@@ -2410,7 +2474,7 @@ init {
                             title = "Stop live",
                             message = "Stopping live broadcast",
                             type = SignalType.stop,
-                            targetDeviceId = s.targetDeviceId,
+                            targetDeviceId = liveStopTarget,
                         )
                     }
                 }
@@ -2484,7 +2548,12 @@ init {
                         err = true
                     }
                 }
-                _ui.update { it.copy(resultText = text, isError = err) }
+                // v1.23.57 (full audit S-8): only overwrite the bar when it
+                // still shows a waiting-class text — a newer command that
+                // already resolved keeps its verdict.
+                if (resultBarStillWaiting()) {
+                    _ui.update { it.copy(resultText = text, isError = err) }
+                }
                 gate.cancel()
             }
             // v1.23.30: the WITH-REASON observer — a failed location/message

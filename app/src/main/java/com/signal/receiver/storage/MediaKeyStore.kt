@@ -149,7 +149,15 @@ class MediaKeyStore(
         val fetched = fetchKeys(wantAll = false, did = deviceId)
         fetched.keys[deviceId]?.let { own ->
             PayloadCrypto.setPrimaryServerKey(own.keyId, own.raw)
-            persistToCache(fetched.keys)
+            // v1.23.57 (full audit F-4): merge under the cache mutex like the
+            // revalidation path above — this cold-start persist used to run
+            // bare, so a concurrent ensureAllKeys merge could be DROPPED by
+            // this single-key write and the owner's disk cache lost every
+            // other device's key (in-memory keys survived; self-healing, but
+            // offline-start decode was degraded until the next re-fetch).
+            cacheMutex.withLock {
+                persistToCache((loadFromCache() ?: emptyMap()) + (deviceId to own))
+            }
             true
         } ?: false
     }
@@ -312,7 +320,10 @@ class MediaKeyStore(
                     Log.w(TAG, "/api/key responded $code — keys deferred this tick")
                     return@withContext FetchedKeys(emptyMap())
                 }
-                val body = conn.inputStream.bufferedReader().readText()
+                // v1.23.57 (full audit F-9): close the response-body reader
+                // (readText does NOT close it; disconnect only releases the
+                // socket later).
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
                 val json = JSONObject(body)
                 val out = mutableMapOf<String, DevKey>()
                 val all = json.optJSONObject("keys")

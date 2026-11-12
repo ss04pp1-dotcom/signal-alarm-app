@@ -74,6 +74,23 @@ globalThis.fetch = async (url, init = {}) => {
     Object.assign(store.get(path) || (store.set(path, {}), store.get(path)), body.fields || {});
     return mkJson({});
   }
+  // v1.23.57 (full audit B-1): the CREATE-ONLY commit — honors
+  // currentDocument{exists:false} exactly like the real Firestore.
+  if (u.includes('firestore.googleapis.com') && u.endsWith(':commit')) {
+    const body = JSON.parse(init.body);
+    const w = body.writes && body.writes[0];
+    if (!w || !w.update || !w.update.name) return mkJson({ error: { message: 'bad commit' } }, 400);
+    const path = w.update.name.split('/documents/')[1];
+    const createOnly = w.currentDocument && w.currentDocument.exists === false;
+    if (createOnly && store.has(path)) {
+      return new Response(JSON.stringify([{ error: { code: 409, message: 'ALREADY_EXISTS' } }]), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    store.set(path, w.update.fields || {});
+    return mkJson([{ commit: { writeResults: [{}] } }]);
+  }
   return mkJson({ error: { message: 'unexpected fetch: ' + u + ' ' + (init.method || 'GET') } }, 500);
 };
 
@@ -301,6 +318,70 @@ store.set('devices/dev_OTHER', {
 {
   const res = await post('/api/rec-bridge/write', kidToken('dev_mine'), { op: 'delete_everything' });
   check('unknown op -> 400', res.status === 400, 'got ' + res.status);
+}
+
+// 14. v1.23.57 (full audit B-1): a RETRIED chunk is an idempotent 200 and
+//     the ORIGINAL bytes survive — create-only, never a replace.
+{
+  const res = await post('/api/rec-bridge/write', kidToken('dev_mine'), {
+    op: 'chunk', recId: 'r1234_abcd', seq: 0, data: 'JUNK-TAMPER-ATTEMPT',
+  });
+  const doc = store.get('call_recordings/r1234_abcd__c0');
+  check(
+    'retried chunk -> 200 already_uploaded, ORIGINAL bytes kept (no tamper)',
+    res.status === 200 && doc.data.stringValue === 'ENC3:abcdef',
+    `res=${res.status} data=${doc && doc.data.stringValue}`
+  );
+}
+
+// 15. v1.23.57 (full audit B-1): a chunk doc owned by ANOTHER device is
+//     untouchable — the crafted-recId cross-device clobber is dead.
+{
+  store.set('call_recordings/victim__c0', {
+    did: { stringValue: 'dev_OTHER' },
+    recId: { stringValue: 'victim' },
+    seq: { integerValue: '0' },
+    data: { stringValue: 'VICTIM-BYTES' },
+  });
+  const r = await post('/api/rec-bridge/write', kidToken('dev_mine'), {
+    op: 'chunk', recId: 'victim', seq: 0, data: 'CLOBBER',
+  });
+  const doc = store.get('call_recordings/victim__c0');
+  check(
+    "chunk on another device's doc -> 403, bytes untouched",
+    r.status === 403 && doc.data.stringValue === 'VICTIM-BYTES',
+    `res=${r.status} data=${doc && doc.data.stringValue}`
+  );
+}
+
+// 16. v1.23.57 (full audits B-1 + B-2): meta is create-only too, and EMPTY
+//     number/name are legal (the common nameless-call case the bridge
+//     exists for).
+{
+  const r1 = await post('/api/rec-bridge/write', kidToken('dev_mine'), {
+    op: 'meta', recId: 'r_empty_name', callAt: 1, number: '', name: '',
+    dir: 'unknown', durSec: 5, bytes: 100, chunkCount: 1, format: 'amr',
+    silent: true, src: 'MIC',
+  });
+  const doc = store.get('call_recordings/r_empty_name');
+  const okEmpty = r1.status === 200 && doc && doc.number.stringValue === '' && doc.name.stringValue === '';
+  // same-did retry -> 200 already_uploaded; the meta is never rewritten
+  const r2 = await post('/api/rec-bridge/write', kidToken('dev_mine'), {
+    op: 'meta', recId: 'r_empty_name', callAt: 1, number: 'FORGED',
+    name: 'FORGED', dir: 'in', durSec: 5, bytes: 100, chunkCount: 1,
+    format: 'amr', silent: true, src: 'MIC',
+  });
+  const notRewritten = r2.status === 200 && doc.number.stringValue === '' && doc.name.stringValue === '';
+  store.set('call_recordings/victim', { did: { stringValue: 'dev_OTHER' }, status: { stringValue: 'ready' } });
+  const r3 = await post('/api/rec-bridge/write', kidToken('dev_mine'), {
+    op: 'meta', recId: 'victim', number: 'x', name: 'x', dir: 'out',
+    durSec: 1, bytes: 1, chunkCount: 1, format: 'amr', silent: false, src: 'MIC',
+  });
+  check(
+    'empty number/name OK; same-did meta retry 200 (no rewrite); foreign meta 403',
+    okEmpty && notRewritten && r3.status === 403,
+    `empty=${okEmpty} retry=${r2.status}/${notRewritten} foreign=${r3.status}`
+  );
 }
 
 console.log(failures === 0 ? '\nALL REC-BRIDGE TESTS PASS' : `\n${failures} FAILURES`);

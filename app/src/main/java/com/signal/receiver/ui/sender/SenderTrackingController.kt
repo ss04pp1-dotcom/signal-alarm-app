@@ -55,6 +55,52 @@ internal class SenderTrackingController(
      *  to the NEW target, which was never streaming. */
     private var trackingDeviceId: String? = null
 
+    /** v1.23.57 (full audit S-1): the device the ACTIVE tracking session
+     *  runs on, for the ViewModel's orphan stop on clear. */
+    fun activeDeviceId(): String? = trackingDeviceId
+
+    /**
+     * v1.23.57 (full audit S-1): a REAL picker switch while a session runs.
+     * The old F-10 field clear was instantly refilled by the still-attached
+     * getDeviceLocation(oldTarget) collector, so the map kept showing the
+     * OLD phone's live GPS presented as the newly picked phone's position,
+     * and nothing ever stopped the old phone — it burned GPS to its
+     * 60-minute session cap. Send the orphan stop to the device the session
+     * actually runs on (the stopTracking discipline: best-effort, the kid
+     * cap bounds a failed send), drop the listener, clear the session.
+     */
+    fun handleTargetSwitch(newTarget: String) {
+        val active = trackingDeviceId ?: return
+        if (active == newTarget) return
+        if (!readState().trackingActive) return
+        trackingDeviceId = null
+        trackingJob?.cancel()
+        trackingJob = null
+        updateState { it.copy(
+            trackingActive = false,
+            targetLat = null,
+            targetLng = null,
+            targetLocationUpdatedAt = 0L,
+        ) }
+        scope.launch {
+            runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                    app.firestoreRepository.sendSignal(
+                        title = "Stop location tracking",
+                        message = "",
+                        type = SignalType.location_stop,
+                        targetDeviceId = active,
+                    )
+                }
+            }.onFailure {
+                android.util.Log.w(
+                    "SenderViewModel",
+                    "target-switch tracking stop failed: ${it.message}"
+                )
+            }
+        }
+    }
+
     fun startTracking() {
         if (readState().targetDeviceId.isBlank()) return
         // v1.22.13 (audit): the old path called send(), which silently
@@ -63,25 +109,12 @@ internal class SenderTrackingController(
         // showed a session the kid never started. Send the START directly
         // and only claim "tracking" when the kid actually got the command;
         // the re-entrancy guard covers the double-tap window.
+        // (v1.23.57: the old "stop a previous session on ITS device" branch
+        // below this guard was UNREACHABLE dead code — trackingActive true
+        // meant the early return had already fired. Real switches are now
+        // stopped by [handleTargetSwitch] before a new start can happen.)
         if (readState().sending || readState().trackingActive) return
         val target = readState().targetDeviceId
-        // v1.22.3: stop a previous session on ITS device before starting the
-        // new one — never orphan a streaming phone.
-        val previous = trackingDeviceId
-        if (previous != null && previous != target && readState().trackingActive) {
-            scope.launch {
-                runCatching {
-                    app.firestoreRepository.sendSignal(
-                        title = "Stop location tracking",
-                        message = "",
-                        type = com.signal.receiver.model.SignalType.location_stop,
-                        targetDeviceId = previous,
-                    )
-                }.onFailure {
-                    android.util.Log.w("SenderViewModel", "stop-previous-tracking send failed: ${it.message}")
-                }
-            }
-        }
         trackingDeviceId = target
         // Replace any previous location listener (no stacking).
         trackingJob?.cancel()

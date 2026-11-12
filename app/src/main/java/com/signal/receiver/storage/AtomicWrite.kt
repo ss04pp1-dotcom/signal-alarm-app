@@ -39,8 +39,7 @@ object AtomicWrite {
         val tmp = uniqueTmp(target)
         tmp.writeText(text)
         if (tmp.renameTo(target)) return true
-        target.delete()
-        if (tmp.renameTo(target)) return true
+        keepLastGoodAndRetryRename(target, tmp)?.let { return it }
         target.writeText(text)
         runCatching { tmp.delete() }
         true
@@ -52,13 +51,45 @@ object AtomicWrite {
         val tmp = uniqueTmp(target)
         tmp.writeBytes(bytes)
         if (tmp.renameTo(target)) return true
-        target.delete()
-        if (tmp.renameTo(target)) return true
+        keepLastGoodAndRetryRename(target, tmp)?.let { return it }
         target.writeBytes(bytes)
         runCatching { tmp.delete() }
         true
     } catch (t: Throwable) {
         false
+    }
+
+    /**
+     * v1.23.57 (full audit F-6): the delete-first retry ladder used to
+     * destroy the LAST GOOD file before the replacement was guaranteed —
+     * both renames refused (ROM quirk) + the direct write throwing (disk
+     * full) left NOTHING, contradicting this file's own "a persisted store
+     * beats a lost one" rule. The old file now moves to a .bak sibling
+     * first and is restored if the replacement still fails.
+     *
+     * Returns null when the caller should fall through to its direct-write
+     * last resort (the old file either never existed or could not be moved
+     * aside); returns true when the retry rename succeeded; returns false
+     * when the last good file was RESTORED instead (the new bytes are NOT
+     * on disk — the caller must report the write as failed so it retries).
+     */
+    private fun keepLastGoodAndRetryRename(target: File, tmp: File): Boolean? {
+        val bak = File(target.parentFile, target.name + ".bak")
+        runCatching { bak.delete() } // a stale .bak from a crashed run
+        val hadTarget = target.exists()
+        if (hadTarget) runCatching { target.renameTo(bak) }
+        if (tmp.renameTo(target)) {
+            runCatching { bak.delete() }
+            return true
+        }
+        if (hadTarget && bak.exists()) {
+            // Last good file restored — nothing was lost, but the new bytes
+            // did not land; report failure so the caller retries later.
+            runCatching { bak.renameTo(target) }
+            runCatching { tmp.delete() }
+            return false
+        }
+        return null // no recoverable old file — direct write is the resort
     }
 
     /**

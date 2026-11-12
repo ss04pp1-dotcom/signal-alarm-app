@@ -199,11 +199,19 @@ class RealtimeService : LifecycleService() {
         }
     }
 
-    private var sessionJob: Job? = null
-    private var wakeLock: PowerManager.WakeLock? = null
+    // v1.23.57 (full audit R-6/R-7): read/cancelled from the SignalHandler
+    // dispatch threads and LiveStreamService's start path via the companion
+    // (stopFromRemote / stopIfRunningKindUses) while written on the session
+    // coroutine — volatile like the other cross-thread handles above.
+    @Volatile private var sessionJob: Job? = null
+    // v1.23.57 (full audit R-7): the power fields are release-then-reassign
+    // from the main thread (session start), the D2 renewer on Dispatchers.IO
+    // and the a11y thread (brightenControlDisplay) — a stale read can leave
+    // a HELD lock unreachable by any field (display glows dim up to 5 min).
+    @Volatile private var wakeLock: PowerManager.WakeLock? = null
 
     /** v1.23.20: session Wi-Fi lock (see acquireWakeLock). */
-    private var wifiLock: WifiManager.WifiLock? = null
+    @Volatile private var wifiLock: WifiManager.WifiLock? = null
     // v1.23.33 (audit L-01): generation-guarded Handler timeout for the
     // wifi lock (WifiLock has no acquire(ms) overload — see acquireWakeLock).
     private var wifiLockGeneration = 0
@@ -217,7 +225,7 @@ class RealtimeService : LifecycleService() {
      * runs so the display never times out mid-control; released by the
      * owning session's finally (and onDestroy as a safety net).
      */
-    private var controlDimWakeLock: PowerManager.WakeLock? = null
+    @Volatile private var controlDimWakeLock: PowerManager.WakeLock? = null
 
     /**
      * v1.23.53 (RT-B): which display level the control session's lock is
@@ -1390,23 +1398,37 @@ class RealtimeService : LifecycleService() {
                     synchronized(lastAppliedAnswer) {
                         val engNow = currentEngine.get()
                         if (engNow != null && lastAppliedAnswer.get() != answer) {
-                            lastAppliedAnswer.set(answer)
-                            // v1.21.10 (audit C): remember WHICH engine took this
-                            // answer — the watchdog needs per-engine truth, not
-                            // just “some answer was applied”.
-                            answeredEngine.set(engNow)
-                            // v1.17.2: timestamp the FIRST applied answer — the
-                            // proactive relay watchdog (E below) counts its 15 s
-                            // direct-path budget from this moment.
-                            answerAppliedAt.compareAndSet(0L, SystemClock.elapsedRealtime())
-                            // v1.23.26 (ANSWER RECEIPT): one diag line the
-                            // moment the answer lands — the owner's failure
-                            // report shows kidDiag verbatim, so the next field
-                            // failure distinguishes "answer never arrived"
-                            // (stays at "turn: available…") from "answer
-                            // arrived, ICE died past this point".
-                            diag("answer received — negotiating ICE")
-                            engNow.onRemoteAnswer(answer)
+                            // v1.23.57 (full audit R-2): latch ONLY on a
+                            // successful handoff. The engine's start task may
+                            // not have assigned pc yet (the buildEngine ->
+                            // set -> start window); the old order latched
+                            // first, so a dropped answer read as "applied",
+                            // retired the 40 s watchdog and left the session
+                            // connecting with capture hot until the orphan
+                            // belt. A false return is re-delivered by the
+                            // next snapshot/poll — idempotent by design.
+                            val took = engNow.onRemoteAnswer(answer)
+                            if (took) {
+                                lastAppliedAnswer.set(answer)
+                                // v1.21.10 (audit C): remember WHICH engine took
+                                // this answer — the watchdog needs per-engine
+                                // truth, not just “some answer was applied”.
+                                answeredEngine.set(engNow)
+                                // v1.17.2: timestamp the FIRST applied answer —
+                                // the proactive relay watchdog (E below)
+                                // counts its 15 s direct-path budget from this
+                                // moment.
+                                answerAppliedAt.compareAndSet(
+                                    0L, SystemClock.elapsedRealtime()
+                                )
+                                // v1.23.26 (ANSWER RECEIPT): one diag line the
+                                // moment the answer lands — the owner's failure
+                                // report shows kidDiag verbatim, so the next
+                                // field failure distinguishes "answer never
+                                // arrived" (stays at "turn: available…") from
+                                // "answer arrived, ICE died past this point".
+                                diag("answer received — negotiating ICE")
+                            }
                         }
                     }
                 }

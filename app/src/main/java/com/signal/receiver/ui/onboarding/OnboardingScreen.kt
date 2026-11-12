@@ -547,8 +547,16 @@ fun OnboardingScreen(
 
         Button(
             onClick = {
-                coroutineScope.launch {
-                    SignalApp.get(context).settingsStore.setOnboardingDone(true)
+                // v1.23.57 (full audit U-6): the DataStore write rides the APP
+                // scope — the composition-scoped launch was raced by
+                // onCompleted()'s navigation (popUpTo inclusive disposes this
+                // screen and cancels its scope), so onboardingDone could stay
+                // false: the permission watchdog stayed suppressed and the
+                // kid chain re-armed on every open.
+                SignalApp.get(context).appScope.launch {
+                    runCatching {
+                        SignalApp.get(context).settingsStore.setOnboardingDone(true)
+                    }
                 }
                 onCompleted()
             },

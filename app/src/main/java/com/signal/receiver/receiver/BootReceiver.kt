@@ -50,6 +50,18 @@ class BootReceiver : BroadcastReceiver() {
 
         Log.i(TAG, "Boot/replaced event: $action — re-registering FCM token")
 
+        // v1.23.57 (full audit K-7): re-arm the exact-alarm heartbeat FIRST,
+        // before ANY network work — the M12 lesson applied on the boot path.
+        // silentSignIn + ensureRegistered are network ops that can consume
+        // the whole 8 s budget on a slow boot-time radio; if the timeout
+        // then cancelled the block before scheduleNext ran, the exact-alarm
+        // chain stayed broken after reboot until the next FCM delivery or
+        // app start (the WorkManager periodic being exactly the driver OEM
+        // killers defer for hours). Pure AlarmManager work, no network.
+        runCatching {
+            com.signal.receiver.receiver.HeartbeatScheduler.scheduleNext(context)
+        }
+
         val pending = goAsync()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope.launch {
@@ -65,10 +77,8 @@ class BootReceiver : BroadcastReceiver() {
                     val app = SignalApp.get(context)
                     runCatching { app.authGate.silentSignIn() }
                     runCatching { app.fcmRegistrar.ensureRegistered(force = true) }
-                    // Re-arm the exact-alarm heartbeat (alarms are lost on
-                    // reboot) and refresh presence right away — a reboot
-                    // proves the phone is alive and online.
-                    com.signal.receiver.receiver.HeartbeatScheduler.scheduleNext(context)
+                    // (v1.23.57, full audit K-7: the heartbeat re-arm moved
+                    // ABOVE the network block — see the comment there.)
                     runCatching { app.firestoreRepository.heartbeat() }
                 }
             } catch (t: Throwable) {

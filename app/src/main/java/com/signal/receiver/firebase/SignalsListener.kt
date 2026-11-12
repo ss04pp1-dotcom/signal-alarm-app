@@ -26,6 +26,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import com.signal.receiver.util.Presence
 
 /**
@@ -65,6 +66,10 @@ object SignalsListener {
     private const val TAG = "SignalsListener"
     private const val REATTACH_DELAY_MS = 30_000L
     private const val DEVICE_ID_POLL_MS = 5_000L
+
+    /** v1.23.57 (full audit F-1): the catch-up query's hard deadline —
+     *  mirrors FirestoreRepository.SIGNAL_RPC_BOUND_MS (private there). */
+    private const val SIGNAL_RPC_BOUND_MS = 8_000L
 
     /**
      * v1.19.14 (audit L2): an UNLINKED phone's signals query is refused
@@ -335,7 +340,12 @@ object SignalsListener {
                     .orderBy(Constants.FS_FIELD_CREATED_AT, Query.Direction.DESCENDING)
                     .limit(Presence.CATCHUP_QUERY_LIMIT)
                 lastDoc?.let { q = q.startAfter(it) }
-                q.get().await()
+                // v1.23.57 (full audit F-1): the presence-path bound — this
+                // runs on every wake; a silently-stalled channel used to
+                // park the whole catch-up coroutine forever, freezing the
+                // missed-command safety net until process death. Null on
+                // timeout flows into the existing throttle-reset path.
+                withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) { q.get().await() }
             }.getOrNull()
             if (snap == null) {
                 // v1.21.4 (audit B5): the throttle slot is only consumed by

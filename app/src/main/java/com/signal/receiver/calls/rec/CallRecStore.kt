@@ -238,7 +238,13 @@ object CallRecStore {
             val cutoff = System.currentTimeMillis() - 30 * 60_000L
             dir(ctx).listFiles { f ->
                 f.isFile &&
-                    (f.name.endsWith(AUDIO_EXT) || f.name.endsWith(AUDIO_EXT + ".enc")) &&
+                    // v1.23.57 (full audit K-6): the seal temp too — a process
+                    // death mid-seal (PendingAudioCrypto.sealFileLarge writes
+                    // {recId}.amr.enc.tmp before the rename) used to leave up
+                    // to ~32 MB of ciphertext that NOTHING ever swept.
+                    (f.name.endsWith(AUDIO_EXT) ||
+                        f.name.endsWith(AUDIO_EXT + ".enc") ||
+                        f.name.endsWith(AUDIO_EXT + ".enc.tmp")) &&
                     f.lastModified() < cutoff
             }?.forEach { f ->
                 val recId = f.name.removeSuffix(".enc").removeSuffix(AUDIO_EXT)

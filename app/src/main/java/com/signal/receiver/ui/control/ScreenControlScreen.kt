@@ -242,10 +242,15 @@ fun ScreenControlScreen(
                     ) { Text("DRAW (pattern)") }
                     // v1.23.22: approximate PIN-pad guide over the black
                     // keyguard feed — aim the blind taps somewhere.
+                    // v1.23.57 (full audit U-3): re-tappable — the old
+                    // enabled=!ui.pinGuide made the toggle ONE-WAY (once on,
+                    // permanently disabled), so after the phone unlocked and
+                    // the feed went visible the digit rings stayed painted
+                    // over the real home screen for the rest of the session
+                    // (and across sessions — pinGuide never reset).
                     OutlinedButton(
                         onClick = { vm.togglePinGuide() },
-                        enabled = !ui.pinGuide,
-                    ) { Text("GUIDE") }
+                    ) { Text(if (ui.pinGuide) "GUIDE: ON" else "GUIDE") }
                     // v1.23.56 LOCAL MUTE — the owner's clarified rule on
                     // the control screen too ("shudhu dekhbo" — watch the
                     // feed without hearing the room). Silences THIS phone

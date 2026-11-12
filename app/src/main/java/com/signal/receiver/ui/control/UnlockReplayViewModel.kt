@@ -23,6 +23,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -127,6 +129,8 @@ class UnlockReplayViewModel(
      * started against — frozen at start, so a mid-flight picker change can
      * never mis-tag imported trails.
      */
+    private val frameDecodeMutex = Mutex()
+
     @Volatile private var sessionTargetDeviceId: String = ""
 
     /** v1.23.52 (UG-6): the kid's announced trail count (null = old kid). */
@@ -304,11 +308,15 @@ class UnlockReplayViewModel(
 
                     override fun onFrame(jpeg: ByteArray) {
                         if (jpeg.isEmpty()) return
+                        // v1.23.57 (full audit U-7): same fair-mutex ordering
+                        // as ScreenControlViewModel — no out-of-order frames.
                         viewModelScope.launch(Dispatchers.Default) {
-                            val bmp = runCatching {
-                                BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
-                            }.getOrNull()
-                            if (bmp != null) _liveFrame.value = bmp
+                            frameDecodeMutex.withLock {
+                                val bmp = runCatching {
+                                    BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+                                }.getOrNull()
+                                if (bmp != null) _liveFrame.value = bmp
+                            }
                         }
                     }
 
@@ -443,18 +451,27 @@ class UnlockReplayViewModel(
             }
 
             // ---- verdict: the feed is the judge
-            val done = _ui.value.replayStep
-            _ui.update {
-                it.copy(
-                    phase = "live",
-                    statusText = (if (abortedEarly) "Replay ABORTED — " else "") +
-                        "Replay \"${gesture.name}\" finished — $done/${steps.size} steps " +
-                        "sent ($okCount ok, $failCount failed, $slowCount slow" +
-                        (if (abortCount > 0) ", $abortCount aborted" else "") + "). " +
-                        "WATCH THE FEED BELOW: the home screen appearing = the phone is " +
-                        "unlocked; still black = it did not unlock (wrong trail or the " +
-                        "PIN / pattern changed).",
-                )
+            // v1.23.57 (full audit U-5): the session may have been ENDED
+            // mid-replay — stopSession() already set phase="stopped", hid
+            // the feed and force-completed the pending ack that broke this
+            // loop. Regressing to "live" here resurrected live styling and
+            // a "WATCH THE FEED BELOW" instruction pointing at a feed (and
+            // END button) that no longer exist. Only a still-ACTIVE session
+            // gets the verdict.
+            if (_ui.value.active) {
+                val done = _ui.value.replayStep
+                _ui.update {
+                    it.copy(
+                        phase = "live",
+                        statusText = (if (abortedEarly) "Replay ABORTED — " else "") +
+                            "Replay \"${gesture.name}\" finished — $done/${steps.size} steps " +
+                            "sent ($okCount ok, $failCount failed, $slowCount slow" +
+                            (if (abortCount > 0) ", $abortCount aborted" else "") + "). " +
+                            "WATCH THE FEED BELOW: the home screen appearing = the phone is " +
+                            "unlocked; still black = it did not unlock (wrong trail or the " +
+                            "PIN / pattern changed).",
+                    )
+                }
             }
         }
     }
@@ -501,6 +518,18 @@ class UnlockReplayViewModel(
             }
             // v1.23.47 (audit F-22): the pull session's wake-loop token too.
             liveRtSessionId = sid
+            // v1.23.57 (full audit U-1/U-4): freeze THIS pull's target exactly
+            // like replay() does — sessionTargetDeviceId used to keep the
+            // PREVIOUS replay's phone forever (never cleared by stopSession),
+            // so every trail pulled here was tagged with the WRONG phone:
+            // under the pulled phone's own selection its fresh trails showed
+            // "OTHER PHONE" and replay was refused (UG-1), under the stale
+            // phone's selection they became replayable against the WRONG
+            // keyguard. pullExpectedTotal resets too, so an older pull's
+            // announced count cannot fabricate a "trails lost" warning for
+            // a phone that never announces (pre-v1.23.52 kids).
+            sessionTargetDeviceId = _ui.value.targetDeviceId
+            pullExpectedTotal = null
             // Ids this phone already holds — computed once, before the kid
             // can start streaming (the import path stays a pure lookup).
             // Concurrent set: the client's two channel lanes may deliver
@@ -724,6 +753,9 @@ class UnlockReplayViewModel(
         rtClient?.stop(byOwner = true)
         rtClient = null
         liveRtSessionId = null
+        // v1.23.57 (full audit U-1): the frozen target dies with its session —
+        // the next replay or pull re-freezes its own.
+        sessionTargetDeviceId = ""
         _liveFrame.value = null   // L-33: no stale last frame after a stop
         _ui.update {
             it.copy(

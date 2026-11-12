@@ -89,7 +89,9 @@ class PairingGate(
                 }
                 when (val code = conn.responseCode) {
                     200 -> {
-                        val body = conn.inputStream.bufferedReader().readText()
+                        // v1.23.57 (full audit F-9): close the response-body
+                        // reader (readText does NOT close it).
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }
                         JSONObject(body).optString("token").ifBlank { null }
                     }
                     503 -> {

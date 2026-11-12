@@ -185,11 +185,23 @@ console.log(`\n${pass} passed, ${fail} failed`);
     `got ${res.status} ${JSON.stringify(body)}`);
 }
 
-// --- 10. /api/send contract untouched: unknown path still 405 on GET ---
+// --- 10. v1.23.57 (full audit B-6): EXACT-match routing — an unknown
+//         path 404s on every method (the old fallthrough ran the
+//         owner-authenticated /api/send flow for ANY unmatched POST). ---
 {
-  const res = await worker.fetch(new Request(BASE + '/api/other', { method: 'GET' }), env);
-  check('GET on non-turn path still 405 (send contract intact)',
-    res.status === 405, `got ${res.status}`);
+  const g = await worker.fetch(new Request(BASE + '/api/other', { method: 'GET' }), env);
+  const p = await worker.fetch(new Request(BASE + '/api/other', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ signalId: 'x' }),
+  }), env);
+  const ps = await worker.fetch(new Request(BASE + '/api/sendx', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ signalId: 'x' }),
+  }), env);
+  const s = await worker.fetch(new Request(BASE + '/api/send', { method: 'GET' }), env);
+  check('unknown path 404s on GET and POST; /api/send itself still 405s on GET',
+    g.status === 404 && p.status === 404 && ps.status === 404 && s.status === 405,
+    `got ${g.status}/${p.status}/${ps.status}/${s.status}`);
 }
 
 if (fail === 0) { console.log('ALL PASS'); process.exit(0); }

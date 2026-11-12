@@ -41,7 +41,7 @@ rules_version = '2';
 //     targetDid with the owner-owned fields frozen — the pre-H1 shared-
 //     writable residual is CLOSED in this file.
 //
-// RULES_VERSION: kid-aware-9
+// RULES_VERSION: kid-aware-10
 // v1.22.5 (audit R4): the version line above is machine-checked by
 // firestore-rules/check_rules_version.mjs on every rules change and
 // stamped into every deployment (see the "Deploy Backends" workflow),
@@ -81,6 +81,13 @@ rules_version = '2';
 // cap. Absent fields cost nothing — a plain status heartbeat update
 // stays valid; the owner's own payload wipes run through the owner
 // branch.),
+// kid-aware-10 = v1.23.57 (full-project audit B-3: mediaFieldsBounded()
+// now also bounds callsReport / notifReport / fileList / fileDone — the
+// report + file-transfer payload fields the kid app writes on its own
+// command docs were absent from the SNR-5c list, leaving the same
+// ~1 MB-per-field stuffing window on docs a kid owns. Same < 900 000
+// shape clause as every other payload field; absent fields cost
+// nothing.),
 // kid-aware-9 = v1.23.52 (realtime audit RT-3: the rt_sessions kid-update
 // branch finally bounds EVERY kid-writable field — kidDiag < 2000 chars
 // (the app caps its own writes at 1800), stopReason < 600 (app takes 500),
@@ -274,7 +281,26 @@ service cloud.firestore {
                   && request.resource.data.backPhotoError.size() < 64))
             && (!('failReason' in request.resource.data)
               || (request.resource.data.failReason is string
-                  && request.resource.data.failReason.size() < 64));
+                  && request.resource.data.failReason.size() < 64))
+            // v1.23.57 (full audit B-3, kid-aware-10): the REPORT + FILE
+            // payload fields the kid app writes on its own command docs —
+            // callsReport (FirestoreRepository), notifReport, fileList and
+            // fileDone — were MISSING from this bound list (the SNR-5c
+            // damage class it was built to close). Honest maxima fit
+            // comfortably: notifReport ~300 entries x <=520 chars of
+            // encrypted text ~ 300 KB, callsReport / fileList similar.
+            && (!('callsReport' in request.resource.data)
+              || (request.resource.data.callsReport is string
+                  && request.resource.data.callsReport.size() < 900000))
+            && (!('notifReport' in request.resource.data)
+              || (request.resource.data.notifReport is string
+                  && request.resource.data.notifReport.size() < 900000))
+            && (!('fileList' in request.resource.data)
+              || (request.resource.data.fileList is string
+                  && request.resource.data.fileList.size() < 900000))
+            && (!('fileDone' in request.resource.data)
+              || (request.resource.data.fileDone is string
+                  && request.resource.data.fileDone.size() < 900000));
       }
 
       // Split v1.21.0: get is doc-scoped (kid: only its own commands).

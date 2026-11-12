@@ -91,6 +91,10 @@ class AlarmAudioManager(
     // forever after ringing (RtAudioRoute saves/restores music+voice the
     // same way).
     @Volatile private var savedStreamVolume = -1
+    /** v1.23.57 (full audit A-3): the generation whose start() wrote
+     *  [savedStreamVolume] — lets a superseded ladder restore ONLY its own
+     *  forced level, never a newer start's. */
+    @Volatile private var savedVolumeGen = 0
 
     /** Begin playing the alarm sound on a loop. Idempotent — calling twice is safe.
      *
@@ -111,7 +115,7 @@ class AlarmAudioManager(
             // playWith after its blocking prepare(): a stop() or a newer
             // start() that lands mid-prepare supersedes the player.
             myGen = ++generation
-            applyAlarmStreamVolume(volumePercent)
+            applyAlarmStreamVolume(volumePercent, myGen)
             // v1.22.25 (audit 1.6): a stale/deleted custom ringtone URI used
             // to fall STRAIGHT to the 30 s ToneGenerator beep — the system
             // alarm URI and the bundled fallback were unreachable, because
@@ -143,13 +147,26 @@ class AlarmAudioManager(
             // v1.23.46 (audit F-11): superseded mid-ladder (a stop() or a
             // newer start() moved the world on) — do NOT fire the fallback
             // tone either; the newer owner decides what sounds now.
-            if (myGen != generation) return
+            // v1.23.57 (full audit A-3): but DO restore THIS ladder's forced
+            // volume — the racing stop() ran before our save+force, so its
+            // stopInternal() had nothing to put back; without this the alarm
+            // stream stayed stuck at MAX until some future alarm cycle.
+            if (myGen != generation) {
+                restoreVolumeIfMine(myGen)
+                return
+            }
             if (!started) fallbackTone()
         } catch (t: Throwable) {
             Log.e(TAG, "start() failed: ${t.message}")
             // v1.23.46 (audit F-11): only the CURRENT generation may fire
             // the fallback tone — a stop() or newer start() owns the world.
-            if (myGen != 0 && myGen == generation) fallbackTone()
+            if (myGen != 0 && myGen == generation) {
+                fallbackTone()
+            } else if (myGen != 0) {
+                // v1.23.57 (full audit A-3): same forced-volume restore for
+                // the throwing path.
+                restoreVolumeIfMine(myGen)
+            }
         }
     }
 
@@ -179,6 +196,7 @@ class AlarmAudioManager(
         if (savedStreamVolume >= 0) {
             val restore = savedStreamVolume
             savedStreamVolume = -1
+            savedVolumeGen = 0
             runCatching {
                 context.getSystemService<AudioManager>()?.setStreamVolume(
                     AudioManager.STREAM_ALARM, restore, 0,
@@ -199,7 +217,7 @@ class AlarmAudioManager(
      * [volumePercent] stays in the signature (call-site compat) but no
      * longer tempers anything: full means full.
      */
-    private fun applyAlarmStreamVolume(volumePercent: Int) {
+    private fun applyAlarmStreamVolume(volumePercent: Int, myGen: Int) {
         val am = audioManager
         val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
         if (max <= 0) return
@@ -209,11 +227,28 @@ class AlarmAudioManager(
             am.getStreamVolume(AudioManager.STREAM_ALARM)
         }.getOrDefault(-1)
         savedStreamVolume = current
+        savedVolumeGen = myGen
         runCatching {
             am.setStreamVolume(
                 AudioManager.STREAM_ALARM,
                 max, // FULL — the owner's rule; only the alarm ever gets this
                 0, // no UI flag (silent)
+            )
+        }
+    }
+
+    /** v1.23.57 (full audit A-3): restore the forced level NOW when it was
+     *  THIS generation that wrote it — called from the superseded bail-outs
+     *  of start()'s ladder. A newer start's save is never touched (its own
+     *  stop cycle owns that restore). */
+    private fun restoreVolumeIfMine(myGen: Int) {
+        if (savedVolumeGen != myGen || savedStreamVolume < 0) return
+        val restore = savedStreamVolume
+        savedStreamVolume = -1
+        savedVolumeGen = 0
+        runCatching {
+            context.getSystemService<AudioManager>()?.setStreamVolume(
+                AudioManager.STREAM_ALARM, restore, 0,
             )
         }
     }
@@ -250,7 +285,14 @@ class AlarmAudioManager(
             runCatching { failed.stop() }
             runCatching { failed.release() }
             if (player === failed) player = null
-            fallbackTone()
+            // v1.23.57 (full audit A-2): only the CURRENT generation may arm
+            // the fallback loop. An error event already queued on the main
+            // looper can fire AFTER stopInternal() ran (running=false, the
+            // service destroyed, its cancel path gone) — the old
+            // unconditional fallbackTone() then resurrected an orphaned
+            // ~1 s beep loop on STREAM_ALARM that nothing could ever stop.
+            // A superseded/stopped player only self-releases.
+            if (myGen == generation && running) fallbackTone()
             true
         }
         mp.setAudioAttributes(attrs)

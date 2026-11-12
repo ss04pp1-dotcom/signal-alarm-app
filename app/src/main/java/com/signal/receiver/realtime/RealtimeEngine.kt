@@ -710,14 +710,23 @@ class RealtimeEngine(
         }
     }
 
-    /** Owner's SDP answer arrived from the session doc. */
-    fun onRemoteAnswer(answerSdp: String) {
+    /** Owner's SDP answer arrived from the session doc.
+     * v1.23.57 (full audit R-2): returns TRUE only when the answer was
+     * handed to a pc that exists RIGHT NOW. The old Unit shape let the
+     * service latch lastAppliedAnswer/answeredEngine BEFORE the engine's
+     * start task assigned pc (the buildEngine -> currentEngine.set ->
+     * .also { start() } window on the retry paths) — a silently-dropped
+     * answer then read as "applied" and the 40 s watchdog retired on a
+     * session that was never answered, leaving mic/camera hot until the
+     * 5-minute orphan belt. The caller now re-delivers until this sticks. */
+    fun onRemoteAnswer(answerSdp: String): Boolean {
         // v1.21.5 (audit N2): the caller (doc collector) can deliver this
         // AFTER a relay-retry already called stop() on this engine — the
         // executor is shut down and a bare execute() threw
         // RejectedExecutionException straight into the collector coroutine,
         // killing the whole session as "crashed". Guarded: a late answer for
         // a dead engine is a no-op.
+        val engaged = pc != null
         runCatching {
         executor.execute {
             val p = pc ?: return@execute
@@ -755,7 +764,11 @@ class RealtimeEngine(
                 listener.onStateChanged("failed")
             }
         }
-        }.onFailure { Log.w(TAG, "onRemoteAnswer rejected (engine stopped): ${it.message}") }
+        }.onFailure {
+            Log.w(TAG, "onRemoteAnswer rejected (engine stopped): ${it.message}")
+            return false
+        }
+        return engaged
     }
 
     /** One owner ICE candidate arrived from the session doc. */
@@ -1282,23 +1295,52 @@ class RealtimeEngine(
         pcEpoch.incrementAndGet()
         executor.execute {
             runCatching {
-                videoCapturer?.let { c -> runCatching { c.stopCapture() } }
-                runCatching { videoCapturer?.dispose() }
+                // v1.23.57 (full audit R-1, the RealtimeClient H-06 pattern):
+                // capture the CURRENT references, dispose them, then NULL THE
+                // FIELDS in this same executor turn. The old shape left
+                // pc/dataChannel/controlChannel/... pointing at FREED native
+                // objects — the unlock-records pull loop (appScope, survives
+                // session teardown) and the a11y gesture-ack callbacks kept
+                // calling sendControlText for seconds after stop(), and a
+                // state()/send() on a disposed native is a SIGSEGV no
+                // runCatching can catch. Null fields make every sender's
+                // existing null-guards actually fire.
+                val capLocal = videoCapturer
+                val gateLocal = cameraGate
+                val shLocal = surfaceHelper
+                val ccLocal = controlChannel
+                val dcLocal = dataChannel
+                val pcLocal = pc
+                val asLocal = audioSource
+                val vsLocal = videoSource
+                val facLocal = factory
+                val amLocal = audioModule
+                runCatching { capLocal?.stopCapture() }
+                runCatching { capLocal?.dispose() }
                 // v1.23.19: restore the owner's camera block (if this
                 // session lifted it) — best-effort, the heartbeat ensure()
                 // re-asserts it anyway.
-                runCatching { cameraGate?.close() }
-                cameraGate = null
-                runCatching { surfaceHelper?.dispose() }
-                runCatching { controlChannel?.close() }
-                runCatching { dataChannel?.close() }
-                runCatching { pc?.close() }
-                runCatching { pc?.dispose() }
-                runCatching { audioSource?.dispose() }
-                runCatching { videoSource?.dispose() }
-                runCatching { factory?.dispose() }
-                runCatching { audioModule?.release() }
+                runCatching { gateLocal?.close() }
+                runCatching { shLocal?.dispose() }
+                runCatching { ccLocal?.close() }
+                runCatching { dcLocal?.close() }
+                runCatching { pcLocal?.close() }
+                runCatching { pcLocal?.dispose() }
+                runCatching { asLocal?.dispose() }
+                runCatching { vsLocal?.dispose() }
+                runCatching { facLocal?.dispose() }
+                runCatching { amLocal?.release() }
                 runCatching { eglBase.release() }
+                videoCapturer = null
+                cameraGate = null
+                surfaceHelper = null
+                controlChannel = null
+                dataChannel = null
+                pc = null
+                audioSource = null
+                videoSource = null
+                factory = null
+                audioModule = null
             }.onFailure { Log.w(TAG, "engine teardown hiccup", it) }
             executor.shutdown()
         }

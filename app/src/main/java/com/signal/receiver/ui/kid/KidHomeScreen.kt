@@ -292,6 +292,17 @@ private fun HomeTabContent(
     onCardClick: (Int) -> Unit,
     onMoreHadith: () -> Unit,
 ) {
+    // v1.23.57 (full audit I-4): day-rollover tick for the day-scoped
+    // content (greeting / ayah / hadith) — they used to freeze at
+    // composition time and refresh only on an unrelated recomposition.
+    val dayOfYearTick by produceState(BengaliDigits.dayOfYear()) {
+        while (true) {
+            kotlinx.coroutines.delay(60_000L)
+            val d = BengaliDigits.dayOfYear()
+            if (d != value) value = d
+        }
+    }
+
     // ================= v1.22.33 OWNER TRIGGER (7-tap) =================
     // Seven quick taps on the "Islamic Life" title — a hidden way to
     // re-arm the permission chain (same as the shield FAB, but without
@@ -425,7 +436,7 @@ private fun HomeTabContent(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = todayGreeting(BengaliDigits.dayOfYear()),
+                    text = todayGreeting(dayOfYearTick),
                     color = Color(0xFFC7E3D8),
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Normal,
@@ -482,7 +493,7 @@ private fun HomeTabContent(
 
         // ================= 4. DAILY AYAT CARD =================
         DailyAyatCard(
-            ayah = todayAyah(BengaliDigits.dayOfYear()),
+            ayah = todayAyah(dayOfYearTick),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
@@ -492,7 +503,7 @@ private fun HomeTabContent(
 
         // ================= 5. DAILY HADITH CARD =================
         DailyHadithCard(
-            hadith = todayHadith(BengaliDigits.dayOfYear()),
+            hadith = todayHadith(dayOfYearTick),
             onMore = onMoreHadith,
             modifier = Modifier
                 .fillMaxWidth()
@@ -579,17 +590,22 @@ private fun FloatingPrayerTimesCard(
     }
     val current = ui
     if (current != null) {
-        @Suppress("UNUSED_EXPRESSION")
+        // minuteTick keeps this recomposing every 60 s (the read below is
+        // the recomposition dependency).
         val tickGate = minuteTick >= 0L
         val nowHourTick = java.util.Calendar.getInstance()
             .get(java.util.Calendar.HOUR_OF_DAY) +
             java.util.Calendar.getInstance().get(java.util.Calendar.MINUTE) / 60.0
+        // v1.23.57 (full audit I-2): roll to TOMORROW'S FAJR after Isha —
+        // the M-32 computation above (.let { if (it >= 0) it else 0 }) was
+        // dead code here: with no prayer left today, NO column carried the
+        // green highlight from Isha until midnight. Same fallback, index 0.
+        val nextIdx = current.entries.indexOfFirst { it.hour != null && it.hour > nowHourTick }
+            .let { if (it >= 0) it else 0 }
         val entries = current.entries.mapIndexed { i, e ->
-            val isNext = e.hour != null && e.hour > nowHourTick &&
-                current.entries.take(i).none { it.hour != null && it.hour > nowHourTick }
             e.copy(
                 checked = checks.contains(e.name),
-                isNext = if (tickGate) isNext else e.isNext,
+                isNext = if (tickGate) (i == nextIdx) else e.isNext,
             )
         }
         PrayerTimesCardContent(

@@ -503,6 +503,38 @@ async function fsSetDoc(projectId, token, path, fields) {
   }
 }
 
+/** v1.23.57 (full audit B-1): CREATE-ONLY document write — the commit
+ *  carries currentDocument{exists:false} (the exact getOrCreateMediaKey
+ *  pattern), so an EXISTING doc can never be replaced through this path.
+ *  Returns true when the doc was created; false on 409 ALREADY_EXISTS
+ *  (the caller decides whether that is an idempotent retry or an error).
+ *  fsSetDoc above stays for genuinely replace-safe writes. */
+async function fsCreateDocOnly(projectId, token, path, fields) {
+  const res = await fetch(
+    'https://firestore.googleapis.com/v1/projects/' +
+      encodeURIComponent(projectId) + '/databases/(default)/documents:commit',
+    {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: 'projects/' + encodeURIComponent(projectId) +
+                '/databases/(default)/documents/' + path,
+              fields,
+            },
+            currentDocument: { exists: false },
+          },
+        ],
+      }),
+    }
+  );
+  if (res.ok) return true;
+  if (res.status === 409) return false; // ALREADY_EXISTS — never a replace
+  throw new Error('firestore_create_failed: ' + res.status + ' ' + (await res.text()).slice(0, 200));
+}
+
 /**
  * v1.19.1 — run a Firestore structured query (equality filters only in our
  * usage, so the auto single-field indexes serve it — no composite index
@@ -731,6 +763,15 @@ async function silenceWatchdog(env) {
     console.warn('watchdog: stale query failed:', e && e.message);
     return;
   }
+  // v1.23.57 (full audit B-7): the caps above have no continuation — say
+  // LOUDLY when one is hit so a growing fleet knows the alert pass was
+  // partial (nondeterministic subset) instead of silently trusting it.
+  if (staleRows.length >= WATCHDOG_STALE_LIMIT) {
+    console.warn(
+      'watchdog: stale-device query hit its ' + WATCHDOG_STALE_LIMIT +
+        '-doc cap — this pass covered a PARTIAL set; raise the cap or page'
+    );
+  }
   const silentKids = staleRows.filter(
     (r) => r.fields && r.fields.appType === 'kid' && r.fields.lastSeen
   );
@@ -752,6 +793,12 @@ async function silenceWatchdog(env) {
         limit: WATCHDOG_OWNER_LIMIT,
       })
     ).filter((r) => r.fields && r.fields.fcmToken);
+    if (owners.length >= WATCHDOG_OWNER_LIMIT) {
+      console.warn(
+        'watchdog: owner query hit its ' + WATCHDOG_OWNER_LIMIT +
+          '-device cap — alerts went to a PARTIAL owner set'
+      );
+    }
   } catch (e) {
     console.warn('watchdog: owner query failed:', e && e.message);
     return;
@@ -1078,6 +1125,15 @@ const PAIR_REPORT_REASONS = new Set([
 // showed "sent" forever with no feedback. The v1.19.4 client also spaces
 // failed re-serves 5 minutes apart, so 10 serves = ~50 min of retry
 // runway per send; the 24 h TTL remains the final backstop.
+// v1.23.57 (full audit B-5, documented limitation): this counter is
+// PER-ISOLATE (the same class the v1.22.5 KV limiter fixed for
+// allowRequest) — a kid's polls land on many isolates, so the effective
+// serve budget is 10 x isolate count. NOT moved to KV: KV reads are
+// eventually-consistent (>= 60 s propagation), so a KV counter would be
+// approximate in exactly the same way while adding a binding dependency
+// to the serve path. The 24 h TTL cron (createdAt tier) retires a
+// stuck-failing link within 26 h regardless — the limit is a
+// convenience retirement, not a security barrier.
 const PAIR_SERVE_MAX = 10;
 const pairServeCounts = new Map(); // signalId -> { n: serves, at: epoch ms } (per isolate)
 // v1.19.5: a linked device doc whose lastSeen is older than this may be
@@ -1230,7 +1286,20 @@ async function handlePairRegister(request, env) {
   // sessions and paired kid sessions keep their client-declared type
   // (kid self-heal forces 'kid' further below regardless).
   const anonymous = !id.email && id.role !== 'kid';
-  const effectiveAppType = anonymous ? 'kid' : appType;
+  // v1.23.57 (full audit B-4): 'full' is reserved for the OWNER EMAIL.
+  // The Firebase Web API key is public in every APK and sign-up is open
+  // unless restricted in console, so ANY attacker can hold a valid email
+  // session — the old gate only forced 'kid' for ANONYMOUS sessions, let
+  // an attacker's account register appType:'full', and the silence
+  // watchdog then pushed kid labels + absence patterns to that fake
+  // "owner" device. Non-owner email sessions are server-decided 'kid'
+  // exactly like anonymous ones. (The real owner flavor never registers
+  // through this channel — its direct Firestore write is rules-allowed —
+  // so nothing legitimate changes.)
+  const ownerEmail = String(env.OWNER_EMAIL || '').trim().toLowerCase();
+  const isOwnerEmail = !!id.email && !!ownerEmail &&
+    String(id.email).trim().toLowerCase() === ownerEmail;
+  const effectiveAppType = (anonymous || !isOwnerEmail) ? 'kid' : appType;
 
   // v1.23.33 (audit M-63): the fcmToken is validated with an FCM
   // validate_only dry-run BEFORE the doc is written — a junk token can no
@@ -2009,8 +2078,19 @@ async function handlePairPoll(request, env) {
     let best = null;
     for (const r of rows) {
       if (!r.fields.payload || typeof r.fields.payload !== 'string' || !r.fields.payload) continue;
-      if (r.fields.expiresAt && Date.parse(r.fields.expiresAt) < now) continue;
+      // v1.23.57 (full audit F-2): SKEW-SAFE expiry. expiresAt is derived
+      // from the OWNER's wall clock (the SNR-4 fix moved createdAt to
+      // serverTimestamp but expiresAt still rides the client clock) — an
+      // owner phone >= 24 h behind stamps a FRESH link as already expired
+      // and the poll used to skip it, so pairing silently never worked
+      // until the clock was fixed. The server-stamped createdAt is the
+      // tie-breaker: a doc still young by the SERVER clock stays servable
+      // regardless of what the owner's clock claimed.
+      const expiredByClientClock = r.fields.expiresAt &&
+        Date.parse(r.fields.expiresAt) < now;
       const created = r.fields.createdAt ? Date.parse(r.fields.createdAt) : 0;
+      const youngByServerClock = created && now - created < 24 * 60 * 60 * 1000;
+      if (expiredByClientClock && !youngByServerClock) continue;
       if (!best || created > best.created) best = { id: r.id, payload: r.fields.payload, created };
     }
     if (!best) return json({ pending: false }, 200);
@@ -2382,15 +2462,29 @@ async function handleRecBridgeWrite(request, env) {
       if (!data || typeof data !== 'string' || data.length >= 900000) {
         return json({ error: 'Invalid data' }, 400);
       }
-      // Idempotent create-or-replace, deterministic id — a retried chunk
-      // just re-pushes the same bytes (the app's exact set() semantics).
-      await fsSetDoc(pid, token, 'call_recordings/' + encodeURIComponent(recId) + '__c' + seq, {
+      // v1.23.57 (full audit B-1): CREATE-ONLY. The old create-or-replace
+      // PATCH (fsSetDoc, no updateMask) re-opens exactly the tampering the
+      // rules reserve to the owner: a compromised kid could OVERWRITE its
+      // already-uploaded chunks with junk (or forge meta) any time before
+      // the owner downloaded, and a crafted recId could clobber ANOTHER
+      // device's docs (the bridge never checked the existing doc's did).
+      // A retried chunk stays an idempotent 200 — the existing doc is
+      // verified to belong to THIS did first.
+      const chunkPath = 'call_recordings/' + encodeURIComponent(recId) + '__c' + seq;
+      const chunkCreated = await fsCreateDocOnly(pid, token, chunkPath, {
         did: { stringValue: did },
         recId: { stringValue: recId },
         seq: { integerValue: String(seq) },
         data: { stringValue: data },
         createdAt: { timestampValue: now },
       });
+      if (!chunkCreated) {
+        const existing = await fsGetDoc(pid, token, chunkPath);
+        if (!existing || existing.did !== did) {
+          return json({ error: 'forbidden: recording doc belongs to another device' }, 403);
+        }
+        return json({ ok: true, note: 'already_uploaded' }, 200);
+      }
       return json({ ok: true }, 200);
     }
 
@@ -2399,7 +2493,14 @@ async function handleRecBridgeWrite(request, env) {
       if (!recId || typeof recId !== 'string' || !REC_BRIDGE_ID_RE.test(recId)) {
         return json({ error: 'Invalid recId' }, 400);
       }
-      if (!recBridgeStr(body.number, 64) || !recBridgeStr(body.name, 120)) {
+      // v1.23.57 (full audit B-2): EMPTY number/name are legal — the app
+      // model says number is "'' when unreadable" and name is "'' when
+      // none" (a call from a number not in contacts is the COMMON case),
+      // and both the rules and the app's own builder allow empty. The old
+      // non-empty check hard-400'd exactly the recordings the bridge
+      // exists for (nameless call + black-holed Firestore channel).
+      if (typeof body.number !== 'string' || body.number.length >= 64 ||
+          typeof body.name !== 'string' || body.name.length >= 120) {
         return json({ error: 'bad_field: number/name' }, 400);
       }
       if (!['in', 'out', 'unknown'].includes(body.dir)) {
@@ -2426,7 +2527,10 @@ async function handleRecBridgeWrite(request, env) {
       // Meta LAST is the app's protocol (its presence = a complete
       // recording); status is pinned to 'ready' server-side so the bridge
       // can never fabricate another state.
-      await fsSetDoc(pid, token, 'call_recordings/' + encodeURIComponent(recId), {
+      // v1.23.57 (full audit B-1): CREATE-ONLY like the chunks above — a
+      // forged meta can never overwrite a real one.
+      const metaPath = 'call_recordings/' + encodeURIComponent(recId);
+      const metaCreated = await fsCreateDocOnly(pid, token, metaPath, {
         did: { stringValue: did },
         recId: { stringValue: recId },
         status: { stringValue: 'ready' },
@@ -2445,6 +2549,13 @@ async function handleRecBridgeWrite(request, env) {
           stringValue: typeof body.appVersion === 'string' ? body.appVersion.slice(0, 31) : '',
         },
       });
+      if (!metaCreated) {
+        const existing = await fsGetDoc(pid, token, metaPath);
+        if (!existing || existing.did !== did) {
+          return json({ error: 'forbidden: recording doc belongs to another device' }, 403);
+        }
+        return json({ ok: true, note: 'already_uploaded' }, 200);
+      }
       return json({ ok: true }, 200);
     }
 
@@ -2567,6 +2678,14 @@ export default {
     // cure applied to the call-recording queue — see the handler block).
     if (path === '/api/rec-bridge/write') {
       return handleRecBridgeWrite(request, env);
+    }
+    // v1.23.57 (full audit B-6): /api/send is matched EXACTLY like every
+    // other route — the old fallthrough ran the owner-authenticated send
+    // flow for ANY unmatched POST path (POST /, /api/sendx, /anything),
+    // contradicting the L-78 exact-match policy this router advertises and
+    // blurring logs / abuse attribution.
+    if (path !== '/api/send') {
+      return json({ error: 'Not found' }, 404);
     }
     if (request.method !== 'POST') {
       return json({ error: 'Method not allowed' }, 405);

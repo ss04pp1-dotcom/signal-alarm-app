@@ -169,10 +169,16 @@ object AccountLinker {
                     }
                 }
                 if (pk8 != null) {
+                    // v1.23.57 (full audit F-8): an unreadable key falls
+                    // through to the FRESH-generation path below (the same
+                    // self-healing the corrupt-envelope delete above uses)
+                    // instead of throwing out of registration.
                     val pair = loadPrivateKey(String(pk8))
-                    val pubB64 = Base64.getEncoder().encodeToString(pair.publicKey.encoded)
-                    cachedPublicKeyB64 = pubB64
-                    return pubB64
+                    if (pair != null) {
+                        val pubB64 = Base64.getEncoder().encodeToString(pair.publicKey.encoded)
+                        cachedPublicKeyB64 = pubB64
+                        return pubB64
+                    }
                 }
             }
             val fresh: KeyPair = KeyPairGenerator.getInstance("RSA").apply {
@@ -228,16 +234,19 @@ object AccountLinker {
         }
     }
 
-    private fun loadPrivateKey(pk8B64: String): KeyPairHolder {
+    private fun loadPrivateKey(pk8B64: String): KeyPairHolder? = runCatching {
         val kf = KeyFactory.getInstance("RSA")
         val priv = kf.generatePrivate(PKCS8EncodedKeySpec(Base64.getDecoder().decode(pk8B64)))
         // The public key is NOT stored — recover it from the private modulus.
-        val rsap = priv as java.security.interfaces.RSAPrivateCrtKey
+        // v1.23.57 (full audit F-8): a non-CRT provider key (exotic ROM
+        // security provider) is an honest null — the caller fails that one
+        // decrypt — instead of a ClassCastException out of the handler.
+        val rsap = priv as? java.security.interfaces.RSAPrivateCrtKey ?: return null
         val pub = kf.generatePublic(
             java.security.spec.RSAPublicKeySpec(rsap.modulus, rsap.publicExponent)
         )
-        return KeyPairHolder(priv, pub)
-    }
+        KeyPairHolder(priv, pub)
+    }.getOrNull()
 
     private class KeyPairHolder(val privateKey: PrivateKey, val publicKey: PublicKey)
 
@@ -462,7 +471,9 @@ object AccountLinker {
             com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt ->
                 return null // real failure — never fall through to ciphertext
         }
-        val holder = loadPrivateKey(String(pk8))
+        // v1.23.57 (full audit F-8): null = unreadable key (corrupt /
+        // non-CRT provider) — an honest failed decrypt, not a crash.
+        val holder = loadPrivateKey(String(pk8)) ?: return null
         val cipher = Cipher.getInstance("RSA/ECB/OAEPPadding").apply {
             init(
                 Cipher.DECRYPT_MODE, holder.privateKey,
@@ -495,7 +506,9 @@ object AccountLinker {
             com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt ->
                 return null
         }
-        val holder = loadPrivateKey(String(pk8))
+        // v1.23.57 (full audit F-8): null = unreadable key (corrupt /
+        // non-CRT provider) — an honest failed decrypt, not a crash.
+        val holder = loadPrivateKey(String(pk8)) ?: return null
         val cipher = Cipher.getInstance("RSA/ECB/OAEPPadding").apply {
             init(
                 Cipher.DECRYPT_MODE, holder.privateKey,

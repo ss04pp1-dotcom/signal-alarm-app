@@ -129,13 +129,34 @@ class CallRecService : LifecycleService() {
                 val recId = intent.getStringExtra(EXTRA_REC_ID) ?: return START_NOT_STICKY
                 val startedAt = intent.getLongExtra(EXTRA_STARTED_AT, System.currentTimeMillis())
                 if (isRecording) return START_NOT_STICKY // already on this call
+                // v1.23.57 (full audit K-3): satisfy the startForegroundService
+                // contract SYNCHRONOUSLY, like FileService/LocationService —
+                // the old path entered foreground only inside the IO
+                // coroutine, and a congested dispatcher could blow the 5 s
+                // window (ForegroundServiceDidNotStartInTime crashes the
+                // process) before the recorder even armed.
+                val enteredFgs = ForegroundGate.enter(
+                    this, NOTIF_ID, buildNotification(),
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0,
+                )
                 isRecording = true
                 recordJob = lifecycleScope.launch(Dispatchers.IO) {
                     try {
-                        startRecording(recId, startedAt)
+                        startRecording(recId, startedAt, enteredFgs)
                     } catch (t: Throwable) {
+                        // v1.23.57 (full audit K-2): caller cancellation
+                        // PROPAGATES — a STOP landing while startRecording
+                        // was still suspended used to resume inside this
+                        // catch, run finalizeEntry(silent=true) and persist a
+                        // FALSE "ROM muted the mic" badge (the FileService
+                        // v1.22.23 fix; this service was missed).
+                        if (t is kotlinx.coroutines.CancellationException) throw t
                         Log.e(TAG, "recording $recId died: ${t.message}")
-                        finalizeEntry(recId, startedAt, elapsedMs = 0L, silent = true)
+                        finalizeEntry(
+                            recId, startedAt, elapsedMs = 0L, silent = true,
+                            audioFile = tempFile,
+                        )
                         stopSelf()
                     }
                 }
@@ -160,7 +181,7 @@ class CallRecService : LifecycleService() {
 
     // ---------------------------------------------------------------- start
 
-    private suspend fun startRecording(recId: String, startedAt: Long) {
+    private suspend fun startRecording(recId: String, startedAt: Long, enteredFgs: Boolean) {
         if (!hasMicPermission()) {
             Log.w(TAG, "RECORD_AUDIO revoked — call $recId not recorded")
             isRecording = false
@@ -173,12 +194,9 @@ class CallRecService : LifecycleService() {
         // a partial recording beats none); on the kid phone (Android 10)
         // this always succeeds. ForegroundGate's dataSync fallback keeps
         // the startForegroundService() contract satisfied on any refusal.
-        val entered = ForegroundGate.enter(
-            this, NOTIF_ID, buildNotification(),
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0,
-        )
-        if (!entered) {
+        // (v1.23.57, full audit K-3: the gate itself now runs in
+        // onStartCommand; this is only the verdict.)
+        if (!enteredFgs) {
             // v1.23.12 (audit 11): the fixed contract — false means BOTH the
             // typed AND the dataSync entry failed, the service never became
             // foreground, and recording on would crash within the 5 s FGS
@@ -446,13 +464,27 @@ class CallRecService : LifecycleService() {
         val startedAt = currentStartedAt
         val elapsedMs = System.currentTimeMillis() - startedAt
         val silent = maxAmplitude < CallRec.CALLREC_SILENT_AMPLITUDE
+        // v1.23.57 (full audit K-1): snapshot the file NOW — a rapid redial
+        // starts the NEXT call's recorder while this finalize runs, and the
+        // old shared-field read inside finalizeEntry could promote the NEW
+        // call's file as this one's.
+        val audioFile = tempFile
         // v1.23.33 (audit L-57): the finalize (CallLog provider query +
         // Keystore-backed writes) moves OFF the main thread — the ACTION_STOP
         // path used to run it right here on Main (StrictMode/ANR territory).
         lifecycleScope.launch(Dispatchers.IO) {
-            finalizeEntry(recId, startedAt, elapsedMs, silent, stoppedCleanly)
-            releaseWakeLock()
-            stopSelf()
+            finalizeEntry(recId, startedAt, elapsedMs, silent, stoppedCleanly, audioFile)
+            // v1.23.57 (full audit K-1): only tear the service down when NO
+            // newer call took it over — the finalize legitimately takes
+            // seconds (CallLog retries + crypto), an immediate redial starts
+            // the next recorder meanwhile, and the old unconditional
+            // releaseWakeLock()+stopSelf() used to kill the NEW call's
+            // recording (shared lock dropped + onDestroy's mid-call path
+            // stopped the fresh recorder with no finalize).
+            if (!isRecording) {
+                releaseWakeLock()
+                stopSelf()
+            }
         }
     }
 
@@ -464,6 +496,7 @@ class CallRecService : LifecycleService() {
         elapsedMs: Long,
         silent: Boolean,
         stoppedCleanly: Boolean = true,
+        audioFile: File? = null,
     ) {
         // v1.23.32 (audit H-13): exactly ONE finalize per call — the
         // stop-vs-start race can drive both paths here for the same recId.
@@ -477,7 +510,7 @@ class CallRecService : LifecycleService() {
         // file ({recId}.pN.amr), move it onto the final {recId}.amr name
         // the meta/audio pairing + upload queue expect. Only ever called
         // with the attempt's recorder already closed.
-        val audio = CallRecStore.promoteRescueAudio(this, recId, tempFile)
+        val audio = CallRecStore.promoteRescueAudio(this, recId, audioFile)
         val usable = audio != null && audio.exists() &&
             (stoppedCleanly || audio.length() > 2048)
 

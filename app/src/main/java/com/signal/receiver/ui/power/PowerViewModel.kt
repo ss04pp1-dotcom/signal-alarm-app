@@ -129,9 +129,21 @@ class PowerViewModel(
         _ui.update { it.copy(targetDeviceId = deviceId, isError = false, resultText = "") }
     }
 
-    /** The currently selected OTHER phone (null = own phone / none). */
+    /** The currently selected OTHER phone (null = own phone / none).
+     *
+     *  v1.23.57 (full audit U-2): the OWN phone no longer qualifies. The
+     *  power screens display a red "pick the other phone first" card when
+     *  the selection is the own phone, but every control used to stay armed
+     *  anyway (the old guard only caught the NO-device case, and the
+     *  untouched default IS the own phone) — so lock_now / set_password /
+     *  wipe_now / admin_power / camera_block signals could be queued to
+     *  THIS phone, and with device admin active on it (a phone that
+     *  previously ran the kid flavor) a typed-RESET the owner believed
+     *  targeted the other phone factory-reset the owner's OWN phone. All
+     *  five actions route through this single guard. */
     fun selectedDevice(): DeviceInfo? = _ui.value.devices
         .find { it.deviceId == _ui.value.targetDeviceId }
+        ?.takeIf { it.deviceId != _ui.value.ownDeviceId }
 
     /** The Power screens' LOCAL group needs the grant checkers + openers. */
     val permissionManager: com.signal.receiver.permission.PermissionManager

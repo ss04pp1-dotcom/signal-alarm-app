@@ -242,6 +242,18 @@ class LiveStreamService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        // v1.23.57 (full audit A-1, closes the LV-1 residual): bump THIS
+        // start's generation at the VERY TOP, before any teardown work — a
+        // remote STOP whose latch-read (stopRequestedGen.set(generation.get()))
+        // interleaved between the old-job teardown and the old increment
+        // point at line ~387 recorded the OLD generation, cancelled the
+        // already-dead job, and the post-assignment re-check then saw
+        // oldGen >= newGen as false — a mic/camera zombie streaming to its
+        // caps after the owner pressed Stop. With the increment first, any
+        // stop that reads after this line latches >= myGen and the re-check
+        // kills the just-launched stream; a stop that read before it had
+        // already cancelled what existed then (newest-start-wins, correct).
+        val myGen = generation.incrementAndGet()
         val signalId = intent?.getStringExtra("signalId")
         val kind = intent?.getStringExtra(EXTRA_KIND)
         if (signalId == null || kind == null) {
@@ -384,19 +396,8 @@ class LiveStreamService : LifecycleService() {
         captureActive.value = true
         acquireWakeLock()
 
-        val myGen = generation.incrementAndGet()
-        // v1.11.0 CRITICAL FIX — live AUDIO ran on the default Main
-        // dispatcher: the mic loop's blocking record.read() has NO suspension
-        // point, so the MAIN THREAD was blocked for the entire stream. On the
-        // kid's EMUI phone the OS froze the process ~25 s into every live
-        // audio broadcast (measured in the wild 3x on 18 Oct: every command
-        // after a live-audio start was delivered 120-367 s late, and every
-        // stream that finally started during the thaw died after ~4 chunks —
-        // that was the real "audio/screen restart is broken" report). Audio
-        // now records + uploads on an IO thread, exactly like the one-shot
-        // AudioService that always worked on the same phone. Video/screen
-        // stay on Main: CameraX binding must run there, and their loops
-        // suspend (delay) between frames so the thread stays responsive.
+        // v1.23.57 (full audit A-1): myGen is now taken at the top of
+        // onStartCommand — see the comment there.
         streamJob = if (kind == KIND_AUDIO) {
             lifecycleScope.launch(Dispatchers.IO) {
                 runStream(signalId, kind, myGen, this, settleMs)

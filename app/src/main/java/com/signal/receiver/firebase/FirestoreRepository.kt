@@ -397,9 +397,13 @@ class FirestoreRepository(
     }
 
     suspend fun pingDevice(deviceId: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
-            .update("lastSeen", Timestamp.now())
-            .await()
+        // v1.23.57 (full audit F-3): bounded — the stall-doctrine (F-13)
+        // applies to every interactive one-shot write.
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                .update("lastSeen", Timestamp.now())
+                .await()
+        }
     }
 
     /**
@@ -434,11 +438,15 @@ class FirestoreRepository(
      * write side.
      */
     suspend fun getOwnerLabel(deviceId: String): String? = runCatching {
-        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
-            .get()
-            .await()
-            .getString("ownerLabel")
-            ?.takeIf { it.isNotBlank() }?.take(40)
+        // v1.23.57 (full audit F-3): bounded read — null on stall, the row
+        // stays hidden exactly as it does offline.
+        withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                .get()
+                .await()
+                .getString("ownerLabel")
+                ?.takeIf { it.isNotBlank() }?.take(40)
+        }
     }.getOrNull()
 
     /**
@@ -523,7 +531,17 @@ class FirestoreRepository(
         try {
             // merge() so keys not present here (createdAt on refreshes, crumbs,
             // location…) are preserved on the existing doc.
-            doc.set(data.toMap(), com.google.firebase.firestore.SetOptions.merge()).await()
+            // v1.23.57 (full audit F-1): THE presence-path bound. This write
+            // runs under startupMutex on every wake (FCM, sweep, resume,
+            // heartbeat) — a silently-stalled gRPC channel used to park it
+            // FOREVER, freezing startup/heartbeat/catch-up behind the mutex
+            // until process death (the phone showed permanently Offline).
+            // A timeout flows into the catch below: anonymous/kid sessions
+            // fall back to the Worker pairing channel (which works — it is
+            // plain HTTPS), owner sessions fail honestly for a retry.
+            withTimeout(SIGNAL_RPC_BOUND_MS) {
+                doc.set(data.toMap(), com.google.firebase.firestore.SetOptions.merge()).await()
+            }
         } catch (direct: Exception) {
             // v1.19.1 WORKER PAIRING FALLBACK: under the LOCKED rules an
             // unlinked (anonymous) phone is denied every Firestore write —
@@ -579,7 +597,12 @@ class FirestoreRepository(
         // the runCatching swallows); set createdAt ONLY when the doc has
         // none (true first registration, or the self-healing recreate of a
         // deleted doc). lastSeen/updatedAt keep refreshing as before.
-        val existing = runCatching { doc.get().await() }.getOrNull()
+        // v1.23.57 (full audit F-1): bounded — a stalled read returns null,
+        // which the M-07 guard below already treats as "read failed": no
+        // createdAt restamp, merge() keeps the server value.
+        val existing = runCatching {
+            withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) { doc.get().await() }
+        }.getOrNull()
         val existingCreatedAt = existing?.takeIf { it.exists() }?.getTimestamp("createdAt")
         val data = mutableMapOf<String, Any?>(
             "deviceId" to device.deviceId,
@@ -678,8 +701,13 @@ class FirestoreRepository(
      */
     suspend fun sendSetPinSignal(targetDeviceId: String, pin: String): Result<String> = runCatching {
         val pub = runCatching {
-            fs.collection(Constants.FS_COLLECTION_DEVICES).document(targetDeviceId).get().await()
-                .getString("linkPublicKey")?.takeIf { it.isNotBlank() }
+            // v1.23.57 (full audit F-3): bounded pre-read — a stalled channel
+            // must not park the owner's PIN dialog before the (already
+            // bounded) send even runs; null = legacy plaintext, unchanged.
+            withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) {
+                fs.collection(Constants.FS_COLLECTION_DEVICES).document(targetDeviceId).get().await()
+                    .getString("linkPublicKey")?.takeIf { it.isNotBlank() }
+            }
         }.getOrNull()
         val message = if (pub != null) {
             "rsa1:" + com.signal.receiver.firebase.AccountLinker.encryptStringForDevice(pub, pin)
@@ -1071,12 +1099,18 @@ class FirestoreRepository(
      */
     suspend fun markSignalFailed(signalId: String, reason: String) = runCatching {
         // See markSignalStopped: let Firestore queue + sync when offline.
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update(
-                Constants.FS_FIELD_STATUS, SignalStatus.failed.name.lowercase(),
-                "failReason", reason,
-            )
-            .await()
+        // v1.23.57 (full audit F-3): bounded — this write runs inside
+        // SignalHandler's crash guard; a stall used to park the dispatch
+        // coroutine forever, so confirmProcessed never ran and queued
+        // re-dispatches piled onto the catch-up gate.
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update(
+                    Constants.FS_FIELD_STATUS, SignalStatus.failed.name.lowercase(),
+                    "failReason", reason,
+                )
+                .await()
+        }
     }
 
     /**
@@ -1086,8 +1120,12 @@ class FirestoreRepository(
      * can say WHAT to fix instead of waiting for frames that never come.
      */
     suspend fun readFailReason(signalId: String): String? = runCatching {
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .get().await().getString("failReason")
+        // v1.23.57 (full audit F-3): bounded — null on stall, the LIVE card
+        // keeps its existing text exactly as it does offline.
+        withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .get().await().getString("failReason")
+        }
     }.getOrNull()
 
     /**
@@ -1725,17 +1763,25 @@ class FirestoreRepository(
                 .get()
                 .await()
         }
+        // v1.23.57 (full audit F-7): walk the 12-doc window like
+        // findPendingMediaPayload — the newest doc may be a payload-less
+        // PENDING REQUEST while an older doc still holds the unconsumed
+        // report payload; returning the first doc unconditionally was the
+        // "no report ever arrives" shape whenever two requests stacked.
+        var newestNoPayload: RecentReportSignal? = null
         for (doc in snapshot.documents) {
             val status = (doc.getString(Constants.FS_FIELD_STATUS) ?: "").lowercase()
-            return RecentReportSignal(
+            val rec = RecentReportSignal(
                 signalId = doc.id,
                 createdAtMs = doc.getTimestamp(Constants.FS_FIELD_CREATED_AT)?.toDate()?.time ?: 0L,
                 deliveredAtMs = doc.getTimestamp("deliveredAt")?.toDate()?.time ?: 0L,
                 terminal = status == "failed" || status == "expired",
                 payload = doc.getString(payloadField),
             )
+            if (rec.payload != null) return rec
+            if (newestNoPayload == null) newestNoPayload = rec
         }
-        null
+        newestNoPayload
     }.getOrNull()
 
     /**
@@ -1915,12 +1961,16 @@ class FirestoreRepository(
 
     /** Read the most recent N signals targeted at this device. */
     suspend fun listHistory(targetDeviceId: String, limit: Long = 50): Result<List<Signal>> = runCatching {
-        val snapshot = fs.collection(Constants.FS_COLLECTION_SIGNALS)
-            .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
-            .orderBy(Constants.FS_FIELD_CREATED_AT, com.google.firebase.firestore.Query.Direction.DESCENDING)
-            .limit(limit)
-            .get()
-            .await()
+        // v1.23.57 (full audit F-3): bounded — the History screen's load
+        // must fail honestly on a stalled channel, not hang.
+        val snapshot = withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
+                .orderBy(Constants.FS_FIELD_CREATED_AT, com.google.firebase.firestore.Query.Direction.DESCENDING)
+                .limit(limit)
+                .get()
+                .await()
+        }
 
         snapshot.documents.mapNotNull { doc ->
             try {
@@ -2046,7 +2096,10 @@ class FirestoreRepository(
         } else {
             fs.collection(CallRec.FS_COLLECTION_CALL_RECS).whereEqualTo("did", did)
         }
-        q.get().await().documents.mapNotNull { doc ->
+        // v1.23.57 (full audit F-3): bounded — the MONITOR call-recording
+        // card's meta load must fail honestly on a stalled channel.
+        val metas = withTimeout(SIGNAL_RPC_BOUND_MS) {
+            q.get().await().documents.mapNotNull { doc ->
             val recId = doc.getString("recId") ?: doc.id
             // Chunk docs also live in this collection — skip them (no callAt).
             if (doc.getString("status") == null && doc.get("callAt") == null) return@mapNotNull null
@@ -2065,7 +2118,9 @@ class FirestoreRepository(
                 src = doc.getString("src") ?: "",
                 createdAt = (doc.get("createdAt") as? Timestamp)?.toDate()?.time ?: 0L,
             )
+            }
         }
+        metas
     }
 
     /**
@@ -2074,7 +2129,12 @@ class FirestoreRepository(
      * will have rewritten it by its next run) or unreadable.
      */
     suspend fun readCallRecChunk(recId: String, seq: Int): String? = runCatching {
-        callRecDocRef("${recId}__c$seq").get().await().getString("data")
+        // v1.23.57 (full audit F-3): bounded — null on stall, the sync pass
+        // retries from the still-present meta anchor exactly as it does on
+        // a missing chunk.
+        withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) {
+            callRecDocRef("${recId}__c$seq").get().await().getString("data")
+        }
     }.getOrNull()
 
     /**

@@ -226,6 +226,7 @@ class LinkApplyService : Service() {
                 // their result instead of double-applying.
                 return withTimeoutOrNull(CALLER_TIMEOUT_MS) { existing.await() } ?: false
             }
+            var serviceStarted = false
             return try {
                 ensureChannel(app)
                 val intent = Intent(app, LinkApplyService::class.java)
@@ -251,10 +252,24 @@ class LinkApplyService : Service() {
                     pending.remove(signalId)
                     ok
                 } else {
+                    serviceStarted = true
                     withTimeoutOrNull(CALLER_TIMEOUT_MS) { mine.await() } ?: false
                 }
             } finally {
-                pending.remove(signalId, mine)
+                // v1.23.57 (full audit F-5): remove ONLY when the apply is
+                // KNOWN over — completed (complete() already removed it; a
+                // no-op) or no service running (inline path / start
+                // failure). A caller TIMEOUT deliberately LEAVES the entry:
+                // the service may still be applying (slow link + 3 sign-in
+                // retries outlive the 170 s caller budget), and removing
+                // the mapping here let the next apply() putIfAbsent a fresh
+                // deferred and start a SECOND service — two concurrent
+                // applyLinkPayload runs racing signInWithEmailAndPassword.
+                // The service's complete()/onDestroy owns the removal from
+                // the moment it starts.
+                if (mine.isCompleted || !serviceStarted) {
+                    pending.remove(signalId, mine)
+                }
             }
         }
     }
