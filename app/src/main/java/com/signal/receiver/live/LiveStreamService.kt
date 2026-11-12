@@ -85,7 +85,9 @@ import com.signal.receiver.util.safeStartActivity
  * tradeoff is latency, not secrecy.
  *
  * Safety caps (a forgotten stream stops by itself):
- *  - audio: [LiveStream.LIVE_AUDIO_MAX_CHUNKS] chunks (10 min)
+ *  - audio: [LiveStream.LIVE_AUDIO_MAX_CHUNKS] chunks (30 min — v1.23.53
+ *    RT-B raised it from 10 min; stays capped because every chunk is a
+ *    cloud write, unlike the now cap-less direct realtime path)
  *  - video: [LiveStream.LIVE_VIDEO_MAX_FRAMES] frames (~4.5 min)
  *  - screen: [LiveStream.LIVE_SCREEN_MAX_FRAMES] frames (~5 min)
  * The owner's STOP LIVE button (a normal `stop` signal) also stops it.
@@ -1157,7 +1159,7 @@ class LiveStreamService : LifecycleService() {
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::LiveStream",
-        ).apply { acquire(11 * 60_000L) /* covers the 10-min audio cap */ }
+        ).apply { acquire(31 * 60_000L) /* covers the 30-min audio cap (v1.23.53 RT-B: 10 -> 30 min) */ }
         // v1.23.52 (LV-2): the Wi-Fi lock RealtimeService has held since
         // v1.23.20 — with the screen off, ROMs drop the radio into
         // power-save (long DTIM beacons) and LIVE chunk uploads turn into

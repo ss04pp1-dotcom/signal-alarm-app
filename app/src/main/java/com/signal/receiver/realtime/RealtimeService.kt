@@ -219,6 +219,15 @@ class RealtimeService : LifecycleService() {
      */
     private var controlDimWakeLock: PowerManager.WakeLock? = null
 
+    /**
+     * v1.23.53 (RT-B): which display level the control session's lock is
+     * currently holding — false = the dim drive mode, true = the brightened
+     * post-unlock-replay mode. The D2 power renewer re-takes whichever
+     * level is current every RT_LOCK_RENEW_MS, so neither mode dies at the
+     * old 10.5-minute boundary.
+     */
+    @Volatile private var controlDisplayBright = false
+
     /** v1.13.0: the session id this service instance is CURRENTLY running.
      *  The owner's cold-wake retry pushes the SAME session id several
      *  times; a duplicate wake must restart NOTHING (a restart would tear
@@ -374,7 +383,7 @@ class RealtimeService : LifecycleService() {
         // v1.23.33 (audit L-02): the wake lock used to be taken ABOVE the
         // duplicateWake early-return — a duplicate wake for a session in
         // warm-hold (locks already released) grabbed a fresh
-        // RT_WAKE_LOCK_MS lock that no session ever used or released:
+        // RT_LOCK_WINDOW_MS lock that no session ever used or released:
         // ~11 minutes of battery burn per stray duplicate push. Only a
         // session that actually starts takes the lock now (a running
         // session already holds it).
@@ -715,6 +724,21 @@ class RealtimeService : LifecycleService() {
         val everConnected = java.util.concurrent.atomic.AtomicBoolean(false)
 
         /**
+         * v1.23.53 (RT-B): the LINK-AWARE ORPHAN GUARD that replaced the
+         * hard 10-minute session cap (the owner's top field complaint:
+         * "10 minute por automatic off hoye jay"). The session now runs as
+         * long as the pc is alive; see [RtOrphanGuard] for why a grace
+         * window still exists and why 3 min cuts nothing that could have
+         * healed. Fed by the engine state transitions below, ticked by
+         * section D every 30 s.
+         */
+        val orphanGuard = RtOrphanGuard(
+            graceMs = Realtime.RT_ORPHAN_GRACE_MS,
+            neverConnectedBeltMs = Realtime.RT_NEVER_CONNECTED_BELT_MS,
+            clock = { SystemClock.elapsedRealtime() },
+        ).also { it.onSessionStart() }
+
+        /**
          * v1.23.6 (SESSION AUTOPSY): why THIS session ended — captured from
          * the CancellationException every scope.cancel(reason) path throws
          * (10-min cap, owner-closed-pc, camera failure, no-answer watchdog,
@@ -879,9 +903,22 @@ class RealtimeService : LifecycleService() {
                                 // v1.17.2: stand down the proactive relay
                                 // watchdog — a pair made it through.
                                 everConnected.set(true)
+                                orphanGuard.onLinkUp()
                                 eScope.launch {
                                     RealtimeSignaling.setStatus(sessionId, "live")
                                 }
+                            }
+                            // v1.23.53 (RT-B): ICE consent loss / a
+                            // mid-stream radio flap — the pc is NOT dead yet
+                            // (continual gathering or the relay retry can
+                            // still bring the same or a new pair back), so
+                            // this only ARMS the orphan guard's clock; the
+                            // guard ends the session if the down state
+                            // outlives RT_ORPHAN_GRACE_MS.
+                            "disconnected" -> {
+                                orphanGuard.onLinkDown()
+                                Log.i(TAG, "pc DISCONNECTED — orphan clock armed " +
+                                    "(${Realtime.RT_ORPHAN_GRACE_MS / 1000} s to live)")
                             }
                             // v1.22.3 (audit M): the OWNER's side closed the
                             // pc (STOP tapped / owner app killed / link gone
@@ -893,16 +930,18 @@ class RealtimeService : LifecycleService() {
                             // that), and superseded engines never deliver it
                             // (the engine suppresses its own stop() echo).
                             "closed" -> {
+                                orphanGuard.onLinkDown()
                                 if (everConnected.get()) {
                                     Log.i(
                                         TAG,
                                         "owner closed the pc — ending session now " +
-                                            "(mic/camera off instead of hot until the 10-min cap)"
+                                            "(mic/camera off instead of streaming to nobody)"
                                     )
                                     sessionScope.cancel("owner closed the pc")
                                 }
                             }
                             "failed" -> {
+                                orphanGuard.onLinkDown()
                                 val dead = currentEngine.get()
                                 val retryServers = relayServersNow()
                                 when {
@@ -1282,14 +1321,11 @@ class RealtimeService : LifecycleService() {
                     // session's expiry (see acquireWakeLock); back-to-back
                     // control sessions could watch the display go dark
                     // mid-drive when the OLD deadline ran out.
-                    runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
-                    controlDimWakeLock = pm?.newWakeLock(
-                        PowerManager.SCREEN_DIM_WAKE_LOCK or
-                            PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                        "SignalReceiver::RtControlDim",
-                    )?.also {
-                        it.acquire(Realtime.RT_SESSION_MAX_MS + 30_000L)
-                    }
+                    // v1.23.53 (RT-B): the window is RT_LOCK_WINDOW_MS and
+                    // the D2 power renewer re-takes it every RT_LOCK_RENEW_MS
+                    // — a control session no longer goes dark at 10.5 min.
+                    controlDisplayBright = false
+                    takeControlDisplayLock()
                 }.onFailure { Log.w(TAG, "control dim wake lock failed: ${it.message}") }
                 runCatching {
                     if (!DimWakeActivity.isUp) {
@@ -1865,10 +1901,52 @@ class RealtimeService : LifecycleService() {
                 }
             }
 
-            // D) Hard safety cap — nothing streams forever.
+            // D) v1.23.53 (RT-B): LINK-AWARE ORPHAN GUARD — the replacement
+            //    for the hard 10-minute cap. The cap ended sessions the
+            //    owner was actively watching ("10 minute por automatic off
+            //    hoye jay" — the top field complaint); the guard ends a
+            //    session only when the pc has been down continuously for
+            //    RT_ORPHAN_GRACE_MS (3 min — nothing that could still heal
+            //    or rebuild is cut) or when a never-connected session
+            //    outlives its belt. Everything else — STOP, terminal
+            //    statuses, the answer watchdog — ends sessions exactly as
+            //    before; this is only the bound that used to be "10 min,
+            //    always".
             launch {
-                delay(Realtime.RT_SESSION_MAX_MS)
-                this@coroutineScope.cancel("session cap reached")
+                while (true) {
+                    delay(30_000L)
+                    when (orphanGuard.tick()) {
+                        "link_dead" -> {
+                            diag(
+                                "direct link stayed dead for " +
+                                    (Realtime.RT_ORPHAN_GRACE_MS / 1000) +
+                                    " s — ending instead of streaming to nobody"
+                            )
+                            this@coroutineScope.cancel("link dead too long (orphan guard)")
+                            return@launch
+                        }
+                        "never_connected" -> {
+                            this@coroutineScope.cancel("never connected (orphan belt)")
+                            return@launch
+                        }
+                    }
+                }
+            }
+
+            // D2) v1.23.53 (RT-B): POWER RENEWER — with no time cap, the
+            //     once-per-session 11-minute wake/wifi windows would expire
+            //     under a long stream and the ROM would doze the process
+            //     mid-session (the exact LV-2 failure class). Re-take the
+            //     CPU window + push the Wi-Fi release forward every
+            //     RT_LOCK_RENEW_MS (4 min) while THIS session lives. Dies
+            //     with the session scope; the caller's finally releases
+            //     both locks; a crashed process still loses each lock
+            //     within one RT_LOCK_WINDOW_MS on its own.
+            launch {
+                while (true) {
+                    delay(Realtime.RT_LOCK_RENEW_MS)
+                    renewPowerWindows()
+                }
             }
 
             // v1.14.0 FIX: hold THIS coroutine inside the try until the
@@ -2049,21 +2127,15 @@ class RealtimeService : LifecycleService() {
      */
     fun brightenControlDisplay(): Boolean {
         if (runningKind != KIND_CONTROL) return false
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         // 1. drop the near-black overlay (the activity watches this flow
         //    and finishes itself).
         controlDimAwake.value = false
-        // 2. dim lock out, bright lock in.
-        runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
-        controlDimWakeLock = null
+        // 2. dim lock out, bright lock in (v1.23.53 RT-B: through the
+        //    shared taker so the D2 renewer keeps BRIGHT windows alive
+        //    past the old 10.5-min boundary too).
         runCatching {
-            @Suppress("DEPRECATION") // SCREEN_BRIGHT: the one service-side
-            // way to hold the display at full brightness (same class of
-            // deprecation as the SCREEN_DIM lock it replaces).
-            controlDimWakeLock = pm?.newWakeLock(
-                PowerManager.SCREEN_BRIGHT_WAKE_LOCK,
-                "SignalReceiver::RtControlBright",
-            )?.also { it.acquire(Realtime.RT_SESSION_MAX_MS + 30_000L) }
+            controlDisplayBright = true
+            takeControlDisplayLock()
         }.onFailure { Log.w(TAG, "control bright wake lock failed: ${it.message}") }
         Log.i(TAG, "control display BRIGHTENED — unlock replay finished, screen back to normal")
         return true
@@ -2082,8 +2154,21 @@ class RealtimeService : LifecycleService() {
     private fun friendlyEndReason(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
         return when {
+            // v1.23.53 (RT-B): old KIDS still write this (their builds carry
+            // the retired 10-minute cap) — keep translating it so a mixed
+            // version pair never shows a raw reason string.
             raw == "session cap reached" ->
-                "the 10-minute safety cap ended the session"
+                "the 10-minute safety cap ended the session (update this " +
+                    "phone's app — newer versions have no time cap)"
+            // v1.23.53 (RT-B): the new kid-side bounds — verdicts of the
+            // link-aware orphan guard that replaced the cap.
+            raw == "link dead too long (orphan guard)" ->
+                "the direct link stayed dead for " +
+                    (Realtime.RT_ORPHAN_GRACE_MS / 1000) + " minutes — the " +
+                    "session ended itself instead of streaming to nobody " +
+                    "(the other phone went offline without ending it)"
+            raw == "never connected (orphan belt)" ->
+                "setup never completed in time — the session ended itself"
             raw == "owner closed the pc" ->
                 "the owner's side closed the direct link"
             raw == "session ended by status" ->
@@ -2232,20 +2317,26 @@ class RealtimeService : LifecycleService() {
         // but a REPLACING session reaches here while the OLD session's locks
         // are still held (its generation-guarded finally never releases
         // them) — session B then inherited session A's lock object whose
-        // RT_WAKE_LOCK_MS deadline started at A's launch: a 9-minute A
-        // followed by B left B's CPU lock dying ~2 minutes into B's session
-        // (and the Wi-Fi timer below was never re-armed either — the same
-        // early return skipped it) — on a screen-off ROM the stream froze
-        // mid-session with the status still "live". Release whatever is
-        // held and take a FRESH window every session; the Wi-Fi timer
-        // re-arms with a new generation below.
+        // deadline started at A's launch: a 9-minute A followed by B left
+        // B's CPU lock dying ~2 minutes into B's session (and the Wi-Fi
+        // timer below was never re-armed either — the same early return
+        // skipped it) — on a screen-off ROM the stream froze mid-session
+        // with the status still "live". Release whatever is held and take
+        // a FRESH window every session; the Wi-Fi timer re-arms with a new
+        // generation below.
+        //
+        // v1.23.53 (RT-B): the window is [Realtime.RT_LOCK_WINDOW_MS] (5 min)
+        // and the D2 renewer inside the session scope re-takes it every
+        // RT_LOCK_RENEW_MS — sessions no longer have a 10-minute ceiling, so
+        // the locks no longer have one either. A crashed process still loses
+        // each lock within one window.
         runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
         wakeLock = null
         val pm = getSystemService<PowerManager>() ?: return
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::RealtimeStream",
-        ).apply { acquire(Realtime.RT_WAKE_LOCK_MS) }
+        ).apply { acquire(Realtime.RT_LOCK_WINDOW_MS) }
         // v1.23.20 (POWER & KEEP-ALIVE): Wi-Fi lock for the whole session —
         // with the screen off, ROMs drop the radio into power-save (long
         // DTIM beacons) and a live stream turns into choppy bursts. Same
@@ -2253,9 +2344,9 @@ class RealtimeService : LifecycleService() {
         // with the process). v1.23.33 (audit L-01, CI compile fix): the old
         // comment claimed "WifiLock has no timeout variant" and then called
         // acquire(ms), which does not exist — WifiLock only has acquire().
-        // The session-cap timeout is now a Handler callback guarded by a
-        // generation counter (a re-acquired session is never released by
-        // the previous session's timer).
+        // The timeout is a Handler callback guarded by a generation counter
+        // (a re-acquired session is never released by the previous
+        // session's timer); the D2 renewer pushes it forward every window.
         runCatching {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE)
                 as? WifiManager ?: return
@@ -2271,8 +2362,72 @@ class RealtimeService : LifecycleService() {
                 if (gen == wifiLockGeneration) {
                     runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
                 }
-            }, Realtime.RT_WAKE_LOCK_MS)
+            }, Realtime.RT_LOCK_WINDOW_MS)
         }.onFailure { Log.w(TAG, "wifi lock failed: ${it.message}") }
+    }
+
+    /**
+     * v1.23.53 (RT-B): the session-scoped POWER RENEWER body (section D2
+     * calls this every [Realtime.RT_LOCK_RENEW_MS]). Re-takes the CPU
+     * window (R-LOCK fresh take — the release+acquire pair is atomic
+     * enough that doze never sees a gap) and pushes the generation-guarded
+     * Wi-Fi release one more window out. Idempotent with [acquireWakeLock]
+     * — same fields, same shape — so a renew racing a replacing session's
+     * acquire is harmless (the new session's renewer takes over).
+     */
+    private fun renewPowerWindows() {
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
+        val pm = getSystemService<PowerManager>() ?: return
+        wakeLock = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "SignalReceiver::RealtimeStream",
+        ).apply { acquire(Realtime.RT_LOCK_WINDOW_MS) }
+        runCatching {
+            wifiLockGeneration++
+            val gen = wifiLockGeneration
+            wifiTimeoutHandler.postDelayed({
+                if (gen == wifiLockGeneration) {
+                    runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+                }
+            }, Realtime.RT_LOCK_WINDOW_MS)
+        }.onFailure { Log.w(TAG, "wifi lock renew failed: ${it.message}") }
+        // The CONTROL session's display lock rides the same cadence so a
+        // long control drive no longer watches the screen die at 10.5 min.
+        // Release+re-take of a SCREEN lock re-fires ACQUIRE_CAUSES_WAKEUP
+        // on an already-lit display (invisible) and the sub-millisecond
+        // gap never lets the panel sleep.
+        if (runningKind == KIND_CONTROL && controlDimWakeLock?.isHeld == true) {
+            runCatching { takeControlDisplayLock() }
+        }
+    }
+
+    /**
+     * v1.23.53 (RT-B): take (or re-take) the CONTROL session's display
+     * lock at whatever level [controlDisplayBright] names — the single
+     * taker for the dim drive mode and the brightened post-replay mode so
+     * the D2 renewer can refresh either. Window: [Realtime.RT_LOCK_WINDOW_MS].
+     */
+    @Suppress("DEPRECATION") // SCREEN_DIM / SCREEN_BRIGHT: still the one
+    // service-side way to hold the display at a chosen level.
+    private fun takeControlDisplayLock() {
+        val pm = getSystemService<PowerManager>() ?: return
+        runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
+        controlDimWakeLock = null
+        controlDimWakeLock = (
+            if (controlDisplayBright) {
+                pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK,
+                    "SignalReceiver::RtControlBright",
+                )
+            } else {
+                pm.newWakeLock(
+                    PowerManager.SCREEN_DIM_WAKE_LOCK or
+                        PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                    "SignalReceiver::RtControlDim",
+                )
+            }
+            ).also { it.acquire(Realtime.RT_LOCK_WINDOW_MS) }
     }
 
     /** LOW_LATENCY on Android 10+; the deprecated HIGH_PERF below. */

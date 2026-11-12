@@ -3,6 +3,7 @@ package com.signal.receiver.realtime
 import android.util.Log
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Source
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
@@ -332,9 +333,10 @@ object RealtimeSignaling {
     suspend fun setKidIce(sessionId: String, json: String): Result<Unit> =
         runBounded { doc(sessionId).update(mapOf("kidIce" to json)).await() }
 
-    /** v1.15.1: one-shot read of the owner-shared credential JSON. */
+    /** v1.15.1: one-shot read of the owner-shared credential JSON.
+     *  v1.23.53 (RT-A): wire-only ([Source.SERVER]) — see [readSession]. */
     suspend fun getOwnerIce(sessionId: String): String? = readBounded {
-        doc(sessionId).get().await().getString("ownerIce")
+        doc(sessionId).get(Source.SERVER).await().getString("ownerIce")
     }
 
     /**
@@ -367,7 +369,7 @@ object RealtimeSignaling {
     }
 
     suspend fun readSessionDocStatus(sessionId: String): SessionDocStatus = try {
-        val snap = readBounded { doc(sessionId).get().await() }
+        val snap = readBounded { doc(sessionId).get(Source.SERVER).await() }
             ?: return SessionDocStatus.Unknown
         if (snap.exists()) SessionDocStatus.Found(snap.getString("status"))
         else SessionDocStatus.Missing
@@ -447,10 +449,35 @@ object RealtimeSignaling {
      * v1.23.34: [timeoutMs] is a hard deadline (see [RPC_BOUND_MS]) — a
      * silently-stalled channel can no longer wedge the poll loop; the
      * 40 s answer watchdog's final pre-fail read uses a tighter 5 s.
+     *
+     * v1.23.53 (RT-A — THE FIELD ROOT CAUSE): every one-shot read here is
+     * now WIRE-ONLY ([Source.SERVER]). The old default-source `get()` was
+     * the hole the whole stall-train kept falling through: Firestore's
+     * DEFAULT source happily serves the LOCAL CACHE whenever the SDK
+     * believes it is offline — and the kid's cache ALWAYS holds the doc
+     * (its own latency-compensated offer/candidate/diag writes), WITHOUT
+     * the owner's answerSdp. So exactly when the A3 poll existed to catch
+     * a stalled listen stream — the SDK offline, radio flapping on the
+     * BD carrier NAT — the poll's `get()` came back "successful" with the
+     * STALE cached doc: readStreak reset to 0, the kick ladder never
+     * armed, kidDiag froze at its first line, the 40 s watchdog's
+     * last-chance reads lied the same way, and the session died as "no
+     * answer read / cloud stalled" while the answer sat on the server
+     * (the 2026-11-12 CLK-LX2 owner reports: kid host=6 srflx=7 relay=36,
+     * offer + candidates SEEN, answer never "read"). A cache-served
+     * failure cannot be told apart from success by the caller — the only
+     * correct fix is to never ask the cache: Source.SERVER either returns
+     * the SERVER's doc (answer present) or fails the Task (offline), which
+     * readBounded turns into null → readStreak++ → the kick ladder that
+     * was built in v1.23.34/41 finally gets to run on every stall.
+     *
+     * Read-cost note: a SERVER-source get always bills one read — the A3
+     * poll (5 s while the answer is outstanding, 15 s after) stays ~4-8
+     * reads/min on a doc of a few KB, unchanged in order.
      */
     suspend fun readSession(sessionId: String, timeoutMs: Long = RPC_BOUND_MS): RtSession? =
         readBounded(timeoutMs) {
-            val snap = doc(sessionId).get().await()
+            val snap = doc(sessionId).get(Source.SERVER).await()
             if (snap.exists()) snap.toRtSession() else null
         }
 }

@@ -53,10 +53,16 @@ class DimWakeActivity : ComponentActivity() {
          *  it and then locks the display back off. */
         const val WATCH_CONTROL = "control"
 
-        /** v1.22.0: the control session's DimWake cap — the 10-minute
-         *  realtime session cap + 30 s of slack, mirroring the dim wake
-         *  lock's own timeout so neither layer outlives the other. */
-        private const val CONTROL_CAP_MS = 10 * 60_000L + 30_000L
+        /** v1.22.0: the control session's DimWake cap — a belt-and-braces
+         *  bound only (the REAL exit is the controlDimAwake flow flipping
+         *  false in the session's finally). v1.23.53 (RT-B): raised from
+         *  10.5 min — realtime sessions no longer have a time cap (see
+         *  Realtime.RT_ORPHAN_GRACE_MS; the kid's D2 power renewer keeps
+         *  the display lock alive), so a long control drive must not lose
+         *  its lit display — without it accessibility takeScreenshot dies
+         *  and the owner's feed freezes. One hour covers any sane drive;
+         *  an orphaned session's guard ends it long before this fires. */
+        private const val CONTROL_CAP_MS = 60 * 60_000L
 
         /** v1.21.6: true while an instance is actually on screen — lets
          *  callers avoid stacking a second activity on a live one (the

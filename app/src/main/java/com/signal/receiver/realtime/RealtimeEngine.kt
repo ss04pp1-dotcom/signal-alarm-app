@@ -1364,6 +1364,17 @@ class RealtimeEngine(
                         kind == RealtimeService.KIND_BACK_CAMERA
                     ) startNetMonitor()
                 }
+                PeerConnection.PeerConnectionState.DISCONNECTED ->
+                    // v1.23.53 (RT-B): surfaced for the kid-side orphan
+                    // guard (see RtOrphanGuard) — DISCONNECTED is ICE
+                    // consent loss / a radio flap: not dead yet (continual
+                    // gathering or the relay retry can still recover the
+                    // pair), so the SERVICE only arms its dead-link clock
+                    // and keeps streaming. Previously this state fell into
+                    // the `else -> Unit` sink, which was fine while the
+                    // 10-minute cap was the only mid-stream bound — with
+                    // the cap gone, the guard needs to SEE it.
+                    listener.onStateChanged("disconnected")
                 PeerConnection.PeerConnectionState.FAILED ->
                     listener.onStateChanged("failed")
                 PeerConnection.PeerConnectionState.CLOSED -> {

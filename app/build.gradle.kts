@@ -1091,8 +1091,8 @@ android {
         //      provenance first-wins + mismatch drop, UG-15 digit-storm
         //      poison. Tests: +9 JVM (protocol/store/recorder) +6 rules
         //      emulator suites.
-        versionCode = 170
-        versionName = "1.23.52"
+        versionCode = 171
+        versionName = "1.23.53"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

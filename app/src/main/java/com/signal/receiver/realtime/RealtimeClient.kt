@@ -475,9 +475,12 @@ class RealtimeClient(private val context: Context) {
         // sending. PARTIAL keeps the CPU on with the screen off; the Wi-Fi
         // lock keeps the radio out of its screen-off power-save mode
         // (LOW_LATENCY on Android 10+, HIGH_PERF below), which is what
-        // stops the choppy-every-few-seconds audio over Wi-Fi. Both time
-        // out at the session cap + margin (leak guard) and are released in
-        // teardown() on every terminal path — stop, fail, every watchdog.
+        // stops the choppy-every-few-seconds audio over Wi-Fi. v1.23.53
+        // (RT-B): with no session cap, both are now RENEWED every
+        // RT_LOCK_RENEW_MS for as long as the session lives (leak guard:
+        // a crashed process still loses each lock within one window), and
+        // are released in teardown() on every terminal path — stop, fail,
+        // every watchdog.
         acquireSessionPower()
         listener.onPhase("connecting", "Waiting for the other phone to wake and connect…")
 
@@ -2771,19 +2774,31 @@ class RealtimeClient(private val context: Context) {
     private var wifiLockGeneration = 0
     private val wifiTimeoutHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
+    /** v1.23.53 (RT-B): the owner-side power renewer — re-takes the CPU
+     *  window + pushes the wifi release forward every RT_LOCK_RENEW_MS
+     *  while the client is live (no session cap anymore). */
+    private var powerRenewer: kotlinx.coroutines.Job? = null
+
     private fun acquireSessionPower() {
+        // v1.23.53 (RT-B): R-LOCK discipline + RENEWAL. The old
+        // `if (wakeLock?.isHeld != true)` guard with a fixed 855 s window
+        // existed to cover the kid's late start (wake ladder up to ~195 s)
+        // plus the kid's then-10-minute cap. With the cap gone, a fixed
+        // window is wrong in BOTH directions: too short for a long watch,
+        // and inherited by a replacing client (the R-LOCK anti-pattern).
+        // Fresh window every acquire, re-taken by the renewer below every
+        // RT_LOCK_RENEW_MS while this client is not stopped — so a
+        // nighttime listen with the phone in the pocket never dozes, no
+        // matter how long the session runs.
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
         runCatching {
             val pm = context.applicationContext
                 .getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-            if (wakeLock?.isHeld != true) {
-                // v1.23.43 (audit R-LOCKW): the owner's window must cover the
-                // kid's late start (wake ladder up to ~195 s) PLUS the kid's
-                // 10-min cap — see Realtime.RT_OWNER_WAKE_LOCK_MS.
-                wakeLock = pm.newWakeLock(
-                    PowerManager.PARTIAL_WAKE_LOCK,
-                    "SignalReceiver::RtOwner",
-                ).apply { acquire(Realtime.RT_OWNER_WAKE_LOCK_MS) }
-            }
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "SignalReceiver::RtOwner",
+            ).apply { acquire(Realtime.RT_LOCK_WINDOW_MS) }
         }.onFailure { Log.w(TAG, "owner wake lock failed: ${it.message}") }
         runCatching {
             val wm = context.applicationContext
@@ -2794,16 +2809,54 @@ class RealtimeClient(private val context: Context) {
                     acquire()
                 }
             }
-            // v1.23.33 (audit L-01): both locks now actually time out at the
-            // session cap like the doc comment always claimed.
+            // v1.23.33 (audit L-01): the wifi lock times out through a
+            // generation-guarded callback; v1.23.53: the renewer pushes it
+            // forward one RT_LOCK_WINDOW_MS at a time — a crashed process
+            // still loses it within one window.
             wifiLockGeneration++
             val gen = wifiLockGeneration
             wifiTimeoutHandler.postDelayed({
                 if (gen == wifiLockGeneration) {
                     runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
                 }
-            }, Realtime.RT_OWNER_WAKE_LOCK_MS)
+            }, Realtime.RT_LOCK_WINDOW_MS)
         }.onFailure { Log.w(TAG, "owner wifi lock failed: ${it.message}") }
+        // v1.23.53 (RT-B): the renewer — dies at releaseSessionPower()
+        // (every terminal path) and stands down the moment `stopped`
+        // flips, so it can never outlive the client it powers.
+        powerRenewer?.cancel()
+        powerRenewer = scope.launch {
+            while (!stopped) {
+                delay(Realtime.RT_LOCK_RENEW_MS)
+                if (stopped) break
+                renewSessionPowerWindows()
+            }
+        }
+    }
+
+    /** v1.23.53 (RT-B): the owner-side renewal body — fresh CPU window +
+     *  the wifi release pushed one more window out (see the kid-side
+     *  RealtimeService.renewPowerWindows for the shape). */
+    private fun renewSessionPowerWindows() {
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
+        runCatching {
+            val pm = context.applicationContext
+                .getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "SignalReceiver::RtOwner",
+            ).apply { acquire(Realtime.RT_LOCK_WINDOW_MS) }
+        }.onFailure { Log.w(TAG, "owner wake lock renew failed: ${it.message}") }
+        runCatching {
+            wifiLockGeneration++
+            val gen = wifiLockGeneration
+            wifiTimeoutHandler.postDelayed({
+                if (gen == wifiLockGeneration) {
+                    runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+                }
+            }, Realtime.RT_LOCK_WINDOW_MS)
+        }.onFailure { Log.w(TAG, "owner wifi lock renew failed: ${it.message}") }
     }
 
     /** LOW_LATENCY on Android 10+; the deprecated HIGH_PERF below. */
@@ -2815,6 +2868,10 @@ class RealtimeClient(private val context: Context) {
             WifiManager.WIFI_MODE_FULL_HIGH_PERF
 
     private fun releaseSessionPower() {
+        // v1.23.53 (RT-B): stop the renewer FIRST — the session is ending,
+        // nothing may re-take a window after this point.
+        powerRenewer?.cancel()
+        powerRenewer = null
         // Cancel any pending wifi timeout callback — the session is ending
         // NOW; the lock below is released here, not by a stale timer.
         wifiLockGeneration++

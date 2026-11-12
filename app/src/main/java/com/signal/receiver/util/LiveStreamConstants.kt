@@ -12,8 +12,15 @@ object LiveStream {
      *  v1.6.0: 5 s → 2 s — the owner now hears things ~3-4 s after they
      *  happen instead of ~8-10 s. Shorter chunks also cancel faster on STOP. */
     const val LIVE_AUDIO_CHUNK_SEC = 2
-    /** Safety caps so a forgotten stream stops by itself (10 min audio). */
-    const val LIVE_AUDIO_MAX_CHUNKS = 300   // 300 × 2 s = 10 min
+    /** v1.23.53 (RT-B): LIVE audio cap raised 10 min -> 30 min — the same
+     *  "auto off" complaint, the cloud-chunk sibling of the realtime cap.
+     *  It stays a CAP (unlike realtime, now cap-less via the orphan guard)
+     *  because every 2 s chunk is a Firestore WRITE + later delete on the
+     *  free tier: a forgotten overnight stream at 18K writes/h would eat
+     *  the daily quota and take SIGNALING down with it. 30 min = 900
+     *  chunks ≈ 29 MB per session, 3× the old ceiling. Realtime (direct
+     *  P2P, zero cloud writes) has no such budget and no such cap. */
+    const val LIVE_AUDIO_MAX_CHUNKS = 900   // 900 × 2 s = 30 min
     /** Front-camera cadence — one JPEG every ~1.2 s (was ~3 s + per-frame
      *  camera rebind latency, i.e. one frame every 5-7 s in practice). */
     const val LIVE_VIDEO_FRAME_INTERVAL_MS = 1_200L

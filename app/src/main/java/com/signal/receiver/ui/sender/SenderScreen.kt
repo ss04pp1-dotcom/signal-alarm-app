@@ -1304,7 +1304,7 @@ private fun LiveViewTab(
         }
         Text(
             "Near-live listening / front-camera / screen view of the target phone. " +
-                "Audio runs up to 10 min, video ~4.5 min and screen ~5 min, " +
+                "Audio runs up to 30 min, video ~4.5 min and screen ~5 min, " +
                 "then stops by itself. (Screen needs the Accessibility service " +
                 "enabled on the target phone — the same one-time setup as Screenshot.)",
             style = MaterialTheme.typography.bodySmall,

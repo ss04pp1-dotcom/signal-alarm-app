@@ -8,32 +8,49 @@ package com.signal.receiver.util
  */
 object Realtime {
     // --- REALTIME (WebRTC P2P, v1.7.0) ---
-    /** Hard safety cap — a direct realtime session never streams forever. */
-    const val RT_SESSION_MAX_MS = 10 * 60 * 1000L        // 10 min
     /**
-     * v1.23.20 (POWER & KEEP-ALIVE): how long BOTH sides of a realtime
-     * session hold their CPU wake lock + Wi-Fi lock — the session cap
-     * plus one minute of teardown margin. Kid side held a hardcoded
-     * 11-minute lock before; the owner side held NOTHING: an owner who
-     * locked the screen mid-session (live-audio listening with the phone
-     * in the pocket — the classic nighttime use) let the ROM freeze the
-     * cached process's network and the stream died while the kid side was
-     * still sending. Both sides now hold the pair for the whole session.
+     * v1.23.53 (RT-B, owner field order): the 10-minute hard session cap is
+     * GONE — "10 minute por automatic off" was the single biggest complaint
+     * about realtime. A direct session now runs as long as the LINK lives:
+     * the kid-side orphan guard ([RT_ORPHAN_GRACE_MS]) ends a session only
+     * when the pc has been down for real, and every bound that used to lean
+     * on the cap (wake locks, the owner's lock window, the control session's
+     * dim-wake cap) now renews on a cadence instead of expiring.
+     *
+     * Why a grace and not "run forever": an orphaned kid (owner phone dead,
+     * battery pulled, plane mode — no terminal status write is coming) would
+     * otherwise hold the mic/camera hot and the CPU awake FOREVER. The old
+     * cap ended that stream after 10 min even while the owner was watching;
+     * the guard ends it only after the link itself has been dead for this
+     * long — 3 min sits comfortably above one full relay-retry rebuild
+     * (15 s direct give-up + offer + 35 s connect window) plus ICE consent
+     * expiry (~30 s), so a self-healing or rebuilding link is NEVER cut.
      */
-    const val RT_WAKE_LOCK_MS = RT_SESSION_MAX_MS + 60_000L
+    const val RT_ORPHAN_GRACE_MS = 3 * 60_000L
     /**
-     * v1.23.43 (all-situations realtime audit, R-LOCKW): the OWNER side's
-     * lock window. The kid's 10-minute cap runs from the KID's session
-     * start, and the wake ladder deliberately lets the kid start up to
-     * ~195 s late (the deep-doze FCM case the budget exists for) — so the
-     * owner's worst designed end is 195 s + 10 min + 60 s of teardown
-     * margin after the OWNER's start. The old single [RT_WAKE_LOCK_MS]
-     * (11 min) left the last ~2 min of a max-length late-started session
-     * running on a dozing owner phone (screen off, phone in the pocket —
-     * the classic nighttime live-audio case): audio froze while the card
-     * still said "live" over a link the frozen process could not receive.
+     * v1.23.53 (RT-B): the never-connected belt — a session that never
+     * reached CONNECTED is normally ended much earlier by its own honest
+     * watchdogs (kid answer watchdog ~45 s, owner connect deadline 35 s,
+     * relay retry ~95 s total). This belt only fires if every one of those
+     * somehow leaked; it exists so "no cap" can never mean "a stuck
+     * connecting session holds the mic forever".
      */
-    const val RT_OWNER_WAKE_LOCK_MS = 855_000L
+    const val RT_NEVER_CONNECTED_BELT_MS = 5 * 60_000L
+    /**
+     * v1.23.53 (RT-B): one wake-lock acquisition window on BOTH sides. The
+     * lock is re-taken fresh every [RT_LOCK_RENEW_MS] while the session is
+     * live (the R-LOCK release+acquire pattern), so an unbounded session
+     * never outlives its CPU lock — and a crashed process still loses the
+     * lock within one window instead of holding it forever.
+     */
+    const val RT_LOCK_WINDOW_MS = 5 * 60_000L
+    /**
+     * v1.23.53 (RT-B): wake-lock renewal cadence — strictly shorter than
+     * [RT_LOCK_WINDOW_MS] so the fresh window always lands before the old
+     * one expires. The kid renews inside the session scope; the owner
+     * renews while its client is not stopped.
+     */
+    const val RT_LOCK_RENEW_MS = 4 * 60_000L
     /** Kid side: give up if the owner's SDP answer never arrives. */
     const val RT_ANSWER_TIMEOUT_MS = 40_000L
     /** Owner side: how long to wait for the kid to wake + offer (check +
@@ -153,8 +170,9 @@ object Realtime {
      * CAMERA sessions get this for free from WebRTC's own stats (the owner
      * reads them through the net monitor) — the data-channel screen pump
      * had NOTHING: a frozen owner feed could not distinguish "the kid's
-     * uplink died" from "my downlink died". ~40 small writes over a full
-     * 10-minute session, the same order as the A3 poll's reads.
+     * uplink died" from "my downlink died". ~40 small writes per 10 min
+     * of session (sessions are unbounded since v1.23.53 RT-B), the same
+     * order as the A3 poll's reads.
      */
     const val RT_UPLINK_DIAG_MS = 15_000L
 }

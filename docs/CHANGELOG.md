@@ -3,6 +3,76 @@
 Every release's full notes live here, newest first. The README keeps
 only the durable project documentation.
 
+## v1.23.53 — RT-A + RT-B: the field root cause and the 10-minute cap
+
+Two changes the owner's 2026-11-12 field reports demanded directly, on
+top of v1.23.52's 34-fix train: "realtime thik i hosse na" (why is
+realtime still failing?) and "10 minute por automatic off hoye jay —
+eita bondho koro" (stop the 10-minute auto-off).
+
+**RT-A — the stale-cache lie that defeated the entire stall train
+(HIGH, THE field root cause).** Every one-shot signaling read
+(`readSession`, `readSessionDocStatus`, `getOwnerIce`) used a
+default-source `get()`. Firestore's DEFAULT source serves the LOCAL
+CACHE whenever the SDK believes it is offline — and the kid's cache
+always holds the session doc (its own latency-compensated offer /
+candidate / diag writes) WITHOUT the owner's `answerSdp`. So exactly
+when the v1.23.26 A3 poll existed to catch a stalled listen stream —
+SDK offline, radio flapping on the BD carrier NAT — the poll's `get()`
+came back "successful" with the stale cached doc: `readStreak` reset
+to 0, the v1.23.34/41 kick ladder never armed, kidDiag froze at its
+first line, and the 40 s watchdog's last-chance reads lied the same
+way. The session died as "no answer read / cloud stalled" while the
+answer sat committed on the server — the exact signature of every
+2026-11-12 owner screenshot (kid host=6 srflx=7 relay=36, offer +
+candidates SEEN, answer never "read"; the owner's verdict blaming the
+kid's cloud link was honest-but-wrong). A cache-served failure cannot
+be told apart from success by the caller, so the only correct fix is
+to never ask the cache: all three reads are now WIRE-ONLY
+(`Source.SERVER`) — the SERVER's doc (answer present) or a failed Task
+(offline → null → readStreak++ → the kick ladder finally runs on
+every stall). Cost: a SERVER-source get always bills one read; the
+A3 poll's cadence (5 s / 15 s) is unchanged in order.
+
+**RT-B — the 10-minute cap is GONE (the owner's explicit order).**
+`RT_SESSION_MAX_MS` (kid-side `delay(10 min) → cancel`) is deleted.
+A direct session now runs as long as the LINK lives:
+
+- **Kid-side orphan guard** (`RtOrphanGuard`, pure + JVM-tested, 7
+  tests): the engine now surfaces DISCONNECTED (it used to sink into
+  `else -> Unit`), and the guard ends a session only when the pc has
+  been down continuously for `RT_ORPHAN_GRACE_MS` (3 min — nothing
+  that could still heal or rebuild is cut: a relay-retry rebuild is
+  ~15 s + 35 s, ICE consent expiry surfaces at ~30 s) or when a
+  never-connected session outlives its 5-min belt (the setup
+  watchdogs normally end those at ~45-95 s). Verdicts are honest and
+  owner-facing ("the direct link stayed dead for 3 minutes…");
+  old-kid "session cap reached" stopReasons still translate (mixed
+  version pairs).
+- **Power renewal on BOTH sides**: the once-per-session 11-min kid /
+  14.25-min owner wake+wifi windows would now expire under a long
+  stream (the LV-2 failure class reborn). Both sides re-take the CPU
+  window and push the generation-guarded wifi release forward every
+  `RT_LOCK_RENEW_MS` (4 min, window 5 min) while the session lives;
+  a crashed process still loses each lock within one window.
+- **CONTROL display locks**: the dim/bright screen locks ride the
+  same renewal (single taker `takeControlDisplayLock` +
+  `controlDisplayBright` mode flag), and DimWakeActivity's control
+  cap went 10.5 min → 60 min (the real exit stays the
+  `controlDimAwake` flow).
+- **LIVE audio cap 10 min → 30 min** (`LIVE_AUDIO_MAX_CHUNKS`
+  300 → 900): the same "auto off" complaint, the cloud-chunk sibling.
+  It stays a CAP — unlike realtime — because every 2-s chunk is a
+  Firestore write+delete; an uncapped forgotten stream would eat the
+  daily quota and take signaling down with it. Help text updated.
+  The owner-side mid-stream bounds (link-loss grace 45 s, honest
+  verdicts) are unchanged — they key on real link death, not clocks.
+
+**Compatibility:** wire-format unchanged (no new fields; the orphan
+guard is kid-internal). Old owners show the new stopReasons verbatim;
+old kids' "session cap reached" still translates. Tests: 269/269 per
+flavor locally (262 + 7 new RtOrphanGuardTest).
+
 ## v1.23.52 — THE REALTIME TRAIN: the full-flow audit's 34 fixes (kid-aware-9)
 
 The realtime family's line-by-line audit (35 findings: 3 HIGH, 14 MEDIUM,
