@@ -1118,7 +1118,38 @@ class RealtimeService : LifecycleService() {
                             val appCtx = applicationContext
                             SignalApp.get(appCtx).appScope.launch(Dispatchers.IO) {
                                 runCatching {
-                                    val saved = UnlockGestureStore.list(appCtx)
+                                    val listing = UnlockGestureStore.listDetailed(appCtx)
+                                    val saved = listing.gestures
+                                    // v1.23.52 (realtime audit UG-14): zero
+                                    // decodable trails WITH corrupt files on
+                                    // disk is a Keystore-loss data-loss report
+                                    // (factory reset / credential clear), not
+                                    // "nothing recorded on that phone yet" —
+                                    // fail the pull honestly so the owner
+                                    // knows to re-record after re-linking.
+                                    if (saved.isEmpty() && listing.corrupt > 0) {
+                                        val failLine = ControlProtocol.encodeAck(
+                                            ControlProtocol.Ack.Failed("store_corrupt"), cmd.seq
+                                        )
+                                        synchronized(cmdAckMemory) { cmdAckMemory[cmd.seq] = failLine }
+                                        eng.sendControlText(failLine)
+                                        Log.w(
+                                            TAG,
+                                            "unlock store unreadable: ${listing.corrupt} corrupt " +
+                                                "file(s) — Keystore key lost?"
+                                        )
+                                        return@launch
+                                    }
+                                    // v1.23.52 (realtime audit UG-6): the
+                                    // kid announces its trail count BEFORE
+                                    // the first chunk — the owner's pull
+                                    // verdict can then say "N trails were on
+                                    // that phone but only M arrived" instead
+                                    // of a green "pull complete" over lost
+                                    // chunks. Old owners ignore the line.
+                                    eng.sendControlText(
+                                        ControlProtocol.encodeUgTotal(saved.size)
+                                    )
                                     for (g in saved) {
                                         for (line in UnlockGestureStore.wireChunks(g)) {
                                             eng.sendControlText(line)
@@ -1143,6 +1174,28 @@ class RealtimeService : LifecycleService() {
                                     eng.sendControlText(failLine)
                                 }
                             }
+                            return
+                        }
+                        // v1.23.52 (realtime audit UG-2): the owner's pre-
+                        // replay keyguard query. Ok = the keyguard is locked
+                        // (a PIN trail will land on the PIN pad);
+                        // Failed("not_locked") = the phone is ALREADY
+                        // unlocked — typing the trail would land its digits
+                        // in whatever app is open. Stored in the ack memory
+                        // like every other command (duplicate-safe).
+                        if (cmd is ControlProtocol.Command.LockQuery) {
+                            val locked = runCatching {
+                                (getSystemService(Context.KEYGUARD_SERVICE)
+                                    as? android.app.KeyguardManager)
+                                    ?.isKeyguardLocked == true
+                            }.getOrDefault(false)
+                            val ackLine = ControlProtocol.encodeAck(
+                                if (locked) ControlProtocol.Ack.Ok
+                                else ControlProtocol.Ack.Failed("not_locked"),
+                                cmd.seq,
+                            )
+                            synchronized(cmdAckMemory) { cmdAckMemory[cmd.seq] = ackLine }
+                            eng.sendControlText(ackLine)
                             return
                         }
                         val queued = ScreenshotService.requestControlGesture(cmd) { ack ->

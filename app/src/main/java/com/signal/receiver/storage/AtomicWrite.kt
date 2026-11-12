@@ -13,11 +13,30 @@ import java.io.File
  * delete + one retry, and the last resort is a direct write (a persisted
  * store beats a lost one — the pre-v1.22.3 crash-postmortem rule).
  * Returns false only when even the direct write threw; callers log.
+ *
+ * v1.23.52 (realtime audit UG-10): the tmp name is now UNIQUE per call.
+ * The old fixed "<target>.tmp" meant two concurrent writers of the same
+ * target (the kid's own persist racing an owner-side import, both IO
+ * dispatchers) interleaved their bytes into ONE file — the envelope
+ * renamed over the store was half of each, and every later read died as
+ * Corrupt (then pruned: silent data loss). With unique tmps the loser of
+ * the rename race simply re-runs the delete+retry ladder and overwrites
+ * with its OWN complete bytes — the file is always one writer's full
+ * envelope, never a blend.
  */
 object AtomicWrite {
 
+    /** A never-colliding tmp sibling in [target]'s own directory. */
+    private fun uniqueTmp(target: File): File = try {
+        File.createTempFile(target.name + ".", ".tmp", target.parentFile)
+    } catch (t: Throwable) {
+        // Directory missing / ROM refusal — fall back to the legacy fixed
+        // name; the caller's runCatching still guards the write itself.
+        File(target.parentFile, target.name + ".tmp")
+    }
+
     fun write(target: File, text: String): Boolean = try {
-        val tmp = File(target.parentFile, target.name + ".tmp")
+        val tmp = uniqueTmp(target)
         tmp.writeText(text)
         if (tmp.renameTo(target)) return true
         target.delete()
@@ -30,7 +49,7 @@ object AtomicWrite {
     }
 
     fun writeBytes(target: File, bytes: ByteArray): Boolean = try {
-        val tmp = File(target.parentFile, target.name + ".tmp")
+        val tmp = uniqueTmp(target)
         tmp.writeBytes(bytes)
         if (tmp.renameTo(target)) return true
         target.delete()
@@ -40,5 +59,23 @@ object AtomicWrite {
         true
     } catch (t: Throwable) {
         false
+    }
+
+    /**
+     * v1.23.52 (realtime audit UG-11): a mid-write crash leaves *.tmp
+     * siblings behind forever — every store's list()/prune() only ever
+     * looked at the real extension, so the junk accumulated unboundedly
+     * across the app's lifetime. Age-based sweep (a concurrent live write's
+     * own tmp is younger than the window, and even deleting it would only
+     * demote that writer to its direct-write fallback — still correct).
+     */
+    fun sweepStaleTmps(dir: File, olderThanMs: Long = 60_000L) {
+        val cutoff = System.currentTimeMillis() - olderThanMs
+        val files = dir.listFiles() ?: return
+        for (f in files) {
+            if (f.isFile && f.name.endsWith(".tmp")) {
+                runCatching { if (f.lastModified() < cutoff) f.delete() }
+            }
+        }
     }
 }

@@ -199,6 +199,13 @@ fun UnlockReplayScreen(
                         }
                     } else {
                         ui.gestures.forEach { g ->
+                            // v1.23.52 (realtime audit UG-1): a trail from a
+                            // DIFFERENT phone than the selected target — its
+                            // keyguard positions do not transfer, replaying it
+                            // types a wrong PIN. Marked here and refused by the
+                            // ViewModel; blank = an old owner-recorded trail.
+                            val fromOtherPhone = g.targetDeviceId.isNotBlank() &&
+                                g.targetDeviceId != ui.targetDeviceId
                             Row(
                                 Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -209,9 +216,14 @@ fun UnlockReplayScreen(
                                     Text(
                                         formatWhen(g.createdAtMs) + " · " +
                                             g.steps.size + " step(s)" +
-                                            if (digits.isNotBlank()) " · digits $digits" else "",
+                                            (if (digits.isNotBlank()) " · digits $digits" else "") +
+                                            (if (fromOtherPhone) " · OTHER PHONE" else ""),
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = if (fromOtherPhone) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
                                     )
                                 }
                                 Spacer(Modifier.width(8.dp))
@@ -224,8 +236,9 @@ fun UnlockReplayScreen(
                                     onClick = { vm.replay(g) },
                                     enabled = !ui.active &&
                                         ui.targetDeviceId.isNotBlank() &&
-                                        ui.targetDeviceId != ui.ownDeviceId,
-                                ) { Text("REPLAY") }
+                                        ui.targetDeviceId != ui.ownDeviceId &&
+                                        !fromOtherPhone,
+                                ) { Text(if (fromOtherPhone) "OTHER" else "REPLAY") }
                             }
                         }
                     }

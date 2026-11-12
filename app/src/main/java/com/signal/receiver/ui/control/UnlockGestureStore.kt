@@ -127,12 +127,33 @@ object UnlockGestureStore {
         return g
     }
 
-    /** All saved gestures, newest first. Malformed files are skipped. */
-    fun list(context: Context): List<UnlockGesture> {
-        val files = runCatching { dir(context).listFiles() }.getOrNull() ?: return emptyList()
-        return files.filter { it.isFile && it.name.endsWith(".json") }
-            .mapNotNull { f -> readGestureFile(f) }
+    /**
+     * v1.23.52 (realtime audit UG-14): list() + the honest bookkeeping.
+     * [corrupt] counts gesture files that EXIST but produced no decodable
+     * gesture (Keystore key lost to a factory reset / credential clear,
+     * truncated envelope, future schema) — "0 gestures, 5 corrupt" is a
+     * DATA LOSS report, not "nothing recorded on that phone yet".
+     */
+    class ListResult(val gestures: List<UnlockGesture>, val corrupt: Int)
+
+    /** All saved gestures, newest first; malformed files are skipped (and counted). */
+    fun list(context: Context): List<UnlockGesture> = listDetailed(context).gestures
+
+    /** v1.23.52 (UG-14): the list + how many stored files failed to decode. */
+    fun listDetailed(context: Context): ListResult {
+        // v1.23.52 (UG-11): a mid-write crash leaves *.tmp siblings behind
+        // forever (list/prune only ever looked at *.json). With unique tmp
+        // names (AtomicWrite, UG-10) a stale tmp can never collide with a
+        // live write's rename — sweep anything older than a minute.
+        runCatching {
+            com.signal.receiver.storage.AtomicWrite.sweepStaleTmps(dir(context))
+        }
+        val files = runCatching { dir(context).listFiles() }.getOrNull()
+            ?: return ListResult(emptyList(), 0)
+        val usable = files.filter { it.isFile && it.name.endsWith(".json") }
+        val out = usable.mapNotNull { f -> readGestureFile(f) }
             .sortedByDescending { it.createdAtMs }
+        return ListResult(out, usable.size - out.size)
     }
 
     /**
@@ -145,6 +166,11 @@ object UnlockGestureStore {
         // v1.23.33 (audit M-22): a rejected id is a REJECTED save — never a
         // fallback path outside the store dir.
         val f = fileFor(context, gesture.id) ?: return
+        // v1.23.52 (realtime audit UG-4): the same step cap decode() has
+        // always enforced — a >64-step gesture can only come from a hostile
+        // wire (the assembler now drops those too) or a buggy caller; a
+        // hand-recorded trail is capped at record time. Never persist it.
+        if (gesture.steps.isEmpty() || gesture.steps.size > MAX_STEPS) return
         val plain = encode(gesture).toByteArray(Charsets.UTF_8)
         val sealed = com.signal.receiver.audio.PendingAudioCrypto.sealBytes(plain, WRAP_ALIAS)
         if (sealed != null) {
@@ -193,6 +219,7 @@ object UnlockGestureStore {
             .put("name", g.name)
             .put("createdAt", g.createdAtMs)
             .put("target", g.targetDeviceId)
+            .put("po", g.provenUnlocked)
             .put("steps", arr)
             .toString()
     }
@@ -218,6 +245,7 @@ object UnlockGestureStore {
             name = o.optString("name").ifBlank { "Unlock" }.take(MAX_NAME_LEN),
             createdAtMs = if (o.optLong("createdAt", 0L) > 0L) o.optLong("createdAt") else 0L,
             targetDeviceId = o.optString("target"),
+            provenUnlocked = o.optBoolean("po", false),
             steps = steps,
         )
     }
@@ -353,17 +381,20 @@ object UnlockGestureStore {
      * v1.23.28: the trail a one-press PULL UNLOCK should replay for one
      * phone. Preference order (the kid names its trails "HH:MM 4279
      * unlocked" / "HH:MM pattern 1-5-8 unlocked" / "… wrong"):
-     *   1. any trail whose name says it UNLOCKED — newest first (the
-     *      holder's proven working PIN or PATTERN — v1.23.29 promotes
-     *      pattern trails here: a phone locked by pattern has no digit
-     *      trails at all, and a wrong-PIN try must never outrank a
-     *      proven pattern);
-     *   2. any digit-annotated trail, newest first;
-     *   3. newest trail of any shape (an owner-recorded pattern / PIN).
+     *   1. v1.23.52 (UG-12): any trail carrying the STRUCTURED proven flag
+     *      — set only by the kid's own keyguard-observed unlock (see
+     *      [UnlockGesture.provenUnlocked]) — newest first. The wire name
+     *      alone is kid-controlled text and no longer outranks this;
+     *   2. any trail whose name says it UNLOCKED — newest first (OLD-kid
+     *      compatibility: pre-v1.23.52 chunks carry no flag);
+     *   3. any digit-annotated trail, newest first;
+     *   4. newest trail of any shape (an owner-recorded pattern / PIN).
      * Null when the phone has nothing saved at all.
      */
     fun bestUnlockTrail(gestures: List<UnlockGesture>): UnlockGesture? {
         if (gestures.isEmpty()) return null
+        val flagProven = gestures.filter { it.provenUnlocked }
+        if (flagProven.isNotEmpty()) return flagProven.maxByOrNull { it.createdAtMs }
         val proven = gestures.filter { it.name.contains("unlocked", ignoreCase = true) }
         if (proven.isNotEmpty()) return proven.maxByOrNull { it.createdAtMs }
         val withDigits = gestures.filter { g -> g.steps.any { it.digit.length == 1 } }
@@ -399,6 +430,14 @@ object UnlockGestureStore {
         private class Part(val total: Int) {
             var name: String = "Unlock"
             var atMs: Long = 0L
+            /** v1.23.52 (UG-13): the FIRST landed chunk's values are the
+             *  gesture's — a later chunk disagreeing means a hostile/
+             *  broken peer; the part is dropped (M-25's total-mismatch
+             *  semantics, extended to the provenance fields). */
+            var named = false
+            /** v1.23.52 (UG-12): gesture-level proven flag (OR of chunks —
+             *  one encoder sends the same value in every chunk). */
+            var proven = false
             /** Slot idx -> that chunk's steps (null until it lands). */
             val chunks = arrayOfNulls<List<RecordedStep>>(total)
             var have = 0
@@ -442,10 +481,21 @@ object UnlockGestureStore {
             }
             if (c.idx >= p.total) return null
             if (p.chunks[c.idx] == null) {
+                // v1.23.52 (UG-13): first-landed chunk owns name/atMs; a
+                // mismatching later chunk drops the whole part (it can
+                // never honestly complete).
+                if (!p.named) {
+                    p.named = true
+                    p.name = c.name
+                    p.atMs = c.atMs
+                } else if (p.name != c.name || p.atMs != c.atMs) {
+                    parts.remove(c.gid)
+                    return null
+                }
+                // v1.23.52 (UG-12): structured proven flag rides every chunk.
+                if (c.proven) p.proven = true
                 p.chunks[c.idx] = c.steps
                 p.have++
-                p.name = c.name
-                p.atMs = c.atMs
             } else {
                 return null // duplicate chunk for a slot we already hold
             }
@@ -454,12 +504,17 @@ object UnlockGestureStore {
             parts.remove(c.gid)
             done.add(c.gid)
             val steps = p.chunks.filterNotNull().flatten()
-            if (steps.isEmpty()) return null
+            // v1.23.52 (UG-4): the assembled TOTAL step count is bounded to
+            // the store's own cap — `total` bounds CHUNKS (≤64), so a hostile
+            // peer could legally assemble 64 x 16 = 1024 steps. Overrun =
+            // drop the whole gesture, exactly like save()/decode() would.
+            if (steps.isEmpty() || steps.size > MAX_STEPS) return null
             return UnlockGesture(
                 id = c.gid,
                 name = p.name,
                 createdAtMs = p.atMs,
                 targetDeviceId = "",
+                provenUnlocked = p.proven,
                 steps = steps,
             )
         }
@@ -499,5 +554,13 @@ data class UnlockGesture(
     val createdAtMs: Long,
     /** Informational only — which phone it was recorded against. */
     val targetDeviceId: String,
+    /**
+     * v1.23.52 (realtime audit UG-12): STRUCTURALLY proven — this trail's
+     * keyguard was observed UNLOCKED right after its steps (the kid's
+     * honest local poll, never a wire-supplied name). Set only on the kid
+     * at persist time; rides the ugrec wire ("ok") and the at-rest JSON
+     * ("po"). bestUnlockTrust promotes this over the name heuristic.
+     */
+    val provenUnlocked: Boolean = false,
     val steps: List<RecordedStep>,
 )

@@ -248,6 +248,10 @@ class ScreenControlViewModel(
     fun startControl() {
         if (_ui.value.targetDeviceId.isBlank()) return
         if (_ui.value.active) return
+        // v1.23.52 (CT-2): this session's target, frozen for its whole
+        // lifetime — see [sessionTargetDeviceId].
+        sessionTargetDeviceId = _ui.value.targetDeviceId
+        pullExpectedTotal = null
         // v1.23.22 hygiene: a leftover unsaved recording from a PREVIOUS
         // session must never silently keep growing into the next one —
         // the save dialog only exists while live, so the trail dies here.
@@ -338,10 +342,23 @@ class ScreenControlViewModel(
 
                     override fun onRtt(roundTripMs: Long) { /* measured on the check, not here */ }
 
+                    override fun onUnlockTotal(count: Int) {
+                        // v1.23.52 (UG-6): the kid's pre-stream trail count.
+                        pullExpectedTotal = count
+                    }
+
                     override fun onControlAck(seq: Long, outcome: String, detail: String) {
                         // v1.23.28: complete an awaited command first (the
                         // pull ask / a replayed step), then the usual feed.
-                        pendingAcks.remove(seq)?.complete(outcome)
+                        // v1.23.52 (UG-2): a failed ack carries its REASON
+                        // into the deferred — the lockq gate (and the pull
+                        // verdicts) need "failed:not_locked" / "…:store_corrupt"
+                        // specifically, not a bare "failed".
+                        pendingAcks.remove(seq)?.complete(
+                            if (outcome == "failed" && detail.isNotBlank()) {
+                                "failed:$detail"
+                            } else outcome
+                        )
                         _ui.update { cur ->
                             cur.copy(
                                 lastAction = when (outcome) {
@@ -360,7 +377,9 @@ class ScreenControlViewModel(
                         // best-trail pick are per-phone), skipping ids we
                         // already hold.
                         if (!pullKnownIds.add(gesture.id)) return
-                        val target = _ui.value.targetDeviceId
+                        // v1.23.52 (CT-2): the SESSION's target, not the
+                        // picker's current value.
+                        val target = sessionTargetDeviceId.ifBlank { _ui.value.targetDeviceId }
                         // v1.23.33 (audit M-24): this callback lands on a
                         // WEBRTC thread — the save hops to IO and the
                         // import counter only counts real writes.
@@ -492,6 +511,52 @@ class ScreenControlViewModel(
     private val settleMs = 800L
 
     /**
+     * v1.23.52 (realtime audit CT-2): the target THIS session was started
+     * against — captured at startControl and used by every import / pick /
+     * AUTO-UNLOCK decision afterwards. Reading _ui.value.targetDeviceId at
+     * ARRIVAL time meant a mid-pull target switch (or a stale read racing
+     * the picker) imported phone-A's trails tagged as phone-B's — the
+     * GUIDE overlay and one-press PULL UNLOCK then replayed B's positions
+     * onto A's keyguard: wrong digits, burned attempts.
+     */
+    @Volatile private var sessionTargetDeviceId: String = ""
+
+    /**
+     * v1.23.52 (UG-6): the trail count the kid announced for the CURRENT
+     * pull ("ugtotal:{n}", null = old kid that does not send it). The
+     * verdict compares it against the imported count.
+     */
+    @Volatile private var pullExpectedTotal: Int? = null
+
+    /**
+     * v1.23.52 (UG-2 + UG-8): the pre-replay keyguard gate — one lockq
+     * round-trip; "failed:not_locked" blocks the replay (the digits would
+     * land in whatever app is open), everything else (Ok, timeout, old
+     * kid's bad_message) proceeds. Returns true when the replay may run.
+     */
+    private suspend fun keyguardGate(c: RealtimeClient): Boolean {
+        val seq = nextSeq()
+        val ack = CompletableDeferred<String>()
+        pendingAcks[seq] = ack
+        val sent = c.sendControl(ControlProtocol.lockqJson(seq))
+        val outcome = if (sent) withTimeoutOrNull(2_000L) { ack.await() } else null
+        pendingAcks.remove(seq)
+        if (outcome == "failed:not_locked") {
+            _ui.update {
+                it.copy(
+                    pullStatus = "That phone is NOT on its lock screen — its keyguard " +
+                        "is already unlocked (Smart Lock, or it was never locked). " +
+                        "An unlock trail would type its digits into whatever app is " +
+                        "open. Lock the phone first (the lock key in the toolbar), " +
+                        "then pull again.",
+                )
+            }
+            return false
+        }
+        return true
+    }
+
+    /**
      * v1.23.28 PULL UNLOCK — the red-circle button the owner asked for:
      * one press, over the LIVE session (no second connection), that
      *   1. asks the other phone for the unlock trails its own lock
@@ -533,7 +598,6 @@ class ScreenControlViewModel(
                 val sent = c.sendControl(ControlProtocol.ugpullJson(seq))
                 val outcome = if (sent) withTimeoutOrNull(pullAckTimeoutMs) { ack.await() } else null
                 pendingAcks.remove(seq)
-                val got = pullImported.get()
 
                 if (!sent) {
                     _ui.update {
@@ -541,11 +605,17 @@ class ScreenControlViewModel(
                     }
                     return@launch
                 }
-                if (outcome != "ok" && got == 0) {
+                if (outcome != "ok" && pullImported.get() == 0) {
                     _ui.update {
                         it.copy(
+                            // v1.23.52 (UG-14): store_corrupt gets its own
+                            // honest text — "refused" was hiding data loss.
                             pullStatus = if (outcome == null) {
                                 "That phone never finished answering (very slow link) — nothing arrived. Try again."
+                            } else if (outcome == "failed:store_corrupt") {
+                                "That phone's saved trails are UNREADABLE — its Keystore key " +
+                                    "was lost (factory reset / credential clear). Re-link that " +
+                                    "phone and let its holder unlock once to record fresh trails."
                             } else {
                                 "That phone refused the pull ($outcome). If it runs an app older than v1.23.27, update it first."
                             },
@@ -561,7 +631,8 @@ class ScreenControlViewModel(
                 // the lossy one) — picking immediately then replayed a STALE
                 // stored trail while the fresh one was still landing. Wait
                 // for the import counter to stop moving first.
-                val target = _ui.value.targetDeviceId
+                // v1.23.52 (CT-2): the SESSION's frozen target.
+                val target = sessionTargetDeviceId.ifBlank { _ui.value.targetDeviceId }
                 var lastImported = pullImported.get()
                 for (i in 0 until 12) { // up to ~2.4 s of quiet
                     delay(200L)
@@ -569,6 +640,10 @@ class ScreenControlViewModel(
                     if (nowImported == lastImported) break
                     lastImported = nowImported
                 }
+                // v1.23.52 (UG-6): the honest verdict count — AFTER the
+                // ladder, so trails that landed during the quiet window are
+                // counted (the pre-ladder snapshot was always a low count).
+                val got = pullImported.get()
                 val trails = withContext(Dispatchers.IO) {
                     UnlockGestureStore.list(app).filter { it.targetDeviceId == target }
                 }
@@ -589,18 +664,31 @@ class ScreenControlViewModel(
 
                 // ---- 3. replay it over this live session, ack-gated,
                 //     then bring the screen back from black.
+                // v1.23.52 (UG-2): the keyguard gate first — see
+                // [keyguardGate].
+                if (!keyguardGate(c)) return@launch
                 _ui.update {
                     it.copy(pullStatus = "Replaying ${trailLabel(best)} — step 0/${best.steps.size}…")
                 }
-                val (okCount, failCount, slowCount) = replayTrail(c, best)
+                val counts = replayTrail(c, best)
                 brightenAfterUnlock(c)
-                val done = minOf(best.steps.size, okCount + failCount + slowCount)
+                val done = minOf(best.steps.size, counts.ok + counts.failed + counts.slow + counts.aborted)
                 val label = trailLabel(best)
+                // v1.23.52 (UG-6): the kid's announced count vs what actually
+                // assembled — an honest incomplete verdict over silent loss.
+                val expected = pullExpectedTotal
+                val lossNote = if (expected != null && expected > got) {
+                    " WARNING: that phone holds $expected trail(s) but only $got " +
+                        "arrived complete — some were lost in transit. PULL AGAIN " +
+                        "to fetch the rest."
+                } else ""
                 _ui.update {
                     it.copy(
                         pullStatus = "Pulled ${if (got > 0) "$got new trail(s); " else ""}" +
                             "replayed $label — $done/${best.steps.size} steps sent " +
-                            "($okCount ok, $failCount failed, $slowCount slow). " +
+                            "(${counts.ok} ok, ${counts.failed} failed, ${counts.slow} slow" +
+                            (if (counts.aborted > 0) ", ${counts.aborted} aborted" else "") + "). " +
+                            lossNote +
                             "WATCH THE FEED: home screen = unlocked; still black = it did not " +
                             "unlock (wrong trail or the PIN changed).",
                     )
@@ -635,7 +723,8 @@ class ScreenControlViewModel(
         }
         viewModelScope.launch {
             try {
-                val target = _ui.value.targetDeviceId
+                // v1.23.52 (CT-2): the SESSION's frozen target.
+                val target = sessionTargetDeviceId.ifBlank { _ui.value.targetDeviceId }
                 var trails = withContext(Dispatchers.IO) {
                     UnlockGestureStore.list(app).filter { it.targetDeviceId == target }
                 }
@@ -659,6 +748,19 @@ class ScreenControlViewModel(
                     val sent = c.sendControl(ControlProtocol.ugpullJson(seq))
                     if (sent) withTimeoutOrNull(pullAckTimeoutMs) { ack.await() }
                     pendingAcks.remove(seq)
+                    // v1.23.52 (UG-5, the L-26 quiescence ladder the pull-
+                    // unlock path has had since v1.23.33): the ack can beat
+                    // the last chunks off the lossy lane, and the import
+                    // writes are async — re-listing IMMEDIATELY used to miss
+                    // every trail of this very pull (the fallback then said
+                    // "NO recorded unlock trail" on a phone full of them).
+                    var lastImported = pullImported.get()
+                    for (i in 0 until 12) { // up to ~2.4 s of quiet
+                        delay(200L)
+                        val nowImported = pullImported.get()
+                        if (nowImported == lastImported) break
+                        lastImported = nowImported
+                    }
                     trails = withContext(Dispatchers.IO) {
                         UnlockGestureStore.list(app).filter { it.targetDeviceId == target }
                     }
@@ -681,19 +783,23 @@ class ScreenControlViewModel(
                 }
 
                 // Replay the proven trail, then bring the screen back.
+                // v1.23.52 (UG-2): the keyguard gate first — see
+                // [keyguardGate].
+                if (!keyguardGate(c)) return@launch
                 _ui.update {
                     it.copy(
                         pullStatus = "AUTO-UNLOCK: typing ${trailLabel(trail)} — " +
                             "step 0/${trail.steps.size}…",
                     )
                 }
-                val (okCount, failCount, slowCount) = replayTrail(c, trail)
+                val counts = replayTrail(c, trail)
                 brightenAfterUnlock(c)
                 _ui.update {
                     it.copy(
                         pullStatus = "AUTO-UNLOCK: sent ${trailLabel(trail)} " +
-                            "(${okCount + failCount + slowCount}/${trail.steps.size} steps — " +
-                            "$okCount ok, $failCount failed, $slowCount slow) and brought the " +
+                            "(${counts.ok + counts.failed + counts.slow + counts.aborted}/${trail.steps.size} steps — " +
+                            "$counts.ok} ok, ${counts.failed} failed, ${counts.slow} slow" +
+                            (if (counts.aborted > 0) ", ${counts.aborted} aborted" else "") + ") and brought the " +
                             "screen back to normal brightness. WATCH THE FEED: home screen = " +
                             "unlocked; still the lock screen = the trail is stale (the PIN " +
                             "changed) — pull again after its holder unlocks once more.",
@@ -711,17 +817,36 @@ class ScreenControlViewModel(
         return "\"${best.name}\"" + if (digits.isNotBlank()) " (digits $digits)" else ""
     }
 
+    /** v1.23.52 (CT-1): the replay verdict — aborted counted separately. */
+    data class TrailCounts(
+        val ok: Int,
+        val failed: Int,
+        val slow: Int,
+        /** v1.23.52 (UG-7/CT-1): 'cancelled' acks — a newer gesture
+         *  superseding mid-sequence is normal, but the OWNER's stop
+         *  force-completes pending acks with the same word and NOTHING
+         *  landed. Never counted as ok anymore. */
+        val aborted: Int,
+    )
+
     /**
      * v1.23.31: the shared ack-gated replay of one trail (PULL UNLOCK and
-     * AUTO-UNLOCK both run exactly this). Returns (ok, failed, slow).
+     * AUTO-UNLOCK both run exactly this). Returns the four counts.
      */
     private suspend fun replayTrail(
         c: RealtimeClient,
         best: UnlockGesture,
-    ): Triple<Int, Int, Int> {
+    ): TrailCounts {
         var okCount = 0
         var failCount = 0
         var slowCount = 0
+        var abortCount = 0
+        // v1.23.52 (UG-8): 3 consecutive failed/no-ack steps = the kid is
+        // refusing (display_off / not_locked) or the channel is dead —
+        // grinding through the remaining steps kept the owner watching a
+        // "replaying" bar for minutes with every step failing. Abort with
+        // an honest note instead.
+        var consecutiveBad = 0
         val label = trailLabel(best)
         for ((i, step) in best.steps.withIndex()) {
             if (!_ui.value.active) break
@@ -743,15 +868,38 @@ class ScreenControlViewModel(
                     failCount += best.steps.size - i
                     break
                 }
-                out2 == null -> slowCount++
-                out2 == "ok" || out2 == "cancelled" -> okCount++ // superseded still landed
-                else -> failCount++
+                out2 == null -> {
+                    slowCount++
+                    if (++consecutiveBad >= 3) {
+                        _ui.update {
+                            it.copy(pullStatus = "Replaying $label — aborted at step ${i + 1}: " +
+                                "3 steps in a row got no answer (the channel died or the " +
+                                "kid refuses). The unlock did NOT complete — watch the feed.")
+                        }
+                        break
+                    }
+                }
+                out2 == "ok" -> { okCount++; consecutiveBad = 0 }
+                // v1.23.52 (UG-7/CT-1): superseded is NOT ok — count it
+                // honestly as aborted.
+                out2 == "cancelled" -> { abortCount++; consecutiveBad = 0 }
+                else -> {
+                    failCount++
+                    if (++consecutiveBad >= 3) {
+                        _ui.update {
+                            it.copy(pullStatus = "Replaying $label — aborted at step ${i + 1}: " +
+                                "3 steps in a row failed ($out2). The unlock did NOT " +
+                                "complete — watch the feed.")
+                        }
+                        break
+                    }
+                }
             }
             _ui.update {
                 it.copy(pullStatus = "Replaying $label — step ${i + 1}/${best.steps.size}…")
             }
         }
-        return Triple(okCount, failCount, slowCount)
+        return TrailCounts(okCount, failCount, slowCount, abortCount)
     }
 
     /**

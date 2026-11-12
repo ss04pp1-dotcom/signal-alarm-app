@@ -1132,6 +1132,27 @@ init {
     // (idle re-arm etc.).
     private val liveLock = Any()
 
+    /**
+     * v1.23.52 (realtime audit LV-11): endLiveStreamLocally defers the
+     * engine stop ~2 s so the reorder-flush's queued tail (v1.21.5 N3:
+     * "plays what it can") actually plays instead of being cleared
+     * ~20 lines later. The epoch invalidates that pending stop the moment
+     * a NEW session starts (startLiveStream) or another end runs — the
+     * delayed stop of a dead session must never kill a live one.
+     */
+    private val liveStopEpoch = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /**
+     * v1.23.52 (realtime audit LV-10): consecutive undecodable chunks this
+     * session (decrypt failure or junk WAV). The old code returned early
+     * on a bad chunk WITHOUT deleting its doc and WITHOUT any counter — a
+     * hostile/buggy kid could keep a session green forever on garbage
+     * (the idle watchdog re-arms on every landing chunk). Reset at every
+     * start and every successful decode; 5 in a row ends the session with
+     * an honest verdict.
+     */
+    private val liveDecodeFailures = java.util.concurrent.atomic.AtomicInteger(0)
+
     /** Start a near-LIVE audio broadcast from the target phone. */
     fun startLiveAudio() {
         startLiveStream(SignalType.live_audio, "Live audio broadcast", com.signal.receiver.live.LiveStreamService.KIND_AUDIO)
@@ -1154,6 +1175,13 @@ init {
         liveWakeJob?.cancel()
         cancelLiveJobs()
         _liveAudioChunks.value = 0
+        // v1.23.52 (realtime audits LV-4 + LV-11): a fresh session re-arms
+        // the engine (clears the stop latch a previous endLiveStreamLocally
+        // set) and invalidates any still-pending delayed stop from the
+        // previous session.
+        liveAudio.beginSession()
+        liveStopEpoch.incrementAndGet()
+        liveDecodeFailures.set(0)
         // v1.23.47 (full-project audit F-31): a fresh LIVE session starts
         // FRAME-LESS. The frame payload used to survive the previous
         // session — the new session's card showed the OLD stream's last
@@ -1241,6 +1269,27 @@ init {
                                 "once on that phone, tap STOP LIVE, and try again.",
                         ),
                     ) }
+                    // v1.23.52 (realtime audit LV-8): the session used to stay
+                    // live.active=true FOREVER after this honest give-up — the
+                    // collectors stayed armed for a late thaw, but the owner
+                    // could not start a NEW stream (startLiveStream's
+                    // early-return) and the card sat half-alive indefinitely.
+                    // One more grace minute for a late pickup, then the
+                    // session closes terminally (STOP LIVE always worked too —
+                    // this just removes the need to remember it).
+                    kotlinx.coroutines.delay(60_000L)
+                    if (isActive && _ui.value.live.active) {
+                        val ph2 = _ui.value.live.phase
+                        if (ph2 == "" || ph2 == "sent" || ph2 == "stalled") {
+                            _ui.update { it.copy(
+                                isError = true,
+                                resultText = "LIVE session closed — the phone never picked " +
+                                    "the command up. Open the app once on that phone (or tap " +
+                                    "STOP LIVE there), then start the stream again.",
+                            ) }
+                            endLiveStreamLocally(false)
+                        }
+                    }
                 }
             }
         }
@@ -1317,7 +1366,21 @@ init {
                 }
             }
         }
-        liveAudio.stop()
+        // v1.23.52 (realtime audit LV-11 — replacing the direct
+        // liveAudio.stop()): the reorder-flush above queued its tail at
+        // PLAYBACK rate; stopping ~20 lines later cleared the queue before
+        // a second of it could play. The stop now runs after a short drain
+        // grace — epoch-guarded so a new session (or a second end) cancels
+        // it, and onCleared still stops directly (viewModelScope is dead by
+        // then anyway).
+        // v1.23.52 (LV-4): the engine's own stop latch (set inside stop())
+        // is what blocks post-stop straggler pumps; the delay only widens
+        // the honest tail's playback window.
+        val stopEpoch = liveStopEpoch.incrementAndGet()
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(2_000L)
+            if (liveStopEpoch.get() == stopEpoch) liveAudio.stop()
+        }
         // v1.19.10: `sending` MUST clear here. startLiveStream only clears
         // it after a SUCCESSFUL send — when every send failed on this
         // phone's own network (or the user STOPs mid-wake) it stayed true
@@ -1368,18 +1431,44 @@ init {
                 kotlinx.coroutines.channels.Channel.UNLIMITED
             )
             val producer = launch {
+                // v1.23.52 (realtime audit LV-7): the re-attach ladder the
+                // file/status observers have had since F-17 — the LIVE chunk
+                // listener's onError was `= { }` and a hard listener loss
+                // (rules regression, credential loss) left the owner
+                // listening to NOTHING while the 45 s idle watchdog blamed
+                // "the phone stopped sending" — the phone was fine, OUR
+                // listener was dead. Re-attach with the F-17 cadence; the
+                // idle watchdog stays the honest session backstop.
+                var listenerLosses = 0
                 try {
-                    app.firestoreRepository.observeLiveChunks(
-                        signalId,
-                        onChunk = { seq, chunkKind, data ->
-                            // Dedupe by sid+seq — seq restarts on every retry signal.
-                            if (!liveSeenDocs.add("$signalId:$seq")) return@observeLiveChunks
-                            for (ordered in reorderer.offer(seq, chunkKind, data)) {
-                                pipe.trySend(ordered)
-                            }
-                        },
-                        onError = { },
-                    ).collect { /* events arrive via onChunk */ }
+                    while (true) {
+                        app.firestoreRepository.observeLiveChunks(
+                            signalId,
+                            onChunk = { seq, chunkKind, data ->
+                                // Dedupe by sid+seq — seq restarts on every retry signal.
+                                if (!liveSeenDocs.add("$signalId:$seq")) return@observeLiveChunks
+                                for (ordered in reorderer.offer(seq, chunkKind, data)) {
+                                    pipe.trySend(ordered)
+                                }
+                            },
+                            onError = { t ->
+                                android.util.Log.w(
+                                    "SenderViewModel",
+                                    "live chunk listener lost: ${t.message}"
+                                )
+                            },
+                        ).collect { /* events arrive via onChunk */ }
+                        // Flow closed on its own — hard listener failure.
+                        if (!isActive) break
+                        listenerLosses++
+                        _ui.update {
+                            it.copy(live = it.live.copy(
+                                statusText = "Live feed connection lost — " +
+                                    "reconnecting (attempt $listenerLosses)…",
+                            ))
+                        }
+                        delay(if (listenerLosses < 3) 5_000L else 30_000L)
+                    }
                 } finally {
                     pipe.close()
                 }
@@ -1427,9 +1516,15 @@ init {
         // Chunks are encrypted in the cloud (owner-only privacy)
         // — decode here, then hand PLAIN base64 to the existing
         // playback / frame-render paths.
+        // v1.23.52 (realtime audit LV-10): a chunk that cannot be decoded
+        // is CONSUMED (its doc deleted below either way — the listener
+        // never re-emits it, leaving it was a 26 h orphan) and COUNTED —
+        // five consecutive failures with no success between them end the
+        // session honestly instead of a forever-green garbage feed.
         val plainBytes = PayloadCrypto.decodePayload(data)
-            ?: return
-        if (chunkKind == "video" || chunkKind == "screen") {
+        var decoded = false
+        if (plainBytes != null) {
+            if (chunkKind == "video" || chunkKind == "screen") {
             // v1.22.3 (audit H10): the frame payload AND its counter ride
             // their OWN StateFlow — the old per-frame SenderUiState copy
             // recomposed the whole screen at the stream cadence. The main
@@ -1446,20 +1541,47 @@ init {
             // end-of-stream) can interleave; the old read-modify-write could
             // silently drop their changes.
             _ui.update { it.copy(live = it.live.copy(phase = "live", statusText = "")) }
+            decoded = true
         } else {
             // v1.23.33 (audit H-21 phase 1): decode + cap + pump is the
-            // LiveAudioEngine's now. null = undecodable WAV: skip the UI
-            // update AND the chunk delete below, exactly like the old
-            // `wavToPcm(plainBytes) ?: return`. (the chunk COUNT is bumped
-            // by the engine when the chunk is PLAYED, not when merely
-            // received — see _liveAudioChunks.)
-            val overflowNote = liveAudio.offerWav(plainBytes) ?: return
-            _ui.update {
-                it.copy(live = it.live.copy(phase = "live", statusText = overflowNote))
+            // LiveAudioEngine's now. null = undecodable WAV — counted by
+            // the LV-10 streak below (the chunk COUNT is bumped by the
+            // engine when the chunk is PLAYED, not when merely received —
+            // see _liveAudioChunks.)
+            val overflowNote = liveAudio.offerWav(plainBytes)
+            if (overflowNote != null) {
+                decoded = true
+                _ui.update {
+                    it.copy(live = it.live.copy(phase = "live", statusText = overflowNote))
+                }
             }
         }
-        // Consume server-side too (keeps Firestore storage clean).
+        }
+        // Consume server-side too (keeps Firestore storage clean). The doc
+        // is consumed whether or not it decoded — the listener never
+        // re-emits it (liveSeenDocs), so skipping the delete on a bad chunk
+        // only left a 26 h orphan (LV-10).
         app.firestoreRepository.deleteLiveChunk(signalId, seq)
+        // v1.23.52 (LV-10): the honest streak — 5 consecutive undecodable
+        // chunks (decrypt failure or junk WAV) means this feed is garbage;
+        // end the session honestly instead of re-arming the idle watchdog
+        // forever on data nothing can play.
+        if (decoded) {
+            liveDecodeFailures.set(0)
+        } else if (liveDecodeFailures.incrementAndGet() >= 5) {
+            _ui.update { it.copy(
+                isError = true,
+                resultText = "Live stream data could not be decoded — the app on that " +
+                    "phone may be outdated or its data corrupted. Try again; if it " +
+                    "repeats, update the app on that phone.",
+            ) }
+            // Hop OFF this thread: handleLiveChunk also runs from inside
+            // endLiveStreamLocally's reorder-flush, and a re-entrant call
+            // would iterate liveReorderers while this frame's caller is
+            // still inside its own synchronized flush (LinkedHashMap +
+            // reentrant monitor = ConcurrentModificationException).
+            viewModelScope.launch(Dispatchers.Default) { endLiveStreamLocally(false) }
+        }
     }
 
     /**

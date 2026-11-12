@@ -1050,8 +1050,49 @@ android {
         //      path (snapshot / screenshot / audio); SN-N2 the 30 s
         //      second-photo grace -> 60 s + a bounded last-chance doc read
         //      before finalizing (slow-link back photo no longer orphaned).
-        versionCode = 169
-        versionName = "1.23.51"
+        //
+        // v1.23.52 (realtime full-flow audit — 34 of 35 findings fixed,
+        //      LV-5 verified NOT a bug and skipped with reasoning): the
+        //      three HIGHs — LV-2 LiveStreamService wake locks are taken
+        //      FRESH every stream (R-LOCK pattern) + a Wi-Fi lock, so a
+        //      replacing stream can no longer ride a 9-minutes-spent CPU
+        //      deadline into doze; LV-4 a straggler chunk after STOP LIVE
+        //      can no longer build a leaked AudioTrack / re-grab the audio
+        //      route (engine stop-latch + epoch-guarded delayed stop that
+        //      also lets the reorder-flush tail actually play — LV-11);
+        //      UG-1 replay refuses trails recorded on a DIFFERENT phone
+        //      (positions do not transfer, wrong-PIN burn) + the list
+        //      marks them. The MEDIUMs: LV-1 stop/start window zombie
+        //      (stop-generation latch), LV-3 cameraGate finally covers the
+        //      bind ladder, LV-6 stale-stop guard on SignalClock, LV-7 LIVE
+        //      chunk listener re-attach ladder, LV-8 give-up session
+        //      auto-closes after 60 s, LV-9 refused/zero-silence mic fails
+        //      honestly, LV-13 coalescing window covers the full 7x25 s
+        //      wake burst, UG-2 pre-replay keyguard query (lockq), UG-3
+        //      adaptive ugrec chunking under the old 12 KB cap, UG-4
+        //      assembled-steps cap, UG-5 pull quiescence ladder in BOTH
+        //      screens (autoUnlock's inline pull had it too), UG-6 the
+        //      kid announces its trail count -> honest incomplete verdict,
+        //      UG-9 injected unlocks can't poison trails (the PatternRecorder
+        //      M-37 guard, ported), UG-10 unique tmp files (concurrent
+        //      writers), UG-12 structured proven flag outranks the
+        //      kid-controlled name, UG-14 store_corrupt is an honest
+        //      failure not "no trails", CT-1 'cancelled' counted as
+        //      aborted, CT-2 session-frozen target. The LOWs: LV-10 decode
+        //      streak + doc delete, LV-12 mid-session sample-rate change
+        //      recreates the track, LV-14 chunk docs carry expiresAt (the
+        //      30-min TTL cron bounds orphans to ~35 min instead of 26 h),
+        //      LV-15 generation-tagged chunk counter, RT-1 seven owner-side
+        //      failure paths mark their terminal doc so stop() cannot
+        //      overwrite the autopsy, RT-2 offer-snapshot candidates are
+        //      buffered while the pc builds, RT-3 kid-aware-9 rules bound
+        //      every rt_sessions kid-writable field, UG-8 three-consecutive-
+        //      failure replay abort, UG-11 stale tmp sweep, UG-13 chunk
+        //      provenance first-wins + mismatch drop, UG-15 digit-storm
+        //      poison. Tests: +9 JVM (protocol/store/recorder) +6 rules
+        //      emulator suites.
+        versionCode = 170
+        versionName = "1.23.52"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -57,6 +57,18 @@ class UnlockRecorder(
         const val BURST_GAP_MS = 4_000L
 
         /**
+         * v1.23.52 (realtime audit UG-15): the digit-annotation ceiling.
+         * Steps are capped at MAX_STEPS but `digits` grew without bound —
+         * a weird ROM's anomalous keyguard click storm (auto-tapper,
+         * a11y event flood, positionless clicks) built a giant string and
+         * poisoned the burst's name. The cap sits ABOVE the legit ceiling
+         * (MAX_STEPS positioned digit clicks + slack) so an honest burst
+         * never trips it; only machine-speed noise does — that burst is
+         * discarded, not saved.
+         */
+        const val MAX_DIGITS = 96
+
+        /**
          * True while the OWNER is driving this phone through a control
          * session (live control OR a replay). Set by RealtimeService;
          * read on every event. Volatile: written from the service's
@@ -148,6 +160,16 @@ class UnlockRecorder(
             )
         }
         lastClickAtMs = atMs
+        // v1.23.52 (UG-15): anomalous keyguard click storm — discard the
+        // burst whole instead of saving an unbounded/noise trail.
+        if (digit != null && digits.length >= MAX_DIGITS) {
+            steps = ArrayList()
+            digits.setLength(0)
+            startedAtMs = 0L
+            lastClickAtMs = 0L
+            open = false
+            return closed
+        }
         if (digit != null) digits.append(digit)
         if (nx != null && ny != null && nx in 0.0..1.0 && ny in 0.0..1.0 &&
             steps.size < UnlockGestureStore.MAX_STEPS
@@ -186,11 +208,26 @@ class UnlockRecorder(
      * The keyguard poll's answer (ScreenshotService polls while a burst
      * is open). locked=false after a burst means the trail WORKED —
      * close it with unlocked=true (the trail the owner wants to replay).
+     *
+     * v1.23.52 (realtime audit UG-9): while a CONTROL session is live the
+     * unlock was (almost certainly) the OWNER's injected replay, not these
+     * recorded fingers — the burst is DISCARDED, never promoted to a
+     * "proven" trail (the PatternRecorder has had this exact M-37 guard
+     * since v1.23.33; a poisoned half-typed trail in AUTO-UNLOCK types a
+     * wrong PIN and burns the phone's failed-attempt counter).
      */
     fun onKeyguardLocked(locked: Boolean, atMs: Long = clock()): RecordedBurst? =
         synchronized(this) {
             if (!open) return null
             if (locked) return null
+            if (controlSessionActive) {
+                steps = ArrayList()
+                digits.setLength(0)
+                startedAtMs = 0L
+                lastClickAtMs = 0L
+                open = false
+                return null
+            }
             finalizeLocked(unlocked = true, wrongTry = false)
         }
 

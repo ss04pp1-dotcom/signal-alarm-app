@@ -235,4 +235,50 @@ class UnlockRecorderTest {
         assertEquals(0.80, step.ny, 1e-9)
         assertEquals("7", step.digit)
     }
+
+    // ------------------------------------------------ v1.23.52 realtime audit
+
+    /**
+     * UG-9: an unlock observed while a CONTROL session is live was (almost
+     * certainly) the OWNER's injected replay, not these recorded fingers —
+     * the burst is DISCARDED, never promoted to a "proven" trail. A poisoned
+     * half-typed trail in AUTO-UNLOCK types a wrong PIN.
+     */
+    @Test
+    fun keyguardUnlockDuringControlSessionDiscardsTheBurst() {
+        val r = UnlockRecorder()
+        r.onDigitClick('4', 0.2, 0.8, 1_000)
+        r.onDigitClick('2', 0.4, 0.8, 1_300)
+        assertTrue(r.hasOpenBurst())
+        UnlockRecorder.controlSessionActive = true
+        // The owner's replay finishes the unlock — the poll reports it.
+        assertNull("injected unlock must NOT close the burst as a good trail", r.onKeyguardLocked(false, 1_600))
+        assertFalse("the burst must be fully discarded", r.hasOpenBurst())
+        // And nothing survived for a later close either.
+        assertNull(r.closeNow(2_000))
+    }
+
+    /**
+     * UG-15: an anomalous keyguard click storm must not build an unbounded
+     * digit string — the burst is poisoned and dropped at the ceiling. The
+     * ceiling sits ABOVE the legit 64-step burst (see burstCapsAtStoreMaxSteps),
+     * so only machine-speed noise trips it. The overrun click must stay
+     * INSIDE the gap window (a 4 s pause would gap-close the burst legally).
+     */
+    @Test
+    fun digitStormPoisonsAndDropsTheBurst() {
+        val maxDigits = UnlockRecorder.MAX_DIGITS
+        val r2 = UnlockRecorder()
+        var t = 100_000L
+        // Fill to the ceiling with within-gap clicks — all fine so far.
+        repeat(maxDigits) {
+            assertNull(r2.onDigitClick('2', 0.2, 0.8, t))
+            t += 100L
+        }
+        assertTrue(r2.hasOpenBurst())
+        // One more digit WITHIN the gap: poisoned — no burst, no steps, nothing.
+        assertNull("overrunning burst must be dropped, not closed", r2.onDigitClick('9', 0.4, 0.8, t + 100))
+        assertFalse(r2.hasOpenBurst())
+        assertNull(r2.closeNow(t + 10_000))
+    }
 }

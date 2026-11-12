@@ -12,6 +12,7 @@ import android.graphics.BitmapFactory
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
@@ -39,6 +40,7 @@ import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.util.LiveStream
 import com.signal.receiver.util.ForegroundGate
+import com.signal.receiver.util.SignalClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -122,8 +124,17 @@ class LiveStreamService : LifecycleService() {
 
         /** v1.19.8: same-kind duplicate wake signals within this window are
          *  coalesced into the RUNNING stream instead of restarting it (see
-         *  onStartCommand). */
-        private const val DUPLICATE_WAKE_WINDOW_MS = 60_000L
+         *  onStartCommand).
+         *
+         *  v1.23.52 (realtime audit LV-13): was 60 s — but the owner's
+         *  cold-wake loop sends up to 7 signals 25 s apart (a 150 s span).
+         *  Duplicates 4-7 arrived when the window had already expired, so
+         *  EACH did a full stop + camera rebind: the 7x rebind storm this
+         *  window was built to prevent still happened on Vivo/Oppo/Realme
+         *  HALs (live_video_capture_failed). The window now covers the
+         *  whole burst (7 x 25 s + slack); a genuinely BROKEN stream is
+         *  already dead (streamJob inactive) and still replaces normally. */
+        private const val DUPLICATE_WAKE_WINDOW_MS = 185_000L
 
         /**
          * v1.10.8: [stopCreatedAtMs] = wall-clock ms of the STOP signal's
@@ -152,8 +163,23 @@ class LiveStreamService : LifecycleService() {
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var streamJob: Job? = null
     private var audioRecord: AudioRecord? = null
+
+    /**
+     * v1.23.52 (realtime audit LV-1): the session generation a remote STOP
+     * last fired at. A STOP delivered through Dispatchers.Default can land
+     * INSIDE onStartCommand's start window (after `instance = this`, before
+     * the new streamJob is assigned) — it cancelled the OLD/null job and the
+     * just-launched stream ran on as a zombie the owner believed stopped
+     * (up to the 10-minute cap). onStartCommand re-checks this latch right
+     * after assigning streamJob: a stop recorded at >= the new generation
+     * kills the zombie immediately. Monotonic generations make every LATER
+     * start immune to the recorded stop, and the stale-stop createdAt guard
+     * still protects the out-of-order case.
+     */
+    private val stopRequestedGen = java.util.concurrent.atomic.AtomicInteger(-1)
 
     // v1.10.8 state:
     /**
@@ -343,8 +369,14 @@ class LiveStreamService : LifecycleService() {
         // v1.22.23 (audit perf): per-stream chunk counter reset — see the
         // field's own comment.
         writtenChunkCount = 0
+        // v1.23.52 (realtime audit LV-6): the fallback clock is the
+        // server-anchored SignalClock, not the local wall clock — the
+        // stale-stop guard below compares this against the OWNER's
+        // serverTimestamp'd stop.createdAt, and a kid phone with a skewed
+        // local clock used to make every STOP look hours older/newer than
+        // the stream (guard misfired both ways: zombies or killed streams).
         streamStartedAtMs = intent?.getLongExtra("createdAt", 0L)?.takeIf { it > 0 }
-            ?: System.currentTimeMillis()
+            ?: SignalClock.nowMs()
         lastStartLocalMs = System.currentTimeMillis()
         currentKind = kind
         captureActive.value = true
@@ -370,6 +402,19 @@ class LiveStreamService : LifecycleService() {
         } else {
             lifecycleScope.launch { runStream(signalId, kind, myGen, this, settleMs) }
         }
+        // v1.23.52 (realtime audit LV-1): a remote STOP fired inside this
+        // start's assignment window cancelled the OLD/null job above — the
+        // stream we just launched is the zombie it MEANT to stop. A stop
+        // recorded at or after our generation kills it now; later starts
+        // (higher generations) are immune. See [stopRequestedGen].
+        if (stopRequestedGen.get() >= myGen) {
+            Log.i(
+                TAG,
+                "remote STOP raced this start's assignment window — " +
+                    "stopping the just-launched stream"
+            )
+            stopStreamInternally()
+        }
         return START_NOT_STICKY
     }
 
@@ -391,9 +436,9 @@ class LiveStreamService : LifecycleService() {
             // stream loops can check isActive (a plain suspend member
             // function has NO CoroutineScope receiver of its own).
             when (kind) {
-                KIND_AUDIO -> streamAudio(signalId, scope)
-                KIND_SCREEN -> streamScreen(signalId, scope)
-                else -> streamVideo(signalId, scope)
+                KIND_AUDIO -> streamAudio(signalId, myGen, scope)
+                KIND_SCREEN -> streamScreen(signalId, myGen, scope)
+                else -> streamVideo(signalId, myGen, scope)
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -426,7 +471,7 @@ class LiveStreamService : LifecycleService() {
      * stream. Now recording never stops until the stream ends.
      */
     @SuppressLint("MissingPermission") // checked in onStartCommand
-    private suspend fun streamAudio(streamId: String, scope: CoroutineScope) {
+    private suspend fun streamAudio(streamId: String, myGen: Int, scope: CoroutineScope) {
         val sampleRate = 8000
         val chunkSamples = sampleRate * LiveStream.LIVE_AUDIO_CHUNK_SEC
         val minBuf = AudioRecord.getMinBufferSize(
@@ -452,12 +497,26 @@ class LiveStreamService : LifecycleService() {
             return
         }
 
-        record.startRecording()
-        val pcm = ShortArray(chunkSamples)
         var seq = 0
-        // v1.19.9: honest give-up when the first chunk writes all fail.
-        val uploadGuard = UploadGuard()
         try {
+            // v1.23.52 (realtime audit LV-9): startRecording()'s return was
+            // never checked — a refused start (input already stolen) fell
+            // into the read loop, and some ROMs deliver EXACT-ZERO frames
+            // forever from a refused mic (read() > 0, real buffers, digital
+            // silence): the UploadGuard never tripped (the writes succeed —
+            // the bytes are valid), so the owner listened to up to 10
+            // minutes of nothing with a green "streaming" card. Both the
+            // refused start and the early all-zero streak now fail honestly.
+            val startResult = runCatching { record.startRecording() }
+                .getOrDefault(android.media.AudioRecord.ERROR_INVALID_OPERATION)
+            if (startResult != android.media.AudioRecord.SUCCESS) {
+                reportFailure(streamId, "live_audio_mic_failed")
+                return
+            }
+            var silentStartChunks = 0
+            val pcm = ShortArray(chunkSamples)
+            // v1.19.9: honest give-up when the first chunk writes all fail.
+            val uploadGuard = UploadGuard()
             coroutineScope {
                 val inFlight = Semaphore(3) // uploads never block the mic
                 while (scope.isActive && seq < LiveStream.LIVE_AUDIO_MAX_CHUNKS) {
@@ -495,6 +554,26 @@ class LiveStreamService : LifecycleService() {
                         break
                     }
 
+                    // v1.23.52 (realtime audit LV-9): exact digital silence
+                    // from a "working" mic — a privacy switch, a hotword
+                    // holder or a muted input zero-fills the buffers. A real
+                    // mic's noise floor is never all-zero; 4 consecutive
+                    // 2-second all-zero chunks at the START of the stream =
+                    // the mic is not really capturing. Fail honestly instead
+                    // of streaming silence to the cap.
+                    if (seq < 4) {
+                        var anyNonZero = false
+                        for (s in 0 until filled) {
+                            if (pcm[s].toInt() != 0) { anyNonZero = true; break }
+                        }
+                        if (anyNonZero) {
+                            silentStartChunks = 0
+                        } else if (++silentStartChunks >= 4) {
+                            reportFailure(streamId, "live_audio_mic_muted")
+                            break
+                        }
+                    }
+
                     val b64 = Base64.encodeToString(
                         wavBytes(pcm.copyOf(filled), sampleRate), Base64.DEFAULT
                     )
@@ -502,7 +581,12 @@ class LiveStreamService : LifecycleService() {
                     // v1.22.23: tick the sweep's zero-data delete count at
                     // TAKE time (parallel uploads may still be in flight;
                     // over-stating is a harmless no-op delete).
-                    writtenChunkCount = mySeq + 1
+                    // v1.23.52 (realtime audit LV-15): generation-tagged —
+                    // the OLD lane can block in record.read() for ~2 s past
+                    // its cancellation, and its stale plain write used to
+                    // clobber the REPLACING stream's counter (under-delete
+                    // for the new sweep).
+                    if (generation.get() == myGen) writtenChunkCount = mySeq + 1
                     launch {
                         inFlight.withPermit {
                             // writeLiveChunk is itself a runCatching — it
@@ -594,7 +678,7 @@ class LiveStreamService : LifecycleService() {
      *  - Firestore uploads run beside the capture loop (semaphore-capped)
      *    so network latency never delays the next frame.
      */
-    private suspend fun streamVideo(streamId: String, scope: CoroutineScope) {
+    private suspend fun streamVideo(streamId: String, myGen: Int, scope: CoroutineScope) {
         val pm = getSystemService<PowerManager>()
         val screenWasOff = pm?.isInteractive != true
 
@@ -606,18 +690,30 @@ class LiveStreamService : LifecycleService() {
         // path behaves exactly as before v1.23.19. Held for the WHOLE
         // stream because the camera binds below (and re-binds on the
         // 5-failure recovery), long before the try/finally.
+        //
+        // v1.23.52 (realtime audit LV-3): the gate is now closed by a
+        // finally that starts HERE, immediately after the acquire. The old
+        // try began ~55 lines LATER (after the bind ladder and the dim-wake
+        // delay) — an owner STOP cancelling the stream mid-ladder threw
+        // the CancellationException STRAIGHT THROUGH the gap (delays inside
+        // withTimeoutOrNull/tryBindVideo), the camera unblock leaked for
+        // the gate's whole TTL, and the kid's camera stayed
+        // [setCameraDisabled]-free ~15 minutes past the stream.
         val cameraGate =
             com.signal.receiver.admin.SecurityAdmin.acquireCameraUnblock(this)
-
+        var provider: androidx.camera.lifecycle.ProcessCameraProvider? = null
+        var imageCapture: androidx.camera.core.ImageCapture? = null
+        var seq = 0
+        try {
         // v1.19.8: the bind now has the SAME resilience the v1.19.7 snapshot
         // got — a retry ladder with escalating settle delays. The old single
         // bind attempt meant one flaky HAL answer (typical right after the
         // camera was used by another app, or on a cold front camera) killed
         // the whole live stream instantly with live_video_camera_init_failed.
-        var provider = withTimeoutOrNull(15_000L) {
+        provider = withTimeoutOrNull(15_000L) {
             ProcessCameraProvider.getInstance(this@LiveStreamService).await()
         }
-        var imageCapture = provider?.let { tryBindVideo(it) }
+        imageCapture = provider?.let { tryBindVideo(it) }
 
         // v1.19.8: dim-wake layer (snapshot has had it since v1.17.x) — some
         // HALs and Android 14's while-in-use rules refuse a camera OPEN with
@@ -640,12 +736,10 @@ class LiveStreamService : LifecycleService() {
             if (imageCapture == null) imageCapture = provider?.let { tryBindVideo(it) }
         }
         if (imageCapture == null) {
-            cameraGate?.close()
             reportFailure(streamId, "live_video_camera_init_failed")
             return
         }
 
-        var seq = 0
         // v1.17.3 (audit F2): a dead/stolen camera used to spin the capture
         // loop FOREVER — seq only advances on a successful frame, so the
         // loop had NO exit; the owner got a silent black feed and no
@@ -660,8 +754,10 @@ class LiveStreamService : LifecycleService() {
         var reboundOnce = false
         // v1.19.9: honest give-up when the first chunk writes all fail.
         val uploadGuard = UploadGuard()
-        try {
-            coroutineScope {
+        // v1.23.52 (LV-3): no inner try anymore — the OUTER try/finally
+        // (from the gate acquire) owns unbind + gate-close for the whole
+        // stream, ladder and loop alike.
+        coroutineScope {
                 val inFlight = Semaphore(2) // keep Firestore writes off the capture path
                 while (scope.isActive && seq < LiveStream.LIVE_VIDEO_MAX_FRAMES) {
                     // v1.19.9: rules regression / dead network — stop
@@ -681,7 +777,9 @@ class LiveStreamService : LifecycleService() {
                         val mySeq = seq
                         // v1.22.23: tick the sweep's zero-data delete count
                         // at TAKE time (see the audio lane's comment).
-                        writtenChunkCount = mySeq + 1
+                        // v1.23.52 (realtime audit LV-15): generation-tagged
+                        // — see the audio lane's comment.
+                        if (generation.get() == myGen) writtenChunkCount = mySeq + 1
                         launch {
                             inFlight.withPermit {
                                 // writeLiveChunk is itself a runCatching — it
@@ -880,7 +978,7 @@ class LiveStreamService : LifecycleService() {
      * setup as the one-shot screenshot, so nothing new to enable on the
      * target phone.
      */
-    private suspend fun streamScreen(streamId: String, scope: CoroutineScope) {
+    private suspend fun streamScreen(streamId: String, myGen: Int, scope: CoroutineScope) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             reportFailure(streamId, "screenshot_requires_android_11")
             return
@@ -910,7 +1008,9 @@ class LiveStreamService : LifecycleService() {
                     val mySeq = seq
                     // v1.22.23: tick the sweep's zero-data delete count at
                     // TAKE time (see the audio lane's comment).
-                    writtenChunkCount = mySeq + 1
+                    // v1.23.52 (realtime audit LV-15): generation-tagged
+                    // — see the audio lane's comment.
+                    if (generation.get() == myGen) writtenChunkCount = mySeq + 1
                     launch {
                         inFlight.withPermit {
                             // writeLiveChunk is itself a runCatching — it
@@ -979,6 +1079,11 @@ class LiveStreamService : LifecycleService() {
                 )
                 return@launch
             }
+            // v1.23.52 (realtime audit LV-1): record the stop BEFORE
+            // cancelling — a start command concurrently inside its
+            // assignment window must see this on its post-assignment
+            // re-check or the just-launched stream becomes a zombie.
+            stopRequestedGen.set(generation.get())
             stopStreamInternally()
         }
     }
@@ -1038,17 +1143,46 @@ class LiveStreamService : LifecycleService() {
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
+        // v1.23.52 (realtime audit LV-2 — the R-LOCK pattern RealtimeService
+        // got in v1.23.43): a REPLACING stream reaches here while the OLD
+        // stream's lock is still held (its generation-guarded finally has
+        // not run yet). The old `if (wakeLock?.isHeld == true) return` made
+        // stream B inherit A's 11-minute deadline: 9 minutes of A left B
+        // ~2 minutes of CPU, then doze froze the live feed mid-stream with
+        // the status still "live" on the owner's screen. Release whatever
+        // is held and take a FRESH window every stream.
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
         val pm = getSystemService<PowerManager>() ?: return
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::LiveStream",
         ).apply { acquire(11 * 60_000L) /* covers the 10-min audio cap */ }
+        // v1.23.52 (LV-2): the Wi-Fi lock RealtimeService has held since
+        // v1.23.20 — with the screen off, ROMs drop the radio into
+        // power-save (long DTIM beacons) and LIVE chunk uploads turn into
+        // choppy bursts. No timeout variant exists; it rides the same
+        // releaseWakeLock as the CPU lock.
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE)
+                as? WifiManager ?: return
+            if (wifiLock?.isHeld != true) {
+                wifiLock = wm.createWifiLock(
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
+                    "SignalReceiver::LiveStreamWifi",
+                ).apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        }
     }
 
     private fun releaseWakeLock() {
         runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
         wakeLock = null
+        runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
+        wifiLock = null
     }
 
     private fun stopSelfClean() {

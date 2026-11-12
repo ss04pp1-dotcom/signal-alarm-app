@@ -205,4 +205,106 @@ describe('realtime session signaling sequence (the live answer path)', () => {
     // the REAL kid still works
     await assertSucceeds(kidDb().collection('rt_sessions').doc(sid).get());
   });
+
+  // v1.23.52 (realtime audit RT-3, kid-aware-9): every kid-writable
+  // signaling field is bounded. A compromised kid session used to be able
+  // to grow its own session doc toward the 1 MiB cap per update
+  // (monitoring-evasion storage bomb). Honest shapes must keep passing
+  // (the app's own caps sit below every bound).
+  describe('kid signaling-field bounds (RT-3, kid-aware-9)', () => {
+    async function freshSession(sid) {
+      const owner = ownerDb();
+      await owner.collection('rt_sessions').doc(sid).set({
+        kind: 'check',
+        status: 'pending',
+        targetDid: KID_DID,
+        createdAt: new Date(),
+      });
+      return kidDb();
+    }
+
+    test('oversized kidDiag is denied, the honest 1800-char cap passes', async () => {
+      const kid = await freshSession('rt-rt3-diag');
+      await assertFails(
+        kid.collection('rt_sessions').doc('rt-rt3-diag').update({
+          kidDiag: 'x'.repeat(2001),
+        })
+      );
+      await assertSucceeds(
+        kid.collection('rt_sessions').doc('rt-rt3-diag').update({
+          kidDiag: 'x'.repeat(1800),
+        })
+      );
+    });
+
+    test('oversized stopReason is denied, the honest 500-char cap passes', async () => {
+      const kid = await freshSession('rt-rt3-stop');
+      await assertFails(
+        kid.collection('rt_sessions').doc('rt-rt3-stop').update({
+          status: 'stop',
+          stopReason: 'y'.repeat(601),
+        })
+      );
+      await assertSucceeds(
+        kid.collection('rt_sessions').doc('rt-rt3-stop').update({
+          status: 'stop',
+          stopReason: 'y'.repeat(500),
+        })
+      );
+    });
+
+    test('oversized offerSdp is denied, a realistic full offer passes', async () => {
+      const kid = await freshSession('rt-rt3-sdp');
+      await assertFails(
+        kid.collection('rt_sessions').doc('rt-rt3-sdp').update({
+          offerSdp: 'v=0\r\n' + 'z'.repeat(24001),
+        })
+      );
+      // a realistic multi-codec offer with ICE candidates (~12 KB)
+      await assertSucceeds(
+        kid.collection('rt_sessions').doc('rt-rt3-sdp').update({
+          offerSdp: 'v=0\r\n' + 'a=we-want-bigger-offers\r\n'.repeat(700),
+        })
+      );
+    });
+
+    test('oversized kidIce is denied, credential JSON passes', async () => {
+      const kid = await freshSession('rt-rt3-ice');
+      await assertFails(
+        kid.collection('rt_sessions').doc('rt-rt3-ice').update({
+          kidIce: 'w'.repeat(4001),
+        })
+      );
+      await assertSucceeds(
+        kid.collection('rt_sessions').doc('rt-rt3-ice').update({
+          kidIce: JSON.stringify({
+            iceServers: [{ urls: 'turn:turn.cloudflare.com:3478' }],
+          }),
+        })
+      );
+    });
+
+    test('an oversized kidCandidates ARRAY is denied, a real trickle passes', async () => {
+      const kid = await freshSession('rt-rt3-cand');
+      await assertFails(
+        kid.collection('rt_sessions').doc('rt-rt3-cand').update({
+          kidCandidates: new Array(129).fill('candidate:1 1 UDP 1 192.168.0.20 50000 typ host'),
+        })
+      );
+      await assertSucceeds(
+        kid.collection('rt_sessions').doc('rt-rt3-cand').update({
+          kidCandidates: new Array(50).fill('candidate:1 1 UDP 1 192.168.0.20 50000 typ host'),
+        })
+      );
+    });
+
+    test('a plain status heartbeat on a doc with no signaling fields still passes', async () => {
+      const kid = await freshSession('rt-rt3-heart');
+      await assertSucceeds(
+        kid.collection('rt_sessions').doc('rt-rt3-heart').update({
+          status: 'delivered',
+        })
+      );
+    });
+  });
 });

@@ -1400,6 +1400,20 @@ class FirestoreRepository(
                     "seq" to seq,
                     "kind" to kind,
                     "did" to myDid,
+                    // v1.23.52 (realtime audit LV-14): every chunk doc now
+                    // carries its own early-expiry timestamp. The kid's +5 min
+                    // app-side sweep runs in app.appScope — after the 4 min
+                    // warm-hold the process is usually already frozen, so a
+                    // dead-owner stream's ~300 encrypted chunks sat in
+                    // /signals for the full 26 h TTL. The worker's 30-min cron
+                    // already honors `expiresAt < now` (its second cutoff
+                    // clause), so leftovers are now bounded to ~35 min + the
+                    // cron cadence even when the app-side sweep never runs.
+                    // 35 min is far beyond any owner's slow-network
+                    // consumption window (the honesty timer is 120 s).
+                    "expiresAt" to java.util.Date(
+                        System.currentTimeMillis() + 35 * 60_000L
+                    ),
                     "data" to PayloadCrypto.encryptToPayload(
                         Base64.decode(dataBase64, Base64.DEFAULT)),
                     "createdAt" to Timestamp.now(),

@@ -3,6 +3,150 @@
 Every release's full notes live here, newest first. The README keeps
 only the durable project documentation.
 
+## v1.23.52 — THE REALTIME TRAIN: the full-flow audit's 34 fixes (kid-aware-9)
+
+The realtime family's line-by-line audit (35 findings: 3 HIGH, 14 MEDIUM,
+18 LOW) against v1.23.50. Every finding was re-verified against the current
+tree before touching anything — one (LV-5) was found NOT to be a bug in the
+current code and is skipped with reasoning; the other 34 are fixed, plus two
+extra bugs the fresh pass itself found (the AUTO-UNLOCK inline pull never had
+the L-26 import-quiescence ladder, and the pull verdict counted its imports
+before waiting for them).
+
+**The three HIGHs.**
+
+- **LV-2** — `LiveStreamService.acquireWakeLock` still had the exact
+  `if (wakeLock?.isHeld == true) return` anti-pattern the v1.23.43 R-LOCK fix
+  removed from RealtimeService: a REPLACING stream inherited the old stream's
+  11-minute CPU deadline (9 minutes spent → ~2 left → doze froze the live
+  feed mid-stream, status still "live"). Locks are now taken FRESH every
+  stream (release + acquire, the R-LOCK pattern) plus the Wi-Fi
+  FULL_LOW_LATENCY lock RealtimeService has held since v1.23.20 — with the
+  screen off, ROM power-save radio was chopping LIVE chunk uploads into
+  bursts.
+- **LV-4** — a straggler chunk that passed the `live.active` guard just
+  before STOP LIVE could land its `offerWav` after the engine's `stop()`
+  released the AudioTrack and restored the route: `pumpPlayback` built a
+  brand-new track NOTHING would ever release (leak) and re-applied
+  `RtAudioRoute` + `liveSessionActive=true` after the restore — the exact
+  R-9 mirror damage, and MODE_IN_COMMUNICATION stuck app-wide. The engine now
+  carries a stop-latch (`stop()` sets it, `beginSession()` clears it) making
+  "no pump after stop" an engine-level invariant instead of a caller-ordering
+  hope. The stop itself is now epoch-guarded-delayed ~2 s (LV-11) so the
+  reorder-flush tail (v1.21.5 N3 "plays what it can") actually plays instead
+  of being cleared 20 lines later.
+- **UG-1** — replaying a trail recorded on phone A against phone B typed the
+  wrong digits in the wrong places (keyguard layouts differ per model) and
+  burned B's failed-attempt counter — some ROMs escalate to lockout/wipe.
+  The Replay screen marks other-phone trails ("OTHER PHONE") and disables
+  the button; the ViewModel refuses a target mismatch with an honest
+  explanation. Blank target (pre-v1.23.28 owner-recorded trails) passes.
+
+**The LIVE chunk-streaming MEDIUMs (LV-1/3/6/7/8/9/13):** a STOP delivered
+inside onStartCommand's assignment window killed the old job and left the
+just-launched stream as a zombie (stop-generation latch + post-assignment
+re-check); the cameraGate's try/finally started ~55 lines after the acquire —
+an owner STOP mid-bind-ladder leaked the camera unblock for its whole TTL
+(gate now closed by a finally that starts at the acquire); the stale-stop
+guard's fallback clock is server-anchored SignalClock, not the local wall
+clock (a skewed kid clock made every STOP look hours off); the LIVE chunk
+listener's `onError = { }` is now the F-17 re-attach ladder (5 s / 30 s) —
+a hard listener loss used to sit silent while the 45 s idle watchdog blamed
+"the phone stopped sending"; the honest 7-push give-up used to leave
+`live.active=true` forever (startLiveStream's early-return blocked every new
+session) — one more grace minute, then a terminal close; `startRecording()`'s
+return is checked (a refused start fell into the read loop, where some ROMs
+deliver exact-zero frames forever — writes succeed, the owner listens to
+nothing) and 4 consecutive all-zero chunks at stream start fail honestly as
+`live_audio_mic_muted`; the duplicate-wake coalescing window is 185 s so it
+covers the FULL 7×25 s wake burst (duplicates 4-7 each did a full stop +
+camera rebind — the rebind storm the window existed to prevent).
+
+**The unlock-gesture chain (UG-2/3/4/5/6/9/12/13/14/15):** a pre-replay
+`lockq` query fails the replay when the kid's keyguard is ALREADY unlocked
+(old kids answer bad_message, timeouts proceed — typing a PIN trail on an
+unlocked phone lands its digits in whatever app is open); ugrec chunking is
+ADAPTIVE (a legal 64×64-point path trail was ~40 KB per fixed chunk —
+unparseable at the owner, the pull "succeeded" with zero gestures; chunks
+now halve until under the old 12 KB cap, so new kid → old owner still
+works); the assembler bounds the assembled TOTAL step count (`total` bounds
+chunks — 64×16 = 1024 steps was legal); the pull quiescence ladder now
+exists in BOTH screens (autoUnlock's inline pull never had it — the fresh
+trails missed the re-list and AUTO-UNLOCK said "NO recorded unlock trail"
+on a phone full of them); the kid announces its trail count (`ugtotal:`)
+before streaming so the verdict can say "4 trails were on that phone but
+only 3 arrived — PULL AGAIN" instead of green-over-loss; an unlock observed
+while a control session is live DISCARDS the open burst (the PatternRecorder
+has had this M-37 guard since v1.23.33 — a poisoned half-typed trail in
+AUTO-UNLOCK burns wrong attempts); the structured `provenUnlocked` flag (set
+only by the kid's own keyguard observation, riding the wire and the at-rest
+JSON) outranks the kid-controlled "unlocked" NAME in bestUnlockTrail — with
+no flag anywhere the old name heuristic still applies (old-kid compat);
+chunk provenance is first-landed-chunk-wins with mismatch-drop; a Keystore-
+lost store (factory reset / credential clear) answers `store_corrupt` — an
+honest data-loss failure instead of "no recorded unlock trails yet"; and a
+keyguard click storm no longer builds an unbounded digit string (cap above
+the legit 64-step ceiling, poison + drop).
+
+**The WebRTC core (RT-1/RT-2):** seven owner-side failure paths (wake
+timeout, camfail, capfail, ctrlerr, ping-echo, no-frames, dc-open watchdog)
+now mark `terminalDocStatus` before writing their honest "failed" — the
+owner leaving the failed screen (`stop(byOwner=true)`) used to overwrite the
+autopsy with "stop" (and `stop()`'s write is finally runCatching'd); an
+offer arriving with its first candidates in the SAME snapshot while
+`createPcAndAnswer` was still queued on the executor silently DROPPED them
+(they came back only on the next doc write — usually our own answerSdp, but
+a quiet channel made it 15 s+ of ICE pairing delay against the 35 s
+deadline) — they now queue through the executor exactly like pre-answer
+candidates and drain on the answer's onSetSuccess flush.
+
+**Owner UI / control session (CT-1/CT-2/UG-7/UG-8):** 'cancelled' acks are
+counted as ABORTED, never as ok (the owner's own stop force-completes
+pending acks with that word and nothing landed — a mid-replay stop used to
+read as a flawless finish); every import/pick/AUTO-UNLOCK decision uses the
+SESSION-frozen target instead of the picker's current value (a mid-pull
+switch tagged phone-A's trails as phone-B's — the GUIDE overlay and one-press
+unlock then replayed B's positions onto A's keyguard); three consecutive
+failed/unanswered replay steps abort with an honest note instead of
+grinding the remaining steps (up to 5.5 minutes of "replaying" over
+failures).
+
+**The LOWs that still mattered:** undecodable chunks are counted and their
+docs deleted (a garbage-only feed kept the session green forever — the idle
+watchdog re-arms on every landing chunk); a mid-session sample-rate change
+recreates the AudioTrack (8 kHz PCM into a 16 kHz track was 2×-speed
+chipmunk); chunk docs carry `expiresAt` +35 min so the worker's 30-minute
+TTL cron bounds orphans to ~35 min even when the app-side sweep dies with
+the process (they sat the full 26 h before); the kid's chunk counter is
+generation-tagged (a cancelled lane's stale write clobbered the replacing
+stream's count); AtomicWrite uses unique tmp names (two concurrent writers
+of one store interleaved into one corrupt envelope — silent trail loss) and
+stale tmps are swept.
+
+**Rules (kid-aware-9, RT-3):** the rt_sessions kid-update branch bounds
+EVERY kid-writable field — kidDiag < 2000 (app writes ≤1800), stopReason <
+600 (app writes ≤500), offerSdp < 24000 (real offers 4-14 KB), kidIce <
+4000, kidCandidates < 128 entries. The status bound was the only one — a
+compromised kid could grow its session doc toward the 1 MiB cap per update
+(a monitoring-evasion storage bomb). Six new emulator suites prove both
+sides (honest shapes pass, every oversize denies); 83/83 rules tests pass.
+
+**Verified NOT a bug (LV-5):** the audit claimed the permission/a11y
+early-bails neither report failure nor stop a running stream — the current
+code already reports an honest failure on every early-bail path, and the
+service teardown (`stopSelfClean` → `onDestroy` → `stopStreamInternally`)
+stops the old stream; stopping it the way the audit proposed would have
+killed UNRELATED streams (an audio stream when SCREEN's a11y check fails).
+Skipped with this reasoning rather than "fixed" into a regression.
+
+**Tests:** +9 JVM (protocol: lockq/ugtotal round-trips, adaptive chunking
+under the old cap, normal cadence unchanged; store: assembled-steps cap,
+provenance first-wins + mismatch drop, proven-flag wire round-trip + the
+best-trail promotion/compat; recorder: injected-unlock discard, digit-storm
+poison) and +6 rules emulator suites. Both flavors: 262 tests green.
+Compatibility: every wire addition (`ugtotal`, `lockq`, the `ok` flag) is
+additive — old owners ignore the new lines, old kids just don't send them.
+
 ## v1.23.51 — THE SNR TRAIN: honest photo verdicts, the full retry window, and reopen recovery
 
 The post-v1.23.50 SNR audit of the snapshot full-flow found the owner's

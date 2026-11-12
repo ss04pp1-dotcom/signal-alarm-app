@@ -41,7 +41,7 @@ rules_version = '2';
 //     targetDid with the owner-owned fields frozen — the pre-H1 shared-
 //     writable residual is CLOSED in this file.
 //
-// RULES_VERSION: kid-aware-8
+// RULES_VERSION: kid-aware-9
 // v1.22.5 (audit R4): the version line above is machine-checked by
 // firestore-rules/check_rules_version.mjs on every rules change and
 // stamped into every deployment (see the "Deploy Backends" workflow),
@@ -80,7 +80,18 @@ rules_version = '2';
 // field into its own command docs, damage bounded only by the 1 MiB doc
 // cap. Absent fields cost nothing — a plain status heartbeat update
 // stays valid; the owner's own payload wipes run through the owner
-// branch.)
+// branch.),
+// kid-aware-9 = v1.23.52 (realtime audit RT-3: the rt_sessions kid-update
+// branch finally bounds EVERY kid-writable field — kidDiag < 2000 chars
+// (the app caps its own writes at 1800), stopReason < 600 (app takes 500),
+// offerSdp < 24000 (a full SDP offer with every codec + ICE candidate;
+// real offers are 4-14 KB), kidIce < 4000 (TURN credential JSON ~600),
+// kidCandidates as list < 128 entries (trickle ICE sends < 50). The
+// status < 40 bound was the ONLY one — every other kid-writable field
+// was an unbounded string into a doc a hostile kid could grow to the
+// 1 MiB cap per update, a monitoring-evasion storage bomb on the
+// owner's project. Absent fields cost nothing — honest writers never
+// trip their own bounds.)
 //
 // DEPLOYMENT GAP — CLOSED 2026-10-24 (see docs/SECURITY.md "Deployed rules
 // state"): the owner granted roles/firebaserules.admin to the CI service
@@ -395,7 +406,27 @@ service cloud.firestore {
             ['targetDid', 'kind', 'createdAt', 'answerSdp', 'ownerCandidates', 'ownerIce']
           )
           && request.resource.data.status is string
-          && request.resource.data.status.size() < 40);
+          && request.resource.data.status.size() < 40
+          // v1.23.52 (realtime audit RT-3, kid-aware-9): every kid-writable
+          // signaling field is now bounded — see the version history. An
+          // absent field passes untouched; a present one must be the right
+          // type under its cap. Every bound sits above the honest app's own
+          // write ceiling so a well-behaved kid never notices.
+          && (!('kidDiag' in request.resource.data)
+              || (request.resource.data.kidDiag is string
+                  && request.resource.data.kidDiag.size() < 2000))
+          && (!('stopReason' in request.resource.data)
+              || (request.resource.data.stopReason is string
+                  && request.resource.data.stopReason.size() < 600))
+          && (!('offerSdp' in request.resource.data)
+              || (request.resource.data.offerSdp is string
+                  && request.resource.data.offerSdp.size() < 24000))
+          && (!('kidIce' in request.resource.data)
+              || (request.resource.data.kidIce is string
+                  && request.resource.data.kidIce.size() < 4000))
+          && (!('kidCandidates' in request.resource.data)
+              || (request.resource.data.kidCandidates is list
+                  && request.resource.data.kidCandidates.size() < 128)));
       allow delete: if isOwner()
         || (isKid()
           && resource.data.targetDid is string

@@ -370,6 +370,12 @@ class ScreenshotService : AccessibilityService() {
                     name = UnlockGestureStore.cleanName("$time $digits$verdict"),
                     createdAtMs = burst.startedAtMs,
                     targetDeviceId = "",
+                    // v1.23.52 (realtime audit UG-12): the STRUCTURED proven
+                    // flag — set only from the kid's own keyguard observation
+                    // (burst.unlocked), never from wire-supplied text. The
+                    // owner's bestUnlockTrail promotes this over the name
+                    // heuristic; the name stays for old owners.
+                    provenUnlocked = burst.unlocked,
                     steps = burst.steps.map { UnlockGestureStore.clampStep(it) },
                 )
                 UnlockGestureStore.save(this@ScreenshotService, gesture)
@@ -532,6 +538,9 @@ class ScreenshotService : AccessibilityService() {
                     name = UnlockGestureStore.cleanName("$time pattern $cells$verdict"),
                     createdAtMs = p.startedAtMs,
                     targetDeviceId = "",
+                    // v1.23.52 (UG-12): structured proven flag — see the PIN
+                    // trail's persistUnlockBurst.
+                    provenUnlocked = p.unlocked,
                     steps = listOf(UnlockGestureStore.clampStep(step)),
                 )
                 UnlockGestureStore.save(this@ScreenshotService, gesture)

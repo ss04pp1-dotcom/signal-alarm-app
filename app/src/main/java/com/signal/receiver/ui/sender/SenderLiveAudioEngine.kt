@@ -59,8 +59,33 @@ internal class LiveAudioEngine(
     /** v1.14.0: route applied once per LIVE audio session (see pumpPlayback). */
     private var routeApplied = false
 
+    /**
+     * v1.23.52 (realtime audit LV-4): set by stop(), cleared by
+     * [beginSession]. A straggler chunk that already passed the
+     * ViewModel's live.active guard can still land its offerWav AFTER
+     * stop() released the track and restored the route — the old code let
+     * pumpPlayback build a BRAND-NEW AudioTrack for it that nothing would
+     * ever release (leak) and re-apply RtAudioRoute +
+     * RtAudioRoute.liveSessionActive=true AFTER the restore (stuck
+     * MODE_IN_COMMUNICATION — the R-9 mirror damage). The latch makes
+     * "after stop, no pump until the next session" an engine-level
+     * invariant instead of a caller-ordering hope.
+     */
+    @Volatile private var stopped = false
+
     /** True while a LIVE AudioTrack exists (the speaker toggle's LIVE arm). */
     val hasTrack: Boolean get() = track != null
+
+    /**
+     * v1.23.52 (LV-4): a NEW live-audio session begins — re-arm the pump
+     * (and drop anything a dead session's straggler left in the queue, the
+     * same clear stop() does). Called by the ViewModel the moment the new
+     * session turns live.active=true.
+     */
+    fun beginSession() {
+        stopped = false
+        queue.clear()
+    }
 
     /**
      * One decoded WAV chunk arrives. Returns null when the WAV could not be
@@ -70,6 +95,17 @@ internal class LiveAudioEngine(
      */
     fun offerWav(bytes: ByteArray): String? {
         val pcm = wavToPcm(bytes) ?: return null
+        // v1.23.52 (realtime audit LV-12): a mid-session sample-rate change
+        // (a mixed-version kid, or a retry signal from an updated phone)
+        // must not keep feeding the OLD track — 8 kHz PCM into a 16 kHz
+        // track plays at 2x speed (chipmunk). Drop the old track; the pump
+        // recreates it at the new rate and the queued PCM rides along.
+        val t = track
+        if (t != null && t.sampleRate != sampleRate) {
+            runCatching { t.pause() }
+            runCatching { t.release() }
+            track = null
+        }
         val note = queue.offer(pcm)
         pumpPlayback()
         return note ?: ""
@@ -164,11 +200,14 @@ internal class LiveAudioEngine(
         // used to leave a SECOND, unstoppable pump holding a brand-new
         // AudioTrack nobody could release.
         synchronized(lock) {
+            // v1.23.52 (LV-4): the engine-level stop latch — see [stopped].
+            if (stopped) return
             if (pump?.isActive == true) return
             pump = scope.launch(Dispatchers.IO) {
             // v1.23.33 (M-10): the stop button may have won the race while
             // this coroutine was queued — never start a dead session's pump.
             if (!isSessionActive()) return@launch
+            if (stopped) return@launch
             val t = track ?: createTrack()?.also { track = it } ?: return@launch
             // v1.14.0: route the output BEFORE the first byte plays — the
             // WebRTC/LIVE sound was earpiece-only because nothing ever chose
@@ -213,6 +252,10 @@ internal class LiveAudioEngine(
 
     /** Stop live-audio playback and release the track (stream end / VM clear). */
     fun stop() {
+        // v1.23.52 (LV-4): latch FIRST — an offerWav straddling this stop
+        // must find the engine dead even if it passed the caller's active
+        // check a moment earlier.
+        stopped = true
         // v1.23.33 (audit M-10): serialized with pumpPlayback's
         // check-then-launch (see there).
         synchronized(lock) {

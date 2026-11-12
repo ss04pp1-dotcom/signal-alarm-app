@@ -1,6 +1,7 @@
 package com.signal.receiver.realtime
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -331,5 +332,92 @@ class ControlProtocolTest {
         assertTrue(cmdK is ControlProtocol.Command.Key)
         cmdK as ControlProtocol.Command.Key
         assertEquals("home", cmdK.action)
+    }
+
+    // ------------------------------------------- v1.23.52 realtime audit adds
+
+    /** UG-2: the pre-replay keyguard query parses + builds. */
+    @Test
+    fun lockQueryRoundTrip() {
+        val cmd = ControlProtocol.parseCommand(ControlProtocol.lockqJson(21))
+        assertTrue(cmd is ControlProtocol.Command.LockQuery)
+        cmd as ControlProtocol.Command.LockQuery
+        assertEquals(21L, cmd.seq)
+        // It is NOT a gesture — never a Tap/Key, and a bad seq still rejects.
+        assertNull(ControlProtocol.parseCommand("""{"t":"lockq","n":0}"""))
+    }
+
+    /** UG-6: the kid's pre-stream trail count line. */
+    @Test
+    fun ugTotalRoundTrip() {
+        assertEquals(7, ControlProtocol.parseUgTotal(ControlProtocol.encodeUgTotal(7)))
+        assertEquals(0, ControlProtocol.parseUgTotal(ControlProtocol.encodeUgTotal(0)))
+        assertNull(ControlProtocol.parseUgTotal("ugtotal:"))
+        assertNull(ControlProtocol.parseUgTotal("ugtotal:-1"))
+        assertNull(ControlProtocol.parseUgTotal("ugtotal:1000"))
+        assertNull(ControlProtocol.parseUgTotal("ugrec:{not a total}"))
+        // Clamped, never throws.
+        assertEquals(999, ControlProtocol.parseUgTotal(ControlProtocol.encodeUgTotal(99999)))
+    }
+
+    /**
+     * UG-3: adaptive chunking. A trail of 64 FULL-PRECISION 64-point path
+     * steps is ~40 KB per 16-step chunk at the old fixed size — every chunk
+     * now comes in under the OLD owner's 12 KB parse cap (cross-version
+     * safety), the whole trail reassembles bit-identical, and the chunk
+     * count matches what the encoder claims.
+     */
+    @Test
+    fun fatPathTrailChunksStayUnderTheOldOwnerCap() {
+        val steps = (1..64).map { i ->
+            com.signal.receiver.ui.control.RecordedStep(
+                kind = "path",
+                points = (0 until 64).map { p ->
+                    String.format("%.17f", (p + i) / 128.0).toDouble() to
+                        String.format("%.17f", (64 - p) / 128.0).toDouble()
+                },
+                durMs = 700, dtMs = 200)
+        }
+        val g = com.signal.receiver.ui.control.UnlockGesture(
+            id = "fat1", name = "fat path trail", createdAtMs = 1L,
+            targetDeviceId = "", steps = steps)
+        val n = ControlProtocol.chunkCount(g)
+        assertTrue("fat trail needs multiple chunks", n > 4)
+        val asm = com.signal.receiver.ui.control.UnlockGestureStore.WireAssembler()
+        var assembled: com.signal.receiver.ui.control.UnlockGesture? = null
+        for (idx in 0 until n) {
+            val line = ControlProtocol.encodeUgrec(g, idx)
+            assertTrue(
+                "chunk $idx must fit the OLD owner's 12 KB parse cap (${line.length})",
+                line.length <= 12_000)
+            val out = asm.feed(line)
+            if (out != null) assembled = out
+        }
+        assertNotNull(assembled)
+        assembled!!
+        assertEquals(64, assembled.steps.size)
+        assertEquals(steps, assembled.steps)
+    }
+
+    /** UG-3 companion: a NORMAL tap trail still chunks at the fixed 16. */
+    @Test
+    fun normalTrailKeepsTheStandardChunkCadence() {
+        val steps = (1..32).map {
+            com.signal.receiver.ui.control.RecordedStep(
+                kind = "tap", nx = 0.2, ny = 0.8, dtMs = 200, digit = "4")
+        }
+        val g = com.signal.receiver.ui.control.UnlockGesture(
+            id = "norm1", name = "normal", createdAtMs = 1L,
+            targetDeviceId = "", steps = steps)
+        assertEquals(2, ControlProtocol.chunkCount(g))
+        val c0 = ControlProtocol.parseUgrec(ControlProtocol.encodeUgrec(g, 0))!!
+        assertEquals(0, c0.idx)
+        assertEquals(2, c0.total)
+        assertEquals(16, c0.steps.size)
+        // UG-12: the structured proven flag rides every chunk.
+        assertFalse(c0.proven)
+        val gp = g.copy(provenUnlocked = true)
+        val c0p = ControlProtocol.parseUgrec(ControlProtocol.encodeUgrec(gp, 0))!!
+        assertTrue(c0p.proven)
     }
 }

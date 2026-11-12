@@ -303,9 +303,12 @@ object RealtimeSignaling {
      * v1.15.0: the kid side's rolling connection report. Overwritten at
      * every key moment (credentials resolved, attempt dead, retry started,
      * connected) so the LAST value is always the freshest diagnosis.
+     * v1.23.52 (realtime audit RT-3): capped at the app side too — the
+     * rules now bound kidDiag < 2000 chars and an honest writer must
+     * never trip its own bound.
      */
     suspend fun setKidDiag(sessionId: String, text: String): Result<Unit> =
-        runBounded { doc(sessionId).update(mapOf("kidDiag" to text)).await() }
+        runBounded { doc(sessionId).update(mapOf("kidDiag" to text.take(1800))).await() }
 
     /**
      * v1.15.1: the owner publishes its TURN credential JSON so the kid can

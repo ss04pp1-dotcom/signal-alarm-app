@@ -3,6 +3,7 @@ package com.signal.receiver.ui.control
 import com.signal.receiver.realtime.ControlProtocol
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -388,5 +389,113 @@ class UnlockGestureStoreTest {
         cmd as ControlProtocol.Command.Key
         assertEquals(80L, cmd.seq)
         assertEquals("back", cmd.action)
+    }
+
+    // ------------------------------------------- v1.23.52 realtime audit adds
+
+    /**
+     * UG-4: `total` bounds CHUNKS (<= 64), not steps — a hostile peer can
+     * legally send 64 chunks x 16 steps = 1024 steps. The assembled TOTAL
+     * step count is capped to the store's own MAX_STEPS; overrun drops the
+     * whole gesture.
+     */
+    @Test
+    fun assemblerDropsATotalStepOverrun() {
+        // 4 chunks x 16 steps = 64 steps == MAX_STEPS -> the boundary passes.
+        val asm = UnlockGestureStore.WireAssembler()
+        var boundary: UnlockGesture? = null
+        for (idx in 0 until 4) {
+            val out = asm.feed(chunkLine("ovf1", idx, 4, steps = 16))
+            if (out != null) boundary = out
+        }
+        assertNotNull("exactly MAX_STEPS steps must assemble", boundary)
+        assertEquals(64, boundary!!.steps.size)
+
+        // 5 x 16 = 80 steps > MAX_STEPS -> dropped whole.
+        val asm2 = UnlockGestureStore.WireAssembler()
+        var delivered: UnlockGesture? = null
+        for (idx in 0 until 5) {
+            val out = asm2.feed(chunkLine("ovf2", idx, 5, steps = 16))
+            if (out != null) delivered = out
+        }
+        assertNull("an 80-step assembly must be dropped whole", delivered)
+    }
+
+    /** UG-13: the FIRST landed chunk's name/atMs own the gesture; a
+     *  mismatching later chunk drops the part (M-25 semantics extended). */
+    @Test
+    fun assemblerFirstChunkWinsProvenanceAndMismatchDrops() {
+        val asm = UnlockGestureStore.WireAssembler()
+        // Chunk 1 lands FIRST (out of order) — its name/atMs own the gid.
+        assertNull(asm.feed(chunkLine("mm1", 1, 2, steps = 2, name = "first", atMs = 111)))
+        // Chunk 0 disagrees on name -> the part is dropped, never completes.
+        assertNull(asm.feed(chunkLine("mm1", 0, 2, steps = 2, name = "OTHER", atMs = 111)))
+        // Even the completing duplicate cannot resurrect it.
+        assertNull(asm.feed(chunkLine("mm1", 1, 2, steps = 2, name = "first", atMs = 111)))
+
+        // Same shape, atMs disagreement, chunks in order.
+        val asm2 = UnlockGestureStore.WireAssembler()
+        assertNull(asm2.feed(chunkLine("mm2", 0, 2, steps = 2, name = "n", atMs = 5)))
+        assertNull(asm2.feed(chunkLine("mm2", 1, 2, steps = 2, name = "n", atMs = 6)))
+        assertNull("atMs mismatch must drop the part", asm2.feed(chunkLine("mm2", 0, 2, steps = 2, name = "n", atMs = 5)))
+
+        // The happy path: consistent chunks complete with the first's provenance.
+        val asm3 = UnlockGestureStore.WireAssembler()
+        assertNull(asm3.feed(chunkLine("mm3", 0, 2, steps = 2, name = "ok", atMs = 7)))
+        val g = asm3.feed(chunkLine("mm3", 1, 2, steps = 2, name = "ok", atMs = 7))!!
+        assertEquals("ok", g.name)
+        assertEquals(7L, g.createdAtMs)
+    }
+
+    /** UG-12: the structured proven flag rides the wire and lands on the
+     *  assembled gesture; bestUnlockTrail promotes it over the name. */
+    @Test
+    fun provenFlagRidesTheWireAndOutranksTheNameHeuristic() {
+        val g = gesture(id = "prov1", name = "12:00 4279", steps = (1..3).map { tapStep("4") })
+        val lines = UnlockGestureStore.wireChunks(g.copy(provenUnlocked = true))
+        val asm = UnlockGestureStore.WireAssembler()
+        var assembled: UnlockGesture? = null
+        for (l in lines) {
+            val out = asm.feed(l)
+            if (out != null) assembled = out
+        }
+        assertNotNull(assembled)
+        assertTrue(assembled!!.provenUnlocked)
+
+        // A name-matched trail (no flag) loses to a flag-proven one even when
+        // NEWER — the wire name is kid-controlled text, the flag is not.
+        val nameOnlyNew = gesture(id = "n1", name = "23:00 9999 unlocked", atMs = 2_000L)
+        val flagProvenOld = gesture(id = "p1", name = "10:00 1111", atMs = 1_000L)
+            .copy(provenUnlocked = true)
+        val best = UnlockGestureStore.bestUnlockTrail(listOf(nameOnlyNew, flagProvenOld))!!
+        assertEquals("p1", best.id)
+
+        // Old-kid compatibility: with NO flag anywhere, the name heuristic
+        // still applies (a pre-v1.23.52 pull must not regress).
+        val bestLegacy = UnlockGestureStore.bestUnlockTrail(listOf(nameOnlyNew))!!
+        assertEquals("n1", bestLegacy.id)
+    }
+
+    /** Builds one synthetic ugrec wire line for the assembler tests. */
+    private fun chunkLine(
+        gid: String,
+        idx: Int,
+        total: Int,
+        steps: Int,
+        name: String = "synthetic",
+        atMs: Long = 1_700_000_000_000L,
+    ): String {
+        val arr = org.json.JSONArray()
+        repeat(steps) { i ->
+            arr.put(UnlockGestureStore.stepToJson(tapStep(((i % 10)).toString(), nx = (idx + i) / 64.0)))
+        }
+        return ControlProtocol.REC_PREFIX + org.json.JSONObject()
+            .put("g", gid)
+            .put("i", idx)
+            .put("n", total)
+            .put("name", name)
+            .put("at", atMs)
+            .put("steps", arr)
+            .toString()
     }
 }

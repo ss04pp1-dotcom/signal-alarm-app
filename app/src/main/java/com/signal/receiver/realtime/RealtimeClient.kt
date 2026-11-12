@@ -170,6 +170,15 @@ class RealtimeClient(private val context: Context) {
          * store. Default no-op for compat (an old owner ignores them).
          */
         fun onUnlockRecords(gesture: com.signal.receiver.ui.control.UnlockGesture) {}
+
+        /**
+         * v1.23.52 (realtime audit UG-6): the kid's pre-stream trail count
+         * ("ugtotal:{n}", sent before the first chunk). The pull verdicts
+         * compare it against the imported count — "4 trails were on that
+         * phone but only 3 arrived" instead of a green "pull complete"
+         * over silently lost data. Default no-op for compat.
+         */
+        fun onUnlockTotal(count: Int) {}
     }
 
     companion object {
@@ -815,18 +824,27 @@ class RealtimeClient(private val context: Context) {
                                 }
                             }
                         }
-                    } else if (p != null && !remoteDescriptionSet) {
-                        // v1.20.4 RACE FIX: the remoteDescriptionSet check
-                        // above runs on the COLLECTOR thread, but the
-                        // onSetSuccess flush runs on the executor — a candidate
-                        // spotted pre-answer could be queued to pending AFTER
-                        // the flush already drained it (stranded until the next
-                        // doc snapshot, possibly forever). Re-check INSIDE the
-                        // task, serialized with the flush: by the time this
-                        // runs, either apply it directly or genuinely queue it.
+                    } else {
+                        // v1.23.52 (realtime audit RT-2): pc == null and
+                        // pc != null && !remoteDescriptionSet now share ONE
+                        // branch — an offer and its first candidates often
+                        // arrive in the SAME snapshot while createPcAndAnswer
+                        // is still queued on the executor; the old code
+                        // silently DROPPED those candidates (nothing queued,
+                        // nothing applied) and they only came back on the
+                        // NEXT doc write — usually our own answerSdp, but a
+                        // quiet channel made it 15 s+ of ICE pairing delay
+                        // against the 35 s connect deadline. Queue them
+                        // through the executor like the pre-answer case; the
+                        // onSetSuccess flush drains pendingRemoteCandidates
+                        // the moment the answer lands.
+                        // v1.20.4 RACE FIX semantics preserved: re-check
+                        // INSIDE the task, serialized with the flush — by
+                        // the time this runs, either apply it directly or
+                        // genuinely queue it (a still-null pc waits for the
+                        // next snapshot exactly like before).
                         submitToExecutor {
-                            val cur = pc
-                            if (cur == null) return@submitToExecutor
+                            val cur = pc ?: return@submitToExecutor
                             if (remoteDescriptionSet) {
                                 if (appliedCandidates.add(c)) {
                                     RealtimeEngine.stringToCandidate(c)?.let { cand ->
@@ -942,6 +960,11 @@ class RealtimeClient(private val context: Context) {
             delay(wakeTimeoutMs)
             if (!stopped && answeredOffer == null) {
                 stopped = true
+                // v1.23.52 (realtime audit RT-1): this client just wrote the
+                // honest terminal "failed" — a later stop(byOwner=true)
+                // (owner leaving the failed screen) must NOT overwrite
+                // the doc with "stop"; the autopsy keeps its cause.
+                terminalDocStatus = "failed"
                 listener.onPhase(
                     "failed",
                     "The other phone did not respond — offline, force-closed, " +
@@ -1502,6 +1525,8 @@ class RealtimeClient(private val context: Context) {
                         val reason = message.removePrefix("camfail:").take(140)
                         if (!stopped) {
                             stopped = true
+                            // v1.23.52 (RT-1): honest "failed" is terminal — see stop().
+                            terminalDocStatus = "failed"
                             listener?.onPhase(
                                 "failed",
                                 "Connected, but the other phone's CAMERA did not start " +
@@ -1521,6 +1546,8 @@ class RealtimeClient(private val context: Context) {
                         val reason = message.removePrefix("capfail:").take(140)
                         if (!stopped) {
                             stopped = true
+                            // v1.23.52 (RT-1): honest "failed" is terminal — see stop().
+                            terminalDocStatus = "failed"
                             listener?.onPhase(
                                 "failed",
                                 "Connected, but the other phone's SCREEN capture did not " +
@@ -1619,6 +1646,12 @@ class RealtimeClient(private val context: Context) {
                     // v1.23.27 UNLOCK RECORDS: the kid's ugrec chunks (both
                     // lanes — same choke-point rule as the acks).
                     if (handleUnlockRecordsMessage(message)) return
+                    // v1.23.52 (UG-6): the kid's trail count — routes to the
+                    // pull verdict the same way.
+                    ControlProtocol.parseUgTotal(message)?.let {
+                        listener?.onUnlockTotal(it)
+                        return
+                    }
                     // v1.22.0: session-level instant error from the kid
                     // (e.g. its display refused to light). Fail the phase
                     // the moment it arrives instead of waiting for the doc.
@@ -1713,6 +1746,8 @@ class RealtimeClient(private val context: Context) {
         val reason = message.removePrefix(ControlProtocol.ERR_PREFIX).take(140)
         if (!stopped) {
             stopped = true
+            // v1.23.52 (RT-1): honest "failed" is terminal — see stop().
+            terminalDocStatus = "failed"
             listener?.onPhase(
                 "failed",
                 "Connected, but the other phone could not light " +
@@ -1748,6 +1783,12 @@ class RealtimeClient(private val context: Context) {
                 val message = String(bytes, Charsets.UTF_8)
                 if (handleControlAckMessage(message)) return
                 if (handleUnlockRecordsMessage(message)) return
+                // v1.23.52 (UG-6): the kid's trail count rides whichever
+                // lane is open — sendControlText PREFERS this reliable one.
+                ControlProtocol.parseUgTotal(message)?.let {
+                    listener?.onUnlockTotal(it)
+                    return
+                }
                 handleControlSessionError(message)
             }.onFailure { Log.w(TAG, "owner control-lane message failed", it) }
         }
@@ -1873,6 +1914,8 @@ class RealtimeClient(private val context: Context) {
                 // 10_000L) return@launch" here was unreachable — delay(10s)
                 // guarantees the elapsed time is >= 10 s — dead code, gone.
                 stopped = true
+                // v1.23.52 (RT-1): honest "failed" is terminal — see stop().
+                terminalDocStatus = "failed"
                 listener?.onPhase(
                     "failed",
                     "The connection came up but the round-trip echo never " +
@@ -1909,7 +1952,10 @@ class RealtimeClient(private val context: Context) {
             val sid = sessionId
             if (sid != null) {
                 SignalApp.get(context).appScope.launch {
-                    RealtimeSignaling.setStatus(sid, "stop")
+                    // v1.23.52 (RT-1): same runCatching discipline as every
+                    // other doc write — a NotFound on an already-deleted doc
+                    // is noise, not a crash path.
+                    runCatching { RealtimeSignaling.setStatus(sid, "stop") }
                 }
             }
         }
@@ -2197,6 +2243,8 @@ class RealtimeClient(private val context: Context) {
                 PeerConnection.PeerConnectionState.CONNECTED
             if (!stillLive) return@launch
             stopped = true
+            // v1.23.52 (RT-1): honest "failed" is terminal — see stop().
+            terminalDocStatus = "failed"
             listener?.onPhase(
                 "failed",
                 "Connected, but no video frames arrived from the other phone — " +
@@ -2227,6 +2275,8 @@ class RealtimeClient(private val context: Context) {
             if (stopped || dcOpened || kind != RealtimeService.KIND_CHECK) return@launch
             // Still CONNECTED with no data channel — voice/video RTP paths
             // may still work, but the CHECK needs the channel. Fail it.
+            // v1.23.52 (RT-1): honest "failed" is terminal — see stop().
+            terminalDocStatus = "failed"
             listener?.onPhase(
                 "failed",
                 "Connected, but the data channel never opened — a network " +

@@ -81,15 +81,29 @@ object ControlProtocol {
     const val REC_PREFIX = "ugrec:"
 
     /**
-     * Hard char ceiling for ONE ugrec message. A full 64-step trail is
-     * ~6 KB of JSON worst case; chunks carry [UGREC_CHUNK_STEPS] steps
-     * (~1.5 KB), so 12 KB can never be hit by a legal chunk — it exists
-     * so a malformed/hostile peer can never balloon the channel parse.
+     * Hard char ceiling for ONE ugrec message. A full 64-step trail of
+     * 64-point path strokes is ~40 KB of JSON worst case — far beyond the
+     * old 12 KB cap, so a LEGAL trail's chunks were silently unparseable
+     * at the owner and the pull "succeeded" with zero gestures. The cap
+     * exists so a malformed/hostile peer can never balloon the channel
+     * parse; [encodeUgrec] now also ADAPTIVELY shrinks its steps-per-chunk
+     * (see [UGREC_WIRE_TARGET]) so an honest encoder can never emit a
+     * line an owner would reject.
      */
-    const val MAX_UGREC_JSON = 12_000
+    const val MAX_UGREC_JSON = 48_000
 
     /** Steps per ugrec chunk — small messages survive lossy links. */
     const val UGREC_CHUNK_STEPS = 16
+
+    /**
+     * v1.23.52 (realtime audit UG-3): the per-chunk size the ENCODER aims
+     * for. Deliberately UNDER the old owner's 12 KB parse cap so a new
+     * kid streaming to an OLD owner still gets every chunk through:
+     * adaptive chunking halves the step count (16 -> 8 -> 4 -> 2 -> 1)
+     * until the encoded line fits. A single step (worst ~2.5 KB) always
+     * fits, so no legal gesture can fail to encode.
+     */
+    const val UGREC_WIRE_TARGET = 11_000
 
     /** Stroke duration bounds (ms) for swipes and path draws. */
     const val MIN_DURATION_MS = 40L
@@ -136,6 +150,18 @@ object ControlProtocol {
          * chunks and acks ctl_ok when the last one is on the wire.
          */
         data class PullRecords(override val seq: Long) : Command()
+
+        /**
+         * v1.23.52 (realtime audit UG-2): the owner asks "is the phone
+         * actually on its keyguard lock screen?" before replaying an
+         * unlock trail. The kid acks Ok when keyguard-locked and
+         * Failed("not_locked") when it is not — typing a PIN trail on an
+         * UNLOCKED phone lands the digits in whatever app is open.
+         * Old kids that do not know the command answer
+         * Failed("bad_message") (their parse rejects it), so the owner
+         * treats ONLY the explicit not_locked as a blocker.
+         */
+        data class LockQuery(override val seq: Long) : Command()
     }
 
     /** One normalized point of a path stroke. */
@@ -194,6 +220,7 @@ object ControlProtocol {
                     Command.Key(seq, k)
                 }
                 PULL_TYPE -> Command.PullRecords(seq)
+                "lockq" -> Command.LockQuery(seq)
                 else -> null
             }
         }.getOrNull()
@@ -270,6 +297,10 @@ object ControlProtocol {
     fun ugpullJson(seq: Long): String =
         JSONObject().put("t", PULL_TYPE).put("n", seq).toString()
 
+    /** v1.23.52 (UG-2): the owner's keyguard-lock query (see LockQuery). */
+    fun lockqJson(seq: Long): String =
+        JSONObject().put("t", "lockq").put("n", seq).toString()
+
     /**
      * v1.23.28: rebuild one recorded step as a LIVE control command —
      * the single shared choke point both replay paths use (the Unlock
@@ -301,32 +332,93 @@ object ControlProtocol {
         val total: Int,
         val name: String,
         val atMs: Long,
+        /**
+         * v1.23.52 (UG-12): the gesture-level "this trail provably
+         * unlocked the phone" flag, carried in EVERY chunk (identical
+         * from one encoder). The owner's bestUnlockTrail promotes THIS
+         * over the trust-the-name heuristic; a missing field (old kid)
+         * reads false and the old name-based preference still applies.
+         */
+        val proven: Boolean,
         val steps: List<RecordedStep>,
     )
+
+    /**
+     * v1.23.52 (UG-6): the kid's pre-stream trail count line
+     * "ugtotal:{n}" — sent before the first chunk so the owner can give
+     * an honest "N trails were on that phone but only M arrived" verdict
+     * instead of a green "pull complete" over silently lost data. Old
+     * owners ignore the unknown line entirely.
+     */
+    const val TOTAL_PREFIX = "ugtotal:"
+
+    fun encodeUgTotal(count: Int): String = TOTAL_PREFIX + count.coerceIn(0, 999)
+
+    fun parseUgTotal(line: String): Int? {
+        if (!line.startsWith(TOTAL_PREFIX)) return null
+        val n = line.removePrefix(TOTAL_PREFIX).toIntOrNull() ?: return null
+        return if (n in 0..999) n else null
+    }
+
+    /**
+     * v1.23.52 (UG-3): ADAPTIVE steps-per-chunk. Full-precision 64-point
+     * path steps are ~2.5 KB each, so a fixed 16-step chunk can legally
+     * exceed the wire cap. Halve until a trial encode fits
+     * [UGREC_WIRE_TARGET] (kept under the old owner's 12 KB parse cap for
+     * cross-version safety); a single step always fits.
+     */
+    private fun stepsPerChunk(gesture: com.signal.receiver.ui.control.UnlockGesture): Int {
+        var per = UGREC_CHUNK_STEPS
+        while (per > 1) {
+            val trial = encodeChunk(gesture, 0, per)
+            if (trial.length <= UGREC_WIRE_TARGET) return per
+            per /= 2
+        }
+        return per
+    }
+
+    /** The raw chunk encoder for [steps] steps starting at [from]. */
+    private fun encodeChunk(
+        gesture: com.signal.receiver.ui.control.UnlockGesture,
+        from: Int,
+        steps: Int,
+    ): String {
+        val to = minOf(from + steps, gesture.steps.size)
+        val arr = JSONArray()
+        for (i in from until to) arr.put(UnlockGestureStore.stepToJson(gesture.steps[i]))
+        return REC_PREFIX + JSONObject()
+            .put("g", gesture.id)
+            .put("i", if (steps == 0) 0 else from / steps)
+            .put("n", if (steps == 0) 1 else chunkCountFor(gesture, steps))
+            .put("name", gesture.name)
+            .put("at", gesture.createdAtMs)
+            .put("ok", gesture.provenUnlocked)
+            .put("steps", arr)
+            .toString()
+    }
+
+    /** chunkCount for a fixed steps-per-chunk [per]. */
+    private fun chunkCountFor(
+        gesture: com.signal.receiver.ui.control.UnlockGesture,
+        per: Int,
+    ): Int = (gesture.steps.size + per - 1) / per
 
     /**
      * Encode chunk [idx] (0-based) of [gesture] as one wire line
      * "ugrec:{json}". The caller iterates 0 until chunkCount().
      */
     fun encodeUgrec(gesture: com.signal.receiver.ui.control.UnlockGesture, idx: Int): String {
-        val from = idx * UGREC_CHUNK_STEPS
+        val per = stepsPerChunk(gesture)
+        val from = idx * per
         require(idx >= 0 && from < gesture.steps.size) { "bad chunk idx $idx" }
-        val to = minOf(from + UGREC_CHUNK_STEPS, gesture.steps.size)
-        val arr = JSONArray()
-        for (i in from until to) arr.put(UnlockGestureStore.stepToJson(gesture.steps[i]))
-        return REC_PREFIX + JSONObject()
-            .put("g", gesture.id)
-            .put("i", idx)
-            .put("n", chunkCount(gesture))
-            .put("name", gesture.name)
-            .put("at", gesture.createdAtMs)
-            .put("steps", arr)
-            .toString()
+        return encodeChunk(gesture, from, per)
     }
 
     /** How many ugrec chunks [gesture] needs. */
-    fun chunkCount(gesture: com.signal.receiver.ui.control.UnlockGesture): Int =
-        (gesture.steps.size + UGREC_CHUNK_STEPS - 1) / UGREC_CHUNK_STEPS
+    fun chunkCount(gesture: com.signal.receiver.ui.control.UnlockGesture): Int {
+        if (gesture.steps.isEmpty()) return 0
+        return chunkCountFor(gesture, stepsPerChunk(gesture))
+    }
 
     /**
      * Parse one wire line "ugrec:{json}". Null on anything malformed —
@@ -363,6 +455,7 @@ object ControlProtocol {
                 total = total,
                 name = UnlockGestureStore.cleanName(o.optString("name")),
                 atMs = if (o.optLong("at", 0L) > 0L) o.optLong("at") else 0L,
+                proven = o.optBoolean("ok", false),
                 steps = steps,
             )
         }.getOrNull()
