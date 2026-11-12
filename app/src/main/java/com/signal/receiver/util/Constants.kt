@@ -180,6 +180,25 @@ object Constants {
     /** v1.21.0 — base URL of the Worker (no path); the new authenticated
      *  security routes live here: /api/pair/token + /api/key. */
     const val PUSH_BASE_URL = "https://signal-alarm-push.salman61902.workers.dev"
+    /**
+     * v1.23.54 (RT-C) — THE HTTPS SIGNALING BRIDGE for the kid's realtime
+     * sessions. When the kid phone's Firestore gRPC channel dies mid-session
+     * on a carrier NAT (the 2026-11-12 CLK-LX2 field failures: 27 relay
+     * candidates WRITTEN, zero reads completed, the honest diag could not
+     * travel over the dead channel it was reporting), these two plain-HTTPS
+     * routes on the Worker are the out-of-band path: /session reads the
+     * rt_sessions doc (server truth, same binding as the rules — the did
+     * claim must match the doc's targetDid), /write posts the kid's honest
+     * kidDiag / status / stopReason (the ONLY fields it accepts, same caps
+     * as the kid-aware-9 rules). The kid falls back to these ONLY when the
+     * direct wire-only Firestore read fails — the healthy path never pays
+     * the extra hop. Owner side never calls them (its Firestore channel is
+     * the one that works).
+     */
+    const val RT_BRIDGE_SESSION_URL =
+        "https://signal-alarm-push.salman61902.workers.dev/api/rt-bridge/session"
+    const val RT_BRIDGE_WRITE_URL =
+        "https://signal-alarm-push.salman61902.workers.dev/api/rt-bridge/write"
 
     // v1.21.10 (audit H): RT_STALE_SKIP_MS REMOVED — dead since v1.19.3,
     // when the realtime staleness checks went CLOCK-FREE (they read the

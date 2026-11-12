@@ -318,7 +318,7 @@ class RealtimeService : LifecycleService() {
         if (problem != null) {
             ForegroundGate.enter(this, NOTIF_ID, buildNotification(), typedFgs(kind, false))
             SignalApp.get(this).appScope.launch {
-                RealtimeSignaling.setStatus(sessionId, "failed")
+                RealtimeSignaling.setStatusResilient(sessionId, "failed")
             }
             stopSelf()
             return START_NOT_STICKY
@@ -366,7 +366,7 @@ class RealtimeService : LifecycleService() {
         )
         if (!entered) {
             SignalApp.get(this).appScope.launch {
-                RealtimeSignaling.setStatus(sessionId, "failed")
+                RealtimeSignaling.setStatusResilient(sessionId, "failed")
             }
             stopSelf()
             return START_NOT_STICKY
@@ -489,7 +489,7 @@ class RealtimeService : LifecycleService() {
             } catch (t: Throwable) {
                 Log.e(TAG, "realtime session crashed", t)
                 SignalApp.get(this@RealtimeService).appScope.launch {
-                    RealtimeSignaling.setStatus(sessionId, "failed")
+                    RealtimeSignaling.setStatusResilient(sessionId, "failed")
                 }
             } finally {
                 // v1.11.0: our session's OWN engine was already stopped inside
@@ -556,7 +556,7 @@ class RealtimeService : LifecycleService() {
 
         /** v1.15.0: rolling diagnosis written to the session doc. */
         fun diag(text: String) {
-            eScope.launch { runCatching { RealtimeSignaling.setKidDiag(sessionId, text) } }
+            eScope.launch { runCatching { RealtimeSignaling.setKidDiagResilient(sessionId, text) } }
         }
 
         // v1.14.0: dynamic TURN relay credentials — fetched BEFORE the engine
@@ -583,7 +583,7 @@ class RealtimeService : LifecycleService() {
             var waited = 0L
             while (turnJson == null && waited < Realtime.RT_OWNER_ICE_WAIT_MS) {
                 turnJson = runCatching {
-                    RealtimeSignaling.getOwnerIce(sessionId)
+                    RealtimeSignaling.getOwnerIceResilient(sessionId)
                 }.getOrNull()
                 if (turnJson == null) {
                     delay(1_500)
@@ -885,7 +885,7 @@ class RealtimeService : LifecycleService() {
                                 )
                                 sessionScope.cancel("offer publish failed")
                                 runCatching {
-                                    RealtimeSignaling.setStatus(sessionId, "failed")
+                                    RealtimeSignaling.setStatusResilient(sessionId, "failed")
                                 }
                             }
                         }
@@ -905,7 +905,7 @@ class RealtimeService : LifecycleService() {
                                 everConnected.set(true)
                                 orphanGuard.onLinkUp()
                                 eScope.launch {
-                                    RealtimeSignaling.setStatus(sessionId, "live")
+                                    RealtimeSignaling.setStatusResilient(sessionId, "live")
                                 }
                             }
                             // v1.23.53 (RT-B): ICE consent loss / a
@@ -1072,7 +1072,7 @@ class RealtimeService : LifecycleService() {
                                             }
                                         }
                                         eScope.launch {
-                                            RealtimeSignaling.setStatus(sessionId, "failed")
+                                            RealtimeSignaling.setStatusResilient(sessionId, "failed")
                                         }
                                     }
                                     // v1.17.2: a stale attempt-1 FAILED arriving
@@ -1094,7 +1094,7 @@ class RealtimeService : LifecycleService() {
                                             )
                                         }
                                         eScope.launch {
-                                            RealtimeSignaling.setStatus(sessionId, "failed")
+                                            RealtimeSignaling.setStatusResilient(sessionId, "failed")
                                         }
                                     }
                                 }
@@ -1120,7 +1120,7 @@ class RealtimeService : LifecycleService() {
                         diag("camera failed on this phone: $reason")
                         currentEngine.get()?.sendCameraError(reason)
                         eScope.launch {
-                            runCatching { RealtimeSignaling.setStatus(sessionId, "failed") }
+                            runCatching { RealtimeSignaling.setStatusResilient(sessionId, "failed") }
                         }
                         sessionScope.cancel("camera failed: $reason")
                     }
@@ -1354,7 +1354,7 @@ class RealtimeService : LifecycleService() {
                     // snapshot mislabel the stopReason as "session ended by
                     // status" (see the watchdog C note).
                     eScope.launch {
-                        runCatching { RealtimeSignaling.setStatus(sessionId, "failed") }
+                        runCatching { RealtimeSignaling.setStatusResilient(sessionId, "failed") }
                     }
                     currentEngine.get()?.sendControlError("display_wake_failed")
                     sessionScope.cancel("control display wake failed")
@@ -1482,7 +1482,7 @@ class RealtimeService : LifecycleService() {
                     delay(if (lastAppliedAnswer.get() == null) 5_000L else 15_000L)
                     if (!isActive) return@launch
                     val snap = runCatching {
-                        RealtimeSignaling.readSession(sessionId)
+                        RealtimeSignaling.readSessionResilient(sessionId)
                     }.getOrNull()
                     if (snap == null) {
                         readStreak++
@@ -1738,7 +1738,7 @@ class RealtimeService : LifecycleService() {
                             )
                             eScope.launch {
                                 runCatching {
-                                    RealtimeSignaling.setStatus(sessionId, "failed")
+                                    RealtimeSignaling.setStatusResilient(sessionId, "failed")
                                 }
                             }
                             this@coroutineScope.cancel("screen capture failed")
@@ -1813,7 +1813,7 @@ class RealtimeService : LifecycleService() {
                         // answer timeout. Same pattern the camera-error path
                         // has used since v1.17.0.
                         eScope.launch {
-                            runCatching { RealtimeSignaling.setStatus(sessionId, "failed") }
+                            runCatching { RealtimeSignaling.setStatusResilient(sessionId, "failed") }
                         }
                         this@coroutineScope.cancel("no answer from owner (current engine)")
                         return@launch
@@ -1826,7 +1826,7 @@ class RealtimeService : LifecycleService() {
                     // terminal owner status tears the session down through
                     // the normal path, anything else is a no-op.
                     val lastChance = runCatching {
-                        RealtimeSignaling.readSession(sessionId, timeoutMs = 5_000L)
+                        RealtimeSignaling.readSessionResilient(sessionId, timeoutMs = 5_000L)
                     }.getOrNull() ?: continue
                     if (lastChance.answerSdp != null &&
                         lastAppliedAnswer.get() != lastChance.answerSdp
@@ -2003,7 +2003,7 @@ class RealtimeService : LifecycleService() {
             // lived on in /rt_sessions forever. NonCancellable lets the
             // cleanup actually run to completion.
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                runCatching { RealtimeSignaling.endSession(sessionId, "stop", endReason.get()) }
+                runCatching { RealtimeSignaling.endSessionResilient(sessionId, "stop", endReason.get()) }
                 // v1.23.45 (audit R-3): ONE BEAT between the terminal write
                 // and the delete. The owner's snapshot listener can coalesce
                 // a rapid write-then-delete into a single "vanished" event —

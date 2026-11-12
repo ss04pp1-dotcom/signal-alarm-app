@@ -4,6 +4,7 @@ import android.util.Log
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Source
+import com.signal.receiver.util.Constants
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
@@ -11,6 +12,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.TimeoutException
 
 /**
@@ -480,4 +485,198 @@ object RealtimeSignaling {
             val snap = doc(sessionId).get(Source.SERVER).await()
             if (snap.exists()) snap.toRtSession() else null
         }
+
+    // ------------------------------------------------------------------
+    // v1.23.54 (RT-C) — THE HTTPS SIGNALING BRIDGE.
+    //
+    // The 2026-11-12 CLK-LX2 field failures on v1.23.53 proved the
+    // remaining hole is TRANSPORT-LEVEL: the kid's Firestore gRPC channel
+    // died mid-handshake (27 relay candidates WRITTEN, zero reads
+    // completed, and the honest "reads are timing out" diag could not
+    // travel over the very channel it was reporting). v1.23.34/41/53
+    // DETECT that stall perfectly — bounded RPCs, the kick ladder,
+    // wire-only reads — but every cure rides the same dead transport.
+    // These functions add the out-of-band path: plain HTTPS to the Worker
+    // (same host as /api/turn — *.workers.dev is not ISP-blocked in BD),
+    // one fresh request per call, no gRPC stream, no SDK channel state.
+    // The kid uses them ONLY as a FALLBACK when the direct call fails, so
+    // a healthy session never pays the extra hop.
+    // ------------------------------------------------------------------
+
+    /** v1.23.54 (RT-C): outer deadline for one bridge call — sits above
+     *  the 4 s connect + 4 s read socket timeouts so the sockets govern
+     *  and this only catches pathological hangs. */
+    private const val BRIDGE_RPC_BOUND_MS = 9_000L
+
+    /**
+     * v1.23.54 (RT-C): parse the Worker's /api/rt-bridge/session response
+     * into an [RtSession]. PURE (no Android deps) — covered by the JVM
+     * RtBridgeParseTest. Null on any shape deviation; JSON nulls and
+     * absent keys both map to the data class defaults.
+     */
+    fun parseBridgeSession(body: String): RtSession? = runCatching {
+        val root = JSONObject(body)
+        if (!root.optBoolean("ok", false)) return@runCatching null
+        val s = root.optJSONObject("session") ?: return@runCatching null
+        fun str(key: String): String? =
+            if (s.isNull(key)) null else s.optString(key).ifEmpty { null }
+        fun arr(key: String): List<String> {
+            val a = s.optJSONArray(key) ?: return emptyList()
+            return buildList {
+                for (i in 0 until a.length()) {
+                    if (!a.isNull(i)) a.optString(i).let { if (it.isNotEmpty()) add(it) }
+                }
+            }
+        }
+        RtSession(
+            kind = str("kind") ?: "",
+            offerSdp = str("offerSdp"),
+            answerSdp = str("answerSdp"),
+            kidCandidates = arr("kidCandidates"),
+            ownerCandidates = arr("ownerCandidates"),
+            status = str("status") ?: "pending",
+            kidDiag = str("kidDiag"),
+            ownerIce = str("ownerIce"),
+            kidIce = str("kidIce"),
+            stopReason = str("stopReason"),
+        )
+    }.getOrNull()
+
+    /**
+     * v1.23.54 (RT-C): one plain-HTTPS POST to the Worker bridge. Mirrors
+     * [TurnCredentials]' auth shape exactly (Bearer ID token + best-effort
+     * App Check header) — the same surface /api/turn already accepts from
+     * kid phones, so no new credential path exists. Null = non-200 /
+     * network error — the callers' ladders treat a failed bridge the same
+     * honest way as a failed direct call.
+     */
+    private suspend fun bridgePost(url: String, jsonBody: String): String? {
+        // Tokens FIRST (the TurnCredentials M-02 lesson: a mid-await
+        // cancellation must not fire an auth-less request afterwards).
+        val idToken = runCatching {
+            com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
+                ?.getIdToken(false)?.await()?.token
+        }.getOrNull()
+        val appCheckToken = runCatching {
+            com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
+                .getAppCheckToken(false)?.await()?.token
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+        return runCatching {
+            val conn = URL(url).openConnection() as HttpURLConnection
+            try {
+                conn.connectTimeout = 4_000
+                conn.readTimeout = 4_000
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.setRequestProperty("X-Rt-Bridge-Client", "signal-alarm")
+                if (!idToken.isNullOrBlank()) {
+                    conn.setRequestProperty("Authorization", "Bearer $idToken")
+                }
+                if (appCheckToken != null) {
+                    conn.setRequestProperty("X-Firebase-AppCheck", appCheckToken)
+                }
+                conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                if (code != 200) {
+                    Log.i("RealtimeSignaling", "rt-bridge responded $code for $url")
+                    return null
+                }
+                conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * v1.23.54 (RT-C): THE resilient session read for the kid's answer
+     * paths (the A3 poll, the 40 s watchdog's last-chance read, the
+     * owner-ICE credential poll). Direct wire-only Firestore first — the
+     * healthy fast path, zero new cost; when that returns null (the
+     * BD-NAT stall class), ONE out-of-band HTTPS bridge read. The result
+     * feeds the caller's exact same idempotent consume path, so it does
+     * not matter which transport delivered it.
+     */
+    suspend fun readSessionResilient(
+        sessionId: String,
+        timeoutMs: Long = RPC_BOUND_MS,
+    ): RtSession? {
+        readSession(sessionId, timeoutMs)?.let { return it }
+        return readBounded(BRIDGE_RPC_BOUND_MS) {
+            val body = bridgePost(
+                Constants.RT_BRIDGE_SESSION_URL,
+                JSONObject().put("sessionId", sessionId).toString(),
+            )
+            body?.let { parseBridgeSession(it) }
+        }
+    }
+
+    /** v1.23.54 (RT-C): the owner-shared TURN credential read with the
+     *  bridge fallback — same stall class, same cure. */
+    suspend fun getOwnerIceResilient(sessionId: String): String? {
+        getOwnerIce(sessionId)?.let { return it }
+        return readBounded(BRIDGE_RPC_BOUND_MS) {
+            val body = bridgePost(
+                Constants.RT_BRIDGE_SESSION_URL,
+                JSONObject().put("sessionId", sessionId).toString(),
+            )
+            body?.let { parseBridgeSession(it)?.ownerIce }
+        }
+    }
+
+    /**
+     * v1.23.54 (RT-C): kidDiag write with the out-of-band fallback. This
+     * is THE fix for the frozen-first-line signature: the honest "reads
+     * are timing out on this phone" diagnosis used to die with the very
+     * channel it was reporting; now it rides HTTPS out of the rubble and
+     * the owner's failure report finally names the real side.
+     */
+    suspend fun setKidDiagResilient(sessionId: String, text: String): Result<Unit> {
+        val direct = setKidDiag(sessionId, text)
+        if (direct.isSuccess) return direct
+        return bridgeWrite(sessionId, "kidDiag" to text.take(1800))
+    }
+
+    /** v1.23.54 (RT-C): terminal/rolling status write with the bridge
+     *  fallback — the kid's honest "failed" must reach the owner even
+     *  when the direct channel is dead, or the owner burns its whole
+     *  budget waiting on a phone that already gave up. */
+    suspend fun setStatusResilient(sessionId: String, status: String): Result<Unit> {
+        val direct = setStatus(sessionId, status)
+        if (direct.isSuccess) return direct
+        return bridgeWrite(sessionId, "status" to status)
+    }
+
+    /** v1.23.54 (RT-C): the honest end (status + stopReason in ONE write
+     *  — same atomicity [endSession] guarantees) with the bridge fallback. */
+    suspend fun endSessionResilient(
+        sessionId: String,
+        status: String,
+        stopReason: String?,
+    ): Result<Unit> {
+        val direct = endSession(sessionId, status, stopReason)
+        if (direct.isSuccess) return direct
+        val fields = JSONObject().put("status", status)
+        if (!stopReason.isNullOrBlank()) fields.put("stopReason", stopReason.take(500))
+        return bridgeWriteJson(sessionId, fields)
+    }
+
+    private suspend fun bridgeWrite(
+        sessionId: String,
+        vararg fields: Pair<String, String>,
+    ): Result<Unit> = bridgeWriteJson(
+        sessionId,
+        JSONObject().apply { fields.forEach { put(it.first, it.second) } },
+    )
+
+    private suspend fun bridgeWriteJson(sessionId: String, fields: JSONObject): Result<Unit> {
+        val body = JSONObject().put("sessionId", sessionId)
+        for (k in fields.keys()) body.put(k, fields.get(k))
+        val res = readBounded(BRIDGE_RPC_BOUND_MS) {
+            bridgePost(Constants.RT_BRIDGE_WRITE_URL, body.toString())
+        }
+        return if (res != null) Result.success(Unit)
+        else Result.failure(IOException("rt-bridge write failed"))
+    }
 }

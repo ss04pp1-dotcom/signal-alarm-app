@@ -2116,6 +2116,171 @@ async function handlePairReport(request, env) {
 }
 
 // ---------------------------------------------------------------------------
+// v1.23.54 (RT-C) — /api/rt-bridge/session + /api/rt-bridge/write: the
+// HTTPS SIGNALING BRIDGE for the kid's realtime sessions.
+//
+// THE FIELD PROBLEM THIS SOLVES (2026-11-12, the CLK-LX2 owner reports on
+// v1.23.48 AND v1.23.53): every realtime session died as "the other phone
+// never received this phone's connection answer" with kidDiag frozen at
+// its first line while the kid's WRITES were demonstrably alive (27 relay
+// candidates delivered on the wire). The kid's Firestore gRPC channel —
+// the ONE AND ONLY transport for the session doc — died mid-handshake on
+// the BD carrier NAT: reads never complete (the cache-lie was closed by
+// v1.23.53's Source.SERVER, so they now time out), the kick ladder's
+// re-dial rides the same doomed NAT path, and worst of all the kid's own
+// HONEST failure diag ("session-doc reads are timing out") has to travel
+// over the very channel that just died — so the owner never learns the
+// kid was alive at all. Every prior fix (bounded RPCs, kick ladder,
+// wire-only reads) correctly DETECTS the stall but cannot CURE it, because
+// the cure and the disease share a transport.
+//
+// THE BRIDGE: plain HTTPS out-of-band. The kid polls its session doc
+// through /api/rt-bridge/session and writes its honest kidDiag / terminal
+// status through /api/rt-bridge/write whenever the direct Firestore read
+// fails — a fresh HTTPS request per call, no gRPC stream, no SDK channel,
+// so a NAT that murdered the long-lived gRPC connection cannot touch it.
+//
+// SECURITY (the same binding the Firestore rules enforce, re-implemented
+// because the service account bypasses rules):
+//   • caller MUST be a paired kid session (custom-token role:"kid") with a
+//     did claim; the owner app keeps using Firestore directly (its channel
+//     is the healthy one — /api/send's owner gate stays untouched).
+//   • the session doc's targetDid MUST equal the caller's did — a kid can
+//     only ever read/write ITS OWN session, exactly like the rules.
+//   • missing doc and wrong-did answer with the SAME 404 (no is-this-
+//     session-id-registered oracle — the pair-report pattern).
+//   • kid WRITES are capped to kidDiag < 2000 / status < 40 /
+//     stopReason < 600 (the rules' kid-aware-9 bounds) and ONLY those
+//     three fields — answerSdp, ownerCandidates, targetDid and every
+//     other owner-owned field are not even accepted by the schema, so the
+//     bridge can never become a signaling-forgery lane.
+//   • App Check + per-did rate limit, same as the pairing routes.
+// ---------------------------------------------------------------------------
+
+const RT_BRIDGE_LIMIT = 60; // per 5 min per did (A3 poll ~8 reads + watchdog ~5 + a few writes)
+const RT_BRIDGE_WINDOW_MS = 5 * 60 * 1000;
+/** The ONLY fields a kid may write through the bridge, with their
+ * kid-aware-9 rules caps (strictly less-than, mirroring the rules). */
+const RT_BRIDGE_WRITABLE = { kidDiag: 2000, status: 40, stopReason: 600 };
+
+async function handleRtBridgeSession(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+  if (verdict.role !== 'kid' || !verdict.did) {
+    return json({ error: 'forbidden: not a paired kid session' }, 403);
+  }
+  if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
+  if (!(await allowRequest(env, 'rtbridge/' + verdict.did, RT_BRIDGE_LIMIT, RT_BRIDGE_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  const sessionId = body && body.sessionId;
+  if (!sessionId || typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
+    return json({ error: 'Invalid sessionId' }, 400);
+  }
+  try {
+    const token = await getAccessToken(sa);
+    const pid = sa.project_id;
+    const doc = await fsGetDoc(pid, token, 'rt_sessions/' + encodeURIComponent(sessionId));
+    // Same-shape 404 for "gone" and "not yours" — no registration oracle.
+    if (!doc || doc.targetDid !== verdict.did) {
+      return json({ error: 'not_found' }, 404);
+    }
+    return json(
+      {
+        ok: true,
+        session: {
+          kind: typeof doc.kind === 'string' ? doc.kind : '',
+          status: typeof doc.status === 'string' ? doc.status : 'pending',
+          offerSdp: typeof doc.offerSdp === 'string' ? doc.offerSdp : null,
+          answerSdp: typeof doc.answerSdp === 'string' ? doc.answerSdp : null,
+          kidCandidates: Array.isArray(doc.kidCandidates) ? doc.kidCandidates : [],
+          ownerCandidates: Array.isArray(doc.ownerCandidates) ? doc.ownerCandidates : [],
+          kidDiag: typeof doc.kidDiag === 'string' ? doc.kidDiag : null,
+          ownerIce: typeof doc.ownerIce === 'string' ? doc.ownerIce : null,
+          kidIce: typeof doc.kidIce === 'string' ? doc.kidIce : null,
+          stopReason: typeof doc.stopReason === 'string' ? doc.stopReason : null,
+        },
+      },
+      200
+    );
+  } catch (error) {
+    console.error('rt-bridge/session error:', error && error.message);
+    return json({ error: 'internal_error' }, 500);
+  }
+}
+
+async function handleRtBridgeWrite(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+  if (verdict.role !== 'kid' || !verdict.did) {
+    return json({ error: 'forbidden: not a paired kid session' }, 403);
+  }
+  if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
+  if (!(await allowRequest(env, 'rtbridge/' + verdict.did, RT_BRIDGE_LIMIT, RT_BRIDGE_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  const sessionId = body && body.sessionId;
+  if (!sessionId || typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
+    return json({ error: 'Invalid sessionId' }, 400);
+  }
+  // ONLY the three kid-owned report fields are accepted; anything else in
+  // the body (answerSdp, ownerCandidates, ...) is ignored — the schema
+  // below is the whole write surface, so the bridge cannot forge signaling.
+  const fields = {};
+  for (const key of Object.keys(RT_BRIDGE_WRITABLE)) {
+    if (body[key] !== undefined && body[key] !== null) {
+      const cap = RT_BRIDGE_WRITABLE[key];
+      if (typeof body[key] !== 'string' || body[key].length >= cap) {
+        return json({ error: 'bad_field: ' + key }, 400);
+      }
+      fields[key] = body[key];
+    }
+  }
+  if (Object.keys(fields).length === 0) {
+    return json({ error: 'nothing_to_write' }, 400);
+  }
+  try {
+    const token = await getAccessToken(sa);
+    const pid = sa.project_id;
+    const doc = await fsGetDoc(pid, token, 'rt_sessions/' + encodeURIComponent(sessionId));
+    if (!doc || doc.targetDid !== verdict.did) {
+      return json({ error: 'not_found' }, 404);
+    }
+    const wrapped = {};
+    for (const [k, v] of Object.entries(fields)) wrapped[k] = { stringValue: v };
+    await fsPatchFields(pid, token, 'rt_sessions/' + encodeURIComponent(sessionId), wrapped);
+    return json({ ok: true }, 200);
+  } catch (error) {
+    console.error('rt-bridge/write error:', error && error.message);
+    return json({ error: 'internal_error' }, 500);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // /api/health — v1.22.14 (audit C2): a side-effect-free probe that actually
 // exercises the SERVICE_ACCOUNT path. The CI smoke's /api/send probe always
 // stopped at the auth gate (401), so a broken SERVICE_ACCOUNT secret could
@@ -2194,6 +2359,14 @@ export default {
     }
     if (path === '/api/key') {
       return handleKey(request, env, ctx);
+    }
+    // v1.23.54 (RT-C): the kid's out-of-band HTTPS signaling bridge — see
+    // the handler block above for the full rationale.
+    if (path === '/api/rt-bridge/session') {
+      return handleRtBridgeSession(request, env);
+    }
+    if (path === '/api/rt-bridge/write') {
+      return handleRtBridgeWrite(request, env);
     }
     if (request.method !== 'POST') {
       return json({ error: 'Method not allowed' }, 405);
