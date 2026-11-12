@@ -1050,8 +1050,8 @@ android {
         //      path (snapshot / screenshot / audio); SN-N2 the 30 s
         //      second-photo grace -> 60 s + a bounded last-chance doc read
         //      before finalizing (slow-link back photo no longer orphaned).
-        versionCode = 168
-        versionName = "1.23.50"
+        versionCode = 169
+        versionName = "1.23.51"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

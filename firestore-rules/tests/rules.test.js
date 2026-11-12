@@ -659,6 +659,53 @@ describe('v1.21.0 kid sessions — signals + live chunks', () => {
     );
   });
 
+  // v1.23.51 (SNR-5c): the kid-update branch now bounds its MEDIA payload
+  // fields too — frontImageBase64 / backImageBase64 / screenshotBase64 /
+  // audioBase64 / usageReport < 900 000 chars (the chunk data bound since
+  // v1.19.3) and the per-lens error words / failReason < 64. The status
+  // bound (I-20) left these unbounded: a compromised kid session could
+  // stuff ~1 MB of junk per field into its own command docs.
+  it('kid CANNOT write an oversized media payload into its own command (SNR-5c)', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    await assertFails(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ status: 'delivered', frontImageBase64: 'A'.repeat(950000) })
+    );
+    await assertFails(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ status: 'delivered', audioBase64: 'A'.repeat(950000) })
+    );
+    await assertFails(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ status: 'failed', failReason: 'x'.repeat(100) })
+    );
+    await assertFails(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ status: 'delivered', backPhotoError: 'y'.repeat(100) })
+    );
+  });
+
+  it('kid CAN write a real-sized photo payload + honest per-lens errors (SNR-5c costs nothing)', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    // ~600 KB envelope — the real shape of a compressed stealth photo
+    // (the doc-size ladder targets ~440 KB per field, < 1 MiB per doc).
+    await assertSucceeds(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ status: 'delivered', frontImageBase64: 'B'.repeat(600000) })
+    );
+    // The completion marker + per-lens diagnostics — the honest
+    // single-lens-failure verdict the v1.23.51 SNR-1 fix reports.
+    await assertSucceeds(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ photoSetComplete: true, backPhotoError: 'back_capture_failed' })
+    );
+    // A plain status/heartbeat update with NO media fields stays valid.
+    await assertSucceeds(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ status: 'delivered', deliveredAt: new Date() })
+    );
+  });
+
   it('kid can CREATE its OWN hybrid live chunk (did + parent targets it)', async () => {
     await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
     await assertSucceeds(

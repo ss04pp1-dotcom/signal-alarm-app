@@ -3,6 +3,66 @@
 Every release's full notes live here, newest first. The README keeps
 only the durable project documentation.
 
+## v1.23.51 — THE SNR TRAIN: honest photo verdicts, the full retry window, and reopen recovery
+
+The post-v1.23.50 SNR audit of the snapshot full-flow found the owner's
+photo experience lying in the single most common real-world failure
+shape: when the kid's BACK lens fails (the documented Vivo / Oppo /
+Realme HAL rebind class), the owner saw the front photo — and then,
+1-2 s later, the FALSE "Photos received but could not be decoded — try
+again". The capture contract ("kid captures, saves to cloud with retry,
+owner receives, cloud copy deletes") is now enforced end to end: no
+mock step fails, late photos within the retry window deliver, and
+payloads that land while nobody is watching get recovered on reopen.
+
+* **SNR-1 (HIGH) — deliverPhotos re-entry no longer fakes a decode
+  failure.** The decode/save/display body is shared by four call sites
+  (live images listener, completion-marker drain, grace last-chance
+  read, 90 s ceiling / nudge ladder), and every doc change re-emits the
+  whole images map — the kid's photoSetComplete marker write re-emits
+  (front, null) right after the front photo latched. The old body folded
+  "nothing new arrived" into the same else branch as "junk payload",
+  finalizing with error=true, wipe=false and CANCELLING the gate before
+  the honest per-lens verdict (back_capture_failed) could land — the
+  honest branches were dead code. Nothing-new is now a silent no-op
+  (hasNewPhotoLens, pinned by unit tests); every ladder call site falls
+  through to its own honest verdict; the ceiling's final message is
+  state-aware ("No photos arrived" is reserved for a kid that truly
+  stayed silent); observeSignalImages value-dedups the marker
+  re-emission churn.
+* **SNR-2 (MEDIUM) — the old-kid grace covers the full 91 s back-upload
+  retry window.** The kid's upload ladder is 2 × 45 s attempts + 1 s
+  delay, and the back upload starts when the front lands here — so a
+  back photo whose attempt-1 timed out on a slow link landed at 61-91 s,
+  after the 60 s grace had already finalized "missing" + wiped. Grace is
+  now 100 s (derived); the marker path still finishes healthy sets in
+  ~3 s, so only old kids (≤ v1.19.6) feel the wait — and they get the
+  photo instead of a false verdict.
+* **SNR-3 (MEDIUM) — reopen recovery for pending capture payloads.** A
+  snapshot / screenshot / ambient audio that landed while the Sender
+  screen was closed sat unconsumed until the next capture's privacy
+  sweep deleted it — "functionally lost" though the kid did its job.
+  Call recordings had CallRecSync.syncOnce and reports had
+  findRecentReportSignal; captures now have the same contract: on every
+  target change (init restore or device switch) one bounded pass looks
+  up the newest unconsumed payload doc, decodes + CHECKED-saves it
+  locally and only then wipes the cloud fields.
+* **SNR-4 (LOW) — createdAt is server-stamped.** The owner-written
+  Timestamp.now() rode the owner's wall clock: an owner phone >24 h
+  behind made every signal look expired to the kid and the whole command
+  stream silently dropped. Both sendSignal and sendAccountLinkSignal now
+  write FieldValue.serverTimestamp() (the RealtimeSignaling precedent),
+  so every expiry comparison — FCM sentTime, SignalClock anchor, the
+  Worker's 26 h TTL cron — runs on infrastructure clocks.
+* **SNR-5 (LOW) — hardening trio.** SignalClock's anchor is monotonic
+  (a push held in Doze for hours can no longer drag nowMs backward);
+  observeDoc's re-attach ladder counts attempts with an AtomicInteger
+  (listener thread vs coroutine); the Firestore rules kid-update branch
+  bounds its media payload fields (frontImageBase64 / backImageBase64 /
+  screenshotBase64 / audioBase64 / usageReport < 900 000 chars, the
+  chunk-data bound, plus 64-char per-lens error words) — the status
+  bound from I-20 left them unbounded. Rules tests pin all of it.
+
 ## v1.23.45 — THE REPORT-ONLY NINE: every deferred realtime audit item, fixed
 
 The v1.23.43 all-situations audit fixed 9 of its 19 findings and deferred

@@ -41,7 +41,7 @@ rules_version = '2';
 //     targetDid with the owner-owned fields frozen — the pre-H1 shared-
 //     writable residual is CLOSED in this file.
 //
-// RULES_VERSION: kid-aware-7
+// RULES_VERSION: kid-aware-8
 // v1.22.5 (audit R4): the version line above is machine-checked by
 // firestore-rules/check_rules_version.mjs on every rules change and
 // stamped into every deployment (see the "Deploy Backends" workflow),
@@ -70,7 +70,17 @@ rules_version = '2';
 // that ever consumes or removes a stored recording, which is exactly the
 // "kid uploads when online, owner receives, then the cloud copy is
 // deleted" contract. A kid can never read another device's recordings,
-// never delete its own evidence, never widen a doc id.)
+// never delete its own evidence, never widen a doc id.),
+// kid-aware-8 = v1.23.51 (audit SNR-5c: the signals kid-update branch
+// bounds its MEDIA payload fields — frontImageBase64 / backImageBase64 /
+// screenshotBase64 / audioBase64 / usageReport < 900 000 chars (the
+// chunk-data bound since v1.19.3) and the per-lens error words /
+// failReason < 64. The I-20 status bound had left every media field
+// unbounded: a compromised kid session could stuff ~1 MB of junk per
+// field into its own command docs, damage bounded only by the 1 MiB doc
+// cap. Absent fields cost nothing — a plain status heartbeat update
+// stays valid; the owner's own payload wipes run through the owner
+// branch.)
 //
 // DEPLOYMENT GAP — CLOSED 2026-10-24 (see docs/SECURITY.md "Deployed rules
 // state"): the owner granted roles/firebaserules.admin to the CI service
@@ -218,6 +228,44 @@ service cloud.firestore {
             && request.resource.data.type == resource.data.type;
       }
 
+      // v1.23.51 (SNR-5c): bounds the kid's MEDIA payload writes on its own
+      // command docs. The status bound (I-20, v1.23.33) left
+      // frontImageBase64 & friends unbounded — a compromised kid session
+      // could stuff ~1 MB of junk per field into docs it owns (damage
+      // bounded only by the 1 MiB doc cap). Every real payload the app
+      // writes is an enc3/legacy base64 envelope of at most ~440 KB of
+      // photo/audio bytes (~600 KB as text); the chunk branch has bounded
+      // its data field at 900 000 chars since v1.19.3 — same bound, same
+      // reasoning. Absent fields cost nothing (a plain status heartbeat
+      // update stays valid); the owner's own payload wipes run through the
+      // owner branch above, untouched by this bound.
+      function mediaFieldsBounded() {
+        return (!('frontImageBase64' in request.resource.data)
+              || (request.resource.data.frontImageBase64 is string
+                  && request.resource.data.frontImageBase64.size() < 900000))
+            && (!('backImageBase64' in request.resource.data)
+              || (request.resource.data.backImageBase64 is string
+                  && request.resource.data.backImageBase64.size() < 900000))
+            && (!('screenshotBase64' in request.resource.data)
+              || (request.resource.data.screenshotBase64 is string
+                  && request.resource.data.screenshotBase64.size() < 900000))
+            && (!('audioBase64' in request.resource.data)
+              || (request.resource.data.audioBase64 is string
+                  && request.resource.data.audioBase64.size() < 900000))
+            && (!('usageReport' in request.resource.data)
+              || (request.resource.data.usageReport is string
+                  && request.resource.data.usageReport.size() < 900000))
+            && (!('frontPhotoError' in request.resource.data)
+              || (request.resource.data.frontPhotoError is string
+                  && request.resource.data.frontPhotoError.size() < 64))
+            && (!('backPhotoError' in request.resource.data)
+              || (request.resource.data.backPhotoError is string
+                  && request.resource.data.backPhotoError.size() < 64))
+            && (!('failReason' in request.resource.data)
+              || (request.resource.data.failReason is string
+                  && request.resource.data.failReason.size() < 64));
+      }
+
       // Split v1.21.0: get is doc-scoped (kid: only its own commands).
       // v1.22.24 (audit Phase 2): LIST is now QUERY-SCOPED for kid
       // sessions. Both kid branches reference resource.data, so a kid
@@ -296,7 +344,8 @@ service cloud.firestore {
         || (targetsKid()
           && signalUntouched()
           && request.resource.data.status is string
-          && request.resource.data.status.size() < 40);
+          && request.resource.data.status.size() < 40
+          && mediaFieldsBounded());
       // Deletes: the owner wipes consumed payloads/chunks; a paired kid may
       // delete its OWN leftover chunk docs (did-stamped) at stream end.
       allow delete: if isOwner()

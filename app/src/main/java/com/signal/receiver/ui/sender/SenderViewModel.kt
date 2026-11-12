@@ -18,6 +18,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
@@ -892,6 +894,29 @@ init {
         wipeCloudPayload = { wipe -> wipeCloudPayload(wipe) },
         unlinkedTargetNote = { unlinkedTargetNote() },
     )
+
+    // v1.23.51 (SNR-3): REOPEN RECOVERY for pending capture payloads —
+    // the CallRecSync contract, extended to snapshots / screenshots /
+    // ambient audio. A capture that landed while this screen was closed
+    // used to sit unconsumed in Firestore until the next capture's privacy
+    // sweep deleted it ("functionally lost" though the kid did its job).
+    // Every time the target changes (restore at init, or the owner picks
+    // another phone — F-10 clears that phone's stale media slots first),
+    // one bounded pass looks up that device's newest unconsumed payload
+    // docs, decodes + saves them (checked-save-before-wipe) and clears
+    // the cloud fields. The controller dedupes per device per screen life.
+    //
+    // This init block sits DELIBERATELY after [capture]: viewModelScope
+    // rides Dispatchers.Main.immediate, so a launch in the FIRST init
+    // block would run its collect body inline — before `capture`'s
+    // initializer ever executed.
+    init {
+        viewModelScope.launch {
+            ui.map { it.targetDeviceId }.distinctUntilChanged().collect { deviceId ->
+                if (deviceId.isNotBlank()) capture.recoverPendingCaptureResults(deviceId)
+            }
+        }
+    }
 
     /** Record ambient audio on the target phone (v1.22.13 guarded path). */
     fun startAudioRecording() = capture.startAudioRecording()

@@ -38,11 +38,37 @@ private const val PHOTO_WAIT_TIMEOUT_MS = 90_000L
  *  photo was still in flight; the kid's late write then landed on a doc
  *  nobody listened to (an orphaned encrypted photo in the cloud until the
  *  next sweep / the 26 h TTL — a privacy-contract window AND a lost photo).
- *  60 s covers the single-attempt case; a second attempt only happens
- *  after a genuine failure, which is the 90 s ceiling + nudge ladder's
- *  job. The last-chance read at fire time (see the grace timer) catches
- *  the landed-but-starved-listener shape too. */
-private const val PHOTO_GRACE_MS = 60_000L
+ *  v1.23.51 (SNR-2): 60 s -> 100 s. The 60 s figure only covered the
+ *  SINGLE-attempt case; the kid's upload ladder is 2 attempts x 45 s +
+ *  1 s retry delay = a 91 s worst-case window that starts almost exactly
+ *  when the FRONT photo lands here (the kid joins the back upload on the
+ *  front upload's completion — CameraService), i.e. when this grace
+ *  starts. A back photo whose attempt-1 timed out and attempt-2 succeeded
+ *  landed at 61-91 s — after the 60 s grace had already finalized
+ *  "missing" and wiped. 91 s + the marker path's 2.5 s drain + listener
+ *  latency slack -> 100 s. The marker observer is event-driven and
+ *  finishes the healthy case in ~3 s, so only OLD kids (<= v1.19.6, no
+ *  marker) ever feel the longer wait — and they now get the photo
+ *  instead of a false verdict. The last-chance read at fire time (see
+ *  the grace timer) catches the landed-but-starved-listener shape too. */
+private const val PHOTO_GRACE_MS = 100_000L
+
+/**
+ * v1.23.51 (SNR-1): the pure decision core of deliverPhotos' re-entry
+ * guard — is there any lens in this delivery that this attempt has not
+ * already saved? Extracted as a top-level pure function so the exact
+ * field shape that produced the false "could not be decoded" verdicts
+ * (the marker write re-emitting (front, null) after the front photo
+ * latched: front != null but frontSaved == true) is pinned by a unit
+ * test — the controller itself is Android-entangled and had ZERO test
+ * coverage when the bug shipped.
+ */
+internal fun hasNewPhotoLens(
+    front: String?,
+    back: String?,
+    frontSaved: Boolean,
+    backSaved: Boolean,
+): Boolean = (front != null && !frontSaved) || (back != null && !backSaved)
 
 /**
  * =============================================================================
@@ -107,6 +133,13 @@ internal class SenderCaptureController(
      *  re-tap protection and a hard wait ceiling. */
     private var activeAudioSignalId: String? = null
     private var audioGate: Job? = null
+
+    /** v1.23.51 (SNR-3): devices whose pending capture payloads this
+     *  ViewModel instance already recovered — the target collect can
+     *  re-fire for the same device; the recovery pass runs once per
+     *  device per screen life (a NEW pending capture that lands while
+     *  this screen is open is handled by the live observers). */
+    private val recoveredDevices = java.util.Collections.synchronizedSet(HashSet<String>())
 
     fun startAudioRecording() {
         if (readState().targetDeviceId.isBlank()) return
@@ -291,8 +324,25 @@ internal class SenderCaptureController(
          * (the LIVE listener right below, the ceiling ladder further down)
          * — Kotlin local functions resolve textually.
          */
-        suspend fun deliverPhotos(front: String?, back: String?) {
-            if (front == null && back == null) return
+        suspend fun deliverPhotos(front: String?, back: String?): Boolean {
+            // v1.23.51 (SNR-1): the re-entry guard. This body is shared by
+            // FOUR call sites — the live images listener, the completion
+            // marker's drain read, the grace timer's last-chance read and
+            // the 90 s ceiling / nudge ladder — and every doc change
+            // re-emits the WHOLE images map (the kid's photoSetComplete
+            // marker write re-emits map(front, null) right after the
+            // front photo latched). The old body folded "nothing new
+            // arrived" into the same else branch as "a payload could not
+            // be decoded", so a single-lens failure finalized the owner's
+            // screen with the FALSE "Photos received but could not be
+            // decoded" ~2 s after the front photo had decoded, saved and
+            // displayed FINE — and cancelled the gate before the honest
+            // per-lens verdict (photoSetComplete + back_capture_failed)
+            // could land. Nothing-new is now a silent no-op (returns
+            // false) and the caller keeps its own honest ladder; the
+            // decode-failure branch below is only reachable when a NEW
+            // payload genuinely failed to decode.
+            if (!hasNewPhotoLens(front, back, frontSaved.get(), backSaved.get())) return false
             // OWNER PRIVACY: decode (encrypted or legacy-plain), keep ONE
             // local copy on THIS phone, then wipe the cloud copy at the
             // end of the set (see finish()).
@@ -332,7 +382,7 @@ internal class SenderCaptureController(
                         "space and try again.",
                     error = true, wipe = false,
                 )
-                return
+                return true
             }
             if (frontBytes != null || backBytes != null) {
                 updateState { it.copy(
@@ -379,8 +429,14 @@ internal class SenderCaptureController(
                             val lateFront = last?.frontImageBase64
                             val lateBack = last?.backImageBase64
                             if (lateFront != null || lateBack != null) {
+                                // v1.23.51 (SNR-1): NO unconditional early
+                                // return — a no-op deliverPhotos (both
+                                // lenses already latched, the missing lens
+                                // never came) must FALL THROUGH to the
+                                // honest verdicts below, not exit silently
+                                // and leave the attempt unfinished.
                                 deliverPhotos(lateFront, lateBack)
-                                return@launch
+                                if (finished.get()) return@launch
                             }
                             if (last?.photoSetComplete == true) {
                                 finish(
@@ -394,7 +450,11 @@ internal class SenderCaptureController(
                     }
                 }
             } else {
-                // A payload arrived but could not be decoded at all —
+                // v1.23.51 (SNR-1): reachable ONLY when a NEW payload was
+                // present and none of the new payloads decoded — the
+                // honest decode-failure verdict this branch always
+                // claimed to be. (The re-entry no-op shape returned at
+                // the top of the function.)
                 // v1.21.5 (audit N4): do NOT wipe. The cloud copy is
                 // the ONLY version; the usual cause is a transient key
                 // gap (already retried inside decodePayloadWithKeyRetry)
@@ -406,6 +466,7 @@ internal class SenderCaptureController(
                     error = true, wipe = false,
                 )
             }
+            return true
         }
 
         // Photos — progressive display; the listener stays alive for the
@@ -508,8 +569,11 @@ internal class SenderCaptureController(
                 back = once?.backImageBase64
             }
             if (front != null || back != null) {
+                // v1.23.51 (SNR-1): same no-op rule as the grace timer —
+                // keep this ladder's honest status / marker checks and
+                // nudge rounds unless the delivery actually finished it.
                 deliverPhotos(front, back)
-                return@launch
+                if (finished.get()) return@launch
             }
             val st = once?.status?.lowercase()
             if (st == SignalStatus.failed.name || st == SignalStatus.expired.name) {
@@ -555,8 +619,12 @@ internal class SenderCaptureController(
                 front = once?.frontImageBase64
                 back = once?.backImageBase64
                 if (front != null || back != null) {
+                    // v1.23.51 (SNR-1): same no-op rule — one new lens
+                    // delivered but the set incomplete means KEEP
+                    // watching (the next round may bring the other lens);
+                    // a finished attempt exits here.
                     deliverPhotos(front, back)
-                    return@launch
+                    if (finished.get()) return@launch
                 }
                 val stNudge = once?.status?.lowercase()
                 if (stNudge == SignalStatus.failed.name ||
@@ -572,6 +640,16 @@ internal class SenderCaptureController(
                     )
                     return@launch
                 }
+            }
+            // v1.23.51 (SNR-1): state-aware final verdict. If ANY photo
+            // latched during this attempt (slow lens, starved listener —
+            // a ladder above delivered it but the set never completed),
+            // the honest close-out is the per-lens summary + wipe, NEVER
+            // "No photos arrived": that text is reserved for the kid that
+            // truly stayed silent.
+            if (readState().frontImageBase64 != null || readState().backImageBase64 != null) {
+                finish(missingPhotoNote(null, null), error = false, wipe = true)
+                return@launch
             }
             finish(
                 "No photos arrived — the phone stayed silent through " +
@@ -1025,6 +1103,117 @@ internal class SenderCaptureController(
                 error = true,
             )
         }
+    }
+
+    // =====================================================================
+    // v1.23.51 (SNR-3): REOPEN RECOVERY for pending capture payloads.
+    //
+    // The capture observers are ViewModel-scoped: the moment the owner
+    // leaves the Sender screen (or the app process recycles in the
+    // background), every observer gate dies and NOBODY listens for the
+    // kid's upload. The kid did its job — photo captured, uploaded,
+    // retried past the network hiccup — but the payload sat in Firestore
+    // unconsumed until the next capture's clearPrevious* privacy sweep or
+    // the 26 h TTL cron deleted it. Call recordings got CallRecSync.
+    // syncOnce ("internet pele shob receive kore cloud theke delete kore
+    // dey") and reports got findRecentReportSignal; captures were the
+    // last payload family without this contract. The ViewModel calls
+    // [recoverPendingCaptureResults] every time the target device changes
+    // (restore at init, or the owner picks another phone); this pass
+    // looks up that device's newest unconsumed snapshot / screenshot /
+    // audio doc, decodes + CHECKED-saves it locally and only then wipes
+    // the cloud fields — the N4/N5 privacy contract end to end.
+    // =====================================================================
+
+    /**
+     * One bounded recovery pass for [deviceId] — see the block comment
+     * above. Safe to call repeatedly: [recoveredDevices] dedupes per
+     * screen life, every step is runCatching-bounded, and the UI write
+     * (unlike the local save + cloud wipe) is skipped while a fresh
+     * capture attempt owns the media slots.
+     */
+    fun recoverPendingCaptureResults(deviceId: String) {
+        if (deviceId.isBlank()) return
+        if (!recoveredDevices.add(deviceId)) return
+        scope.launch(Dispatchers.IO) {
+            // PHOTOS — the newest snapshot doc still carrying either lens.
+            runCatching {
+                app.firestoreRepository.findPendingMediaPayload(
+                    deviceId, SignalType.snapshot, "frontImageBase64", "backImageBase64",
+                )
+            }.getOrNull()?.let { pending ->
+                var savedAny = false
+                pending.fields["frontImageBase64"]?.let { raw ->
+                    decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { bytes ->
+                        if (OwnerMediaStore.saveFront(app, bytes)) {
+                            savedAny = true
+                            showRecoveredMedia { it.copy(frontImageBase64 = toPlainBase64(bytes)) }
+                        }
+                    }
+                }
+                pending.fields["backImageBase64"]?.let { raw ->
+                    decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { bytes ->
+                        if (OwnerMediaStore.saveBack(app, bytes)) {
+                            savedAny = true
+                            showRecoveredMedia { it.copy(backImageBase64 = toPlainBase64(bytes)) }
+                        }
+                    }
+                }
+                if (savedAny) {
+                    // Checked-save-before-wipe: only a payload this phone
+                    // actually saved leaves the cloud.
+                    runCatching { app.firestoreRepository.clearSignalImageFields(pending.signalId) }
+                }
+            }
+            // SCREENSHOT — same contract, single field.
+            runCatching {
+                app.firestoreRepository.findPendingMediaPayload(
+                    deviceId, SignalType.screenshot, "screenshotBase64",
+                )
+            }.getOrNull()?.let { pending ->
+                pending.fields["screenshotBase64"]?.let { raw ->
+                    decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { bytes ->
+                        if (OwnerMediaStore.saveScreenshot(app, bytes)) {
+                            showRecoveredMedia { it.copy(screenshotBase64 = toPlainBase64(bytes)) }
+                            runCatching {
+                                app.firestoreRepository.clearSignalScreenshotField(pending.signalId)
+                            }
+                        }
+                    }
+                }
+            }
+            // AMBIENT AUDIO — same contract, audio sniff.
+            runCatching {
+                app.firestoreRepository.findPendingMediaPayload(
+                    deviceId, SignalType.record_audio, "audioBase64",
+                )
+            }.getOrNull()?.let { pending ->
+                pending.fields["audioBase64"]?.let { raw ->
+                    decodePayloadWithKeyRetry(raw)?.takeIf { plausibleAudioBytes(it) }?.let { bytes ->
+                        if (OwnerMediaStore.saveAudio(app, bytes)) {
+                            showRecoveredMedia { it.copy(audioBase64 = toPlainBase64(bytes)) }
+                            runCatching {
+                                app.firestoreRepository.clearSignalAudioField(pending.signalId)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * The recovery's UI write — quiet (no resultText clobbering: the
+     * CallRecSync vault-hydrate pattern) and never on top of a capture
+     * attempt the user just started: a mid-flight attempt owns the result
+     * line and the media slots. The local save + cloud wipe already
+     * happened by the time this runs; only the on-screen reveal waits for
+     * a quiet moment (the next reopen shows it from the vault).
+     */
+    private fun showRecoveredMedia(mut: (SenderUiState) -> SenderUiState) {
+        val s = readState()
+        if (s.sending || s.isTakingSnapshot || s.isTakingScreenshot || s.isRecordingAudio) return
+        updateState(mut)
     }
 
     /**

@@ -45,9 +45,19 @@ object SignalClock {
      * Feed one server/infrastructure clock sample (epoch ms). Cheap
      * (two volatile writes) — call on EVERY FCM message; newer samples
      * simply re-anchor (drift correction).
+     *
+     * v1.23.51 (SNR-5): MONOTONIC anchor. A push that sat in Doze for
+     * hours carries a sentTime far in the PAST; re-anchoring on it would
+     * drag nowMs() backward and make fresh signals look expired again
+     * (the exact disease this object cures). A sample older than the
+     * current anchor is now ignored — only forward movement is accepted.
+     * Direction-safe either way: with the guard, delayed pushes leave the
+     * newer extrapolation in place.
      */
     fun onServerTime(serverMs: Long) {
         if (serverMs <= 0L) return
+        val current = anchorServerMs
+        if (current > 0L && serverMs < current) return
         anchorServerMs = serverMs
         anchorNanos = System.nanoTime()
     }
@@ -64,5 +74,12 @@ object SignalClock {
         val deltaMs = (System.nanoTime() - anchorNanos) / 1_000_000L
         if (deltaMs < 0L) return System.currentTimeMillis() // clock weirdness — stand down
         return s + deltaMs
+    }
+
+    /** v1.23.51 (SNR-5): test-only — the anchor is process-wide singleton
+     *  state; unit tests need a clean slate between cases. */
+    fun resetForTest() {
+        anchorServerMs = 0L
+        anchorNanos = 0L
     }
 }

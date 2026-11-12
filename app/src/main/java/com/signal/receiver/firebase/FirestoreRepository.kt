@@ -29,6 +29,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import org.json.JSONObject
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.distinctUntilChanged
 import com.signal.receiver.util.CallRec
 import com.signal.receiver.util.LiveStream
 
@@ -200,20 +201,25 @@ class FirestoreRepository(
         // there hides exactly that).
         var reg: com.google.firebase.firestore.ListenerRegistration? = null
         launch {
-            var attempts = 0
-            while (!isClosedForSend && attempts < 6) {
+            // v1.23.51 (SNR-5): an AtomicInteger — the old plain Int was
+            // reset (attempts = 0) on the Firestore listener thread and
+            // read/incremented on this coroutine. Benign in practice (the
+            // worst case was one extra backoff step), but the ladder is
+            // now actually exact across both threads.
+            val attempts = java.util.concurrent.atomic.AtomicInteger(0)
+            while (!isClosedForSend && attempts.get() < 6) {
                 val died = CompletableDeferred<Unit>()
                 val r = docRef.addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         Log.w(
                             "FirestoreRepository",
-                            "observer error (attach " + (attempts + 1) + "/6): " +
+                            "observer error (attach " + (attempts.get() + 1) + "/6): " +
                                 error.message + " — re-attaching"
                         )
                         died.complete(Unit)
                         return@addSnapshotListener
                     }
-                    attempts = 0 // healthy traffic resets the backoff ladder
+                    attempts.lazySet(0) // healthy traffic resets the backoff ladder
                     if (snapshot != null && snapshot.exists()) {
                         transform(snapshot)?.let {
                             if (!trySend(it).isSuccess) {
@@ -229,9 +235,9 @@ class FirestoreRepository(
                 died.await() // parks until an error kills THIS attach
                 r.remove()
                 if (reg === r) reg = null
-                attempts++
-                if (attempts < 6 && !isClosedForSend) {
-                    delay(500L shl attempts) // 1 s, 2 s, 4 s, 8 s, 16 s
+                val n = attempts.incrementAndGet()
+                if (n < 6 && !isClosedForSend) {
+                    delay(500L shl n) // 1 s, 2 s, 4 s, 8 s, 16 s
                 }
             }
             if (!isClosedForSend) {
@@ -712,6 +718,17 @@ class FirestoreRepository(
         if (kidRole) error("kid-role sessions cannot send owner commands")
 
         val signalId = fs.collection(Constants.FS_COLLECTION_SIGNALS).document().id
+        // v1.23.51 (SNR-4): createdAt is SERVER-STAMPED. The old
+        // Timestamp.now() rode the OWNER's wall clock — an owner phone
+        // >24 h behind made every signal look older than the 24 h TTL to
+        // the kid (sentTime - createdAt > TTL) and the ENTIRE command
+        // stream silently dropped as "expired". serverTimestamp() is
+        // resolved by Firestore at commit, so both ends of every expiry
+        // comparison (the FCM path's sentTime, the fallback listener's
+        // SignalClock anchor, the Worker's 26 h TTL cron) are
+        // infrastructure clocks. RealtimeSignaling has stamped its docs
+        // this way since v1.19.3; reads never see the pending sentinel
+        // because docs only exist once committed.
         val payload = mapOf(
             "signalId" to signalId,
             "title" to title.take(Constants.MAX_TITLE_LENGTH),
@@ -720,7 +737,7 @@ class FirestoreRepository(
             Constants.FS_FIELD_TARGET_DEVICE_ID to targetDeviceId,
             "senderUid" to uid,
             "senderName" to (senderName ?: auth.currentUser?.displayName ?: "owner"),
-            Constants.FS_FIELD_CREATED_AT to Timestamp.now(),
+            Constants.FS_FIELD_CREATED_AT to FieldValue.serverTimestamp(),
             Constants.FS_FIELD_STATUS to SignalStatus.sent.name.lowercase(),
             "expiresAt" to Timestamp(java.util.Date(System.currentTimeMillis() + Constants.SIGNAL_TTL_MS)),
         )
@@ -815,7 +832,7 @@ class FirestoreRepository(
             Constants.FS_FIELD_TARGET_DEVICE_ID to targetDeviceId,
             "senderUid" to uid,
             "senderName" to "owner",
-            Constants.FS_FIELD_CREATED_AT to Timestamp.now(),
+            Constants.FS_FIELD_CREATED_AT to FieldValue.serverTimestamp(), // v1.23.51 (SNR-4): owner-clock-free, see sendSignal
             Constants.FS_FIELD_STATUS to SignalStatus.sent.name.lowercase(),
             "expiresAt" to Timestamp(java.util.Date(System.currentTimeMillis() + Constants.SIGNAL_TTL_MS)),
             // RSA-2048/OAEP ciphertext, base64 — ONLY the target phone's
@@ -1204,13 +1221,20 @@ class FirestoreRepository(
     fun observeSignalImages(signalId: String): kotlinx.coroutines.flow.Flow<Map<String, String?>> =
         // v1.22.5 (audit dedup): shared [observeDoc] skeleton; keeps the
         // old conditional emit (only when a photo actually landed).
+        // v1.23.51 (SNR-1): value-dedup — every doc change re-runs this
+        // transform, so the kid's photoSetComplete marker write re-emitted
+        // the SAME map(front, back) the photos listener had already
+        // delivered (plus one re-emission per supervised re-attach on a
+        // flaky network). The map comparison is cheap and the duplicate
+        // emissions were pure churn: a 440 KB-payload decode dispatch on
+        // the collector for a photo it already owns.
         observeDoc(signalDocRef(signalId)) { snapshot ->
             val front = snapshot.getString("frontImageBase64")
             val back = snapshot.getString("backImageBase64")
             if (front != null || back != null) {
                 mapOf("front" to front, "back" to back)
             } else null
-        }
+        }.distinctUntilChanged()
 
     /**
      * v1.19.7: per-lens photo-set outcome written by the kid once BOTH
@@ -1692,6 +1716,56 @@ class FirestoreRepository(
                 terminal = status == "failed" || status == "expired",
                 payload = doc.getString(payloadField),
             )
+        }
+        null
+    }.getOrNull()
+
+    /**
+     * v1.23.51 (SNR-3): the newest not-yet-consumed MEDIA payload doc of a
+     * capture type — the recovery twin of [findRecentReportSignal] (same
+     * indexed query shape: targetDeviceId + type + createdAt DESC, same
+     * 12-doc window, same bounded-RPC + graceful-null contract).
+     *
+     * WHY: a snapshot / screenshot / ambient-audio that lands while the
+     * owner's Sender screen is closed (or after the owner stopped waiting)
+     * sits in Firestore unconsumed — the payload fields stay filled, the
+     * cloud copy is never wiped, and the next capture's clearPrevious*
+     * privacy sweep (or the 26 h TTL cron) deletes it: "functionally lost"
+     * while the kid did its job. findRecentReportSignal fixed this shape
+     * for reports in v1.10.7 and CallRecSync.syncOnce for call recordings;
+     * captures were the last payload family without a reopen-recovery
+     * path. The caller decodes + CHECKED-saves locally and only then wipes
+     * the doc's payload fields — the N4/N5 privacy contract.
+     *
+     * "Pending" = ANY of [fields] still present on the doc (a consumed
+     * doc has its payload fields wiped by the owner; older pending docs
+     * were swept by the next capture's privacy sweep, so the newest
+     * doc-with-payload is THE pending one).
+     */
+    data class PendingMediaPayload(
+        val signalId: String,
+        val fields: Map<String, String?>,
+    )
+
+    suspend fun findPendingMediaPayload(
+        targetDeviceId: String,
+        type: SignalType,
+        vararg fields: String,
+    ): PendingMediaPayload? = runCatching {
+        val snapshot = withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
+                .whereEqualTo(Constants.FS_FIELD_TYPE, type.name.lowercase())
+                .orderBy(Constants.FS_FIELD_CREATED_AT, com.google.firebase.firestore.Query.Direction.DESCENDING)
+                .limit(12)
+                .get()
+                .await()
+        }
+        for (doc in snapshot.documents) {
+            val present = fields.associateWith { doc.getString(it) }
+            if (present.values.any { it != null }) {
+                return PendingMediaPayload(doc.id, present)
+            }
         }
         null
     }.getOrNull()
