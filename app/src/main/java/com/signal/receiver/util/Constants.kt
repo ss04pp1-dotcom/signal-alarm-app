@@ -214,6 +214,31 @@ object Constants {
      */
     const val REC_BRIDGE_WRITE_URL =
         "https://signal-alarm-push.salman61902.workers.dev/api/rec-bridge/write"
+    /**
+     * v1.23.59 (RT-D) — THE SIGNALS + PRESENCE LANES of the HTTPS bridge.
+     * The 2026-11-13 field report on v1.23.58: a screenshot completes in
+     * 1-3 s locally, then the RESULT write rides the same dead gRPC
+     * channel (25 s stall -> kick -> 10 s stall -> upload timeout, the
+     * JPEG dies in the kid's memory); catch-up's page-0 query is
+     * direct-only (an FCM-held ROM waits for the 15-min heartbeat); and
+     * the heartbeat's lastSeen write has NO lane at all when the device
+     * doc exists in paired state (pair/register answers 409 device_exists
+     * by design) — so lastSeen froze and the owner's CHECK banner said
+     * "phone is deeply asleep" while the phone was awake and capture-fine.
+     * These three plain-HTTPS routes are the out-of-band cures:
+     * /api/sig-bridge/write posts the kid's result fields on ITS OWN
+     * command doc (encrypted payloads, mediaFieldsBounded caps mirrored),
+     * /api/sig-bridge/pending polls the newest 50 commands addressed to
+     * this did (dispatch fields only), /api/dev-bridge/write refreshes the
+     * caller's OWN device-doc liveness with a server-stamped lastSeen.
+     * All three are FALLBACK-only — the healthy path never pays the hop.
+     */
+    const val SIG_BRIDGE_WRITE_URL =
+        "https://signal-alarm-push.salman61902.workers.dev/api/sig-bridge/write"
+    const val SIG_BRIDGE_PENDING_URL =
+        "https://signal-alarm-push.salman61902.workers.dev/api/sig-bridge/pending"
+    const val DEV_BRIDGE_WRITE_URL =
+        "https://signal-alarm-push.salman61902.workers.dev/api/dev-bridge/write"
 
     // v1.21.10 (audit H): RT_STALE_SKIP_MS REMOVED — dead since v1.19.3,
     // when the realtime staleness checks went CLOCK-FREE (they read the

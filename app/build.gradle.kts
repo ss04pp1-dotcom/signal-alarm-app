@@ -1114,8 +1114,27 @@ android {
         //      "deeply asleep" about a phone that just worked). Both
         //      phones should update (the kid side carries the fix; the
         //      owner's existing nudge ladder finally gets a recovery leg).
-        versionCode = 176
-        versionName = "1.23.58"
+        // v1.23.59 (RT-D — THE BRIDGE BECOMES THE LANE): the 2026-11-13
+        //      field report on v1.23.58 closed the RT-C gap analysis —
+        //      the kid could READ the session and REPORT its death over
+        //      the HTTPS bridge, but publishOffer / addKidCandidates /
+        //      setKidIce were DIRECT-ONLY, so a gRPC-dead session could
+        //      never complete; the screenshot/photo/audio RESULT writes
+        //      rode the dead channel into upload-timeout; catch-up's
+        //      page-0 query had no HTTPS lane; and the heartbeat's
+        //      lastSeen had NO lane at all when the paired doc 409s the
+        //      pairing channel (the false "phone is deeply asleep").
+        //      This release makes the bridge the lane everywhere:
+        //      D1 offer/kidIce/candidate appends (atomic, kid-aware-9
+        //      caps mirrored, rate limit 60->150), D2 the sig-bridge
+        //      result writes (screenshot ladder 25+10 -> 20+8+bridge 12,
+        //      photos, audio, honest failures, photo-set marker),
+        //      D3 the sig-bridge/pending catch-up fallback, D4 the
+        //      dev-bridge presence refresh (server-stamped lastSeen).
+        //      BOTH phones must update: the kid carries the lanes, the
+        //      owner's CHECK banner + wait cards read the honest state.
+        versionCode = 177
+        versionName = "1.23.59"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -336,10 +336,24 @@ class AudioService : LifecycleService() {
                     // single payload); a timeout takes the SAME
                     // queueForRetry path as a thrown failure — the SDK's own
                     // offline queue may still deliver the write later.
-                    val result = withTimeoutOrNull(60_000L) {
+                    // v1.23.59 (RT-D): 60 s direct + a 60 s BRIDGE attempt
+                    // before queueing — the 2026-11-13 class (capture fine,
+                    // gRPC channel black-holed) used to park honest audio
+                    // in the retry queue while the owner waited.
+                    val direct = withTimeoutOrNull(60_000L) {
                         app.firestoreRepository.updateSignalAudio(signalId, base64)
                     }
-                    if (result == null || result.isFailure) {
+                    var uploaded = direct != null && direct.isSuccess
+                    if (!uploaded) {
+                        val viaBridge = withTimeoutOrNull(60_000L) {
+                            app.firestoreRepository.updateSignalAudioViaBridge(signalId, base64)
+                        }
+                        if (viaBridge != null && viaBridge.isSuccess) {
+                            uploaded = true
+                            Log.i(TAG, "Audio uploaded via HTTPS bridge for $signalId (direct channel stalled)")
+                        }
+                    }
+                    if (!uploaded) {
                         // The Firestore write itself threw (auth hiccup, disk
                         // issue…). Keep the audio in a durable file queue and
                         // retry automatically once the network is healthy —

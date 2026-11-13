@@ -622,7 +622,12 @@ class RealtimeService : LifecycleService() {
         // only loses this optimization, never the session.
         if (ownTurnJson != null) {
             eScope.launch {
-                runCatching { RealtimeSignaling.setKidIce(sessionId, ownTurnJson) }
+                // v1.23.59 (RT-D): resilient — the kidIce share now falls
+                // back to the HTTPS bridge when the direct write rides a
+                // dead channel (the owner-relay=0 rescue used to die with
+                // the same stall that killed the session it was meant to
+                // cure).
+                runCatching { RealtimeSignaling.setKidIceResilient(sessionId, ownTurnJson) }
                     .onFailure { Log.w(TAG, "kidIce share failed: ${it.message}") }
             }
         }
@@ -850,7 +855,15 @@ class RealtimeService : LifecycleService() {
                             var lastErr: String? = null
                             var published = false
                             for (attempt in 1..3) {
-                                val res = RealtimeSignaling.publishOffer(sessionId, sdp)
+                                // v1.23.59 (RT-D): resilient — each ladder
+                                // attempt is direct-first with the HTTPS
+                                // bridge as the fallback lane, so a
+                                // gRPC-dead kid can now DELIVER its offer
+                                // (the 2026-11-13 report showed the honest
+                                // "offer publish attempt 1/3 failed" diag
+                                // reaching the owner through the very bridge
+                                // that refused to carry the offer itself).
+                                val res = RealtimeSignaling.publishOfferResilient(sessionId, sdp)
                                 if (res.isSuccess) {
                                     published = true
                                     break
@@ -1575,7 +1588,14 @@ class RealtimeService : LifecycleService() {
                     var sent = false
                     var attempt = 0
                     while (!sent && attempt < 3) {
-                        val res = RealtimeSignaling.addKidCandidates(sessionId, batch.toList())
+                        // v1.23.59 (RT-D): resilient — the batch flush now
+                        // falls back to the HTTPS bridge (atomic candidate
+                        // append on the Worker) when the direct arrayUnion
+                        // rides a dead channel; a lost candidate write is a
+                        // lost ICE pair, and the 2026-11-13 report showed
+                        // the kid's 27 relay candidates never making it to
+                        // a session whose gRPC channel had died.
+                        val res = RealtimeSignaling.addKidCandidatesResilient(sessionId, batch.toList())
                         sent = res.isSuccess
                         if (!sent) {
                             attempt++

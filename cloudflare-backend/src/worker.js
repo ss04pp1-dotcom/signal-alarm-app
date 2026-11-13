@@ -535,6 +535,27 @@ async function fsCreateDocOnly(projectId, token, path, fields) {
   throw new Error('firestore_create_failed: ' + res.status + ' ' + (await res.text()).slice(0, 200));
 }
 
+/** v1.23.59 (RT-D): raw Firestore :commit — carries one or more Write
+ * objects verbatim (update + updateMask + transform + currentDocument).
+ * This is the only primitive that can express appendMissingElements (the
+ * server-side arrayUnion the kid's candidate flush needs), and the only
+ * one that can combine a field update with a transform in ONE atomic
+ * write. Throws on any non-2xx (the caller maps to 500). */
+async function fsCommitWrites(projectId, token, writes) {
+  const res = await fetch(
+    'https://firestore.googleapis.com/v1/projects/' +
+      encodeURIComponent(projectId) + '/databases/(default)/documents:commit',
+    {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ writes }),
+    }
+  );
+  if (!res.ok) {
+    throw new Error('firestore_commit_failed: ' + res.status + ' ' + (await res.text()).slice(0, 200));
+  }
+}
+
 /**
  * v1.19.1 — run a Firestore structured query (equality filters only in our
  * usage, so the auto single-field indexes serve it — no composite index
@@ -2252,11 +2273,37 @@ async function handlePairReport(request, env) {
 //   • App Check + per-did rate limit, same as the pairing routes.
 // ---------------------------------------------------------------------------
 
-const RT_BRIDGE_LIMIT = 60; // per 5 min per did (A3 poll ~8 reads + watchdog ~5 + a few writes)
+// v1.23.59 (RT-D): 60 -> 150 per 5 min. The bridge is now the FULL
+// rescue lane, not just the death report: a dead-channel 10-min realtime
+// session rides it for ~40 A3-poll reads + ~20 candidate flushes + the
+// diag/status/offer/ice writes ≈ 70 calls — the old 60 cap would have
+// rate-limited the rescue MID-SESSION, killing the cure with the very
+// mechanism built to deliver it. 150 covers the session plus the
+// sig-bridge-independent recovery traffic with headroom (the sig-bridge
+// and dev-bridge routes keep their OWN per-did limiters).
+const RT_BRIDGE_LIMIT = 150; // per 5 min per did
 const RT_BRIDGE_WINDOW_MS = 5 * 60 * 1000;
-/** The ONLY fields a kid may write through the bridge, with their
- * kid-aware-9 rules caps (strictly less-than, mirroring the rules). */
-const RT_BRIDGE_WRITABLE = { kidDiag: 2000, status: 40, stopReason: 600 };
+/** The kid-writable STRING fields, with their kid-aware-9 rules caps
+ * (strictly less-than, mirroring the rules). v1.23.59 (RT-D) adds
+ * offerSdp + kidIce — the two signaling payloads whose direct-only
+ * writes were the reason a gRPC-dead kid could report its own death but
+ * never deliver its offer (the bridge carried the death report, not the
+ * rescue). kidCandidates is handled separately below (array append). */
+const RT_BRIDGE_WRITABLE = {
+  kidDiag: 2000,
+  status: 40,
+  stopReason: 600,
+  offerSdp: 24000,
+  kidIce: 4000,
+};
+/** v1.23.59 (RT-D): the candidate-append contract — mirrors the rules'
+ * kidCandidates list bound (< 128 entries AFTER the merge, exactly the
+ * arrayUnion semantics appendMissingElements applies) with a per-entry
+ * size the honest app stays far under (a real ICE candidate line is
+ * < 300 chars) and a per-call batch bound (the flush loop batches ~8-16). */
+const RT_BRIDGE_CAND_MAX = 128; // rules: merged list size < 128
+const RT_BRIDGE_CAND_ENTRY_MAX = 2048;
+const RT_BRIDGE_CAND_BATCH_MAX = 64;
 
 async function handleRtBridgeSession(request, env) {
   if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
@@ -2342,9 +2389,17 @@ async function handleRtBridgeWrite(request, env) {
   if (!sessionId || typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
     return json({ error: 'Invalid sessionId' }, 400);
   }
-  // ONLY the three kid-owned report fields are accepted; anything else in
-  // the body (answerSdp, ownerCandidates, ...) is ignored — the schema
+  // ONLY the kid-owned report/signaling fields are accepted; anything else
+  // in the body (answerSdp, ownerCandidates, ...) is ignored — the schema
   // below is the whole write surface, so the bridge cannot forge signaling.
+  // v1.23.59 (RT-D): the surface now includes the kid's OWN signaling
+  // payloads (offerSdp / kidIce / kidCandidates) — the rules let a kid
+  // write exactly these fields on ITS session doc (targetDid-bound,
+  // owner-owned fields frozen), so the bridge stays at the SAME security
+  // level as the direct path it rescues. The offer/ice writes are plain
+  // field PATCHes; the candidate append is an atomic :commit with
+  // appendMissingElements (the server-side arrayUnion — dedup included)
+  // plus the merged-size bound the rules enforce.
   const fields = {};
   for (const key of Object.keys(RT_BRIDGE_WRITABLE)) {
     if (body[key] !== undefined && body[key] !== null) {
@@ -2355,7 +2410,23 @@ async function handleRtBridgeWrite(request, env) {
       fields[key] = body[key];
     }
   }
-  if (Object.keys(fields).length === 0) {
+  // kidCandidates: an ARRAY of strings, appended atomically.
+  let candBatch = null;
+  if (body.kidCandidates !== undefined && body.kidCandidates !== null) {
+    if (!Array.isArray(body.kidCandidates) || body.kidCandidates.length === 0) {
+      return json({ error: 'bad_field: kidCandidates' }, 400);
+    }
+    if (body.kidCandidates.length > RT_BRIDGE_CAND_BATCH_MAX) {
+      return json({ error: 'bad_field: kidCandidates (batch too large)' }, 400);
+    }
+    for (const c of body.kidCandidates) {
+      if (typeof c !== 'string' || c.length === 0 || c.length >= RT_BRIDGE_CAND_ENTRY_MAX) {
+        return json({ error: 'bad_field: kidCandidates' }, 400);
+      }
+    }
+    candBatch = body.kidCandidates;
+  }
+  if (Object.keys(fields).length === 0 && candBatch === null) {
     return json({ error: 'nothing_to_write' }, 400);
   }
   try {
@@ -2364,6 +2435,69 @@ async function handleRtBridgeWrite(request, env) {
     const doc = await fsGetDoc(pid, token, 'rt_sessions/' + encodeURIComponent(sessionId));
     if (!doc || doc.targetDid !== verdict.did) {
       return json({ error: 'not_found' }, 404);
+    }
+    if (candBatch !== null) {
+      // The rules bound the MERGED list (< 128). appendMissingElements is
+      // set-union semantics, so the merged size is |existing ∪ batch| —
+      // computable from the doc we just read. A batch that would push the
+      // merged list to the cap is refused the same way the rules refuse
+      // the direct write (an honest session never exceeds ~40 candidates).
+      const existing = Array.isArray(doc.kidCandidates) ? doc.kidCandidates : [];
+      const merged = new Set(existing);
+      for (const c of candBatch) merged.add(c);
+      if (merged.size >= RT_BRIDGE_CAND_MAX) {
+        return json({ error: 'bad_field: kidCandidates (merged list at cap)' }, 400);
+      }
+    }
+    if (candBatch !== null && Object.keys(fields).length > 0) {
+      // ONE atomic write: the plain fields + the candidate append together
+      // (the exact Write the Android SDK produces for update(map + arrayUnion)).
+      const docName = 'projects/' + encodeURIComponent(pid) +
+        '/databases/(default)/documents/rt_sessions/' + encodeURIComponent(sessionId);
+      const wrapped = {};
+      for (const [k, v] of Object.entries(fields)) wrapped[k] = { stringValue: v };
+      await fsCommitWrites(pid, token, [
+        {
+          update: { name: docName, fields: wrapped },
+          updateMask: { fieldPaths: Object.keys(fields) },
+          transform: {
+            document: docName,
+            fieldTransforms: [
+              {
+                fieldPath: 'kidCandidates',
+                appendMissingElements: {
+                  values: candBatch.map((c) => ({ stringValue: c })),
+                },
+              },
+            ],
+          },
+          currentDocument: { exists: true },
+        },
+      ]);
+      return json({ ok: true }, 200);
+    }
+    if (candBatch !== null) {
+      // Pure candidate append — transform-only write (no updateMask means
+      // no field can be clobbered; the doc name is pinned inside transform).
+      const docName = 'projects/' + encodeURIComponent(pid) +
+        '/databases/(default)/documents/rt_sessions/' + encodeURIComponent(sessionId);
+      await fsCommitWrites(pid, token, [
+        {
+          transform: {
+            document: docName,
+            fieldTransforms: [
+              {
+                fieldPath: 'kidCandidates',
+                appendMissingElements: {
+                  values: candBatch.map((c) => ({ stringValue: c })),
+                },
+              },
+            ],
+          },
+          currentDocument: { exists: true },
+        },
+      ]);
+      return json({ ok: true }, 200);
     }
     const wrapped = {};
     for (const [k, v] of Object.entries(fields)) wrapped[k] = { stringValue: v };
@@ -2587,6 +2721,343 @@ async function handleRecBridgeWrite(request, env) {
 }
 
 // ---------------------------------------------------------------------------
+// v1.23.59 (RT-D) — /api/sig-bridge/write + /api/sig-bridge/pending +
+// /api/dev-bridge/write: the signals-and-presence lanes of the bridge.
+//
+// THE FIELD PROBLEM (2026-11-13, the owner's report on v1.23.58): with the
+// kid's Firestore gRPC channel black-holed by the carrier NAT, a
+// screenshot/photo capture completes in 1-3 s locally and then the RESULT
+// write rides the dead channel — 25 s stall -> kick -> 10 s stall ->
+// screenshot_upload_timeout, the owner's card shows failure while the JPEG
+// sits in the kid's memory. Same disease, two more organs: (a) catch-up's
+// page-0 query is direct-only, so an FCM-held ROM waits for the 15-min
+// heartbeat to learn about a command; (b) the heartbeat's lastSeen write
+// has NO lane at all when the doc exists in paired state (pair/register
+// answers 409 device_exists BY DESIGN — it must not race the direct
+// update), so lastSeen freezes and the owner's CHECK banner reports
+// "phone is deeply asleep" while the phone is awake and capture-fine.
+//
+// THE CURE, same as RT-C: plain HTTPS out-of-band, one fresh request per
+// call, only ever as a FALLBACK after the direct write failed.
+//
+// SECURITY (the rules re-implemented, because the service account
+// bypasses them — exactly the rt-bridge/rec-bridge discipline):
+//   • caller MUST be a paired kid session (role:"kid") with a did claim;
+//   • sig-bridge/write: the signal doc's targetDeviceId MUST equal the
+//     caller's did (same-shape 404 for missing/foreign — no oracle), and
+//     ONLY the kid-writable result fields of the rules' mediaFieldsBounded
+//     are accepted: screenshotBase64 / frontImageBase64 / backImageBase64 /
+//     audioBase64 / usageReport / callsReport / notifReport / fileList /
+//     fileDone < 900 000, status < 40, failReason / frontPhotoError /
+//     backPhotoError < 64, photoSetComplete (true only). targetDeviceId,
+//     senderUid, type and every owner-owned field are not even accepted
+//     by the schema. The payload is the app's ENCRYPTED envelope (enc3 /
+//     legacy) — the bridge relays ciphertext, exactly like rec-bridge.
+//   • sig-bridge/pending: the query is pinned to targetDeviceId == the
+//     caller's did (the exact filter the rules make a kid list query
+//     carry), newest-first, limit 50 — and ONLY the dispatch-relevant
+//     fields are returned (id/type/title/message/senderName/createdAt/
+//     status). Payload fields are never echoed: the kid is the RESULT
+//     writer, not the payload reader.
+//   • dev-bridge/write: ONLY the liveness fields of the caller's OWN
+//     device doc (appVersion/net/wifi/batt/chg/perm), with lastSeen +
+//     updatedAt SERVER-STAMPED. Identity and pairing fields (fcmToken,
+//     deviceName, ownerUid, appType, pairAnonUid, accountLinked, ...)
+//     are not accepted by the schema — the pairing channel keeps its
+//     monopoly on those, so the bridge can never race or forge identity.
+//   • App Check + per-did rate limits on every route.
+// ---------------------------------------------------------------------------
+
+const SIG_BRIDGE_LIMIT = 60; // per 5 min per did (writes + pending polls)
+const SIG_BRIDGE_WINDOW_MS = 5 * 60 * 1000;
+const DEV_BRIDGE_LIMIT = 30; // per 5 min per did (heartbeat every ~15 min + wakes)
+const DEV_BRIDGE_WINDOW_MS = 5 * 60 * 1000;
+
+/** The kid-writable signal-result STRING fields with their rules caps
+ * (mediaFieldsBounded, kid-aware-8/10 — strictly less-than). */
+const SIG_BRIDGE_STR = {
+  screenshotBase64: 900000,
+  frontImageBase64: 900000,
+  backImageBase64: 900000,
+  audioBase64: 900000,
+  usageReport: 900000,
+  callsReport: 900000,
+  notifReport: 900000,
+  fileList: 900000,
+  fileDone: 900000,
+  status: 40,
+  failReason: 64,
+  frontPhotoError: 64,
+  backPhotoError: 64,
+};
+
+async function handleSigBridgeWrite(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+  if (verdict.role !== 'kid' || !verdict.did) {
+    return json({ error: 'forbidden: not a paired kid session' }, 403);
+  }
+  if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
+  if (!(await allowRequest(env, 'sigbridge/' + verdict.did, SIG_BRIDGE_LIMIT, SIG_BRIDGE_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  const signalId = body && body.signalId;
+  if (!signalId || typeof signalId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(signalId)) {
+    return json({ error: 'Invalid signalId' }, 400);
+  }
+  // ONLY the kid-writable result fields are accepted (the rules'
+  // mediaFieldsBounded surface); anything else in the body —
+  // targetDeviceId, senderUid, type, deliveredAt … — is ignored: the
+  // schema below is the whole write surface, so the bridge can never
+  // re-target a command or forge owner-only markers.
+  const fields = {};
+  for (const key of Object.keys(SIG_BRIDGE_STR)) {
+    if (body[key] !== undefined && body[key] !== null) {
+      const cap = SIG_BRIDGE_STR[key];
+      if (typeof body[key] !== 'string' || body[key].length === 0 || body[key].length >= cap) {
+        return json({ error: 'bad_field: ' + key }, 400);
+      }
+      fields[key] = body[key];
+    }
+  }
+  // photoSetComplete: boolean true only (the kid marks its own photo set
+  // final; a false write is meaningless and never accepted).
+  if (body.photoSetComplete !== undefined && body.photoSetComplete !== null) {
+    if (body.photoSetComplete !== true) {
+      return json({ error: 'bad_field: photoSetComplete' }, 400);
+    }
+    fields.photoSetComplete = true;
+  }
+  if (Object.keys(fields).length === 0) {
+    return json({ error: 'nothing_to_write' }, 400);
+  }
+  try {
+    const token = await getAccessToken(sa);
+    const pid = sa.project_id;
+    const path = 'signals/' + encodeURIComponent(signalId);
+    const doc = await fsGetDoc(pid, token, path);
+    // Same-shape 404 for "gone" and "not yours" — no registration oracle.
+    if (!doc || doc.targetDeviceId !== verdict.did) {
+      return json({ error: 'not_found' }, 404);
+    }
+    const wrapped = {};
+    for (const [k, v] of Object.entries(fields)) {
+      wrapped[k] = typeof v === 'boolean' ? { booleanValue: v } : { stringValue: v };
+    }
+    await fsPatchFields(pid, token, path, wrapped);
+    return json({ ok: true }, 200);
+  } catch (error) {
+    console.error('sig-bridge/write error:', error && error.message);
+    return json({ error: 'internal_error' }, 500);
+  }
+}
+
+async function handleSigBridgePending(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+  if (verdict.role !== 'kid' || !verdict.did) {
+    return json({ error: 'forbidden: not a paired kid session' }, 403);
+  }
+  if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
+  if (!(await allowRequest(env, 'sigbridge/' + verdict.did, SIG_BRIDGE_LIMIT, SIG_BRIDGE_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  // The deviceId is taken from the TOKEN-side did claim when present and
+  // must MATCH the body's deviceId when one is supplied (both flavors of
+  // the call are the same phone proving the same identity twice).
+  const did = verdict.did;
+  if (body && body.deviceId !== undefined && body.deviceId !== null && body.deviceId !== did) {
+    return json({ error: 'forbidden: deviceId does not match the session' }, 403);
+  }
+  try {
+    const token = await getAccessToken(sa);
+    const pid = sa.project_id;
+    // The EXACT query the rules make a kid's catch-up carry: equality on
+    // targetDeviceId + orderBy createdAt DESC (the app has run this query
+    // since v1.4.0, so the index exists). Newest first, one page of 50 —
+    // the same CATCHUP_QUERY_LIMIT the app uses.
+    const rows = await fsRunQuery(pid, token, {
+      from: [{ collectionId: 'signals' }],
+      where: {
+        compositeFilter: {
+          op: 'AND',
+          filters: [
+            {
+              fieldFilter: {
+                field: { fieldPath: 'targetDeviceId' },
+                op: 'EQUAL',
+                value: { stringValue: did },
+              },
+            },
+          ],
+        },
+      },
+      orderBy: [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }],
+      limit: 50,
+    });
+    // ONLY dispatch-relevant fields are echoed — the app's SignalsListener
+    // parse() consumes exactly these; payload fields (screenshots, photos,
+    // audio, reports) are never returned to the kid through this lane.
+    const signals = [];
+    for (const row of rows) {
+      const f = row.fields || {};
+      const createdAt =
+        typeof f.createdAt === 'string' ? f.createdAt :
+        (f.createdAt && typeof f.createdAt.toISOString === 'function') ?
+          f.createdAt.toISOString() : null;
+      signals.push({
+        signalId: row.id,
+        type: typeof f.type === 'string' ? f.type : '',
+        title: typeof f.title === 'string' ? f.title : '',
+        message: typeof f.message === 'string' ? f.message : '',
+        senderName: typeof f.senderName === 'string' ? f.senderName : null,
+        createdAt,
+        status: typeof f.status === 'string' ? f.status : null,
+      });
+    }
+    return json({ ok: true, signals }, 200);
+  } catch (error) {
+    console.error('sig-bridge/pending error:', error && error.message);
+    return json({ error: 'internal_error' }, 500);
+  }
+}
+
+async function handleDevBridgeWrite(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+  if (verdict.role !== 'kid' || !verdict.did) {
+    return json({ error: 'forbidden: not a paired kid session' }, 403);
+  }
+  if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
+  if (!(await allowRequest(env, 'devbridge/' + verdict.did, DEV_BRIDGE_LIMIT, DEV_BRIDGE_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  const did = verdict.did;
+  if (body && body.deviceId !== undefined && body.deviceId !== null && body.deviceId !== did) {
+    return json({ error: 'forbidden: deviceId does not match the session' }, 403);
+  }
+  // ONLY the liveness fields are accepted. Identity / pairing / push
+  // fields (fcmToken, deviceName, ownerUid, appType, pairAnonUid,
+  // accountLinked, linkPublicKey …) are not in the schema at all — this
+  // route can never race the pairing channel or forge an identity.
+  const str = (v, max) =>
+    (typeof v === 'string' && v.length < max) ? v : null;
+  const appVersion = str(body.appVersion, 40);
+  const net = str(body.net, 20);
+  const wifi = str(body.wifi, 64);
+  if (body.appVersion !== undefined && appVersion === null) {
+    return json({ error: 'bad_field: appVersion' }, 400);
+  }
+  if (body.net !== undefined && net === null) {
+    return json({ error: 'bad_field: net' }, 400);
+  }
+  if (body.wifi !== undefined && wifi === null) {
+    return json({ error: 'bad_field: wifi' }, 400);
+  }
+  let batt = null;
+  if (body.batt !== undefined && body.batt !== null) {
+    if (!Number.isInteger(body.batt) || body.batt < -1 || body.batt > 100) {
+      return json({ error: 'bad_field: batt' }, 400);
+    }
+    batt = body.batt;
+  }
+  let chg = null;
+  if (body.chg !== undefined && body.chg !== null) {
+    if (typeof body.chg !== 'boolean') {
+      return json({ error: 'bad_field: chg' }, 400);
+    }
+    chg = body.chg;
+  }
+  let perm = null;
+  if (body.perm !== undefined && body.perm !== null) {
+    if (typeof body.perm !== 'object' || Array.isArray(body.perm)) {
+      return json({ error: 'bad_field: perm' }, 400);
+    }
+    const keys = Object.keys(body.perm);
+    if (keys.length > 24) return json({ error: 'bad_field: perm' }, 400);
+    const clean = {};
+    for (const k of keys) {
+      if (k.length > 24 || typeof body.perm[k] !== 'boolean') {
+        return json({ error: 'bad_field: perm' }, 400);
+      }
+      clean[k] = body.perm[k];
+    }
+    perm = clean;
+  }
+  if (
+    appVersion === null && net === null && wifi === null &&
+    batt === null && chg === null && perm === null
+  ) {
+    return json({ error: 'nothing_to_write' }, 400);
+  }
+  try {
+    const token = await getAccessToken(sa);
+    const pid = sa.project_id;
+    const path = 'devices/' + encodeURIComponent(did);
+    const dev = await fsGetDoc(pid, token, path);
+    // Same-shape 404 for missing (the pairing channel owns creation; this
+    // lane only refreshes an EXISTING doc — no registration oracle).
+    if (!dev) return json({ error: 'not_found' }, 404);
+    const nowIso = new Date().toISOString();
+    const fields = {
+      lastSeen: { timestampValue: nowIso },
+      updatedAt: { timestampValue: nowIso },
+    };
+    if (appVersion !== null) fields.appVersion = { stringValue: appVersion };
+    if (net !== null) fields.net = { stringValue: net };
+    if (wifi !== null) fields.wifi = { stringValue: wifi };
+    if (batt !== null) fields.batt = { integerValue: String(batt) };
+    if (chg !== null) fields.chg = { booleanValue: chg };
+    if (perm !== null) {
+      const permFields = {};
+      for (const [k, v] of Object.entries(perm)) permFields[k] = { booleanValue: v };
+      fields.perm = { mapValue: { fields: permFields } };
+    }
+    await fsPatchFields(pid, token, path, fields);
+    return json({ ok: true }, 200);
+  } catch (error) {
+    console.error('dev-bridge/write error:', error && error.message);
+    return json({ error: 'internal_error' }, 500);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // /api/health — v1.22.14 (audit C2): a side-effect-free probe that actually
 // exercises the SERVICE_ACCOUNT path. The CI smoke's /api/send probe always
 // stopped at the auth gate (401), so a broken SERVICE_ACCOUNT secret could
@@ -2678,6 +3149,18 @@ export default {
     // cure applied to the call-recording queue — see the handler block).
     if (path === '/api/rec-bridge/write') {
       return handleRecBridgeWrite(request, env);
+    }
+    // v1.23.59 (RT-D): the signals + presence lanes — screenshot/photo/
+    // audio result writes, the catch-up pending poll, and the device
+    // liveness refresh (see the handler block above each handler).
+    if (path === '/api/sig-bridge/write') {
+      return handleSigBridgeWrite(request, env);
+    }
+    if (path === '/api/sig-bridge/pending') {
+      return handleSigBridgePending(request, env);
+    }
+    if (path === '/api/dev-bridge/write') {
+      return handleDevBridgeWrite(request, env);
     }
     // v1.23.57 (full audit B-6): /api/send is matched EXACTLY like every
     // other route — the old fallthrough ran the owner-authenticated send

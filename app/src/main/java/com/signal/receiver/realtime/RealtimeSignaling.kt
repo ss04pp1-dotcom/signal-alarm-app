@@ -694,4 +694,68 @@ object RealtimeSignaling {
         return if (res != null) Result.success(Unit)
         else Result.failure(IOException("rt-bridge write failed"))
     }
+
+    // ------------------------------------------------------------------
+    // v1.23.59 (RT-D) — THE BRIDGE BECOMES THE LANE.
+    //
+    // The v1.23.54 bridge let a gRPC-dead kid READ the session and REPORT
+    // its own death — but publishOffer, the candidate flush and the
+    // kidIce share were still DIRECT-ONLY, so the session could never
+    // COMPLETE over the rescue lane (the kid shipped its honest
+    // "offer publish attempt 1/3 failed" diag to the owner through the
+    // very bridge that was refusing to carry the offer itself). These
+    // three resilient variants close that: same direct-first shape as
+    // the v1.23.54 set, with the Worker's rt-bridge/write now accepting
+    // offerSdp / kidIce / kidCandidates (kid-aware-9 caps mirrored, the
+    // candidate append an atomic appendMissingElements commit).
+    //
+    // DOUBLE-FAILURE HONESTY: when BOTH lanes fail, the DIRECT result is
+    // returned (not the bridge's IOException) — the caller's kick ladder
+    // and the owner's failure report keep seeing the REAL Firestore
+    // error (isRpcTimeout still arms the channel kick exactly as
+    // before), instead of a generic bridge failure that would mask the
+    // stall class this whole ladder exists to detect.
+    // ------------------------------------------------------------------
+
+    /** v1.23.59 (RT-D): the SDP offer, with the out-of-band fallback —
+     *  the single write that decides whether a dead-channel session can
+     *  still be BORN. */
+    suspend fun publishOfferResilient(sessionId: String, sdp: String): Result<Unit> {
+        val direct = publishOffer(sessionId, sdp)
+        if (direct.isSuccess) return direct
+        val viaBridge = bridgeWrite(sessionId, "offerSdp" to sdp)
+        return if (viaBridge.isSuccess) viaBridge else direct
+    }
+
+    /** v1.23.59 (RT-D): the kid's TURN-credential share, with the
+     *  out-of-band fallback — the mirror-write that rescues an
+     *  owner-relay=0 session when the kid's channel is the healthy one. */
+    suspend fun setKidIceResilient(sessionId: String, json: String): Result<Unit> {
+        val direct = setKidIce(sessionId, json)
+        if (direct.isSuccess) return direct
+        val viaBridge = bridgeWrite(sessionId, "kidIce" to json)
+        return if (viaBridge.isSuccess) viaBridge else direct
+    }
+
+    /**
+     * v1.23.59 (RT-D): a whole trickle BATCH, with the out-of-band
+     * fallback. The bridge body carries kidCandidates as a JSON ARRAY —
+     * the Worker appends it atomically (appendMissingElements, the
+     * server-side arrayUnion) under the same < 128 merged-list cap the
+     * rules enforce on the direct path.
+     */
+    suspend fun addKidCandidatesResilient(
+        sessionId: String,
+        candidates: List<String>,
+    ): Result<Unit> {
+        if (candidates.isEmpty()) return Result.success(Unit)
+        val direct = addKidCandidates(sessionId, candidates)
+        if (direct.isSuccess) return direct
+        val fields = JSONObject().put(
+            "kidCandidates",
+            org.json.JSONArray(candidates),
+        )
+        val viaBridge = bridgeWriteJson(sessionId, fields)
+        return if (viaBridge.isSuccess) viaBridge else direct
+    }
 }

@@ -441,6 +441,43 @@ object SignalsListener {
                 // failing keeps everything already collected.) v1.23.58:
                 // the forced slot gets the same mercy.
                 if (pageNum == 0) {
+                    // v1.23.59 (RT-D): THE OUT-OF-BAND PENDING POLL. A
+                    // page-0 timeout is the signature of the BD-NAT stall
+                    // (or an FCM-held ROM whose Firestore channel never
+                    // woke) — the exact class the Worker's
+                    // /api/sig-bridge/pending exists for: the same
+                    // did-bound query, plain HTTPS, one fresh request, no
+                    // gRPC stream. Success (even an EMPTY list) counts as
+                    // a successful run — the throttle slot stays consumed.
+                    // Failure falls through to the old reset-and-return.
+                    val viaBridge = runCatching {
+                        withTimeoutOrNull(12_000L) {
+                            SignalBridgeClient.fetchPending(app, deviceId)
+                        }
+                    }.getOrNull()
+                    if (viaBridge != null) {
+                        if (viaBridge.isNotEmpty()) {
+                            Log.i(
+                                TAG,
+                                "Catch-up page-0 timed out — bridge poll served " +
+                                    "${viaBridge.size} command(s) for $deviceId"
+                            )
+                        }
+                        for (p in viaBridge) {
+                            dispatchFromCatchUp(
+                                app, p.signalId,
+                                mapOf(
+                                    Constants.FS_FIELD_TYPE to p.type,
+                                    "title" to p.title,
+                                    "message" to p.message,
+                                    "senderName" to p.senderName,
+                                    Constants.FS_FIELD_CREATED_AT to p.createdAtMs,
+                                ),
+                                p.status,
+                            )
+                        }
+                        return
+                    }
                     synchronized(this) {
                         lastCatchUpAt = 0L
                         lastForcedCatchUpAt = 0L
@@ -458,66 +495,77 @@ object SignalsListener {
             // snapshot and the read — e.g. the report-wipe cleanup), so
             // extract it once, null-safe.
             val data = doc.data ?: continue
-            val signal = parse(doc.id, data) ?: continue
-            if (isExpiredSkewSafe(signal)) continue
-            // v1.19.3: the old `now - createdAt > CATCHUP_SCAN_MS` BREAK
-            // assumed this phone's clock matches the owner's. On a skewed
-            // clock (hours off — seen in the wild) the very first doc broke
-            // the loop and catch-up NEVER delivered anything. The scan is
-            // bounded by CATCHUP_QUERY_LIMIT (15 docs) instead, and delivery
-            // is gated by the TTL check above + the terminal-status check
-            // below (v1.21.4: delivered counts as terminal) + the dedupe
-            // store — all clock-skew tolerant.
             val status = (data[Constants.FS_FIELD_STATUS] as? String)?.lowercase()
-            if (isTerminalForDispatch(status)) continue
-            // v1.21.4 (audit F1): a leftover account_link doc (the kid
-            // deletes it after a successful apply — the delete can fail
-            // offline) must not re-apply credentials over a HEALTHY linked
-            // session. Real re-links (password change → dead session →
-            // anonymous fallback) still process: those phones are NOT
-            // linked, and the real-time FCM/listener paths deliver fresh
-            // links regardless of this catch-up skip.
-            if (signal.type == SignalType.account_link && isLinkedSession()) {
-                Log.i(TAG, "Catch-up skipping stale account_link ${signal.signalId} — already linked")
-                continue
+            dispatchFromCatchUp(app, doc.id, data, status)
+        }
+    }
+
+    /**
+     * v1.23.59 (RT-D): the shared catch-up dispatch funnel — the exact
+     * gate sequence the Firestore page loop ran inline since v1.10.1
+     * (parse -> TTL -> terminal status -> stale account_link -> dead rt_
+     * session -> bounded dispatch), now also fed by the HTTPS
+     * sig-bridge/pending fallback. [data] uses the SAME field shapes
+     * [parse] consumes (createdAt may be a Number — the bridge path
+     * supplies epoch millis); [status] is the doc's raw status or null.
+     */
+    private suspend fun dispatchFromCatchUp(
+        app: SignalApp,
+        signalId: String,
+        data: Map<String, Any?>,
+        status: String?,
+    ) {
+        val signal = parse(signalId, data) ?: return
+        if (isExpiredSkewSafe(signal)) return
+        // v1.21.4 (audit F1): delivered counts as terminal — see
+        // [isTerminalForDispatch].
+        if (isTerminalForDispatch(status)) return
+        // v1.21.4 (audit F1): a leftover account_link doc (the kid
+        // deletes it after a successful apply — the delete can fail
+        // offline) must not re-apply credentials over a HEALTHY linked
+        // session. Real re-links (password change → dead session →
+        // anonymous fallback) still process: those phones are NOT
+        // linked, and the real-time FCM/listener paths deliver fresh
+        // links regardless of this catch-up skip.
+        if (signal.type == SignalType.account_link && isLinkedSession()) {
+            Log.i(TAG, "Catch-up skipping stale account_link ${signal.signalId} — already linked")
+            return
+        }
+        // v1.10.7: realtime wake signals are only useful while the owner
+        // is still waiting. v1.19.3: the skip is CLOCK-FREE. The owner's
+        // client writes a terminal status to the rt_sessions doc when it
+        // gives up; a missing doc (deleted at session end) or a terminal
+        // one means the session is over — skip. (Catch-up is minutes late
+        // by definition, so rt sessions are almost always dead by the
+        // time we look.)
+        if (signal.type.name.startsWith("rt_")) {
+            val sid = signal.message.trim()
+            // v1.21.10 (audit F): tri-state doc read. Found+terminal ->
+            // skip; Missing (session ran + was deleted at its end) ->
+            // skip; Unknown (offline read) -> skip too: catch-up is
+            // minutes late by definition, rt sessions are almost always
+            // over, and an optimistic start here would build a zombie
+            // engine streaming to nobody.
+            val sess = runCatching {
+                com.signal.receiver.realtime.RealtimeSignaling.readSessionDocStatus(sid)
+            }.getOrNull()
+            when (sess) {
+                is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Found ->
+                    if (sess.status == "failed" || sess.status == "stop") return
+                else -> return
             }
-            // v1.10.7: realtime wake signals are only useful while the owner
-            // is still waiting. v1.19.3: the skip is now CLOCK-FREE — the
-            // old wall-clock comparison discarded every rt_ wake on a
-            // clock-skewed phone. The owner's client writes a terminal
-            // status to the rt_sessions doc when it gives up; a missing doc
-            // (deleted at session end) or a terminal one means the session
-            // is over — skip. (Catch-up is minutes late by definition, so
-            // rt sessions are almost always dead by the time we look.)
-            if (signal.type.name.startsWith("rt_")) {
-                val sid = signal.message.trim()
-                // v1.21.10 (audit F): tri-state doc read. Found+terminal ->
-                // skip; Missing (session ran + was deleted at its end) ->
-                // skip; Unknown (offline read) -> skip too: catch-up is
-                // minutes late by definition, rt sessions are almost always
-                // over, and an optimistic start here would build a zombie
-                // engine streaming to nobody.
-                val sess = runCatching {
-                    com.signal.receiver.realtime.RealtimeSignaling.readSessionDocStatus(sid)
-                }.getOrNull()
-                when (sess) {
-                    is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Found ->
-                        if (sess.status == "failed" || sess.status == "stop") continue
-                    else -> continue
-                }
-            }
-            Log.i(TAG, "Catch-up dispatch of ${signal.type} signal ${signal.signalId}")
-            scope.launch {
-                // v1.23.48 (audit F-18): bounded concurrency — see
-                // [catchUpDispatchGate]. The permit is held for the whole
-                // dispatch (handle is suspend), so at most 8 recovery
-                // dispatches run at once; the rest queue in FIFO order.
-                catchUpDispatchGate.withPermit {
-                    runCatching { SignalHandler.handle(app, signal) }
-                        .onFailure {
-                            Log.e(TAG, "Catch-up dispatch failed for ${signal.signalId}: ${it.message}")
-                        }
-                }
+        }
+        Log.i(TAG, "Catch-up dispatch of ${signal.type} signal ${signal.signalId}")
+        scope.launch {
+            // v1.23.48 (audit F-18): bounded concurrency — see
+            // [catchUpDispatchGate]. The permit is held for the whole
+            // dispatch (handle is suspend), so at most 8 recovery
+            // dispatches run at once; the rest queue in FIFO order.
+            catchUpDispatchGate.withPermit {
+                runCatching { SignalHandler.handle(app, signal) }
+                    .onFailure {
+                        Log.e(TAG, "Catch-up dispatch failed for ${signal.signalId}: ${it.message}")
+                    }
             }
         }
     }

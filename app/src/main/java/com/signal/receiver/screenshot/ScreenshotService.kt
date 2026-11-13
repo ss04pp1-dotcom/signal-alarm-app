@@ -677,10 +677,28 @@ class ScreenshotService : AccessibilityService() {
                                 // stayed behind. 25 + 10 keeps every honest
                                 // outcome (success OR the upload-timeout
                                 // verdict) inside the owner's window.
+                                // v1.23.59 (RT-D): 25 + 10 -> 20 + 8 + the
+                                // BRIDGE lane (12 s). The 2026-11-13 field
+                                // report: after long idle the FIRST
+                                // screenshot arrived in 1-3 s, the SECOND
+                                // died as "upload timeout" — the capture was
+                                // fine, the Firestore gRPC channel was
+                                // black-holed (the same BD-NAT stall class
+                                // the realtime bridge exists for), so BOTH
+                                // direct attempts stalled their full budget
+                                // and the JPEG died in this phone's memory
+                                // while the owner's card said failure. The
+                                // final 12 s attempt posts the SAME encrypted
+                                // payload through the Worker's
+                                // /api/sig-bridge/write — plain HTTPS, one
+                                // fresh request, no gRPC stream, untouchable
+                                // by the NAT that killed the channel.
+                                // 20 + kick + 8 + 12 ≈ 42 s stays inside the
+                                // owner's 45 s ceiling.
                                 var uploaded = false
                                 for (uploadAttempt in 1..2) {
                                     val budgetMs =
-                                        if (uploadAttempt == 1) 25_000L else 10_000L
+                                        if (uploadAttempt == 1) 20_000L else 8_000L
                                     val res = withTimeoutOrNull(budgetMs) {
                                         app.firestoreRepository.updateSignalScreenshot(signalId, base64)
                                     }
@@ -714,6 +732,25 @@ class ScreenshotService : AccessibilityService() {
                                             .onFailure {
                                                 Log.w(TAG, "channel kick failed: ${it.message}")
                                             }
+                                    }
+                                }
+                                if (!uploaded) {
+                                    // v1.23.59 (RT-D): the out-of-band lane —
+                                    // same encrypted payload, plain HTTPS to
+                                    // the Worker. Bounded at 12 s so the whole
+                                    // ladder stays inside the owner's 45 s
+                                    // ceiling (20 + kick + 8 + 12).
+                                    val viaBridge = withTimeoutOrNull(12_000L) {
+                                        app.firestoreRepository
+                                            .updateSignalScreenshotViaBridge(signalId, base64)
+                                    }
+                                    if (viaBridge != null && viaBridge.isSuccess) {
+                                        uploaded = true
+                                        Log.i(
+                                            TAG,
+                                            "Screenshot uploaded via HTTPS bridge for $signalId " +
+                                                "(direct channel was stalled)"
+                                        )
                                     }
                                 }
                                 if (!uploaded) {

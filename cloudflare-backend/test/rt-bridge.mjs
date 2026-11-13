@@ -72,6 +72,39 @@ globalThis.fetch = async (url, init = {}) => {
     Object.assign(store.get(path) || (store.set(path, {}), store.get(path)), body.fields || {});
     return mkJson({});
   }
+  // v1.23.59 (RT-D): :commit — update+updateMask fields, transform
+  // fieldTransforms (appendMissingElements with set-union semantics),
+  // currentDocument exists:true. Applies writes in order, same as Firestore.
+  if (u.includes('firestore.googleapis.com') && u.endsWith(':commit')) {
+    const body = JSON.parse(init.body);
+    for (const w of body.writes || []) {
+      const name = (w.update && w.update.name) || (w.transform && w.transform.document);
+      if (!name) return mkJson({ error: 'bad write' }, 400);
+      const path = name.split('/documents/')[1];
+      const doc = store.get(path);
+      if (w.currentDocument && w.currentDocument.exists === true && !doc) {
+        return new Response(null, { status: 404 });
+      }
+      const target = doc || (store.set(path, {}), store.get(path));
+      if (w.update && w.updateMask && w.updateMask.fieldPaths) {
+        for (const fp of w.updateMask.fieldPaths) target[fp] = w.update.fields[fp];
+      }
+      if (w.transform && Array.isArray(w.transform.fieldTransforms)) {
+        for (const t of w.transform.fieldTransforms) {
+          if (t.appendMissingElements) {
+            const cur = target[t.fieldPath] && target[t.fieldPath].arrayValue
+              ? target[t.fieldPath] : { arrayValue: { values: [] } };
+            const seen = new Set((cur.arrayValue.values || []).map((v) => JSON.stringify(v)));
+            for (const v of t.appendMissingElements.values || []) seen.add(JSON.stringify(v));
+            target[t.fieldPath] = {
+              arrayValue: { values: [...seen].map((s) => JSON.parse(s)) },
+            };
+          }
+        }
+      }
+    }
+    return mkJson({});
+  }
   return mkJson({ error: { message: 'unexpected fetch: ' + u + ' ' + (init.method || 'GET') } }, 500);
 };
 
@@ -273,6 +306,131 @@ store.set('rt_sessions/sess_other', {
 {
   const res = await worker.fetch(new Request(BASE + '/api/rt-bridge/write', { method: 'GET' }), env);
   check('GET /write returns 405', res.status === 405);
+}
+
+// --- v1.23.59 (RT-D): the offer / kidIce / kidCandidates lanes ------------
+
+// 14. write: offerSdp lands (the rescue lane — a gRPC-dead kid can now
+//     DELIVER its offer, not just report its death)
+{
+  const res = await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_own',
+    offerSdp: 'v=0\r\no=- 46117317 46117317 IN IP4 127.0.0.1',
+  });
+  const doc = store.get('rt_sessions/sess_own');
+  check(
+    'offerSdp write lands',
+    res.status === 200 && doc.offerSdp.stringValue.startsWith('v=0'),
+    `res=${res.status} offer=${doc.offerSdp.stringValue.slice(0, 20)}`
+  );
+}
+
+// 15. write: kidIce lands
+{
+  const res = await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_own',
+    kidIce: '{"iceServers":[{"urls":["turn:turn.example:3478"]}]}' + 'x'.repeat(60),
+  });
+  const doc = store.get('rt_sessions/sess_own');
+  check(
+    'kidIce write lands',
+    res.status === 200 && doc.kidIce.stringValue.startsWith('{"iceServers"'),
+    `res=${res.status}`
+  );
+}
+
+// 16. write: kidCandidates append — pure transform, dedupes on re-flush
+{
+  await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_own',
+    kidCandidates: ['candidate:1', 'candidate:2', 'candidate:3'],
+  });
+  await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_own',
+    kidCandidates: ['candidate:3', 'candidate:4'],
+  });
+  const doc = store.get('rt_sessions/sess_own');
+  const vals = (doc.kidCandidates.arrayValue.values || []).map((v) => v.stringValue);
+  check(
+    'kidCandidates append + dedupe',
+    vals.length === 4 && vals.includes('candidate:4'),
+    `vals=${JSON.stringify(vals)}`
+  );
+}
+
+// 17. write: kidDiag + kidCandidates in ONE atomic call
+{
+  const res = await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_own',
+    kidDiag: 'flushing 2 candidates over the bridge',
+    kidCandidates: ['candidate:atomic1', 'candidate:atomic2'],
+  });
+  const doc = store.get('rt_sessions/sess_own');
+  const vals = (doc.kidCandidates.arrayValue.values || []).map((v) => v.stringValue);
+  check(
+    'atomic combined write (kidDiag + candidates)',
+    res.status === 200 &&
+      doc.kidDiag.stringValue.includes('over the bridge') &&
+      vals.includes('candidate:atomic1') && vals.includes('candidate:atomic2'),
+    `res=${res.status}`
+  );
+}
+
+// 18. write: merged candidate cap — a session already at 127 entries + 1
+//     new candidate is refused (the rules' < 128 bound, mirrored)
+{
+  const big = [];
+  for (let i = 0; i < 127; i++) big.push({ stringValue: 'candidate:cap' + i });
+  store.set('rt_sessions/sess_cap', {
+    targetDid: { stringValue: 'dev_mine' },
+    kind: { stringValue: 'check' },
+    status: { stringValue: 'pending' },
+    kidCandidates: { arrayValue: { values: big } },
+  });
+  const res = await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_cap',
+    kidCandidates: ['candidate:overflow'],
+  });
+  const doc = store.get('rt_sessions/sess_cap');
+  const n = (doc.kidCandidates.arrayValue.values || []).length;
+  check('merged candidate cap -> 400 + no append', res.status === 400 && n === 127, `res=${res.status} n=${n}`);
+}
+
+// 19. write: shape violations — non-array candidates, oversize entry,
+//     oversize offerSdp (kid-aware-9 cap)
+{
+  const r1 = await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_own',
+    kidCandidates: 'candidate:not-an-array',
+  });
+  const r2 = await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_own',
+    kidCandidates: ['x'.repeat(2048)],
+  });
+  const r3 = await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_own',
+    offerSdp: 'x'.repeat(24000),
+  });
+  check(
+    'candidate/offer shape violations -> 400',
+    r1.status === 400 && r2.status === 400 && r3.status === 400,
+    `${r1.status}/${r2.status}/${r3.status}`
+  );
+}
+
+// 20. write: candidates to someone else's session -> 404, nothing written
+{
+  const before = JSON.stringify(store.get('rt_sessions/sess_other'));
+  const res = await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_other',
+    offerSdp: 'FORGED-OFFER',
+    kidCandidates: ['candidate:forged'],
+  });
+  check(
+    "offer/candidates to someone else's session -> 404 + no write",
+    res.status === 404 && JSON.stringify(store.get('rt_sessions/sess_other')) === before,
+    'got ' + res.status
+  );
 }
 
 console.log(failures === 0 ? '\nALL RT-BRIDGE TESTS PASS' : `\n${failures} FAILURES`);

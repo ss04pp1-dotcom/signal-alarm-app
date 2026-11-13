@@ -65,8 +65,16 @@ class SignalApp : Application(), Configuration.Provider {
     fun reportSignalFailure(signalId: String?, reason: String) {
         val id = signalId ?: return
         appScope.launch {
-            kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+            val direct = kotlinx.coroutines.withTimeoutOrNull(8_000L) {
                 firestoreRepository.markSignalFailed(id, reason)
+            }
+            // v1.23.59 (RT-D): the bridge fallback — an honest failure must
+            // reach the owner even when the Firestore channel is dead, or
+            // the owner's status watcher burns its whole wait ceiling on a
+            // phone that already gave up (the same reasoning that made the
+            // realtime setStatus resilient in v1.23.54).
+            if (direct == null || direct.isFailure) {
+                runCatching { firestoreRepository.markSignalFailedViaBridge(id, reason) }
             }
         }
     }

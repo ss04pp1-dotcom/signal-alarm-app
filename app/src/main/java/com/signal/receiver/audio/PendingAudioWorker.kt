@@ -89,7 +89,25 @@ class PendingAudioWorker(
                 // ListenableWorker.Result shadowed the bare name here and
                 // turned the fallback into failure(Data) [CI compile fix].
             } ?: kotlin.Result.failure<Unit>(Exception("pending audio upload timed out"))
-            if (result.isSuccess) {
+            // v1.23.59 (RT-D): the bridge lane — the same encrypted audio
+            // through /api/sig-bridge/write when the direct write fails.
+            // The 2026-11-13 class (gRPC channel black-holed on the BD
+            // carrier NAT) is exactly when this queue backs up: every
+            // retry hit the same dead channel. A NOT_FOUND / DENIED from
+            // the bridge means the doc is gone/refuses — treat it like the
+            // direct terminal verdicts and drop the entry (the Worker's
+            // 404 shape covers "superseded").
+            var uploaded = result.isSuccess
+            if (!uploaded) {
+                val viaBridge = kotlinx.coroutines.withTimeoutOrNull(60_000L) {
+                    app.firestoreRepository.updateSignalAudioViaBridge(signalId, base64)
+                }
+                if (viaBridge != null && viaBridge.isSuccess) {
+                    uploaded = true
+                    Log.i(TAG, "Pending audio uploaded via HTTPS bridge for $signalId")
+                }
+            }
+            if (uploaded) {
                 runCatching { f.delete() }
                 Log.i(TAG, "Pending audio uploaded for $signalId")
             } else {

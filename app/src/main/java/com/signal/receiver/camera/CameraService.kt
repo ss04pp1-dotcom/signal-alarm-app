@@ -438,23 +438,32 @@ class CameraService : LifecycleService() {
                         else -> null
                     }
                     if (back == null && front == null) {
-                        withTimeoutOrNull(8_000L) {
-                            app.firestoreRepository.markSignalFailed(signalId, "camera_capture_failed")
-                        }
+                        markFailedResilient(app, signalId, "camera_capture_failed")
                     } else if (!backOk && !frontOk) {
                         // Photos exist but NOTHING landed in the cloud — honest
                         // failure so the owner's status watcher stops waiting.
                         Log.e(TAG, "Both photo uploads failed — reporting photo_upload_failed")
-                        withTimeoutOrNull(8_000L) {
-                            app.firestoreRepository.markSignalFailed(signalId, "photo_upload_failed")
-                        }
+                        markFailedResilient(app, signalId, "photo_upload_failed")
                     } else {
                         // v1.19.7 completion marker: tells the owner's app the
                         // photo set is FINAL (stop waiting, wipe the cloud
                         // copy) and carries the honest per-lens reason for
                         // any missing photo.
-                        withTimeoutOrNull(8_000L) {
+                        val marker = withTimeoutOrNull(8_000L) {
                             app.firestoreRepository.markPhotoSetComplete(signalId, frontErr, backErr)
+                        }
+                        // v1.23.59 (RT-D): the marker over the bridge — a
+                        // bridge-rescued photo set must not leave the
+                        // owner's app waiting for a marker that can never
+                        // ride the dead direct channel.
+                        if (marker == null || marker.isFailure) {
+                            runCatching {
+                                app.firestoreRepository.markPhotoSetCompleteViaBridge(
+                                    signalId, frontErr, backErr
+                                )
+                            }.onFailure {
+                                Log.w(TAG, "photo-set marker bridge write failed: ${it.message}")
+                            }
                         }
                     }
                 } finally {
@@ -482,9 +491,7 @@ class CameraService : LifecycleService() {
             opsEnter() // v1.22.14 (audit A1): synchronous — never queued
             app.appScope.launch {
                 try {
-                    withTimeoutOrNull(8_000L) {
-                        app.firestoreRepository.markSignalFailed(signalId, "camera_capture_failed")
-                    }
+                    markFailedResilient(app, signalId, "camera_capture_failed")
                 } finally {
                     opsLeave()
                 }
@@ -526,6 +533,19 @@ class CameraService : LifecycleService() {
             Log.w(TAG, "Photo upload attempt $attempt for $field failed" +
                 (if (attempt < 2) " — retrying" else " — giving up on this photo"))
             if (attempt < 2) delay(1_000)
+        }
+        // v1.23.59 (RT-D): the out-of-band lane — the same encrypted photo
+        // through the Worker's /api/sig-bridge/write. The 2026-11-13 field
+        // report showed the screenshot class: capture fine, channel
+        // black-holed, both direct attempts stalled their whole budget.
+        // Photos are not under the screenshot's tight 45 s ceiling, so the
+        // bridge attempt gets the same 45 s budget the direct attempts had.
+        val viaBridge = withTimeoutOrNull(45_000L) {
+            app.firestoreRepository.updateSignalPhotoViaBridge(signalId, field, photoBase64)
+        }
+        if (viaBridge != null && viaBridge.isSuccess) {
+            Log.i(TAG, "Photo for $field uploaded via HTTPS bridge (direct channel was stalled)")
+            return true
         }
         return false
     }
@@ -766,6 +786,22 @@ class CameraService : LifecycleService() {
     private fun reportFailure(signalId: String, reason: String) {
         // v1.22.5 (audit dedup): delegated to the shared SignalApp helper.
         SignalApp.get(this).reportSignalFailure(signalId, reason)
+    }
+
+    /**
+     * v1.23.59 (RT-D): the honest camera failure with the bridge fallback —
+     * a capture that genuinely failed must still tell the owner even when
+     * the Firestore channel is dead, or the owner's status watcher burns
+     * its whole wait ceiling on a phone that already gave up.
+     */
+    private suspend fun markFailedResilient(app: SignalApp, signalId: String, reason: String) {
+        val direct = withTimeoutOrNull(8_000L) {
+            app.firestoreRepository.markSignalFailed(signalId, reason)
+        }
+        if (direct == null || direct.isFailure) {
+            runCatching { app.firestoreRepository.markSignalFailedViaBridge(signalId, reason) }
+                .onFailure { Log.w(TAG, "failed-mark bridge write failed: ${it.message}") }
+        }
     }
 
     private fun cameraFgsType(): Int =

@@ -572,6 +572,32 @@ class FirestoreRepository(
                     com.signal.receiver.SignalApp.get(), data
                 )
                 if (viaWorker) return@runCatching
+                // v1.23.59 (RT-D): the presence lane. The pairing channel
+                // REFUSES to refresh an existing paired doc (409
+                // device_exists — by design, it must never race the direct
+                // update), so a kid whose gRPC channel died had NO lane at
+                // all: lastSeen froze and the owner's CHECK banner said
+                // "phone is deeply asleep" while the phone was awake
+                // (2026-11-13 field report). The dev-bridge refreshes ONLY
+                // the liveness fields (lastSeen SERVER-stamped; its schema
+                // has no identity/pairing fields at all), so it can never
+                // race the pairing channel — it just keeps the doc honest.
+                if (kidRole) {
+                    val liveness = buildMap<String, Any?> {
+                        device.appVersion?.let { put("appVersion", it) }
+                        (data["net"] as? String)?.let { put("net", it) }
+                        (data["wifi"] as? String)?.let { put("wifi", it) }
+                        (data["batt"] as? Int)?.let { put("batt", it) }
+                        (data["chg"] as? Boolean)?.let { put("chg", it) }
+                        (data["perm"] as? Map<*, *>)?.let { perm ->
+                            @Suppress("UNCHECKED_CAST")
+                            put("perm", perm as Map<String, Boolean>)
+                        }
+                    }
+                    val viaDevBridge = com.signal.receiver.firebase.SignalBridgeClient
+                        .refreshPresence(com.signal.receiver.SignalApp.get(), device.deviceId, liveness)
+                    if (viaDevBridge.isSuccess) return@runCatching
+                }
             }
             throw direct
         }
@@ -1114,6 +1140,22 @@ class FirestoreRepository(
     }
 
     /**
+     * v1.23.59 (RT-D) — the honest failure over the bridge: a capture
+     * that genuinely failed must still tell the owner even when the
+     * channel is dead, or the owner's status watcher burns its whole
+     * wait ceiling on a phone that already gave up (the same reasoning
+     * as the realtime setStatusResilient, applied to signals).
+     */
+    suspend fun markSignalFailedViaBridge(signalId: String, reason: String): Result<Unit> =
+        SignalBridgeClient.writeSignal(
+            SignalApp.get(), signalId,
+            mapOf(
+                "status" to SignalStatus.failed.name.lowercase(),
+                "failReason" to reason.take(63),
+            ),
+        )
+
+    /**
      * v1.10.8: owner-side live-stream failure feedback. When a live signal
      * turns "failed" on the target phone, the owner's LIVE card needs the
      * human-readable cause (e.g. camera_permission_missing) so the screen
@@ -1208,6 +1250,22 @@ class FirestoreRepository(
             .await()
     }
 
+    /**
+     * v1.23.59 (RT-D) — the audio result over the bridge (same encrypted
+     * payload + delivered status). Used by the in-service upload and the
+     * pending-audio retry queue as the fallback lane before
+     * queueForRetry — a dead channel used to park an honest recording in
+     * the retry queue while the owner waited.
+     */
+    suspend fun updateSignalAudioViaBridge(signalId: String, rawBase64: String): Result<Unit> {
+        PayloadCrypto.awaitRealKey()
+        val payload = PayloadCrypto.encryptToPayload(Base64.decode(rawBase64, Base64.DEFAULT))
+        return SignalBridgeClient.writeSignal(
+            SignalApp.get(), signalId,
+            mapOf("audioBase64" to payload, "status" to "delivered"),
+        )
+    }
+
     fun observeSignalAudio(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
         // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
         observeDoc(signalDocRef(signalId)) { it.getString("audioBase64") }
@@ -1260,6 +1318,28 @@ class FirestoreRepository(
             .await()
     }
 
+    /**
+     * v1.23.59 (RT-D) — ONE photo over the bridge (same encrypted payload
+     * + delivered status as the direct write). CameraService's
+     * per-lens retry ladder gains this as the final attempt when both
+     * direct writes rode a dead channel.
+     */
+    suspend fun updateSignalPhotoViaBridge(
+        signalId: String,
+        field: String,
+        rawBase64: String,
+    ): Result<Unit> {
+        require(field == "frontImageBase64" || field == "backImageBase64") {
+            "updateSignalPhotoViaBridge: unexpected field '$field'"
+        }
+        PayloadCrypto.awaitRealKey()
+        val payload = PayloadCrypto.encryptToPayload(Base64.decode(rawBase64, Base64.DEFAULT))
+        return SignalBridgeClient.writeSignal(
+            SignalApp.get(), signalId,
+            mapOf(field to payload, "status" to "delivered"),
+        )
+    }
+
     fun observeSignalImages(signalId: String): kotlinx.coroutines.flow.Flow<Map<String, String?>> =
         // v1.22.5 (audit dedup): shared [observeDoc] skeleton; keeps the
         // old conditional emit (only when a photo actually landed).
@@ -1307,6 +1387,22 @@ class FirestoreRepository(
             .await()
     }
 
+    /**
+     * v1.23.59 (RT-D) — the photo-set completion marker over the bridge:
+     * without it a bridge-rescued photo set would leave the owner's app
+     * waiting for the marker that never comes over the dead channel.
+     */
+    suspend fun markPhotoSetCompleteViaBridge(
+        signalId: String,
+        frontError: String?,
+        backError: String?,
+    ): Result<Unit> {
+        val fields = mutableMapOf<String, Any?>("photoSetComplete" to true)
+        frontError?.let { fields["frontPhotoError"] = it }
+        backError?.let { fields["backPhotoError"] = it }
+        return SignalBridgeClient.writeSignal(SignalApp.get(), signalId, fields)
+    }
+
     /** v1.19.7: owner-side watcher for the kid's photo-set completion
      *  marker. Emits only when the doc carries photo-set state (marker or
      *  a per-lens error), so a quiet doc costs nothing. */
@@ -1336,6 +1432,25 @@ class FirestoreRepository(
                 "status", "delivered",
             )
             .await()
+    }
+
+    /**
+     * v1.23.59 (RT-D) — THE SCREENSHOT BRIDGE WRITE: the same encrypted
+     * payload + delivered status, carried over the Worker's
+     * /api/sig-bridge/write when the direct write rides a dead gRPC
+     * channel. The 2026-11-13 field report: capture completes in 1-3 s,
+     * then 25 s stall -> kick -> 10 s stall -> screenshot_upload_timeout
+     * — the JPEG died in the kid's memory while the owner's card showed
+     * failure. This lane is the LAST attempt inside the owner's 45 s
+     * ceiling (direct 20 s + kick + 8 s + bridge 12 s).
+     */
+    suspend fun updateSignalScreenshotViaBridge(signalId: String, rawBase64: String): Result<Unit> {
+        PayloadCrypto.awaitRealKey()
+        val payload = PayloadCrypto.encryptToPayload(Base64.decode(rawBase64, Base64.DEFAULT))
+        return SignalBridgeClient.writeSignal(
+            SignalApp.get(), signalId,
+            mapOf("screenshotBase64" to payload, "status" to "delivered"),
+        )
     }
 
     /** Sender-side live listener for a screenshot result. */
