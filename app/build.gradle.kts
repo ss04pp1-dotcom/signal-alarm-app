@@ -1133,8 +1133,31 @@ android {
         //      dev-bridge presence refresh (server-stamped lastSeen).
         //      BOTH phones must update: the kid carries the lanes, the
         //      owner's CHECK banner + wait cards read the honest state.
-        versionCode = 177
-        versionName = "1.23.59"
+        // v1.23.60 (RT-E) — THE LAST DIRECT-ONLY KID WRITES GET THEIR
+        // OUT-OF-BAND ESCAPE. The 2026-11-13/14 field pattern: RT-C/RT-D
+        // cured signaling, results, recordings and presence, but three
+        // write lanes still rode the shared gRPC channel that the BD
+        // carrier NAT silently black-holes:
+        //   E1 LIVE fallback chunks (audio / video / screen) + the file
+        //      manager's chunked downloads — /api/live-bridge/write, a
+        //      per-stream STICKY lane (direct 20 s once, then every later
+        //      chunk rides plain HTTPS immediately; create-only + did
+        //      match make retries idempotent; the exact v1.19.9 hybrid
+        //      doc shape, every field server-stamped but the ciphertext);
+        //      the download's done marker follows on the sig-bridge
+        //      (updateSignalFileDoneResilient).
+        //   E2 the tracking location write — the dev-bridge's locEnc lane
+        //      (own rate bucket 60/5 min, locationUpdatedAt SERVER-stamped;
+        //      LocationService's ceiling 15 -> 25 s so the ladder fits).
+        //   E3 the pure delivered ack — markSignalDelivered now falls back
+        //      to {status: delivered, deliveredAt: true} on the sig-bridge,
+        //      where the Worker re-runs the SS-1 terminal gate on its own
+        //      doc read (a pure ack can never resurrect a failed command)
+        //      and stamps deliveredAt from its own clock.
+        //      BOTH phones must update: the kid carries the lanes; the
+        //      owner's LIVE card / map / report ages read the honest state.
+        versionCode = 178
+        versionName = "1.23.60"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

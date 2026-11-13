@@ -257,19 +257,44 @@ class FirestoreRepository(
     // docs (see [getDeviceLocation]). locationUpdatedAt stays plaintext
     // metadata. A keyless phone skips the update rather than uploading
     // plaintext coordinates (the awaitRealKey window normally covers it).
-    suspend fun updateLocation(deviceId: String, lat: Double, lng: Double) = runCatching {
-        if (!Extensions.isOnline(context)) return@runCatching
+    suspend fun updateLocation(deviceId: String, lat: Double, lng: Double): Result<Unit> {
+        if (!Extensions.isOnline(context)) return Result.success(Unit)
         PayloadCrypto.awaitRealKey()
         if (!PayloadCrypto.hasV3Key() && !PayloadCrypto.hasV2Key()) {
             Log.w("FirestoreRepository", "location update skipped — no media key (audit F-06)")
-            return@runCatching
+            return Result.success(Unit)
         }
-        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
-            .update(
-                "locEnc", PayloadCrypto.encryptToPayload("$lat,$lng".toByteArray(Charsets.UTF_8)),
-                "locationUpdatedAt", Timestamp.now(),
-            )
-            .await()
+        val enc = PayloadCrypto.encryptToPayload("$lat,$lng".toByteArray(Charsets.UTF_8))
+        // v1.23.60 (RT-E): the direct write gets its OWN inner bound. The
+        // caller's outer ceiling used to govern alone, and a black-holed
+        // gRPC channel burned ALL of it — the owner's map froze mid-track
+        // while the phone kept moving (the same silent stall RT-C/RT-D
+        // cured for signaling, results and recordings). 8 s: a healthy
+        // devices-doc field write is ~1 s; the bridge fallback still fits
+        // inside the caller's raised ceiling.
+        val direct = withTimeoutOrNull(8_000L) {
+            runCatching {
+                fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                    .update(
+                        "locEnc", enc,
+                        "locationUpdatedAt", Timestamp.now(),
+                    )
+                    .await()
+            }
+        }
+        if (direct?.isSuccess == true) return Result.success(Unit)
+        // v1.23.60 (RT-E): the out-of-band lane — the SAME sealed envelope
+        // through the Worker's /api/dev-bridge/write (the locEnc calls get
+        // their own rate bucket there: a moving tracker writes up to
+        // ~30/5 min). The Worker stamps locationUpdatedAt from its own
+        // clock (freshness cannot be forged) and its schema has no
+        // identity / pairing fields at all, so this can never race the
+        // pairing state. A missing device doc answers 404 — the same
+        // honest failure the direct path gives.
+        Log.w("FirestoreRepository", "location direct write stalled — trying the dev-bridge (RT-E)")
+        return SignalBridgeClient.refreshPresence(
+            SignalApp.get(), deviceId, mapOf("locEnc" to enc)
+        )
     }
 
     suspend fun getDeviceLocation(deviceId: String): kotlinx.coroutines.flow.Flow<Map<String, Any>> =
@@ -1483,19 +1508,54 @@ class FirestoreRepository(
             SignalStatus.expired.name.lowercase(),
             SignalStatus.delivered.name.lowercase(),
         )
-        if (current == null || current.lowercase() in terminal) {
+        if (current != null && current.lowercase() in terminal) {
             Log.w(
                 "FirestoreRepository",
-                "markSignalDelivered skipped — doc already terminal ('$current') or unreadable",
+                "markSignalDelivered skipped — doc already terminal ('$current')",
             )
             return@runCatching
         }
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update(
-                Constants.FS_FIELD_STATUS, SignalStatus.delivered.name.lowercase(),
-                "deliveredAt", Timestamp.now(),
+        // v1.23.60 (RT-E): the write is no longer the last word. When the
+        // direct write throws (or the pre-read above stalled — current ==
+        // null no longer means "skip", it may just mean "the channel is
+        // dead while the doc is alive"), the ack moves to the Worker's
+        // /api/sig-bridge/write carrying ONLY {status: delivered,
+        // deliveredAt: true}. The Worker re-runs the SS-1 terminal gate on
+        // ITS OWN doc read (the read this phone could not do) and stamps
+        // deliveredAt from its own clock — a pure delivered ack can never
+        // resurrect a command that already ended honestly, exactly like
+        // the direct path's rule. The bridge call is best-effort: losing
+        // an ack marker is cheap (the old unreadable-doc behavior), so a
+        // bridge failure is only logged — no caller gates on this
+        // function's Result (verified: every SignalHandler call site is
+        // bare or runCatching-wrapped), and the failure propagates
+        // honestly for any future caller that wants it.
+        if (current != null) {
+            val wrote = runCatching {
+                fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                    .update(
+                        Constants.FS_FIELD_STATUS, SignalStatus.delivered.name.lowercase(),
+                        "deliveredAt", Timestamp.now(),
+                    )
+                    .await()
+            }
+            if (wrote.isSuccess) return@runCatching
+            Log.w(
+                "FirestoreRepository",
+                "markSignalDelivered direct write stalled — trying the sig-bridge (RT-E)",
             )
-            .await()
+        }
+        runCatching {
+            SignalBridgeClient.writeSignal(
+                SignalApp.get(), signalId,
+                mapOf(
+                    Constants.FS_FIELD_STATUS to SignalStatus.delivered.name.lowercase(),
+                    "deliveredAt" to true,
+                ),
+            )
+        }.onFailure {
+            Log.w("FirestoreRepository", "delivered ack over the bridge failed: ${it.message}")
+        }
     }
 
     // --- LIVE broadcast chunk plumbing -------------------------------
@@ -1577,6 +1637,70 @@ class FirestoreRepository(
                 )
             )
             .await()
+    }
+
+    // v1.23.60 (RT-E): the sticky bridge lane. A stream whose direct
+    // chunk write stalled once keeps riding the HTTPS bridge for the REST
+    // of the stream — one dead-channel stall per stream (the first
+    // chunk's direct attempt), not one per chunk. Without the stick, a
+    // 2 s-cadence audio stream would burn ~20 s of EVERY chunk's budget
+    // rediscovering the channel is dead. Entries are stream ids; the set
+    // is capped (a long-lived process with >64 streams simply resets —
+    // every stream then re-proves the direct path once, which is also
+    // the recovery path after a channel comes back).
+    private val liveBridgeLaneStreams = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * v1.23.60 (RT-E) — ONE live chunk, direct-then-bridge with a
+     * per-stream sticky lane. The LIVE fallback streams (audio / video /
+     * screen) and the file manager's chunked downloads all publish through
+     * this: a black-holed gRPC channel used to burn the caller's whole
+     * 45 s ceiling PER CHUNK (the LIVE card froze mid-stream; a file
+     * download died halfway with file_upload_failed while the bytes sat
+     * in the kid's memory). Direct first (bounded 20 s — the healthy path
+     * pays nothing but the bound), then the Worker's
+     * /api/live-bridge/write; once a stream proved the channel dead, its
+     * later chunks skip straight to the bridge. The bridge's create-only
+     * + did-match semantics make a retried chunk idempotent, and a direct
+     * write that lands late (after its 20 s bound fired) merely rewrites
+     * an equivalent envelope of the same plaintext with the same did.
+     */
+    suspend fun writeLiveChunkResilient(
+        streamSignalId: String,
+        seq: Int,
+        kind: String,            // "audio" | "video" | "screen" | "file"
+        dataBase64: String,
+    ): Result<Unit> {
+        if (liveBridgeLaneStreams.contains(streamSignalId)) {
+            return writeLiveChunkViaBridge(streamSignalId, seq, kind, dataBase64)
+        }
+        val direct = withTimeoutOrNull(20_000L) {
+            writeLiveChunk(streamSignalId, seq, kind, dataBase64)
+        }
+        if (direct?.isSuccess == true) return Result.success(Unit)
+        Log.w(
+            "FirestoreRepository",
+            "live chunk $seq direct write stalled for $streamSignalId — " +
+                "switching the stream to the HTTPS bridge (RT-E)",
+        )
+        if (liveBridgeLaneStreams.size >= 64) liveBridgeLaneStreams.clear()
+        liveBridgeLaneStreams.add(streamSignalId)
+        return writeLiveChunkViaBridge(streamSignalId, seq, kind, dataBase64)
+    }
+
+    /** The bridge half of the chunk ladder — one fresh HTTPS request
+     *  carrying the ALREADY-ENCRYPTED envelope (the Worker relays
+     *  ciphertext exactly like every other lane). */
+    private suspend fun writeLiveChunkViaBridge(
+        streamSignalId: String,
+        seq: Int,
+        kind: String,
+        dataBase64: String,
+    ): Result<Unit> {
+        val enc = PayloadCrypto.encryptToPayload(Base64.decode(dataBase64, Base64.DEFAULT))
+        return SignalBridgeClient.writeLiveChunk(
+            SignalApp.get(), streamSignalId, seq, kind, enc
+        )
     }
 
     /** Sender side: live chunk stream (audio or video) for one live signal. */
@@ -2061,6 +2185,42 @@ class FirestoreRepository(
                 "status", "delivered",
             )
             .await()
+    }
+
+    /**
+     * v1.23.60 (RT-E) — the download completion marker over the bridge
+     * (same encrypted payload + delivered status as the direct write):
+     * without it a bridge-rescued chunk set would leave the owner's app
+     * waiting forever for the done marker that never comes over the dead
+     * channel — the exact gap RT-D closed for photo sets.
+     */
+    suspend fun updateSignalFileDoneViaBridge(signalId: String, doneJson: String): Result<Unit> {
+        val payload = PayloadCrypto.encryptToPayload(doneJson.toByteArray(Charsets.UTF_8))
+        return SignalBridgeClient.writeSignal(
+            SignalApp.get(), signalId,
+            mapOf("fileDone" to payload, "status" to "delivered"),
+        )
+    }
+
+    /**
+     * v1.23.60 (RT-E) — the done marker direct-then-bridge. FileService
+     * writes every chunk through writeLiveChunkResilient, so the final
+     * marker must survive the same dead channel the chunks escaped —
+     * otherwise the transfer completes and the owner still sees
+     * file_upload_failed. Direct first (bounded 20 s; the healthy path
+     * pays nothing), then one bridge call. The 20 s + bridge fit inside
+     * the caller's 45 s ceiling.
+     */
+    suspend fun updateSignalFileDoneResilient(signalId: String, doneJson: String): Result<Unit> {
+        val direct = withTimeoutOrNull(20_000L) {
+            updateSignalFileDone(signalId, doneJson)
+        }
+        if (direct?.isSuccess == true) return Result.success(Unit)
+        Log.w(
+            "FirestoreRepository",
+            "fileDone direct write stalled for $signalId — trying the HTTPS bridge (RT-E)",
+        )
+        return updateSignalFileDoneViaBridge(signalId, doneJson)
     }
 
     /** Owner side: watch for the done marker of a file_download signal. */

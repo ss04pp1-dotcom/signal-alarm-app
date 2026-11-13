@@ -144,7 +144,11 @@ class LocationService : LifecycleService() {
                 val settings = app.settingsStore.data.first()
                 // v1.22.3 (audit H5 family): bounded write — offline this
                 // coroutine used to pile up one per 3 s fix, forever.
-                val wrote = withTimeoutOrNull(15_000L) {
+                // v1.23.60 (RT-E): 15 s -> 25 s — updateLocation now runs
+                // direct (8 s inner bound) then the dev-bridge fallback
+                // (~14 s worst case) INSIDE this ceiling, so a black-holed
+                // gRPC channel no longer freezes the owner's map mid-track.
+                val wrote = withTimeoutOrNull(25_000L) {
                     app.firestoreRepository.updateLocation(
                         settings.deviceId, location.latitude, location.longitude
                     )
@@ -402,7 +406,7 @@ class LocationService : LifecycleService() {
                 }
                 val app = (application as SignalApp)
                 val settings = app.settingsStore.data.first()
-                val wrote = withTimeoutOrNull(15_000L) {
+                val wrote = withTimeoutOrNull(25_000L) {
                     app.firestoreRepository.updateLocation(
                         settings.deviceId, cached.latitude, cached.longitude
                     )

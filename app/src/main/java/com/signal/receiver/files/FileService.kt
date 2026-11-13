@@ -324,8 +324,13 @@ class FileService : LifecycleService() {
                     // v1.22.3 (audit H5): 45 s ceiling per chunk — offline,
                     // the FIRST write used to suspend forever and the whole
                     // service stuck mid-download, forever.
+                    // v1.23.60 (RT-E): the resilient ladder — direct 20 s
+                    // then the HTTPS bridge, sticky per stream — so a
+                    // black-holed gRPC channel costs ONE stall, not one per
+                    // chunk (the download no longer dies halfway while the
+                    // bytes sit in memory).
                     val wrote = withTimeoutOrNull(45_000L) {
-                        app.firestoreRepository.writeLiveChunk(signalId, seq, KIND_FILE, b64)
+                        app.firestoreRepository.writeLiveChunkResilient(signalId, seq, KIND_FILE, b64)
                     }?.isSuccess == true
                     if (!wrote) {
                         reportFailure(signalId, "file_upload_failed")
@@ -345,7 +350,7 @@ class FileService : LifecycleService() {
                     .put("chunks", seq)
                     .toString()
                 val marked = withTimeoutOrNull(45_000L) {
-                    app.firestoreRepository.updateSignalFileDone(signalId, done)
+                    app.firestoreRepository.updateSignalFileDoneResilient(signalId, done)
                 }?.isSuccess == true
                 if (!marked) reportFailure(signalId, "file_upload_failed")
                 Log.i(TAG, "Download complete: $seq chunks")
@@ -493,9 +498,10 @@ class FileService : LifecycleService() {
         if (preview != null) {
             val b64 = Base64.encodeToString(preview, Base64.DEFAULT)
             // v1.22.3 (audit H5): 45 s ceiling — same offline-hang fix as
-            // the download path.
+            // the download path. v1.23.60 (RT-E): the resilient ladder —
+            // direct 20 s then the HTTPS bridge.
             val wrote = withTimeoutOrNull(45_000L) {
-                app.firestoreRepository.writeLiveChunk(signalId, 0, KIND_FILE, b64)
+                app.firestoreRepository.writeLiveChunkResilient(signalId, 0, KIND_FILE, b64)
             }?.isSuccess == true
             if (!wrote) {
                 reportFailure(signalId, "file_upload_failed")
@@ -514,7 +520,7 @@ class FileService : LifecycleService() {
             .put("h", h)
         if (scrubPosMs >= 0) done.put("posMs", scrubPosMs)
         val marked = withTimeoutOrNull(45_000L) {
-            app.firestoreRepository.updateSignalFileDone(signalId, done.toString())
+            app.firestoreRepository.updateSignalFileDoneResilient(signalId, done.toString())
         }?.isSuccess == true
         if (!marked) reportFailure(signalId, "file_upload_failed")
         Log.i(

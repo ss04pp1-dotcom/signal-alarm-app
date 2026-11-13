@@ -217,6 +217,49 @@ object SignalBridgeClient {
     }
 
     /**
+     * v1.23.60 (RT-E): ONE live chunk over the Worker's
+     * /api/live-bridge/write — the out-of-band lane
+     * writeLiveChunkResilient escalates to when the direct .set() rides
+     * a dead gRPC channel (the LIVE fallback streams + the file
+     * manager's chunked downloads). [data] is the ALREADY-ENCRYPTED
+     * PayloadCrypto envelope — the bridge relays ciphertext exactly like
+     * every other lane; the Worker stamps did/createdAt/expiresAt from
+     * its own authority and pins the hybrid doc shape server-side.
+     * Client-side caps mirror the Worker's (and the rules'): a stream id
+     * outside the chunk alphabet or an envelope at the 900k cap fails
+     * fast instead of burning a round trip.
+     */
+    suspend fun writeLiveChunk(
+        app: SignalApp,
+        streamId: String,
+        seq: Int,
+        kind: String,
+        data: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!streamId.matches(Regex("^[A-Za-z0-9_-]{1,64}$"))) {
+                throw IOException("bad streamId for live-bridge")
+            }
+            if (seq < 0 || seq > 4095) throw IOException("bad seq for live-bridge")
+            if (data.isEmpty() || data.length >= 900_000) {
+                throw IOException("bad data length for live-bridge")
+            }
+            val token = currentIdToken() ?: throw IOException("no id token")
+            val body = JSONObject()
+                .put("streamId", streamId)
+                .put("seq", seq)
+                .put("kind", kind)
+                .put("data", data)
+            val resp = postJson(Constants.LIVE_BRIDGE_WRITE_URL, token, body)
+            if (!resp.optBoolean("ok", false)) {
+                throw IOException("live-bridge rejected: " + resp.optString("error", "?"))
+            }
+        }.onFailure {
+            Log.w(TAG, "live-bridge write failed for $streamId seq=$seq: ${it.message}")
+        }
+    }
+
+    /**
      * The caller's Firebase ID token — the same self-contained fetch
      * RealtimeSignaling.bridgePost uses (tokens FIRST, then the request,
      * so a mid-await cancellation never fires an auth-less call).

@@ -592,18 +592,23 @@ class LiveStreamService : LifecycleService() {
                     if (generation.get() == myGen) writtenChunkCount = mySeq + 1
                     launch {
                         inFlight.withPermit {
-                            // writeLiveChunk is itself a runCatching — it
-                            // returns Result<Unit> and never throws.
+                            // writeLiveChunkResilient is itself a
+                            // runCatching — it returns Result<Unit> and never
+                            // throws.
                             // v1.22.3 (audit H5): but offline it SUSPENDS
                             // forever waiting for the backend — the permit
                             // was held, the semaphore drained and the mic
                             // kept recording into a void. 45 s ceiling: a
                             // timed-out chunk records as a failed write in
                             // the guard (honest give-up) instead of hanging.
+                            // v1.23.60 (RT-E): the resilient ladder — direct
+                            // 20 s then the HTTPS bridge, sticky per stream —
+                            // so a black-holed gRPC channel costs ONE stall,
+                            // not one per chunk.
                             uploadGuard.record(
                                 withTimeoutOrNull(45_000L) {
                                     SignalApp.get(this@LiveStreamService).firestoreRepository
-                                        .writeLiveChunk(streamId, mySeq, KIND_AUDIO, b64)
+                                        .writeLiveChunkResilient(streamId, mySeq, KIND_AUDIO, b64)
                                 } ?: Result.failure<Unit>(
                                     java.util.concurrent.TimeoutException("chunk upload timed out")
                                 )
@@ -785,16 +790,20 @@ class LiveStreamService : LifecycleService() {
                         if (generation.get() == myGen) writtenChunkCount = mySeq + 1
                         launch {
                             inFlight.withPermit {
-                                // writeLiveChunk is itself a runCatching — it
-                                // returns Result<Unit> and never throws.
+                                // writeLiveChunkResilient is itself a
+                                // runCatching — it returns Result<Unit> and
+                                // never throws.
                                 // v1.22.3 (audit H5): 45 s ceiling — offline
                                 // the write suspended forever holding this
                                 // permit; the capture loop kept churning and
                                 // nothing ever failed honestly.
+                                // v1.23.60 (RT-E): direct 20 s then the HTTPS
+                                // bridge, sticky per stream — one dead-channel
+                                // stall per stream, not one per frame.
                                 uploadGuard.record(
                                     withTimeoutOrNull(45_000L) {
                                         SignalApp.get(this@LiveStreamService).firestoreRepository
-                                            .writeLiveChunk(streamId, mySeq, KIND_VIDEO, b64)
+                                            .writeLiveChunkResilient(streamId, mySeq, KIND_VIDEO, b64)
                                     } ?: Result.failure<Unit>(
                                         java.util.concurrent.TimeoutException("chunk upload timed out")
                                     )
@@ -1016,14 +1025,18 @@ class LiveStreamService : LifecycleService() {
                     if (generation.get() == myGen) writtenChunkCount = mySeq + 1
                     launch {
                         inFlight.withPermit {
-                            // writeLiveChunk is itself a runCatching — it
-                            // returns Result<Unit> and never throws.
+                            // writeLiveChunkResilient is itself a
+                            // runCatching — it returns Result<Unit> and never
+                            // throws.
                             // v1.22.3 (audit H5): 45 s ceiling — same fix
                             // as the audio/video lanes.
+                            // v1.23.60 (RT-E): direct 20 s then the HTTPS
+                            // bridge, sticky per stream — one dead-channel
+                            // stall per stream, not one per frame.
                             uploadGuard.record(
                                 withTimeoutOrNull(45_000L) {
                                     SignalApp.get(this@LiveStreamService).firestoreRepository
-                                        .writeLiveChunk(streamId, mySeq, KIND_SCREEN, b64)
+                                        .writeLiveChunkResilient(streamId, mySeq, KIND_SCREEN, b64)
                                 } ?: Result.failure<Unit>(
                                     java.util.concurrent.TimeoutException("chunk upload timed out")
                                 )

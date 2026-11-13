@@ -403,5 +403,150 @@ store.set('devices/dev_mine', {
   );
 }
 
+// ============ v1.23.60 (RT-E): deliveredAt marker + SS-1 guard =============
+
+// 15. pure delivered ack on a LIVE doc: status flips + deliveredAt SERVER-stamped
+{
+  const own = store.get('signals/sig_own');
+  own.status = { stringValue: 'pushed' };
+  delete own.deliveredAt;
+  const t0 = Date.now();
+  const res = await post('/api/sig-bridge/write', kidToken('dev_mine'), {
+    signalId: 'sig_own',
+    status: 'delivered',
+    deliveredAt: true,
+  });
+  const doc = store.get('signals/sig_own');
+  const stamped = doc.deliveredAt ? Date.parse(doc.deliveredAt.timestampValue) : NaN;
+  check(
+    'pure delivered ack: status flips + deliveredAt server-stamped',
+    res.status === 200 && doc.status.stringValue === 'delivered' &&
+      Number.isFinite(stamped) && stamped >= t0 - 2000 && stamped <= Date.now() + 2000,
+    `res=${res.status} deliveredAt=${doc.deliveredAt && doc.deliveredAt.timestampValue}`
+  );
+}
+
+// 16. pure delivered ack on a TERMINAL doc: idempotent no-op, nothing written
+{
+  const own = store.get('signals/sig_own');
+  own.status = { stringValue: 'failed' };
+  own.failReason = { stringValue: 'screenshot_upload_timeout' };
+  const before = JSON.stringify(own);
+  const res = await post('/api/sig-bridge/write', kidToken('dev_mine'), {
+    signalId: 'sig_own',
+    status: 'delivered',
+    deliveredAt: true,
+  });
+  const body = await res.json();
+  check(
+    'pure delivered ack on terminal doc: already_terminal, doc unchanged',
+    res.status === 200 && body.note === 'already_terminal' &&
+      JSON.stringify(store.get('signals/sig_own')) === before,
+    `res=${res.status} body=${JSON.stringify(body)}`
+  );
+}
+
+// 17. a payload-carrying delivered write on a terminal doc still LANDS —
+//     the command's RESULT must survive whatever a racing marker said.
+{
+  const res = await post('/api/sig-bridge/write', kidToken('dev_mine'), {
+    signalId: 'sig_own',
+    screenshotBase64: 'enc3:late-result',
+    status: 'delivered',
+  });
+  const doc = store.get('signals/sig_own');
+  check(
+    'payload + delivered on terminal doc: blind-write semantics kept',
+    res.status === 200 && doc.screenshotBase64.stringValue === 'enc3:late-result',
+    `res=${res.status}`
+  );
+}
+
+// 18. deliveredAt as a NON-true value never lands (no forged timestamps)
+{
+  const own = store.get('signals/sig_own');
+  own.status = { stringValue: 'pushed' };
+  delete own.deliveredAt;
+  const res = await post('/api/sig-bridge/write', kidToken('dev_mine'), {
+    signalId: 'sig_own',
+    status: 'delivered',
+    deliveredAt: '2020-01-01T00:00:00.000Z',
+  });
+  const doc = store.get('signals/sig_own');
+  check(
+    'deliveredAt string value ignored — never written',
+    res.status === 200 && doc.status.stringValue === 'delivered' && !('deliveredAt' in doc),
+    `res=${res.status}`
+  );
+}
+
+// 19. a deliveredAt-ONLY write (no fields) is legal: the ack marker alone
+{
+  const own = store.get('signals/sig_own');
+  own.status = { stringValue: 'pushed' };
+  const res = await post('/api/sig-bridge/write', kidToken('dev_mine'), {
+    signalId: 'sig_own',
+    deliveredAt: true,
+  });
+  const doc = store.get('signals/sig_own');
+  check(
+    'deliveredAt-only write stamps the marker (no fields needed)',
+    res.status === 200 && !!doc.deliveredAt && doc.status.stringValue === 'pushed',
+    `res=${res.status}`
+  );
+}
+
+// ============ v1.23.60 (RT-E): dev-bridge locEnc lane ======================
+
+// 20. locEnc: the sealed location envelope lands + locationUpdatedAt server-stamped
+{
+  const t0 = Date.now();
+  const res = await post('/api/dev-bridge/write', kidToken('dev_mine'), {
+    locEnc: 'enc3:cGF0LGF0LGNn',
+  });
+  const doc = store.get('devices/dev_mine');
+  const stamped = doc.locationUpdatedAt ? Date.parse(doc.locationUpdatedAt.timestampValue) : NaN;
+  check(
+    'locEnc lands + locationUpdatedAt server-stamped',
+    res.status === 200 && doc.locEnc.stringValue === 'enc3:cGF0LGF0LGNn' &&
+      Number.isFinite(stamped) && stamped >= t0 - 2000 && stamped <= Date.now() + 2000,
+    `res=${res.status}`
+  );
+}
+
+// 21. locEnc shape gates: non-string / oversize / empty -> 400
+{
+  const r1 = await post('/api/dev-bridge/write', kidToken('dev_mine'), { locEnc: 123 });
+  const r2 = await post('/api/dev-bridge/write', kidToken('dev_mine'), { locEnc: 'x'.repeat(2048) });
+  const r3 = await post('/api/dev-bridge/write', kidToken('dev_mine'), { locEnc: '' });
+  check(
+    'bad locEnc shapes -> 400',
+    r1.status === 400 && r2.status === 400 && r3.status === 400,
+    `${r1.status}/${r2.status}/${r3.status}`
+  );
+}
+
+// 22. locEnc rides its OWN rate bucket — a locEnc-carrying call with a
+//     spent locEnc budget must still not block the heartbeat lane's
+//     fields on a SEPARATE call (and vice versa the heartbeat writes
+//     never consume the locEnc budget). Structural check here (the
+//     shared limiter itself is covered by the route suite): a plain
+//     presence write after many locEnc writes still succeeds.
+{
+  let ok = true;
+  for (let i = 0; i < 10; i++) {
+    const r = await post('/api/dev-bridge/write', kidToken('dev_mine'), {
+      locEnc: 'enc3:filler-' + i,
+    });
+    if (r.status !== 200) ok = false;
+  }
+  const rHeart = await post('/api/dev-bridge/write', kidToken('dev_mine'), { batt: 61 });
+  check(
+    'locEnc lane + heartbeat lane coexist',
+    ok && rHeart.status === 200,
+    `fills=${ok} heartbeat=${rHeart.status}`
+  );
+}
+
 console.log(failures === 0 ? '\nALL SIG-BRIDGE TESTS PASS' : `\n${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);

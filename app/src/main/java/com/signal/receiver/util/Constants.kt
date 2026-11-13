@@ -240,6 +240,23 @@ object Constants {
     const val DEV_BRIDGE_WRITE_URL =
         "https://signal-alarm-push.salman61902.workers.dev/api/dev-bridge/write"
 
+    /**
+     * v1.23.60 (RT-E) — THE LIVE-CHUNK UPLOAD LANE, the last direct-only
+     * kid write to get its out-of-band escape. The kid's LIVE fallback
+     * streams (audio / video / screen) and the file manager's chunked
+     * downloads all publish through FirestoreRepository.writeLiveChunk —
+     * a plain .set() on the shared gRPC channel that dies silently on the
+     * BD carrier NAT. When it stalls, the LIVE card freezes mid-stream
+     * and a file download dies halfway while the bytes sit in the kid's
+     * memory. This one plain-HTTPS route creates the SAME hybrid-shape
+     * chunk docs through the service account (parent-signal did binding,
+     * did stamped from the token, create-only, server-stamped
+     * createdAt/expiresAt) — see writeLiveChunkResilient for the
+     * sticky-lane ladder that keeps a healthy stream on the direct path.
+     */
+    const val LIVE_BRIDGE_WRITE_URL =
+        "https://signal-alarm-push.salman61902.workers.dev/api/live-bridge/write"
+
     // v1.21.10 (audit H): RT_STALE_SKIP_MS REMOVED — dead since v1.19.3,
     // when the realtime staleness checks went CLOCK-FREE (they read the
     // rt_sessions doc's terminal status instead of comparing wall clocks;

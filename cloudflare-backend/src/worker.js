@@ -2772,6 +2772,10 @@ const SIG_BRIDGE_LIMIT = 60; // per 5 min per did (writes + pending polls)
 const SIG_BRIDGE_WINDOW_MS = 5 * 60 * 1000;
 const DEV_BRIDGE_LIMIT = 30; // per 5 min per did (heartbeat every ~15 min + wakes)
 const DEV_BRIDGE_WINDOW_MS = 5 * 60 * 1000;
+// v1.23.60 (RT-E): the locEnc-carrying dev-bridge calls get their OWN
+// bucket — a moving tracker writes up to ~30/5 min and must never starve
+// (or be starved by) the heartbeat/wake lane above.
+const DEV_BRIDGE_LOC_LIMIT = 60; // per 5 min per did, locEnc-carrying calls only
 
 /** The kid-writable signal-result STRING fields with their rules caps
  * (mediaFieldsBounded, kid-aware-8/10 — strictly less-than). */
@@ -2840,9 +2844,28 @@ async function handleSigBridgeWrite(request, env) {
     }
     fields.photoSetComplete = true;
   }
-  if (Object.keys(fields).length === 0) {
+  // v1.23.60 (RT-E): deliveredAt — a BOOLEAN MARKER, not a value: the
+  // client asks for the server's clock ("stamp it now"), exactly like
+  // the rec-bridge pins status server-side. Any NON-true value (a
+  // client-supplied string, false, a number) is IGNORED exactly like
+  // every owner-owned field the schema refuses — a forged timestamp can
+  // never land, and an old Worker (pre-v1.23.60) simply never sees the
+  // marker while still applying status, so the ack degrades gracefully.
+  const deliveredAtStamp = body.deliveredAt === true;
+  if (Object.keys(fields).length === 0 && !deliveredAtStamp) {
     return json({ error: 'nothing_to_write' }, 400);
   }
+  // v1.23.60 (RT-E): the SS-1 guard, server-side. A PURE delivered ack
+  // (status == 'delivered' and NOTHING else in the write) must not
+  // resurrect a command that already ended honestly — the app's own
+  // markSignalDelivered read-first rule (v1.23.44 SS-1), now impossible
+  // to bypass by taking the bridge. Writes that CARRY anything else (the
+  // report lanes' payload + delivered, photoSetComplete, failure
+  // markers) keep the direct path's blind-write semantics — the payload
+  // is the command's RESULT and must land whatever an earlier racing
+  // failure marker said.
+  const isPureDeliveredAck =
+    fields.status === 'delivered' && Object.keys(fields).length === 1;
   try {
     const token = await getAccessToken(sa);
     const pid = sa.project_id;
@@ -2852,10 +2875,20 @@ async function handleSigBridgeWrite(request, env) {
     if (!doc || doc.targetDeviceId !== verdict.did) {
       return json({ error: 'not_found' }, 404);
     }
+    if (isPureDeliveredAck) {
+      const terminal = ['failed', 'stopped', 'expired', 'delivered'];
+      const cur = typeof doc.status === 'string' ? doc.status.toLowerCase() : null;
+      if (cur !== null && terminal.includes(cur)) {
+        // Idempotent no-op: the command already ended; the ack stays away
+        // exactly like the app's own read-first rule keeps it away.
+        return json({ ok: true, note: 'already_terminal' }, 200);
+      }
+    }
     const wrapped = {};
     for (const [k, v] of Object.entries(fields)) {
       wrapped[k] = typeof v === 'boolean' ? { booleanValue: v } : { stringValue: v };
     }
+    if (deliveredAtStamp) wrapped.deliveredAt = { timestampValue: new Date().toISOString() };
     await fsPatchFields(pid, token, path, wrapped);
     return json({ ok: true }, 200);
   } catch (error) {
@@ -2972,6 +3005,35 @@ async function handleDevBridgeWrite(request, env) {
   if (body && body.deviceId !== undefined && body.deviceId !== null && body.deviceId !== did) {
     return json({ error: 'forbidden: deviceId does not match the session' }, 403);
   }
+  // v1.23.60 (RT-E): locEnc — the SEALED location envelope (audit F-06
+  // ciphertext, "lat,lng" under the per-device media key). The rules'
+  // kid device-update branch has NO field whitelist (only the identity
+  // freeze), so location was always a legal kid write on its own doc —
+  // it simply had NO out-of-band lane when the gRPC channel stalls,
+  // which is how a live tracking session froze on the owner's map while
+  // the phone kept moving. locationUpdatedAt is SERVER-STAMPED (the
+  // client cannot forge freshness). A request carrying locEnc is
+  // rate-limited under its OWN bucket (a moving tracker writes up to
+  // ~30/5 min; the heartbeat/wake lane keeps the original budget).
+  const locEnc =
+    typeof body.locEnc === 'string' && body.locEnc.length > 0 && body.locEnc.length < 2048
+      ? body.locEnc
+      : null;
+  if (body.locEnc !== undefined && body.locEnc !== null && locEnc === null) {
+    return json({ error: 'bad_field: locEnc' }, 400);
+  }
+  if (locEnc !== null) {
+    if (
+      !(await allowRequest(
+        env,
+        'devbridgeloc/' + did,
+        DEV_BRIDGE_LOC_LIMIT,
+        DEV_BRIDGE_WINDOW_MS
+      ))
+    ) {
+      return json({ error: 'rate_limited' }, 429);
+    }
+  }
   // ONLY the liveness fields are accepted. Identity / pairing / push
   // fields (fcmToken, deviceName, ownerUid, appType, pairAnonUid,
   // accountLinked, linkPublicKey …) are not in the schema at all — this
@@ -3022,7 +3084,8 @@ async function handleDevBridgeWrite(request, env) {
   }
   if (
     appVersion === null && net === null && wifi === null &&
-    batt === null && chg === null && perm === null
+    batt === null && chg === null && perm === null &&
+    locEnc === null
   ) {
     return json({ error: 'nothing_to_write' }, 400);
   }
@@ -3049,10 +3112,172 @@ async function handleDevBridgeWrite(request, env) {
       for (const [k, v] of Object.entries(perm)) permFields[k] = { booleanValue: v };
       fields.perm = { mapValue: { fields: permFields } };
     }
+    if (locEnc !== null) {
+      fields.locEnc = { stringValue: locEnc };
+      fields.locationUpdatedAt = { timestampValue: nowIso };
+    }
     await fsPatchFields(pid, token, path, fields);
     return json({ ok: true }, 200);
   } catch (error) {
     console.error('dev-bridge/write error:', error && error.message);
+    return json({ error: 'internal_error' }, 500);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v1.23.60 (RT-E) — /api/live-bridge/write: the LIVE-chunk + file-chunk
+// upload bridge (the last direct-only kid write lane).
+//
+// THE FIELD PROBLEM: the kid's LIVE fallback streams (audio / video /
+// screen — the Firestore-chunk path a session uses when WebRTC is not
+// carrying it) and the file manager's chunked downloads all publish
+// through FirestoreRepository.writeLiveChunk — a plain .set() on the
+// shared gRPC channel. When that channel is silently black-holed by the
+// BD carrier NAT (the exact disease RT-C/RT-D cured for signaling,
+// results and recordings), every chunk write burns its 45 s ceiling and
+// fails: the LIVE card freezes mid-stream and a file download dies
+// halfway with file_upload_failed while the bytes sit in the kid's
+// memory. A stalled stream cannot even report itself honestly — the
+// failure marker rides the same dead channel.
+//
+// THE CURE, same as every bridge lane before it: plain HTTPS, one fresh
+// request per chunk, ONLY as a fallback after the direct write failed
+// (the app's writeLiveChunkResilient keeps a per-stream sticky lane so a
+// dead channel costs ONE 45 s stall, then every later chunk rides the
+// bridge immediately).
+//
+// SECURITY (the rules re-implemented, because the service account
+// bypasses them — the chunkForKid() branch of kid-aware-10):
+//   • caller MUST be a paired kid session (role:"kid") with a did claim;
+//   • the PARENT signal doc (signals/{streamId}) MUST exist and target
+//     the caller's did (same-shape 404 for missing/foreign — no oracle);
+//     the binding is cached per isolate for 10 min (a stream's parent
+//     target never changes mid-stream; the cache is bounded to 64
+//     streams and simply resets when full);
+//   • streamId must match the rules' ^[A-Za-z0-9_-]{1,64}$ chunk alphabet,
+//     the chunk doc id is pinned to ^{streamId}__c{seq}$ with seq
+//     0..4095, kind is whitelisted to audio/video/screen/file, and data
+//     is the app's ENCRYPTED envelope < 900 000 chars (the bridge relays
+//     ciphertext, exactly like rec-bridge / sig-bridge);
+//   • CREATE-ONLY (fsCreateDocOnly, currentDocument exists:false — the
+//     B-1 discipline): a retried chunk is an idempotent 200 only when
+//     the EXISTING doc's did equals the caller's; a foreign doc is 403;
+//     a compromised kid can never overwrite or clobber another device's
+//     chunks;
+//   • every field is SERVER-STAMPED except the ciphertext: did comes
+//     from the TOKEN, type/status/targetDeviceId are pinned
+//     (live_chunk / chunk / "live:"+streamId — the v1.19.9 hybrid shape
+//     that passes every deployed rules generation), createdAt is now and
+//     expiresAt is now+35 min (the LV-14 early-expiry the 30-min TTL
+//     cron honors — a forged long-lived chunk is impossible);
+//   • App Check + per-did rate limit 300/5 min (a 2 s-cadence audio
+//     stream is ~150/5 min; the route-global ceiling rides allowRequest).
+// ---------------------------------------------------------------------------
+
+const LIVE_BRIDGE_LIMIT = 300; // per 5 min per did (2 s audio chunks = ~150/5 min)
+const LIVE_BRIDGE_WINDOW_MS = 5 * 60 * 1000;
+const LIVE_BRIDGE_STREAM_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const LIVE_BRIDGE_KINDS = new Set(['audio', 'video', 'screen', 'file']);
+const LIVE_BRIDGE_EXPIRES_MS = 35 * 60 * 1000; // mirrors the app's LV-14 stamp
+/** Per-isolate parent-binding cache: streamId -> { targetDid, at }.
+ * Bounded; a full cache resets (re-reads are one cheap doc get). */
+const LIVE_PARENT_CACHE = new Map();
+const LIVE_PARENT_CACHE_MS = 10 * 60 * 1000;
+const LIVE_PARENT_CACHE_MAX = 64;
+
+async function liveParentTargetsKid(pid, token, streamId, did) {
+  const cached = LIVE_PARENT_CACHE.get(streamId);
+  if (cached && Date.now() - cached.at < LIVE_PARENT_CACHE_MS) {
+    return cached.targetDid === did;
+  }
+  const parent = await fsGetDoc(pid, token, 'signals/' + encodeURIComponent(streamId));
+  // The signals doc's device-target field is targetDeviceId (the same
+  // field the sig-bridge binding checks — the first draft of this cache
+  // read a nonexistent targetDid and every chunk 404'd; the live-bridge
+  // test suite's happy path catches exactly this).
+  const targetDid = parent ? parent.targetDeviceId : null;
+  if (LIVE_PARENT_CACHE.size >= LIVE_PARENT_CACHE_MAX) LIVE_PARENT_CACHE.clear();
+  LIVE_PARENT_CACHE.set(streamId, { targetDid, at: Date.now() });
+  return targetDid === did;
+}
+
+async function handleLiveBridgeWrite(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+  if (verdict.role !== 'kid' || !verdict.did) {
+    return json({ error: 'forbidden: not a paired kid session' }, 403);
+  }
+  if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
+  if (!(await allowRequest(env, 'livebridge/' + verdict.did, LIVE_BRIDGE_LIMIT, LIVE_BRIDGE_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  const streamId = body && body.streamId;
+  if (!streamId || typeof streamId !== 'string' || !LIVE_BRIDGE_STREAM_RE.test(streamId)) {
+    return json({ error: 'Invalid streamId' }, 400);
+  }
+  const seq = body.seq;
+  if (!Number.isInteger(seq) || seq < 0 || seq > 4095) {
+    return json({ error: 'Invalid seq' }, 400);
+  }
+  const kind = body.kind;
+  if (!kind || typeof kind !== 'string' || !LIVE_BRIDGE_KINDS.has(kind)) {
+    return json({ error: 'bad_field: kind' }, 400);
+  }
+  const data = body.data;
+  if (!data || typeof data !== 'string' || data.length >= 900000) {
+    return json({ error: 'bad_field: data' }, 400);
+  }
+  try {
+    const token = await getAccessToken(sa);
+    const pid = sa.project_id;
+    // Parent binding — the chunkForKid() rule: the parent signal must
+    // target THIS kid. Same-shape 404 for missing and foreign (no oracle).
+    if (!(await liveParentTargetsKid(pid, token, streamId, verdict.did))) {
+      return json({ error: 'not_found' }, 404);
+    }
+    const chunkDocId = streamId + '__c' + seq;
+    const now = new Date();
+    const nowIso = now.toISOString();
+    // The EXACT hybrid shape FirestoreRepository.writeLiveChunk writes —
+    // every field SERVER-side except the ciphertext, so the bridge can
+    // never forge a command-shaped doc or extend a chunk's TTL.
+    const created = await fsCreateDocOnly(pid, token, 'signals/' + encodeURIComponent(chunkDocId), {
+      signalId: { stringValue: chunkDocId },
+      targetDeviceId: { stringValue: 'live:' + streamId.slice(0, 120) },
+      type: { stringValue: 'live_chunk' },
+      status: { stringValue: 'chunk' },
+      liveStreamId: { stringValue: streamId },
+      seq: { integerValue: String(seq) },
+      kind: { stringValue: kind },
+      did: { stringValue: verdict.did },
+      expiresAt: { timestampValue: new Date(now.getTime() + LIVE_BRIDGE_EXPIRES_MS).toISOString() },
+      data: { stringValue: data },
+      createdAt: { timestampValue: nowIso },
+    });
+    if (!created) {
+      // CREATE-ONLY (B-1): a retried chunk is idempotent ONLY for the
+      // same did; a doc that belongs to another device is refused.
+      const existing = await fsGetDoc(pid, token, 'signals/' + encodeURIComponent(chunkDocId));
+      if (!existing || existing.did !== verdict.did) {
+        return json({ error: 'forbidden: chunk doc belongs to another device' }, 403);
+      }
+      return json({ ok: true, note: 'already_uploaded' }, 200);
+    }
+    return json({ ok: true }, 200);
+  } catch (error) {
+    console.error('live-bridge/write error:', error && error.message);
     return json({ error: 'internal_error' }, 500);
   }
 }
@@ -3161,6 +3386,12 @@ export default {
     }
     if (path === '/api/dev-bridge/write') {
       return handleDevBridgeWrite(request, env);
+    }
+    // v1.23.60 (RT-E): the LIVE-chunk + file-chunk upload lane — the last
+    // direct-only kid write gets its out-of-band escape (see the handler
+    // block above for the full rationale + security surface).
+    if (path === '/api/live-bridge/write') {
+      return handleLiveBridgeWrite(request, env);
     }
     // v1.23.57 (full audit B-6): /api/send is matched EXACTLY like every
     // other route — the old fallthrough ran the owner-authenticated send
