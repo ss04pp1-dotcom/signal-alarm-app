@@ -110,8 +110,12 @@ class CatchUpGateDecisionTest {
 
     @Test
     fun `fresh process allows both lanes`() {
-        assertTrue(catchUpGateDecision(1L, 0L, 0L, force = false))
-        assertTrue(catchUpGateDecision(1L, 0L, 0L, force = true))
+        // lastCatchUpAt = 0 means "never ran"; the stamps are epoch millis,
+        // so at any real clock the windows have long since elapsed. (A tiny
+        // `now` literal would break that arithmetic — CI round 1 taught us.)
+        val now = 1_763_000_000_000L
+        assertTrue(catchUpGateDecision(now, 0L, 0L, force = false))
+        assertTrue(catchUpGateDecision(now, 0L, 0L, force = true))
     }
 
     // ------------------------------------------------------ constants
