@@ -1091,8 +1091,31 @@ android {
         //      provenance first-wins + mismatch drop, UG-15 digit-storm
         //      poison. Tests: +9 JVM (protocol/store/recorder) +6 rules
         //      emulator suites.
-        versionCode = 175
-        versionName = "1.23.57"
+        // v1.23.58 CONSECUTIVE-COMMAND FIX (owner report: "screenshot
+        //      ashar shathe shathe abar pathale ar ashe na — photo
+        //      ashtese na, bolche phone deep sleep e ache"): a command
+        //      sent seconds after a successful one was still being lost
+        //      on the warm kid phone. The v1.23.40 wake-nudge design was
+        //      sound but its recovery leg (presenceTick -> catchUp) was
+        //      THROTTLED OUT by the 4-min catch-up window exactly when it
+        //      mattered — command A's FCM wake burned the slot, and the
+        //      nudge that landed minutes later caught up NOTHING. KID-SIDE
+        //      complement (owner nudge ladder untouched): catchUp(force)
+        //      lane gated by FORCED_CATCHUP_MIN_GAP_MS=20 s instead of the
+        //      4-min window (pure gate fn, JVM-tested); the wake-nudge
+        //      handler itself now forces ONE bounded catch-up the moment
+        //      the nudge lands; a post-signal sweep (10 s, coalesced,
+        //      forced) runs after EVERY dispatched signal so a follow-up
+        //      command written during the previous one's processing (or a
+        //      watch-stream bounce under the upload burst) is re-read in
+        //      seconds, not at the next 15-min heartbeat; listener
+        //      reattach sweeps force too; listener-path deliveries refresh
+        //      presence (honest lastSeen — CHECK CONNECTION stops crying
+        //      "deeply asleep" about a phone that just worked). Both
+        //      phones should update (the kid side carries the fix; the
+        //      owner's existing nudge ladder finally gets a recovery leg).
+        versionCode = 176
+        versionName = "1.23.58"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

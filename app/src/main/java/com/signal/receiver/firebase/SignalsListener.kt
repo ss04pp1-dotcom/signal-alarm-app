@@ -19,6 +19,7 @@ import com.signal.receiver.util.CrashGuard
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -28,6 +29,32 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 import com.signal.receiver.util.Presence
+
+/**
+ * v1.23.58 — the PURE throttle decision behind SignalsListener.catchUp.
+ * Top-level (not inside the object) so the JVM test suite can pin its
+ * exact semantics without loading any Firebase/Android class:
+ *
+ *  - a NORMAL run needs the full 4-min window since the last run of
+ *    EITHER kind (a forced run was a real query too);
+ *  - a FORCED run (attach sweep / post-signal sweep / wake-nudge handler)
+ *    needs only FORCED_CATCHUP_MIN_GAP_MS since the last FORCED run —
+ *    this is the whole consecutive-command fix: the slot burned by the
+ *    PREVIOUS command's wake must not starve the recovery of the command
+ *    that followed it seconds later;
+ *  - the forced slot is never touched by a normal run, so a normal run
+ *    cannot starve a later forced sweep.
+ */
+internal fun catchUpGateDecision(
+    nowMs: Long,
+    lastCatchUpAt: Long,
+    lastForcedCatchUpAt: Long,
+    force: Boolean,
+    normalWindowMs: Long = Presence.CATCHUP_MIN_INTERVAL_MS,
+    forcedGapMs: Long = Presence.FORCED_CATCHUP_MIN_GAP_MS,
+): Boolean =
+    (nowMs - lastCatchUpAt >= normalWindowMs) ||
+        (force && nowMs - lastForcedCatchUpAt >= forcedGapMs)
 
 /**
  * v1.7.3 — SECOND delivery path for incoming signals (FCM bypass).
@@ -89,6 +116,17 @@ object SignalsListener {
     @Volatile private var lastCatchUpAt = 0L
     @Volatile private var poked = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CrashGuard.handler)
+
+    /**
+     * v1.23.58: stamp of the last FORCED catch-up run (attach sweeps +
+     * post-signal sweeps + the wake-nudge handler). Independent from
+     * [lastCatchUpAt] on purpose — see [catchUpGateDecision].
+     */
+    @Volatile private var lastForcedCatchUpAt = 0L
+
+    /** v1.23.58: the pending delayed post-signal sweep job, if any —
+     * see [schedulePostSignalSweep]. */
+    @Volatile private var postSweepJob: Job? = null
 
     /**
      * v1.23.48 (audit F-18): the catch-up dispatch gate. The paginated
@@ -192,10 +230,16 @@ object SignalsListener {
                         // the next heartbeat (~15 min) to recover it. The
                         // catch-up query reads the SAME queue through the
                         // request path (no watch stream involved) and is
-                        // throttled/dedupe/terminal-protected — one run per
-                        // 4 min max, exactly the heartbeat's safety rules.
+                        // throttled/dedupe/terminal-protected.
+                        // v1.23.58: the sweep now FORCES past the 4-min
+                        // throttle (bounded by FORCED_CATCHUP_MIN_GAP_MS) —
+                        // a reattach after a drop MUST re-read the queue;
+                        // before this, a catch-up that ran < 4 min ago (the
+                        // previous command's FCM wake) starved the sweep and
+                        // a signal written into the detach window stayed
+                        // lost until the next heartbeat.
                         scope.launch {
-                            runCatching { catchUp(app) }
+                            runCatching { catchUp(app, force = true) }
                                 .onFailure { Log.w(TAG, "attach sweep failed: ${it.message}") }
                         }
                         return@addSnapshotListener
@@ -263,11 +307,46 @@ object SignalsListener {
                 continue
             }
             Log.i(TAG, "Fallback delivery of ${signal.type} signal ${signal.signalId}")
+            // v1.23.58: the FCM path refreshes presence on every delivery —
+            // the LISTENER path never did, so a command delivered this way
+            // left the kid's lastSeen stale and the owner's CHECK banner
+            // said "deeply asleep" about a phone that was actively working
+            // seconds ago. Fire-and-forget: never delays the dispatch. The
+            // tick's own Firestore traffic also pokes the channel alive.
+            scope.launch {
+                runCatching { app.presenceTick() }
+                    .onFailure { Log.w(TAG, "post-fallback presence tick failed: ${it.message}") }
+            }
             scope.launch {
                 runCatching { SignalHandler.handle(app, signal) }
                     .onFailure {
                         Log.e(TAG, "Fallback dispatch failed for ${signal.signalId}: ${it.message}")
                     }
+            }
+        }
+    }
+
+    /**
+     * v1.23.58 — the POST-SIGNAL SWEEP. Call after ANY signal has been
+     * dispatched (SignalHandler does it, covering all three delivery
+     * paths). One delayed forced catch-up: a follow-up command written
+     * while the previous one was being processed — or while the watch
+     * stream bounced during its heavy capture/upload burst — is exactly
+     * the signal the listener's blind windows can lose, and before this
+     * it waited for the next 15-min heartbeat (the "screenshot ashar
+     * shathe shathe abar pathale ar ashe na" bug). Coalesced (one pending
+     * job max) and rate-bounded by the forced slot in [catchUp]. Safe to
+     * call from any thread; duplicates never reach it (handle()'s step-1
+     * dedupe returns first), so it cannot self-loop.
+     */
+    fun schedulePostSignalSweep(app: SignalApp) {
+        if (postSweepJob?.isActive == true) return
+        synchronized(this) {
+            if (postSweepJob?.isActive == true) return
+            postSweepJob = scope.launch {
+                delay(Presence.POST_SIGNAL_SWEEP_DELAY_MS)
+                runCatching { catchUp(app, force = true) }
+                    .onFailure { Log.w(TAG, "post-signal sweep failed: ${it.message}") }
             }
         }
     }
@@ -310,7 +389,7 @@ object SignalsListener {
      *  - The query is the same indexed shape the History screen has used
      *    since v1.4.0 (targetDeviceId + createdAt DESC) — no new index.
      */
-    suspend fun catchUp(app: SignalApp) {
+    suspend fun catchUp(app: SignalApp, force: Boolean = false) {
         val now = System.currentTimeMillis()
         // v1.21.5 (audit N5): the blank-deviceId check runs BEFORE the
         // throttle slot is consumed — the pre-registration minutes of a
@@ -318,9 +397,17 @@ object SignalsListener {
         val deviceId = currentDeviceId(app)
         if (deviceId.isBlank()) return
         // Throttle: alarm + FCM + resume can all fire within seconds.
+        // v1.23.58: the gate decision lives in the top-level pure function
+        // [catchUpGateDecision] (JVM-tested): a FORCED run (attach sweep /
+        // post-signal sweep / the wake-nudge handler) is allowed through
+        // the much shorter FORCED_CATCHUP_MIN_GAP_MS since the last FORCED
+        // run — the 4-min window used to swallow exactly the recovery this
+        // function exists for. A successful run of either kind consumes
+        // the 4-min slot; the forced slot is only ever set by a forced run.
         synchronized(this) {
-            if (now - lastCatchUpAt < Presence.CATCHUP_MIN_INTERVAL_MS) return
+            if (!catchUpGateDecision(now, lastCatchUpAt, lastForcedCatchUpAt, force)) return
             lastCatchUpAt = now
+            if (force) lastForcedCatchUpAt = now
         }
         // v1.22.14 (audit B2): PAGINATED catch-up. The old single 15-doc
         // window was SMALLER than one failed realtime session's wake-retry
@@ -351,9 +438,13 @@ object SignalsListener {
                 // v1.21.4 (audit B5): the throttle slot is only consumed by
                 // a SUCCESSFUL query — an offline moment must not burn the
                 // next 4 minutes of missed-signal recovery. (A LATER page
-                // failing keeps everything already collected.)
+                // failing keeps everything already collected.) v1.23.58:
+                // the forced slot gets the same mercy.
                 if (pageNum == 0) {
-                    synchronized(this) { lastCatchUpAt = 0L }
+                    synchronized(this) {
+                        lastCatchUpAt = 0L
+                        lastForcedCatchUpAt = 0L
+                    }
                     return
                 }
                 break

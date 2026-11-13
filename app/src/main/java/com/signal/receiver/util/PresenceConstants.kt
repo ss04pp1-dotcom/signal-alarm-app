@@ -72,6 +72,33 @@ object Presence {
     /** In-memory throttle: several wake paths can fire within seconds of each
      *  other (alarm + FCM + activity resume) — one query per 4 min is plenty. */
     const val CATCHUP_MIN_INTERVAL_MS = 4 * 60 * 1000L
+    /**
+     * v1.23.58 CONSECUTIVE-COMMAND FIX (owner report: "screenshot ashar
+     * shathe shathe abar pathale ar ashe na — photo ashtese na, bolche
+     * phone deep sleep e ache"). The 4-min normal throttle above is exactly
+     * what starved the v1.23.40 wake-nudge design in the warm-process
+     * case: command A's FCM wake consumed the slot at T+0, command B
+     * written at T+3 missed the listener's blind window, and the nudge
+     * that landed at T+90 ran presenceTick -> catchUp -> THROTTLED OUT.
+     * A FORCED catch-up (attach sweep / post-signal sweep / the wake-nudge
+     * handler itself) is therefore gated by this MUCH shorter gap instead.
+     * The forced slot is only ever set by a forced run, so a normal run
+     * can never starve a later forced sweep — see
+     * [com.signal.receiver.firebase.catchUpGateDecision].
+     */
+    const val FORCED_CATCHUP_MIN_GAP_MS = 20_000L
+    /**
+     * v1.23.58: delay of the POST-SIGNAL SWEEP — one forced catch-up
+     * scheduled after EVERY dispatched signal (SignalHandler is the funnel,
+     * so all three delivery paths get it). A follow-up command written
+     * while the previous one was being processed — or while the watch
+     * stream bounced under its capture/upload burst — is exactly what the
+     * listener's blind windows lose; before this it waited for the next
+     * 15-min heartbeat. 10 s: long enough that the follow-up doc has
+     * landed, short enough to sit far inside the owner's 45-90 s wait
+     * ceilings and the nudge ladder's rounds.
+     */
+    const val POST_SIGNAL_SWEEP_DELAY_MS = 10_000L
     /** Newest-N fetched PER PAGE by the catch-up query (v1.22.14: 15 → 50).
      *  Same indexed query shape as the History screen (targetDeviceId +
      *  createdAt DESC) — no new index. One failed realtime session's

@@ -18,6 +18,7 @@ import com.signal.receiver.realtime.RealtimeService
 import com.signal.receiver.realtime.RealtimeSignaling
 import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.SignalApp
+import com.signal.receiver.firebase.SignalsListener
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import com.signal.receiver.model.Signal
@@ -1177,18 +1178,25 @@ object SignalHandler {
                 }
             }
 
-            // v1.23.40 ONE-SHOT WAKE NUDGE — deliberately EMPTY. This signal
-            // is the owner's automated re-push for a one-shot command that
-            // hit a frozen-ROM window (see SignalType.wake_nudge): by the
-            // time this branch runs, the wake already happened — the FCM
-            // delivery (or the fallback listener / catch-up that found this
-            // doc) started the process, FcmService's presence tick ran
-            // SignalsListener.catchUp, and the ORIGINAL still-waiting command
-            // (screenshot / admin_power / …) dispatched through its own
-            // branch. Nothing to execute here — the tail below marks the
-            // nudge delivered so its doc never reads "waiting…" on the
-            // owner's History.
-            SignalType.wake_nudge -> { /* pure wake — see above */ }
+            // v1.23.40 ONE-SHOT WAKE NUDGE — the owner's automated re-push
+            // for a one-shot command that hit a frozen-ROM window (see
+            // SignalType.wake_nudge). The push itself woke this process;
+            // the recovery used to ride entirely on FcmService's presence
+            // tick -> SignalsListener.catchUp. v1.23.58: that recovery was
+            // THROTTLED OUT in exactly the warm-process case the nudge
+            // exists for — command A's FCM wake consumed the 4-min catch-up
+            // slot minutes ago, so the nudge landed, ticked, and caught
+            // up NOTHING; the still-waiting original command sat unseen
+            // until the next heartbeat (the "screenshot ashar shathe shathe
+            // abar pathale ar ashe na" bug). The nudge now forces ONE
+            // bounded catch-up itself (FORCED_CATCHUP_MIN_GAP_MS-rate-
+            // limited, dedupe/terminal-protected like every catch-up), so
+            // whatever this kid missed is re-read and dispatched within
+            // seconds of the nudge landing. Still executes nothing itself.
+            SignalType.wake_nudge -> {
+                runCatching { SignalsListener.catchUp(app, force = true) }
+                    .onFailure { Log.w(TAG, "wake-nudge forced catch-up failed: ${it.message}") }
+            }
 
             // v1.9.0 CALLS + SMS — kid returns who called / texted (last 50
             // calls + 50 SMS, encrypted into this signal doc; the owner's
@@ -1598,6 +1606,18 @@ object SignalHandler {
                 )
             }
         }
+
+        // v1.23.58 — schedule the POST-SIGNAL SWEEP (10 s, forced, see
+        // SignalsListener.schedulePostSignalSweep): the owner's next command
+        // can land in Firestore WHILE this one is still being processed — or
+        // exactly as the watch stream bounces under the capture/upload burst —
+        // and the listener's reattach blind window plus the 4-min catch-up
+        // throttle used to swallow it until the next 15-min heartbeat. The
+        // sweep re-reads the queue once through the request path and picks up
+        // anything missed. Runs on ALL delivery paths (this is the funnel);
+        // duplicates return at step 1 above, so it can never self-loop.
+        runCatching { SignalsListener.schedulePostSignalSweep(app) }
+            .onFailure { Log.w(TAG, "post-signal sweep scheduling failed: ${it.message}") }
 
         // 4. Mark delivered.
         if (!failed && !skipDelivered) {
