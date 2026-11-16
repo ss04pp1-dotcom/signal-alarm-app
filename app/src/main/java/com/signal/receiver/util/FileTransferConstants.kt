@@ -108,9 +108,13 @@ object FileTransfer {
     fun kidSupportsR2Lane(appVersion: String?): Boolean {
         val m = Regex("""^(\d+)\.(\d+)\.(\d+)""").find(appVersion.orEmpty()) ?: return false
         val (maj, min, pat) = m.destructured
-        val want = R2_MIN_KID_VERSION.split('.').map { it.toInt() }
         val have = listOf(maj.toInt(), min.toInt(), pat.toInt())
-        return have >= want
+        val want = R2_MIN_KID_VERSION.split('.').map { it.toInt() }
+        // Element-wise compare (Kotlin Lists are not Comparable).
+        for (i in have.indices) {
+            if (have[i] != want[i]) return have[i] > want[i]
+        }
+        return true
     }
 
     /**

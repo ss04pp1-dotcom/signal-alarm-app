@@ -550,7 +550,11 @@ internal class SenderFileManager(
                 // cron sweep anyway).
                 wipeCloudPayload {
                     app.firestoreRepository.clearSignalFileDoneField(signalId)
-                    runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
+                    // v1.23.62 (RT-H): sweep the R2 OBJECTS first (best-effort,
+                    // owner may delete anywhere per the lane's namespace
+                    // rules; leftovers fall to the Worker's 7-day cron) —
+                    // the runCatching below stays the lambda's tail so the
+                    // wipeCloudPayload contract (Result<Unit>) holds.
                     if (useR2Lane) {
                         for (seq in 0 until chunkCount) {
                             runCatching {
@@ -560,6 +564,7 @@ internal class SenderFileManager(
                             }
                         }
                     }
+                    runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
                 }
                 gate.cancel()
             }
