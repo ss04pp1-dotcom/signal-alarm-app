@@ -71,18 +71,17 @@ class ControlProtocolTest {
         assertEquals("bright", cmd.action)
     }
 
-    // v1.23.63 BLACKOUT: the curtain toggle is a first-class key with the
-    // same pinning rule — the owner's quick-key row sends it, the kid's
-    // runKey routes it to BlackoutController (not a global action), and an
-    // armed screen answers ctl_fail:blackout_armed (runKey's honest
-    // refusal, protocol-level shape unchanged).
+    // v1.23.63 BLACKOUT: the curtain idea died in CI round 1's research
+    // follow-up — no public capture-exclusion API exists, so a black
+    // overlay during the drive would blind the owner's feed too. The
+    // control session keeps the proven dim-wake stealth; the blackout
+    // is the ARMED state only. This test pins that "curtain" is NOT a
+    // key (an old owner sending it would get the honest unknown-key
+    // refusal).
     @Test
-    fun curtainKeyIsLegalAndPinned() {
-        assertTrue("curtain must be in KEYS", "curtain" in ControlProtocol.KEYS)
-        val cmd = ControlProtocol.parseCommand("""{"t":"key","n":10,"k":"curtain"}""")
-        assertTrue(cmd is ControlProtocol.Command.Key)
-        cmd as ControlProtocol.Command.Key
-        assertEquals("curtain", cmd.action)
+    fun curtainKeyIsRetired() {
+        assertFalse("curtain must NOT be a key", "curtain" in ControlProtocol.KEYS)
+        assertNull(ControlProtocol.parseCommand("""{"t":"key","n":10,"k":"curtain"}"""))
     }
 
     // v1.23.63 BLACKOUT: the kid->owner ARM notice — a bare "ctlarm" line

@@ -1213,30 +1213,30 @@ android {
         //      latency-sensitive — no reason to move it).
         // v1.23.63 BLACKOUT — the owner's rule made real: "overlay abar
         //      armed — owner tule na dewa porjonto phone obbohoborjog".
-        //      A full-screen TYPE_APPLICATION_OVERLAY true-black window
-        //      (capture-EXCLUDED via View.setExcludeFromScreenCapture on
-        //      API 34+ — the owner's screenshots and the control feed see
-        //      THROUGH it, not FLAG_SECURE-black):
-        //      - STEALTH (control sessions): FLAG_NOT_TOUCHABLE — the
-        //        owner's injected gestures pass through; the holder sees
-        //        pure black (the dim-wake glow retired to wake-duty only).
+        //      A full-screen TYPE_APPLICATION_OVERLAY true-black window,
+        //      TOUCHABLE with an eat-all listener:
         //      - ARMED (owner's blackout_toggle "on", or a REAL holder
-        //        touch under the curtain via onMotionEvent +
-        //        flagRequestMotionEvents): TOUCHABLE — every touch below
-        //        is eaten; a showWhenLocked BlackoutActivity covers the
-        //        keyguard too; best-effort dpm.lockNow(); the armed FLAG
-        //        persists (DataStore) and BootReceiver + the presence-tick
-        //        ensure (the phoneMuted discipline, blackoutOn device-doc
-        //        field) re-assert it — a reboot re-arms within seconds.
+        //        touch during a live control session via onMotionEvent +
+        //        flagRequestMotionEvents): every touch below is eaten; a
+        //        showWhenLocked BlackoutActivity covers the keyguard too;
+        //        best-effort dpm.lockNow(); the armed FLAG persists
+        //        (DataStore) and BootReceiver + the presence-tick ensure
+        //        (the phoneMuted discipline, blackoutOn device-doc field)
+        //        re-assert it — a reboot re-arms within seconds.
         //      - RELEASE: blackout_toggle "off" — Monitor tab button, or
         //        the control screen's ARMED banner (the kid's live
         //        "ctlarm" line) with its RELEASE button.
-        //      Session interplay: session start LIFTS an armed screen to
-        //      stealth (the flag survives, the finally re-arms); "bright"
-        //      drops the curtain with the brightness; "curtain" toggles
-        //      the visual layer per session (the honest rogue-ROM escape).
-        //      Kid touch-ARM needs API 34+; the manual button works
-        //      everywhere. The kid also publishes blackoutOn=true on a
+        //      Session interplay: session start LIFTS an armed overlay
+        //      (the flag survives; the finally re-arms with lockNow); the
+        //      control session's own stealth stays the proven dim-wake
+        //      treatment — the CI round-1 research follow-up proved there
+        //      is NO public capture-exclusion API (setExcludeFromScreenCapture
+        //      is Chromium's Windows/macOS name; AOSP's SKIP_SCREENSHOT is
+        //      @hide), so a black overlay during the DRIVE would blind the
+        //      owner's feed along with the holder. The armed feed showing
+        //      black is the ARM's proof.
+        //      Kid touch-ARM needs Android 14+ (the manual button works
+        //      everywhere); the kid also publishes blackoutOn=true on a
         //      touch-ARM (own-doc merge write — rules allow it).
         versionCode = 181
         versionName = "1.23.63"

@@ -84,11 +84,12 @@ data class ControlUiState(
      *  Defaults false; every NEW session starts audible. */
     val muted: Boolean = false,
     /** v1.23.63 BLACKOUT: the other phone's blackout ARMED — the holder
-     *  touched it under this session's curtain (the "ctlarm" line) or it
-     *  was armed before the session and lifted to stealth for the drive.
-     *  While true, tap-driving is dead (the armed overlay eats every
-     *  touch) and the RELEASE button is the way out; the feed keeps
-     *  seeing through the capture-excluded layer either way. */
+     *  touched it during this session (the "ctlarm" line) or it was
+     *  armed before the session and lifted for the drive. While true,
+     *  tap-driving is dead (the armed overlay eats every touch), the
+     *  feed shows the BLACK overlay (the arm's proof — no see-through
+     *  black exists on Android), and the RELEASE button is the way
+     *  out. */
     val blackoutArmed: Boolean = false,
     /** v1.23.63: a RELEASE (blackout off) is in flight. */
     val releasingBlackout: Boolean = false,
@@ -300,9 +301,9 @@ class ScreenControlViewModel(
                 // with digit rings painted over the live home screen.
                 pinGuide = false,
                 // v1.23.63 BLACKOUT: the ARMED banner starts clean — the
-                // session LIFTS an armed screen to stealth for the drive,
-                // and the banner only returns if the holder touches again
-                // (the ctlarm line) or a heal-arm lands mid-session.
+                // session LIFTS an armed overlay for the drive, and the
+                // banner only returns if the holder touches again (the
+                // ctlarm line) or a heal-arm lands mid-session.
                 blackoutArmed = false,
             )
         }
@@ -401,10 +402,11 @@ class ScreenControlViewModel(
 
                     override fun onControlArmed() {
                         // v1.23.63 BLACKOUT: the holder touched the driven
-                        // phone under the curtain — armed. The banner + the
-                        // RELEASE button take over the control screen; the
-                        // feed keeps seeing through the capture-excluded
-                        // layer, but tap-driving is dead until the release.
+                        // phone — armed. The banner + the RELEASE button
+                        // take over the control screen; the feed now shows
+                        // the BLACK overlay (the arm's proof — no
+                        // see-through black exists on Android), and
+                        // tap-driving is dead until the release.
                         _ui.update { it.copy(blackoutArmed = true) }
                     }
 
@@ -559,8 +561,8 @@ class ScreenControlViewModel(
      * signal through the same lane the Monitor tab's button uses (the
      * device-doc field first, the push second — the phoneMuted
      * discipline). Works with or without a live session; on success the
-     * ARMED banner drops and (with the curtain still on) driving returns
-     * under the stealth black.
+     * ARMED banner drops, the overlay (and the feed's black) goes away
+     * and driving returns.
      */
     fun releaseBlackout() {
         val target = sessionTargetDeviceId.ifBlank { _ui.value.targetDeviceId }

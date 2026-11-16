@@ -2309,9 +2309,10 @@ private fun MonitorTab(
                 "Arms a full-screen true-black overlay on that phone: nothing is " +
                     "visible, no touch lands below it, the lock screen is covered too — " +
                     "and it survives reboots until you release it here. While you are " +
-                    "DRIVING that phone (Screen Control), the curtain hides the screen " +
-                    "from the holder; if they touch it, the blackout arms itself " +
-                    "instantly and you get the release button on the control screen.",
+                    "DRIVING that phone (Screen Control), the screen stays stealth-dim " +
+                    "and you keep the feed; if the holder touches it, the blackout arms " +
+                    "itself instantly (your feed turns black as the proof) and the " +
+                    "control screen shows the release button.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

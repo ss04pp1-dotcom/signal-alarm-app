@@ -150,6 +150,24 @@ class RealtimeService : LifecycleService() {
         @Volatile var instance: RealtimeService? = null
             private set
 
+        /**
+         * v1.23.63 BLACKOUT: the live CONTROL session's control-line sink —
+         * set right after the display lights (it closes over the session's
+         * OWN current-engine reference, so retry swaps are always current),
+         * cleared in the session's finally. BlackoutController (any thread)
+         * calls [notifyControlLine] to reach the owner instantly; outside a
+         * live control session it is a no-op (the FCM lanes carry the rest).
+         */
+        @Volatile private var controlLineSink: ((String) -> Unit)? = null
+
+        /** v1.23.63: send one kid->owner control line over the live control
+         *  session's data channel (e.g. the "ctlarm" ARM notice). Returns
+         *  false when no control session is live. */
+        fun notifyControlLine(line: String): Boolean {
+            val sink = controlLineSink ?: return false
+            return runCatching { sink(line); true }.getOrDefault(false)
+        }
+
         fun stopIfRunning(stopCreatedAtMs: Long = 0L) {
             instance?.stopFromRemote(stopCreatedAtMs)
         }
@@ -1385,18 +1403,21 @@ class RealtimeService : LifecycleService() {
                     return@coroutineScope
                 }
                 diag("control display lit (dim) — wokeIt=$controlWokeIt")
-                // v1.23.63 BLACKOUT: the control session's new look — the
-                // true-black capture-excluded curtain replaces the bare
-                // near-zero-brightness stealth (the dim layers stay: the
-                // display must stay LIT for takeScreenshot + dispatchGesture;
-                // the black comes from the overlay now). A touch-ARMED
-                // screen is lifted to STEALTH here so the owner can drive
-                // again; the armed FLAG survives and the finally below
-                // re-arms the moment the session ends.
+                // v1.23.63 BLACKOUT: register the session's control-line sink
+                // BEFORE any gesture can land — a holder touch in the next
+                // millisecond must be able to tell the owner (the ctlarm
+                // line). It closes over THIS session's current-engine ref, so
+                // relay-retry engine swaps stay current, and the finally
+                // clears it. An ARMED overlay is lifted for the drive (the
+                // armed FLAG survives; the finally re-arms).
+                controlLineSink = { line ->
+                    runCatching { currentEngine.get()?.sendControlText(line) }
+                        .onFailure { Log.w(TAG, "control line send failed: ${it.message}") }
+                }
                 runCatching {
                     com.signal.receiver.blackout.BlackoutController
                         .sessionCurtain(SignalApp.get(this@RealtimeService), true)
-                }.onFailure { Log.w(TAG, "curtain up failed: ${it.message}") }
+                }.onFailure { Log.w(TAG, "session-start blackout lift failed: ${it.message}") }
             }
 
             // A) Signaling: owner's answer + ICE candidates + remote stop.
@@ -2104,17 +2125,18 @@ class RealtimeService : LifecycleService() {
                     controlDimAwake.value = false
                     runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
                     controlDimWakeLock = null
-                    // v1.23.63 BLACKOUT: the curtain comes down with the
-                    // session — and if the armed FLAG was set (owner-armed
+                    // v1.23.63 BLACKOUT: the session's control-line sink goes
+                    // with it, and if the armed FLAG was set (owner-armed
                     // before the session, or the holder TOUCHED during it)
-                    // the phone re-arms FULLY here: touchable overlay +
-                    // keyguard cover + lockNow (the display is going dark
-                    // with the session anyway, so the owner's feed loses
-                    // nothing they still had).
+                    // the phone re-arms FULLY here: overlay + keyguard cover
+                    // + lockNow (the display is going dark with the session
+                    // anyway, and the owner's feed showing the black overlay
+                    // is the arm's proof).
+                    controlLineSink = null
                     runCatching {
                         com.signal.receiver.blackout.BlackoutController
                             .sessionCurtain(SignalApp.get(this@RealtimeService), false)
-                    }.onFailure { Log.w(TAG, "curtain down failed: ${it.message}") }
+                    }.onFailure { Log.w(TAG, "session-end blackout re-arm failed: ${it.message}") }
                     // v1.23.27: no control session owns the phone anymore —
                     // the keyguard recorder may listen to real fingers again.
                     // v1.23.33 (audit M-38): GRACE — the last injected tap's
@@ -2195,15 +2217,6 @@ class RealtimeService : LifecycleService() {
         // 1. drop the near-black overlay (the activity watches this flow
         //    and finishes itself).
         controlDimAwake.value = false
-        // v1.23.63 BLACKOUT: "bright" also drops the true-black CURTAIN —
-        // an un-dimmed screen behind a black overlay would be exactly
-        // the feed the owner cannot see. An ARMED (holder-touched)
-        // screen is NOT lifted by brightening — only the owner's blackout
-        // OFF releases that (the controller refuses internally).
-        runCatching {
-            com.signal.receiver.blackout.BlackoutController
-                .curtainVisualOff(SignalApp.get(this))
-        }.onFailure { Log.w(TAG, "curtain drop on brighten failed: ${it.message}") }
         // 2. dim lock out, bright lock in (v1.23.53 RT-B: through the
         //    shared taker so the D2 renewer keeps BRIGHT windows alive
         //    past the old 10.5-min boundary too).
@@ -2213,23 +2226,6 @@ class RealtimeService : LifecycleService() {
         }.onFailure { Log.w(TAG, "control bright wake lock failed: ${it.message}") }
         Log.i(TAG, "control display BRIGHTENED — unlock replay finished, screen back to normal")
         return true
-    }
-
-    /**
-     * v1.23.63 BLACKOUT: a holder touched the phone under the live control
-     * curtain — the controller armed the blackout and asks us to tell the
-     * owner NOW, over the session's own data channel (the "ctlarm" line
-     * the owner's control screen turns into the ARMED banner). Old owner
-     * apps ignore the unknown line — the house compat rule.
-     */
-    fun notifyCurtainArmed() {
-        currentEngine.get()?.let { eng ->
-            runCatching {
-                eng.sendControlText(
-                    com.signal.receiver.blackout.BlackoutController.ARM_LINE
-                )
-            }.onFailure { Log.w(TAG, "ctlarm send failed: ${it.message}") }
-        }
     }
 
     /**

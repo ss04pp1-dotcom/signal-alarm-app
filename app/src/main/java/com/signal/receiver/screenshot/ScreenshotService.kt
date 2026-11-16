@@ -137,18 +137,19 @@ class ScreenshotService : AccessibilityService() {
 
     /**
      * v1.23.63 BLACKOUT — the holder-touch tripwire (API 34+; the kid
-     * flavor's config carries flagRequestMotionEvents, which an
-     * ALREADY-ENABLED service picks up on this app update — no
-     * re-enable, no new prompt, the canPerformGestures precedent).
+     * flavor's config carries flagRequestMotionEvents — the PASSIVE
+     * observe flag: events still reach the apps below — which an
+     * ALREADY-ENABLED service picks up on this app update: no re-enable,
+     * no new prompt, the canPerformGestures precedent).
      *
-     * Fires for REAL touchscreen MotionEvents while a control session's
-     * curtain is up → the blackout ARMs ("owner tule na dewa porjonto
-     * phone obbohoborjog"). Our OWN injected gestures are filtered two
-     * ways: the platform's FLAG_IS_ACCESSIBILITY_EVENT marker (primary)
-     * and the 800 ms correlation window around every dispatchGesture
-     * (belt-and-braces for ROMs that forget the flag) — the owner's
-     * driving never arms anything. The full flavor's config never
-     * requests motion events, so this callback stays dead there.
+     * Fires for REAL touchscreen MotionEvents while a control session is
+     * live → the blackout ARMs ("owner tule na dewa porjonto phone
+     * obbohoborjog"). Our OWN injected gestures are filtered by the
+     * 800 ms correlation window around every dispatchGesture + the
+     * virtual-device id check (MotionEvent's injected-marker flag only
+     * arrives with a later SDK than this app compiles against) — the
+     * owner's driving never arms anything. The full flavor's config
+     * never requests motion events, so this callback stays dead there.
      */
     override fun onMotionEvent(event: MotionEvent?) {
         if (!AppMode.KID) return
@@ -1379,24 +1380,13 @@ class ScreenshotService : AccessibilityService() {
     /** Navigation keys via the global actions. v1.23.31: "bright" is the
      *  AUTO-UNLOCK un-dim — not a global action; it swaps the control
      *  session's near-black display treatment for a normal-brightness one
-     *  (RealtimeService owns the two dim layers). v1.23.63: "curtain" is
-     *  the blackout's visual toggle — also not a global action; it flips
-     *  the session's capture-excluded true-black overlay (the honest
-     *  per-session escape for a rogue ROM whose captures show the layer
-     *  black instead of through). */
+     *  (RealtimeService owns the two dim layers). */
     private fun runKey(action: String): ControlProtocol.Ack = runCatching {
         if (action == "bright") {
             val ok = com.signal.receiver.realtime.RealtimeService.instance
                 ?.brightenControlDisplay() == true
             return if (ok) ControlProtocol.Ack.Ok
             else ControlProtocol.Ack.Failed("no_control_session")
-        }
-        if (action == "curtain") {
-            val state = com.signal.receiver.blackout.BlackoutController
-                .curtainKey(SignalApp.get(this))
-                ?: return ControlProtocol.Ack.Failed("blackout_armed")
-            Log.i(TAG, "curtain key: overlay $state")
-            return ControlProtocol.Ack.Ok
         }
         val global = when (action) {
             "home" -> AccessibilityService.GLOBAL_ACTION_HOME

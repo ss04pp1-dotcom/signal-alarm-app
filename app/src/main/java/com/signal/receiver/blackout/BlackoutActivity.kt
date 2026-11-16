@@ -25,14 +25,19 @@ import kotlinx.coroutines.launch
  *
  * The DimWakeActivity discipline: excluded from recents, never focusable
  * (no keyboard input steal), finishes itself the moment the controller's
- * armed flag drops (the flow watch — no service round-trip). Its content
- * view is capture-excluded like the overlay (API 34+): the owner's
- * screenshots see the keyguard behind it.
+ * mode leaves ARMED (the flow watch — no service round-trip). A control
+ * session lifting an armed phone drops this cover for the drive; the
+ * session's finally brings it back with the re-arm.
  *
  * HOME / recents gestures still leave this activity (Android owns those)
  * — which lands the holder on the launcher, under the ARMED overlay:
  * still black, still unusable. The escape remains owner-only (blackout
  * OFF), power-menu reboot excepted (BootReceiver re-arms).
+ *
+ * v1.23.63 research note: there is NO public capture-exclusion API (see
+ * BlackoutController) — the owner's captures see this cover as the black
+ * it is. That is the ARM's proof, not a leak: nothing behind a blackout
+ * is meant to be captured.
  */
 class BlackoutActivity : ComponentActivity() {
 
@@ -56,21 +61,14 @@ class BlackoutActivity : ComponentActivity() {
         )
         window.setBackgroundDrawableResource(android.R.color.black)
 
-        val content = View(this).apply {
-            setBackgroundColor(Color.BLACK)
-            // v1.23.63: same capture contract as the overlay — the owner's
-            // captures see THROUGH this layer to the keyguard behind it.
-            if (Build.VERSION.SDK_INT >= 34) {
-                runCatching { setExcludeFromScreenCapture(true) }
-            }
-        }
+        val content = View(this).apply { setBackgroundColor(Color.BLACK) }
         setContentView(content)
 
-        // Finish the moment the mode leaves ARMED — the controller can
-        // lift a touch-armed screen to STEALTH for a control session while
-        // the armed FLAG stays true (the phone re-arms at session end), so
-        // the activity follows the MODE, not the flag (DimWake's watch
-        // pattern; no service round-trip, no leak).
+        // Finish the moment the mode leaves ARMED — a control session can
+        // lift a touch-armed screen for the drive while the armed FLAG
+        // stays true (the phone re-arms at session end), so the activity
+        // follows the MODE, not the flag (DimWake's watch pattern; no
+        // service round-trip, no leak).
         lifecycleScope.launch {
             BlackoutController.modeFlow.first { it != BlackoutController.Mode.ARMED }
             finish()

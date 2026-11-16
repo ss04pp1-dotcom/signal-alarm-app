@@ -327,19 +327,7 @@ fun ScreenControlScreen(
                 ) {
                     // v1.23.31: the manual un-dim — the same "bright" key
                     // AUTO-UNLOCK sends at the end, as its own quick key.
-                    // v1.23.63: "Light" now also drops the true-black
-                    // CURTAIN (the blackout's visual layer) — normal
-                    // brightness behind a black overlay would be a feed the
-                    // owner cannot see.
                     OutlinedButton(onClick = { vm.sendKey("bright") }) { Text("Light (un-dim)") }
-                    // v1.23.63 BLACKOUT: the curtain toggle — the session's
-                    // capture-excluded true-black overlay OFF for this
-                    // session (the honest per-session escape for a rogue ROM
-                    // whose captures show the layer black instead of
-                    // through). While a holder-touch ARM holds the screen it
-                    // acks failed:blackout_armed — the RELEASE button below
-                    // is the way out of THAT state.
-                    OutlinedButton(onClick = { vm.sendKey("curtain") }) { Text("Curtain") }
                 }
                 Text(
                     "TOUCH: tap = tap, drag = swipe.   DRAW: drag = one full stroke " +
@@ -372,9 +360,10 @@ fun ScreenControlScreen(
                             color = MaterialTheme.colorScheme.onErrorContainer,
                         )
                         Text(
-                            "It sees pure black and cannot use the phone; you can " +
-                                "still WATCH (the feed sees through the curtain). " +
-                                "Tap-driving is off until you release.",
+                            "It sees pure black and cannot use the phone. THIS feed also " +
+                                "turns black while armed — that is the arm's PROOF (there is no " +
+                                "see-through black on Android). Tap-driving is off; release " +
+                                "when you want the phone (and the feed) back.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                         )

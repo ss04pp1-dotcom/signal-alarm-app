@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""v1.23.63 BLACKOUT — local structural checks (pre-push).
+"""v1.23.63 BLACKOUT — local structural checks (pre-push, round 2).
 
 Verifies the train's load-bearing structure without a device: the new
 signal type + handler branch, the controller/service/activity trio and
 their manifest + config wiring, the settings/repo/DeviceInfo plumbing,
-the session interplay in RealtimeService, the protocol additions, the
-owner UI on both screens, the version bump, and the honest-refusal
-paths. Run from the repo root:  python3 scripts/check_v1_23_63.py
+the session interplay in RealtimeService (the companion control-line
+sink — round 1's local currentEngine reference was out of scope there),
+the protocol additions, the owner UI on both screens, the version bump,
+and the honest-refusal paths. Round 2 note: the see-through curtain was
+RETIRED — no public capture-exclusion API exists (verified against
+AOSP: setExcludeFromScreenCapture is Chromium's Windows/macOS name,
+SurfaceControl's SKIP_SCREENSHOT is @hide, MotionEvent's injected flag
+postdates this compileSdk) — so the checks pin its ABSENCE too.
+
+Run from the repo root:  python3 scripts/check_v1_23_63.py
 """
 import sys
 from pathlib import Path
@@ -34,38 +41,40 @@ checks = [
     # ---- the controller trio ----------------------------------------
     ("blackout/BlackoutController.kt", [
         "object BlackoutController",
-        "enum class Mode { NONE, STEALTH, ARMED }",
+        "enum class Mode { NONE, ARMED }",
         "TYPE_APPLICATION_OVERLAY",
-        "FLAG_NOT_TOUCHABLE",
-        "setExcludeFromScreenCapture(true)",
         "setOnTouchListener { _, _ -> true }",
         "fun apply(app: SignalApp, on: Boolean, lockNow: Boolean)",
         "suspend fun ensure(app: SignalApp, deviceId: String)",
         "fun sessionCurtain(app: SignalApp, active: Boolean)",
-        "fun curtainKey(app: SignalApp): String?",
         "fun onHolderTouch(app: SignalApp)",
         "fun noteInjectedGesture()",
-        "fun looksInjected(event: MotionEvent)",
-        "FLAG_IS_ACCESSIBILITY_EVENT",
+        "fun looksInjected(event: MotionEvent): Boolean",
+        "event.deviceId < 0",
         "dpm.lockNow()",
         "BlackoutService.ensureStarted",
+        "BlackoutService.stopIt",
         "BlackoutActivity.ensureUp",
         "val modeFlow = MutableStateFlow(Mode.NONE)",
+        "NO public API to exclude a window from screen",
+        "RealtimeService\n                        .notifyControlLine(ARM_LINE)",
     ]),
     ("blackout/BlackoutService.kt", [
         "FOREGROUND_SERVICE_TYPE_SPECIAL_USE",
         "class BlackoutService : Service()",
         "START_STICKY",
+        "EXTRA_ARMED",
+        "fun stopIt(context: Context)",
     ]),
     ("blackout/BlackoutActivity.kt", [
         "setShowWhenLocked(true)",
-        "setExcludeFromScreenCapture(true)",
         "modeFlow.first { it != BlackoutController.Mode.ARMED }",
         "FLAG_ACTIVITY_NEW_TASK",
+        "NO public capture-exclusion API",
     ]),
     # ---- persistence + slow path ------------------------------------
     ("storage/SettingsStore.kt", [
-        "val BLACKOUT_ARMED = booleanPreferencesKey(\"blackout_armed\")",
+        'val BLACKOUT_ARMED = booleanPreferencesKey("blackout_armed")',
         "blackoutArmed = p[Keys.BLACKOUT_ARMED] ?: false",
         "suspend fun setBlackoutArmed(armed: Boolean)",
         "val blackoutArmed: Boolean = false",
@@ -73,7 +82,7 @@ checks = [
     ("firebase/FirestoreRepository.kt", [
         "suspend fun setDeviceBlackoutOn(deviceId: String, on: Boolean)",
         "suspend fun readDeviceBlackoutOn(deviceId: String): Boolean?",
-        "blackoutOn = doc.getBoolean(\"blackoutOn\")",
+        'blackoutOn = doc.getBoolean("blackoutOn")',
     ]),
     ("model/DeviceInfo.kt", [
         "val blackoutOn: Boolean? = null",
@@ -95,20 +104,17 @@ checks = [
         "looksInjected(e)",
         "BlackoutController.onHolderTouch(",
         "noteInjectedGesture()",
-        "\"curtain\"",
-        "blackout_armed",
     ]),
     # ---- the session interplay --------------------------------------
     ("realtime/RealtimeService.kt", [
+        "fun notifyControlLine(line: String): Boolean",
+        "controlLineSink",
         "sessionCurtain(SignalApp.get(this@RealtimeService), true)",
         "sessionCurtain(SignalApp.get(this@RealtimeService), false)",
-        "fun notifyCurtainArmed()",
-        "curtainVisualOff(SignalApp.get(this))",
     ]),
     ("realtime/ControlProtocol.kt", [
-        "\"curtain\"",
-        "const val ARM_PREFIX = \"ctlarm\"",
-        "fun isArmLine(text: String): Boolean = text == ARM_PREFIX",
+        'const val ARM_PREFIX = "ctlarm"',
+        'fun isArmLine(text: String): Boolean = text == ARM_PREFIX',
     ]),
     ("realtime/RealtimeClient.kt", [
         "fun onControlArmed() {}",
@@ -125,7 +131,6 @@ checks = [
     ("ui/control/ScreenControlScreen.kt", [
         "BLACKOUT ARMED",
         "vm.releaseBlackout()",
-        "vm.sendKey(\"curtain\")",
     ]),
     ("ui/sender/SenderViewModel.kt", [
         "fun toggleBlackoutPhone(deviceId: String, on: Boolean)",
@@ -149,32 +154,52 @@ extra = [
         "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
         "blackout.BlackoutActivity",
         "blackout.BlackoutService",
-        "android:foregroundServiceType=\"specialUse\"",
+        'android:foregroundServiceType="specialUse"',
         "PROPERTY_SPECIAL_USE_FGS_SUBTYPE",
     ]),
     ("kid a11y config motion events", KID_XML.read_text(), [
-        "android:accessibilityFlags=\"flagRequestMotionEvents\"",
+        'android:accessibilityFlags="flagRequestMotionEvents"',
     ]),
     ("full a11y config stays minimal (no motion events)", FULL_XML.read_text(), [
-        "canTakeScreenshot=\"true\"",
+        'canTakeScreenshot="true"',
     ]),
     ("gradle version", GRADLE.read_text(), [
         "versionCode = 181",
         'versionName = "1.23.63"',
+        "NO public capture-exclusion API",
     ]),
     ("control protocol tests", (TESTS / "realtime" / "ControlProtocolTest.kt").read_text(), [
-        "curtainKeyIsLegalAndPinned",
+        "curtainKeyIsRetired",
         "armLineIsExactAndBare",
-        "\"curtain\" in ControlProtocol.KEYS",
+        '"curtain" in ControlProtocol.KEYS',
     ]),
 ]
 
-# The full config must NOT request motion events (owner phone observes
-# nothing) — a negative check the tuple shape above cannot express.
-full_xml_text = FULL_XML.read_text()
-if "flagRequestMotionEvents" in full_xml_text:
-    print("FAIL: full-flavor config must NOT request motion events")
-    sys.exit(1)
+# ---- negative checks (round 2: the retired curtain must stay gone) ----
+# Comment-aware: the research outcome is DOCUMENTED in comments (the name
+# is quoted there deliberately); only CODE references are banned.
+def code_text(text: str) -> str:
+    return "\n".join(
+        ln for ln in text.splitlines()
+        if not ln.lstrip().startswith(("*", "//", "/*", "*/"))
+    )
+
+negative = [
+    ("full-flavor config must NOT request motion events", FULL_XML.read_text(),
+     "flagRequestMotionEvents"),
+    ("the controller must NOT call the nonexistent exclusion API",
+     code_text((APP / "blackout" / "BlackoutController.kt").read_text()),
+     "setExcludeFromScreenCapture"),
+    ("the activity must NOT call the nonexistent exclusion API",
+     code_text((APP / "blackout" / "BlackoutActivity.kt").read_text()),
+     "setExcludeFromScreenCapture"),
+    ("the controller must NOT reference the post-37 injected flag in code",
+     code_text((APP / "blackout" / "BlackoutController.kt").read_text()),
+     "FLAG_IS_ACCESSIBILITY_EVENT"),
+    ("curtain is NOT a control key anymore",
+     (APP / "realtime" / "ControlProtocol.kt").read_text(),
+     '"bright", "curtain"'),
+]
 
 failed = 0
 for rel, needles in checks:
@@ -195,6 +220,11 @@ for name, text, needles in extra:
             print(f"FAIL {name}: missing {needle!r}")
             failed += 1
 
+for name, text, banned in negative:
+    if banned in text:
+        print(f"FAIL {name}: found banned {banned!r}")
+        failed += 1
+
 # Brace balance on the three new files (the cheap parse sanity net).
 for rel in ["blackout/BlackoutController.kt", "blackout/BlackoutService.kt",
             "blackout/BlackoutActivity.kt"]:
@@ -206,4 +236,4 @@ for rel in ["blackout/BlackoutController.kt", "blackout/BlackoutService.kt",
 if failed:
     print(f"\n{failed} check(s) FAILED")
     sys.exit(1)
-print("v1.23.63 structural checks: ALL PASS")
+print("v1.23.63 structural checks (round 2): ALL PASS")
