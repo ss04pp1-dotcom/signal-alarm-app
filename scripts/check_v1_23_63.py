@@ -99,9 +99,9 @@ checks = [
     ]),
     # ---- the accessibility service ----------------------------------
     ("screenshot/ScreenshotService.kt", [
-        "override fun onMotionEvent(event: MotionEvent?)",
+        "override fun onMotionEvent(event: MotionEvent)",
         "ACTION_POINTER_DOWN",
-        "looksInjected(e)",
+        "looksInjected(event)",
         "BlackoutController.onHolderTouch(",
         "noteInjectedGesture()",
     ]),

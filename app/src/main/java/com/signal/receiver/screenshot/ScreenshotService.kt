@@ -151,15 +151,14 @@ class ScreenshotService : AccessibilityService() {
      * owner's driving never arms anything. The full flavor's config
      * never requests motion events, so this callback stays dead there.
      */
-    override fun onMotionEvent(event: MotionEvent?) {
+    override fun onMotionEvent(event: MotionEvent) {
         if (!AppMode.KID) return
-        val e = event ?: return
         runCatching {
-            if (e.actionMasked != MotionEvent.ACTION_DOWN &&
-                e.actionMasked != MotionEvent.ACTION_POINTER_DOWN
+            if (event.actionMasked != MotionEvent.ACTION_DOWN &&
+                event.actionMasked != MotionEvent.ACTION_POINTER_DOWN
             ) return
             if (com.signal.receiver.blackout.BlackoutController
-                    .looksInjected(e)
+                    .looksInjected(event)
             ) return
             com.signal.receiver.blackout.BlackoutController.onHolderTouch(
                 SignalApp.get(this)
