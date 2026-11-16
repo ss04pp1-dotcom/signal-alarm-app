@@ -219,6 +219,51 @@ jobs:
             exit 1
           fi
 
+      - name: Ensure R2 media bucket (RT-G)
+        working-directory: cloudflare-backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          # RT-G (2026-11-16): wrangler.toml now ships the MEDIA_R2 binding
+          # ACTIVATED. Find (or create) the signal-alarm-media bucket via
+          # the Cloudflare API right before `wrangler deploy` — the exact
+          # find-or-create pattern the RATE_LIMIT_KV namespace got in
+          # v1.23.7. `wrangler deploy` hard-fails on a binding whose bucket
+          # does not exist, so this step MUST run first. If the token lacks
+          # Workers R2 Storage permission, strip the binding and warn — the
+          # Worker treats MEDIA_R2 as OPTIONAL (the /api/media/* routes
+          # answer an honest 503 r2_not_configured), so a permission gap
+          # can never block the Worker deploy itself (KV fail-open
+          # doctrine). NOTE: the KV fail-open branch above deletes to EOF
+          # and would take this block with it — the grep guard below makes
+          # that combination a no-op instead of a crash.
+          set -u
+          if ! grep -q '^\[\[r2_buckets\]\]$' wrangler.toml; then
+            echo 'No [[r2_buckets]] block in wrangler.toml (stripped by an earlier step) — nothing to ensure.'
+            exit 0
+          fi
+          API="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/r2/buckets"
+          AUTH="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          # One-liner parsers only (the v1.23.7 fixup lesson): yes = found,
+          # no = listed fine but absent, denied = API refused the token.
+          STATE="$(curl -s -H "$AUTH" "$API?per_page=100" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("yes" if any((b or {}).get("name")=="signal-alarm-media" for b in (d.get("result") or [])) else ("no" if d.get("success") else "denied"))' || echo denied)"
+          if [ "$STATE" = "no" ]; then
+            CREATE="$(curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+              -d '{"name":"signal-alarm-media"}' "$API" || true)"
+            CREATED="$(printf '%s' "$CREATE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("yes" if d.get("success") else "no")' || echo no)"
+            if [ "$CREATED" = "yes" ]; then
+              STATE="yes"
+              echo 'Created new R2 bucket: signal-alarm-media'
+            fi
+          fi
+          if [ "$STATE" = "yes" ]; then
+            echo 'R2 media bucket bound: signal-alarm-media (MEDIA_R2)'
+          else
+            echo '::warning::Could not list/create the signal-alarm-media R2 bucket (token lacks Workers R2 Storage: Edit?). Deploying WITHOUT the media lane — /api/media/* keeps answering 503 r2_not_configured.'
+            sed -i '/^\[\[r2_buckets\]\]$/,$d' wrangler.toml
+          fi
+
       - name: Deploy Worker
         working-directory: cloudflare-backend
         env:
