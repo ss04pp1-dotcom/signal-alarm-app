@@ -46,11 +46,15 @@ class DimWakeActivity : ComponentActivity() {
         const val WATCH_LIVE = "live"
         const val WATCH_SCREENSHOT = "screenshot"
 
-        /** v1.22.0 SCREEN CONTROL: hold the display lit at near-zero
-         *  brightness for a WHOLE control session (up to 10 min) while the
-         *  owner injects gestures from their phone. Watches
-         *  RealtimeService.controlDimAwake; the session's finally clears
-         *  it and then locks the display back off. */
+        /** v1.22.0 SCREEN CONTROL: hold the display LIT for a WHOLE
+         *  control session while the service's controlDimAwake flow stays
+         *  true; the session's finally clears it and then locks the display
+         *  back off. v1.23.64: the BRIGHTNESS is no longer baked in — the
+         *  activity collects RealtimeService.controlDisplayDim (normal by
+         *  default, near-zero only while the owner's DIM is on), so the
+         *  owner's DIM / LIGHT keys flip it live without restarting this
+         *  activity (a restart would drop the turnScreenOn layer on the
+         *  stubborn ROMs that need it). */
         const val WATCH_CONTROL = "control"
 
         /** v1.22.0: the control session's DimWake cap — a belt-and-braces
@@ -87,9 +91,21 @@ class DimWakeActivity : ComponentActivity() {
             )
         }
 
-        // 1x1 pixel, fully transparent, at the darkest the panel allows.
+        // v1.19.8: the caller picks WHICH flag to watch via the "watch"
+        // extra — read FIRST so every block below (the window attributes
+        // included, v1.23.64) can branch on it.
+        val watch = intent?.getStringExtra(EXTRA_WATCH)
+
+        // 1x1 pixel, fully transparent. The BRIGHTNESS depends on the mode:
+        // the capture modes (camera / live / screenshot) keep the classic
+        // near-zero glow; the CONTROL mode defers to the service's
+        // controlDisplayDim choice (v1.23.64: normal by default — the kid
+        // sees an ordinary phone — near-zero only while the owner's DIM
+        // is on), applied and re-applied by applyControlBrightness below.
         window.attributes = window.attributes.apply {
-            screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
+            screenBrightness = if (watch == WATCH_CONTROL)
+                WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
             alpha = 0f
             width = 1
             height = 1
@@ -111,15 +127,15 @@ class DimWakeActivity : ComponentActivity() {
         // cap could darken the display before the second lens finished.
         // v1.21.6: "screenshot" mode (one-shot capture + live-screen
         // frames) — a much shorter cycle, capped at 12 s.
-        val watch = intent?.getStringExtra(EXTRA_WATCH)
         val activeFlow: Flow<Boolean> = when (watch) {
             WATCH_LIVE -> com.signal.receiver.live.LiveStreamService.captureActive
             WATCH_SCREENSHOT ->
                 com.signal.receiver.screenshot.ScreenshotService.dimWakeActive
             // v1.22.0: the CONTROL session's own flag — the flow stays true
-            // for the whole session, holding this near-black window (and
-            // with it the lit display) up until the session's finally
-            // clears it. The cap below is the belt-and-braces bound.
+            // for the whole session, holding this 1 px window (and with it
+            // the lit display) up until the session's finally clears it.
+            // The cap below is the belt-and-braces bound; the BRIGHTNESS
+            // comes from controlDisplayDim (v1.23.64).
             WATCH_CONTROL ->
                 com.signal.receiver.realtime.RealtimeService.controlDimAwake
             else -> CameraService.captureActive
@@ -137,17 +153,52 @@ class DimWakeActivity : ComponentActivity() {
             }
             finish()
         }
+        // v1.23.64: the CONTROL mode's live brightness follow. The dim
+        // CHOICE is the service's controlDisplayDim flow — normal by
+        // default, near-zero while the owner's DIM is on — and the owner
+        // can flip it any number of times mid-session; this collector
+        // re-asserts the window override the moment it changes (no
+        // activity restart, so the turnScreenOn layer never drops on the
+        // ROMs that need it). The initial value is applied eagerly so the
+        // very first frame already matches the owner's choice.
+        if (watch == WATCH_CONTROL) {
+            fun applyControlBrightness(dim: Boolean) {
+                window.attributes = window.attributes.apply {
+                    screenBrightness = if (dim)
+                        WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
+                    else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                }
+            }
+            applyControlBrightness(
+                com.signal.receiver.realtime.RealtimeService.controlDisplayDim.value
+            )
+            lifecycleScope.launch {
+                com.signal.receiver.realtime.RealtimeService.controlDisplayDim
+                    .collect { dim -> applyControlBrightness(dim) }
+            }
+        }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         // v1.21.8: some ROMs reset window attributes when a showWhenLocked
-        // window is attached over the keyguard — the near-zero brightness
-        // override set in onCreate never takes effect and the panel comes
-        // up at the user's full brightness. Re-assert the darkest level at
-        // attach time; on well-behaved ROMs this is a harmless no-op.
+        // window is attached over the keyguard — the brightness override
+        // set in onCreate never takes effect and the panel comes up at the
+        // user's full brightness. Re-assert the intended level at attach
+        // time; on well-behaved ROMs this is a harmless no-op. v1.23.64:
+        // the CONTROL mode re-asserts its CURRENT choice (normal by
+        // default), not a hardcoded near-zero.
         window.attributes = window.attributes.apply {
-            screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
+            screenBrightness =
+                if (intent?.getStringExtra(EXTRA_WATCH) == WATCH_CONTROL &&
+                    com.signal.receiver.realtime.RealtimeService.controlDisplayDim.value
+                ) {
+                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
+                } else if (intent?.getStringExtra(EXTRA_WATCH) != WATCH_CONTROL) {
+                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
+                } else {
+                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                }
         }
     }
 

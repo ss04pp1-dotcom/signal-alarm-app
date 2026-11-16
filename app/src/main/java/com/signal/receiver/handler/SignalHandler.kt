@@ -1283,42 +1283,6 @@ object SignalHandler {
                 }
             }
 
-            // v1.23.63 BLACKOUT — the owner arms (or releases) the kid
-            // phone's true-black overlay (see SignalType.blackout_toggle).
-            // No trampoline, no foreground service on THIS path — the
-            // controller starts its own specialUse FGS when it arms. The
-            // only prerequisite is the "Display over other apps" grant the
-            // setup flow already demands (the hasOverlay pre-check every
-            // capture command uses); the device admin for the arm-time
-            // lockNow is best-effort inside the controller (an armed
-            // overlay blocks fine without it — the lock is belt-and-braces).
-            SignalType.blackout_toggle -> {
-                val on = !signal.message.lowercase().contains("off")
-                when {
-                    on && !com.signal.receiver.blackout.BlackoutController
-                        .hasOverlayGrant(context) -> {
-                        failed = true
-                        notification.showPermissionProblemNotification(
-                            "Display over other apps (needed for the blackout)"
-                        )
-                        app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "overlay_permission_missing"
-                        )
-                    }
-                    else -> runCatching {
-                        com.signal.receiver.blackout.BlackoutController.apply(
-                            app, on, lockNow = on
-                        )
-                    }.onFailure {
-                        Log.e(TAG, "blackout_toggle handler failed: ${it.message}")
-                        failed = true
-                        app.firestoreRepository.markSignalFailed(
-                            signal.signalId, "blackout_toggle_failed"
-                        )
-                    }
-                }
-            }
-
             // v1.9.0 NOTIFICATIONS — kid returns the notifications it captured
             // (WhatsApp / Messenger / everything, local 48 h buffer, encrypted
             // into this signal doc; the owner's app displays it and wipes the

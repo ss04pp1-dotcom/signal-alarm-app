@@ -91,22 +91,41 @@ class RealtimeService : LifecycleService() {
 
         /** v1.22.0 SCREEN CONTROL: the owner watches the kid's screen live
          *  AND drives it — taps, swipes, pattern/PIN strokes and navigation
-         *  keys injected through the accessibility service while the display
-         *  is held at near-zero brightness ("off to the eye, fully working
-         *  underneath"). Frames ride the same data-channel pump as
-         *  rt_screen; control messages ride the same channel in the
-         *  owner->kid direction. */
+         *  keys injected through the accessibility service. v1.23.64 (the
+         *  owner's clarified rule): the display now runs at its OWN NORMAL
+         *  brightness for the whole session by default — the holder sees an
+         *  ordinary, fully usable phone and NOTHING changes for them unless
+         *  the OWNER presses the DIM button ([controlDisplayDim] → near-zero
+         *  stealth, "off to the eye, fully working underneath"). Frames
+         *  ride the same data-channel pump as rt_screen; control messages
+         *  ride the same channel in the owner->kid direction. */
         const val KIND_CONTROL = "control"
 
         /**
-         * v1.22.0: the CONTROL session's dim-wake flag — a WATCH_CONTROL
-         * DimWakeActivity holds the display lit at near-zero brightness
-         * for the whole session while this is true. Shared companion state
-         * exactly like ScreenshotService.dimWakeActive; the session's
-         * finally (and only the session that still owns the service)
-         * clears it.
+         * v1.22.0: the CONTROL session's display-hold flag — a WATCH_CONTROL
+         * DimWakeActivity holds the display LIT for the whole session while
+         * this is true (1 px, untouchable, unfocusable: its only jobs are
+         * turnScreenOn + never letting the panel time out mid-drive). The
+         * BRIGHTNESS it holds is v1.23.64's [controlDisplayDim] (normal by
+         * default, near-black only while the owner's DIM is on). Shared
+         * companion state exactly like ScreenshotService.dimWakeActive; the
+         * session's finally (and only the session that still owns the
+         * service) clears it.
          */
         val controlDimAwake = MutableStateFlow(false)
+
+        /**
+         * v1.23.64: the CONTROL session's brightness CHOICE — false (the
+         *  default, for the whole session): the display runs at its own
+         *  normal brightness, exactly as if the holder were using it ("na
+         *  hole kono poriborton kid er pabe na"). true: the owner pressed
+         *  DIM — the near-black stealth treatment (the pre-v1.23.64
+         *  default) takes over until the owner presses LIGHT or the session
+         *  ends. The DimWakeActivity collects this live, so mid-session
+         *  flips apply instantly; the "bright" key (AUTO-UNLOCK's closing
+         *  step) sets it false, the "dim" key sets it true.
+         */
+        val controlDisplayDim = MutableStateFlow(false)
 
         /** v1.22.0: how long a control session waits for the two wake
          *  layers to light the display before failing honestly. */
@@ -149,24 +168,6 @@ class RealtimeService : LifecycleService() {
          *  a stale stop must not kill a newer session. */
         @Volatile var instance: RealtimeService? = null
             private set
-
-        /**
-         * v1.23.63 BLACKOUT: the live CONTROL session's control-line sink —
-         * set right after the display lights (it closes over the session's
-         * OWN current-engine reference, so retry swaps are always current),
-         * cleared in the session's finally. BlackoutController (any thread)
-         * calls [notifyControlLine] to reach the owner instantly; outside a
-         * live control session it is a no-op (the FCM lanes carry the rest).
-         */
-        @Volatile private var controlLineSink: ((String) -> Unit)? = null
-
-        /** v1.23.63: send one kid->owner control line over the live control
-         *  session's data channel (e.g. the "ctlarm" ARM notice). Returns
-         *  false when no control session is live. */
-        fun notifyControlLine(line: String): Boolean {
-            val sink = controlLineSink ?: return false
-            return runCatching { sink(line); true }.getOrDefault(false)
-        }
 
         fun stopIfRunning(stopCreatedAtMs: Long = 0L) {
             instance?.stopFromRemote(stopCreatedAtMs)
@@ -238,40 +239,23 @@ class RealtimeService : LifecycleService() {
     private var engineScope: CoroutineScope? = null
 
     /**
-     * v1.23.63 BLACKOUT: the CONTROL session's POWER-BUTTON tripwire.
-     * Registered when a control session's display is lit (the dim layers
-     * hold it ON), unregistered in that session's finally. A dark display
-     * mid-drive means the holder pressed power → the blackout arms and the
-     * owner hears "ctlarm" over the data channel. RECEIVER_NOT_EXPORTED:
-     * a protected system broadcast — the system is exempt from the flag.
-     */
-    private val screenOffTripwire = object : android.content.BroadcastReceiver() {
-        override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
-            if (intent?.action != Intent.ACTION_SCREEN_OFF) return
-            if (runningKind != KIND_CONTROL) return
-            runCatching {
-                com.signal.receiver.blackout.BlackoutController
-                    .armFromScreenOff(SignalApp.get(context ?: this@RealtimeService))
-            }.onFailure { Log.w(TAG, "screen-off arm failed: ${it.message}") }
-        }
-    }
-
-    /**
-     * v1.22.0: the CONTROL session's dim wake lock (SCREEN_DIM +
-     * ACQUIRE_CAUSES_WAKEUP, session-length). Held while a control session
-     * runs so the display never times out mid-control; released by the
-     * owning session's finally (and onDestroy as a safety net).
+     * v1.22.0: the CONTROL session's display wake lock (SCREEN_BRIGHT or
+     * SCREEN_DIM + ACQUIRE_CAUSES_WAKEUP, session-length). Held while a
+     * control session runs so the display never times out mid-control;
+     * released by the owning session's finally (and onDestroy as a safety
+     * net).
      */
     @Volatile private var controlDimWakeLock: PowerManager.WakeLock? = null
 
     /**
-     * v1.23.53 (RT-B): which display level the control session's lock is
-     * currently holding — false = the dim drive mode, true = the brightened
-     * post-unlock-replay mode. The D2 power renewer re-takes whichever
-     * level is current every RT_LOCK_RENEW_MS, so neither mode dies at the
-     * old 10.5-minute boundary.
+     * v1.23.53 (RT-B) / v1.23.64: which display level the control session's
+     * lock is currently holding — TRUE is the session default since
+     * v1.23.64 (the owner's rule: the kid sees an ordinary phone), FALSE is
+     * the owner-pressed DIM stealth level. The D2 power renewer re-takes
+     * whichever level is current every RT_LOCK_RENEW_MS, so neither mode
+     * dies at the old 10.5-minute boundary.
      */
-    @Volatile private var controlDisplayBright = false
+    @Volatile private var controlDisplayBright = true
 
     /** v1.13.0: the session id this service instance is CURRENTLY running.
      *  The owner's cold-wake retry pushes the SAME session id several
@@ -1346,22 +1330,30 @@ class RealtimeService : LifecycleService() {
             // =============================================================
             // v1.22.0 SCREEN CONTROL wake. The control session needs the
             // display LIT (both takeScreenshot and dispatchGesture refuse
-            // a dark display) but DARK to the eye — the same two-layer
-            // treatment the one-shot screenshot path got in v1.21.6/8,
-            // stretched to session length:
-            //   1. a session-long SCREEN_DIM wake lock (ACQUIRE_CAUSES_WAKEUP
-            //      lights the panel at its dimmest level where the lock is
-            //      honored), and
+            // a dark display). v1.23.64 (the owner's clarified rule): the
+            // display lights at its OWN NORMAL brightness — the holder sees
+            // an ordinary phone and NOTHING changes for them unless the
+            // owner presses DIM. The two wake layers keep their shape:
+            //   1. a session-long SCREEN_BRIGHT wake lock
+            //      (ACQUIRE_CAUSES_WAKEUP lights the panel where the lock
+            //      is honored), and
             //   2. the 1px DimWakeActivity in WATCH_CONTROL mode
-            //      (turnScreenOn + near-zero brightness) for the ROMs that
-            //      ignore background wake locks. It stays up for the WHOLE
+            //      (turnScreenOn, brightness from controlDisplayDim —
+            //      OVERRIDE_NONE by default) for the ROMs that ignore
+            //      background wake locks. It stays up for the WHOLE
             //      session (controlDimAwake holds it); the finally below
-            //      then locks the display back off — the v1.21.8 stealth
-            //      treatment, session-length.
+            //      then locks the display back off when this session lit
+            //      it — the v1.21.8 treatment, session-length.
             // =============================================================
             if (kind == KIND_CONTROL) {
                 controlWokeIt = !(pm?.isInteractive ?: true)
                 controlDimAwake.value = true
+                // v1.23.64: NORMAL brightness from the very first frame —
+                // the kid's phone looks and behaves exactly as it always
+                // does ("na hole kono poriborton kid er pabe na"); the
+                // owner's DIM button is the only thing that takes it
+                // near-black, and LIGHT brings it back.
+                controlDisplayDim.value = false
                 // v1.23.27: a control session means the OWNER's hand is on
                 // this phone (live control OR a replay) — the keyguard
                 // recorder must ignore every event from now on and drop
@@ -1370,9 +1362,9 @@ class RealtimeService : LifecycleService() {
                 // loop back into the store). Cleared by this session's
                 // teardown when no newer control session took over.
                 UnlockRecorder.controlSessionActive = true
-                @Suppress("DEPRECATION") // SCREEN_DIM: deprecated but still
-                // the one service-side way to hold the display at its
-                // dimmest level for the session.
+                @Suppress("DEPRECATION") // SCREEN_BRIGHT / SCREEN_DIM:
+                // deprecated but still the one service-side way to hold
+                // the display at a chosen level for the session.
                 runCatching {
                     // v1.23.43 (audit R-LOCK): fresh window per control session
                     // — the old isHeld early-return inherited the PREVIOUS
@@ -1382,9 +1374,12 @@ class RealtimeService : LifecycleService() {
                     // v1.23.53 (RT-B): the window is RT_LOCK_WINDOW_MS and
                     // the D2 power renewer re-takes it every RT_LOCK_RENEW_MS
                     // — a control session no longer goes dark at 10.5 min.
-                    controlDisplayBright = false
+                    // v1.23.64: BRIGHT is the session default now (the
+                    // owner's no-change rule); the dim lock only ever comes
+                    // from the owner's DIM key (dimControlDisplay).
+                    controlDisplayBright = true
                     takeControlDisplayLock()
-                }.onFailure { Log.w(TAG, "control dim wake lock failed: ${it.message}") }
+                }.onFailure { Log.w(TAG, "control wake lock failed: ${it.message}") }
                 runCatching {
                     if (!DimWakeActivity.isUp) {
                         safeStartActivity(
@@ -1421,38 +1416,7 @@ class RealtimeService : LifecycleService() {
                     // failed session owes.
                     return@coroutineScope
                 }
-                diag("control display lit (dim) — wokeIt=$controlWokeIt")
-                // v1.23.63 BLACKOUT: register the session's control-line sink
-                // BEFORE any gesture can land — the owner must be told the
-                // moment anything arms. It closes over THIS session's
-                // current-engine reference, so relay-retry engine swaps stay
-                // current, and the finally clears it. An ARMED overlay is
-                // lifted for the drive (the armed FLAG survives; the finally
-                // re-arms).
-                controlLineSink = { line ->
-                    runCatching { currentEngine.get()?.sendControlText(line) }
-                        .onFailure { Log.w(TAG, "control line send failed: ${it.message}") }
-                }
-                runCatching {
-                    com.signal.receiver.blackout.BlackoutController
-                        .sessionCurtain(SignalApp.get(this@RealtimeService), true)
-                }.onFailure { Log.w(TAG, "session-start blackout lift failed: ${it.message}") }
-                // v1.23.63 BLACKOUT: the POWER-BUTTON tripwire. The dim
-                // layers above hold the display ON for the whole session,
-                // so ACTION_SCREEN_OFF mid-drive means the holder pressed
-                // power (there is no public passive touch observer —
-                // setMotionEventSources consumes, setObserved… is @hide —
-                // so the power button IS the holder-detection signal). The
-                // blackout arms + the owner hears "ctlarm" live. Registered
-                // for THIS session only; the finally unregisters.
-                runCatching {
-                    ContextCompat.registerReceiver(
-                        this@RealtimeService,
-                        screenOffTripwire,
-                        android.content.IntentFilter(Intent.ACTION_SCREEN_OFF),
-                        ContextCompat.RECEIVER_NOT_EXPORTED,
-                    )
-                }.onFailure { Log.w(TAG, "screen-off tripwire register failed: ${it.message}") }
+                diag("control display lit (normal brightness) — wokeIt=$controlWokeIt")
             }
 
             // A) Signaling: owner's answer + ICE candidates + remote stop.
@@ -2138,44 +2102,32 @@ class RealtimeService : LifecycleService() {
             }
 
             // =============================================================
-            // v1.22.0 CONTROL teardown: end the dim session — take the
-            // display back off the moment the control session ends, the
-            // v1.21.8 stealth treatment at session length. OWNERSHIP CHECK
-            // FIRST: a newer control session that took the service over has
-            // its own wake live — releasing the shared lock / clearing the
-            // shared flag here would darken ITS display mid-session.
+            // v1.22.0 CONTROL teardown: end the display-hold session — take
+            // the display back off the moment the control session ends
+            // (when THIS session lit it), the v1.21.8 treatment at session
+            // length. OWNERSHIP CHECK FIRST: a newer control session that
+            // took the service over has its own wake live — releasing the
+            // shared lock / clearing the shared flag here would darken ITS
+            // display mid-session.
             // =============================================================
             if (kind == KIND_CONTROL) {
                 // v1.22.14 (audit A2): OWNERSHIP CHECK widened. The old
                 // check only released when WE still owned the service — but
                 // when a NON-control session (rt_camera, rt_audio, …) took
-                // over, the skip branch left the dim wake lock held and
+                // over, the skip branch left the display wake lock held and
                 // DimWakeActivity up even though NOTHING controlled the
-                // screen anymore: the kid's display glowed at near-zero
-                // brightness for up to the 10.5-minute cap. The takeover
-                // session only reuses/releases the lock when IT is a control
-                // session — so we release whenever the new owner is not.
+                // screen anymore. The takeover session only reuses/releases
+                // the lock when IT is a control session — so we release
+                // whenever the new owner is not.
                 val newOwnerIsControl = runningKind == KIND_CONTROL
                 if (currentSessionId == sessionId || !newOwnerIsControl) {
                     controlDimAwake.value = false
                     runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
                     controlDimWakeLock = null
-                    // v1.23.63 BLACKOUT: the session's control-line sink goes
-                    // with it, and if the armed FLAG was set (owner-armed
-                    // before the session, or the holder TOUCHED during it)
-                    // the phone re-arms FULLY here: overlay + keyguard cover
-                    // + lockNow (the display is going dark with the session
-                    // anyway, and the owner's feed showing the black overlay
-                    // is the arm's proof).
-                    controlLineSink = null
-                    // v1.23.63: the power-button tripwire goes with it.
-                    runCatching {
-                        unregisterReceiver(screenOffTripwire)
-                    }.onFailure { /* never registered / already gone */ }
-                    runCatching {
-                        com.signal.receiver.blackout.BlackoutController
-                            .sessionCurtain(SignalApp.get(this@RealtimeService), false)
-                    }.onFailure { Log.w(TAG, "session-end blackout re-arm failed: ${it.message}") }
+                    // v1.23.64: the dim CHOICE resets with the session —
+                    // the next session starts at the owner-ruled normal
+                    // brightness, never inheriting this one's DIM.
+                    controlDisplayDim.value = false
                     // v1.23.27: no control session owns the phone anymore —
                     // the keyguard recorder may listen to real fingers again.
                     // v1.23.33 (audit M-38): GRACE — the last injected tap's
@@ -2230,32 +2182,26 @@ class RealtimeService : LifecycleService() {
 
     /**
      * v1.23.31 AUTO-UNLOCK BRIGHTEN — the "screen comes back from black"
-     * half of the owner's wish: after the unlock trail replayed and the
-     * phone unlocked, the display must return to NORMAL brightness so the
-     * feed (and anyone standing there) sees the usual phone, not the
-     * near-black stealth overlay.
+     * half of the owner's wish, kept as the LIGHT side of the v1.23.64
+     * brightness pair: after an unlock trail replayed (or any time the
+     * owner pressed DIM), the display returns to NORMAL brightness — the
+     * feed (and anyone standing there) sees the usual phone.
      *
-     * The two dim layers built at session start are swapped, not fought:
-     *  1. clearing [controlDimAwake] finishes the WATCH_CONTROL
-     *     DimWakeActivity — its BRIGHTNESS_OVERRIDE_OFF window was what
-     *     held the panel at near-zero;
-     *  2. the session's SCREEN_DIM wake lock is released and replaced by
-     *     a SCREEN_BRIGHT one, so the display stays ON for the rest of
-     *     the session at its own brightness (it cannot time out mid-use).
-     *
-     * The session's normal teardown stays exactly as it was: it clears
-     * the flag again (a no-op), releases whichever lock is held (the
-     * bright one), and — when this session lit the display — locks the
-     * screen back off. Stealth ends when the OWNER says so, not before.
+     * v1.23.64: the DimWakeActivity now stays up for the whole session
+     * (it is the turnScreenOn layer, not the dimmer), so brightening no
+     * longer finishes it — the activity watches [controlDisplayDim] and
+     * swaps its own brightness override the moment this flips it false.
+     * The lock is swapped (dim out, bright in) through the shared taker
+     * so the D2 renewer keeps BRIGHT windows alive too.
      *
      * @return false when no CONTROL session is running (the honest
      *         no_control_session ack the owner sees).
      */
     fun brightenControlDisplay(): Boolean {
         if (runningKind != KIND_CONTROL) return false
-        // 1. drop the near-black overlay (the activity watches this flow
-        //    and finishes itself).
-        controlDimAwake.value = false
+        // 1. tell the live DimWakeActivity to drop the near-black
+        //    override (it collects controlDisplayDim).
+        controlDisplayDim.value = false
         // 2. dim lock out, bright lock in (v1.23.53 RT-B: through the
         //    shared taker so the D2 renewer keeps BRIGHT windows alive
         //    past the old 10.5-min boundary too).
@@ -2263,7 +2209,35 @@ class RealtimeService : LifecycleService() {
             controlDisplayBright = true
             takeControlDisplayLock()
         }.onFailure { Log.w(TAG, "control bright wake lock failed: ${it.message}") }
-        Log.i(TAG, "control display BRIGHTENED — unlock replay finished, screen back to normal")
+        Log.i(TAG, "control display BRIGHTENED — back to normal brightness")
+        return true
+    }
+
+    /**
+     * v1.23.64 — the DIM side of the pair: the owner's own stealth
+     * button ("ami chaile alo kome jabe button chaple"). Takes the live
+     * control session's display from its normal brightness down to the
+     * near-black stealth treatment (the DimWakeActivity's
+     * BRIGHTNESS_OVERRIDE_OFF + the SCREEN_DIM lock), exactly the
+     * pre-v1.23.64 session default. [brightenControlDisplay] is the way
+     * back; ending the session also resets it. All capture + gesture
+     * injection keep working under the dim — the owner's feed is
+     * unaffected (frames keep streaming; only the panel goes dark).
+     *
+     * @return false when no CONTROL session is running (the honest
+     *         no_control_session ack the owner sees).
+     */
+    fun dimControlDisplay(): Boolean {
+        if (runningKind != KIND_CONTROL) return false
+        // 1. tell the live DimWakeActivity to hold near-zero (it
+        //    collects controlDisplayDim).
+        controlDisplayDim.value = true
+        // 2. bright lock out, dim lock in — the same shared taker.
+        runCatching {
+            controlDisplayBright = false
+            takeControlDisplayLock()
+        }.onFailure { Log.w(TAG, "control dim wake lock failed: ${it.message}") }
+        Log.i(TAG, "control display DIMMED — owner-requested stealth")
         return true
     }
 
@@ -2531,10 +2505,14 @@ class RealtimeService : LifecycleService() {
     /**
      * v1.23.53 (RT-B): take (or re-take) the CONTROL session's display
      * lock at whatever level [controlDisplayBright] names — the single
-     * taker for the dim drive mode and the brightened post-replay mode so
-     * the D2 renewer can refresh either. Window: [Realtime.RT_LOCK_WINDOW_MS].
+     * taker for the bright default and the owner's dim stealth mode so
+     * the D2 renewer can refresh either. Window:
+     * [Realtime.RT_LOCK_WINDOW_MS]. v1.23.64: the BRIGHT branch carries
+     * ACQUIRE_CAUSES_WAKEUP too — it is the session's DEFAULT level now,
+     * so it (not only the dim level) must be able to light a dark panel
+     * at session start.
      */
-    @Suppress("DEPRECATION") // SCREEN_DIM / SCREEN_BRIGHT: still the one
+    @Suppress("DEPRECATION") // SCREEN_BRIGHT / SCREEN_DIM: still the one
     // service-side way to hold the display at a chosen level.
     private fun takeControlDisplayLock() {
         val pm = getSystemService<PowerManager>() ?: return
@@ -2543,7 +2521,8 @@ class RealtimeService : LifecycleService() {
         controlDimWakeLock = (
             if (controlDisplayBright) {
                 pm.newWakeLock(
-                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK,
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                        PowerManager.ACQUIRE_CAUSES_WAKEUP,
                     "SignalReceiver::RtControlBright",
                 )
             } else {

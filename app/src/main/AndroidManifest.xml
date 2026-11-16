@@ -52,10 +52,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-    <!-- v1.23.63 BLACKOUT: the armed-state holder service's type (an
-         overlay-holding service matches no typed category; targetSdk 34+
-         requires one). -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
@@ -187,33 +183,6 @@
             android:theme="@style/Theme.SignalReceiver.Transparent"
             android:showOnLockScreen="true"
             android:showWhenLocked="true" />
-
-        <!-- v1.23.63 BLACKOUT: the ARMED state's keyguard cover — a pure
-             black showWhenLocked activity that renders ABOVE the keyguard
-             (app overlays sit below SystemUI) and eats its touches, so an
-             armed phone shows NOTHING on a power press. Finishes itself the
-             moment the controller leaves ARMED (the modeFlow watch). -->
-        <activity
-            android:name=".blackout.BlackoutActivity"
-            android:exported="false"
-            android:excludeFromRecents="true"
-            android:noHistory="true"
-            android:theme="@style/Theme.SignalReceiver.Transparent"
-            android:showOnLockScreen="true"
-            android:showWhenLocked="true" />
-
-        <!-- v1.23.63 BLACKOUT: the armed-state holder — process priority so
-             the overlay (and the keyguard cover) survive OEM memory
-             pressure; specialUse is the honest type for an overlay holder on
-             Android 14+ (runtime branch: type-less start below 34). -->
-        <service
-            android:name=".blackout.BlackoutService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse">
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Holds an owner-commanded device-protection overlay that must stay visible while armed" />
-        </service>
 
         <!-- Camera capture foreground service. camera = the real type that
              permits background camera use on Android 11+; dataSync = the

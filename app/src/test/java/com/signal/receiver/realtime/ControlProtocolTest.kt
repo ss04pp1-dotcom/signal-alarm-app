@@ -71,31 +71,21 @@ class ControlProtocolTest {
         assertEquals("bright", cmd.action)
     }
 
-    // v1.23.63 BLACKOUT: "arm" is the owner's instant in-session blackout
-    // key (no FCM round-trip) — pinned like "bright". The phantom
-    // "curtain" story is gone with the see-through overlay (no public
-    // capture-exclusion API), and this test pins it stays gone.
+    // v1.23.64: "dim" is the owner's stealth key (the near-black display
+    // treatment, the pair of "bright") — pinned like "bright". The
+    // v1.23.63 "arm" (BLACKOUT) key is RETIRED with the whole feature:
+    // the honesty rule says the wire must not accept it anymore.
     @Test
-    fun armKeyIsLegalAndPinned() {
-        assertTrue("arm must be in KEYS", "arm" in ControlProtocol.KEYS)
-        val cmd = ControlProtocol.parseCommand("""{"t":"key","n":10,"k":"arm"}""")
+    fun dimKeyIsLegalAndPinned() {
+        assertTrue("dim must be in KEYS", "dim" in ControlProtocol.KEYS)
+        val cmd = ControlProtocol.parseCommand("""{"t":"key","n":10,"k":"dim"}""")
         assertTrue(cmd is ControlProtocol.Command.Key)
         cmd as ControlProtocol.Command.Key
-        assertEquals("arm", cmd.action)
+        assertEquals("dim", cmd.action)
+        assertFalse("arm must NOT be a key", "arm" in ControlProtocol.KEYS)
+        assertNull(ControlProtocol.parseCommand("""{"t":"key","n":10,"k":"arm"}"""))
         assertFalse("curtain must NOT be a key", "curtain" in ControlProtocol.KEYS)
         assertNull(ControlProtocol.parseCommand("""{"t":"key","n":10,"k":"curtain"}"""))
-    }
-
-    // v1.23.63 BLACKOUT: the kid->owner ARM notice — a bare "ctlarm" line
-    // (no payload, exact match only; "ctlarm:1" or "ctlarmx" must NOT
-    // trigger — old-owner compat means unknown lines stay unknown).
-    @Test
-    fun armLineIsExactAndBare() {
-        assertTrue(ControlProtocol.isArmLine("ctlarm"))
-        assertFalse(ControlProtocol.isArmLine("ctlarm:1"))
-        assertFalse(ControlProtocol.isArmLine("ctlarmx"))
-        assertFalse(ControlProtocol.isArmLine("ctl_ok:12"))
-        assertFalse(ControlProtocol.isArmLine(""))
     }
 
     // --------------------------------------------------------- parse: reject

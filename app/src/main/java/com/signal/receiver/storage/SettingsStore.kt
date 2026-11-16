@@ -100,14 +100,6 @@ class SettingsStore(private val context: Context) {
         val PHONE_MUTED_SAVED_MUSIC = intPreferencesKey("phone_muted_saved_music")
         val PHONE_MUTED_SAVED_RING = intPreferencesKey("phone_muted_saved_ring")
         val PHONE_MUTED_SAVED_NOTIF = intPreferencesKey("phone_muted_saved_notif")
-        // v1.23.63 BLACKOUT (kid flavor): the armed flag — true while the
-        // true-black overlay owns the screen (owner-armed via the
-        // blackout_toggle signal, or holder-armed by touching the driven
-        // phone). Persisted so a reboot re-arms (BootReceiver) and the
-        // presence tick heals it; mirrors the owner's blackoutOn
-        // device-doc field (the phoneMuted pattern) with the kid able to
-        // publish a touch-ARM back into that field.
-        val BLACKOUT_ARMED = booleanPreferencesKey("blackout_armed")
         // v1.22.3 (audit LOW): dead key removed — nothing ever wrote it.
         // v1.19.11 DEVICE LABELS: owner-chosen display names for devices
         // (deviceId -> human label, e.g. "Sold phone"). Stored ONLY on THIS
@@ -158,7 +150,6 @@ class SettingsStore(private val context: Context) {
             phoneMutedSavedMusic = p[Keys.PHONE_MUTED_SAVED_MUSIC] ?: -1,
             phoneMutedSavedRing = p[Keys.PHONE_MUTED_SAVED_RING] ?: -1,
             phoneMutedSavedNotif = p[Keys.PHONE_MUTED_SAVED_NOTIF] ?: -1,
-            blackoutArmed = p[Keys.BLACKOUT_ARMED] ?: false,
         )
     }
 
@@ -369,12 +360,6 @@ class SettingsStore(private val context: Context) {
             it[Keys.PHONE_MUTED_SAVED_NOTIF] = notif
         }
 
-    // --- v1.23.63 BLACKOUT ------------------------------------------------------
-
-    /** Kid flavor: the blackout armed flag (see BLACKOUT_ARMED). */
-    suspend fun setBlackoutArmed(armed: Boolean) =
-        context.dataStore.edit { it[Keys.BLACKOUT_ARMED] = armed }
-
     // ---------------------------------------------------------------------
     // v1.19.11 DEVICE LABELS + REBIND ACKS (owner phone only, local-only)
     // ---------------------------------------------------------------------
@@ -467,8 +452,4 @@ data class AppSettings(
     val phoneMutedSavedMusic: Int = -1,
     val phoneMutedSavedRing: Int = -1,
     val phoneMutedSavedNotif: Int = -1,
-    /** v1.23.63: the blackout armed flag (kid flavor; see BLACKOUT_ARMED).
-     *  Defaults FALSE — the phone stays fully usable until the owner (or
-     *  a holder touch under a live control curtain) arms it. */
-    val blackoutArmed: Boolean = false,
 )

@@ -2258,64 +2258,6 @@ private fun MonitorTab(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(modifier = Modifier.height(12.dp))
-
-            // v1.23.63 BLACKOUT — the stronger lock: a true-black overlay
-            // that phone cannot get past (every touch below it is eaten,
-            // the keyguard is covered, a reboot re-arms) until THIS button
-            // releases it. "owner tule na dewa porjonto phone
-            // obbohoborjog".
-            selectedDevice?.let { d ->
-                if (d.blackoutOn == true) {
-                    Text(
-                        "⬛ BLACKOUT ARMED on that phone — pure black, unusable, " +
-                            "until you release it (a holder touching it during your " +
-                            "control session arms it automatically).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Amber,
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                }
-            }
-            Button(
-                onClick = {
-                    selectedDevice?.let {
-                        viewModel.toggleBlackoutPhone(
-                            it.deviceId,
-                            on = it.blackoutOn != true,
-                        )
-                    }
-                },
-                enabled = !state.sending && !state.isSendingBlackout,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (selectedDevice?.blackoutOn == true)
-                        MaterialTheme.colorScheme.tertiary
-                    else Color(0xFF1C1C1E),
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().height(56.dp),
-            ) {
-                Text(
-                    when {
-                        state.isSendingBlackout -> "SENDING…"
-                        selectedDevice?.blackoutOn == true ->
-                            "✅ RELEASE BLACKOUT (phone usable again)"
-                        else -> "⬛ BLACKOUT THIS PHONE"
-                    },
-                    color = Color.White, fontWeight = FontWeight.Bold,
-                )
-            }
-            Text(
-                "Arms a full-screen true-black overlay on that phone: nothing is " +
-                    "visible, no touch lands below it, the lock screen is covered too — " +
-                    "and it survives reboots until you release it here. While you are " +
-                    "DRIVING that phone (Screen Control), the screen stays stealth-dim " +
-                    "and you keep the feed; if the holder touches it, the blackout arms " +
-                    "itself instantly (your feed turns black as the proof) and the " +
-                    "control screen shows the release button.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 

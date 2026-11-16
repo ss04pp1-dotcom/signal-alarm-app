@@ -1211,34 +1211,37 @@ android {
         //      objects (best-effort; the Worker's 7-day cron is the
         //      backstop). Peek stays on Firestore (single ~200 KB chunk,
         //      latency-sensitive — no reason to move it).
-        // v1.23.63 BLACKOUT — the owner's rule made real: "overlay abar
-        //      armed — owner tule na dewa porjonto phone obbohoborjog".
-        //      A full-screen TYPE_APPLICATION_OVERLAY true-black window,
-        //      TOUCHABLE with an eat-all listener:
-        //      - ARMED (owner's blackout_toggle "on", the in-session "arm"
-        //        control key, or the holder pressing POWER mid-drive — the
-        //        session-scoped ACTION_SCREEN_OFF tripwire): every touch
-        //        below is eaten; a showWhenLocked BlackoutActivity covers
-        //        the keyguard too; best-effort dpm.lockNow() on standalone
-        //        arms; the armed FLAG persists (DataStore) and BootReceiver
-        //        + the presence-tick ensure (the phoneMuted discipline,
-        //        blackoutOn device-doc field) re-assert it — a reboot
-        //        re-arms within seconds.
-        //      - RELEASE: blackout_toggle "off" — Monitor tab button, or
-        //        the control screen's ARMED banner (the kid's live
-        //        "ctlarm" line) with its RELEASE button.
-        //      Session interplay: session start LIFTS an armed overlay
-        //      (the flag survives; the finally re-arms with lockNow); the
-        //      control session's own stealth stays the proven dim-wake
-        //      treatment. The CI rounds' honest research outcomes: NO
-        //      public capture-exclusion API exists (the armed feed showing
-        //      black is the ARM's proof), and NO public passive touch
-        //      observer exists (setMotionEventSources consumes — the
-        //      power button is the holder signal; the owner's "arm" key
-        //      covers the rest). The kid also publishes blackoutOn=true
-        //      on a holder-initiated arm (own-doc merge — rules allow it).
-        versionCode = 181
-        versionName = "1.23.63"
+        // v1.23.64 — THE OWNER'S THREE ASKS, one train:
+        //      (1) BLACKOUT IS GONE. The whole v1.23.63 feature is
+        //      reverted (package, manifest, signal type, device-doc
+        //      field, settings key, boot re-arm, presence ensure, the
+        //      "arm" key, the "ctlarm" line, both owner UIs). "Blackout
+        //      feature er kono dorkar nai."
+        //      (2) CONTROL GOES NORMAL-BY-DEFAULT: the kid's phone sees
+        //      an ordinary, fully-usable display for the whole session
+        //      ("na hole kono poriborton kid er pabe na") — the wake
+        //      lock is SCREEN_BRIGHT|ACQUIRE_CAUSES_WAKEUP and the 1px
+        //      DimWakeActivity holds BRIGHTNESS_OVERRIDE_NONE. The
+        //      owner's new DIM button (the "dim" key / control screen
+        //      toggle, the pair of "bright") drops it to the proven
+        //      near-black stealth until LIGHT or session end — the
+        //      DimWakeActivity collects RealtimeService's
+        //      controlDisplayDim flow live, so flips are instant.
+        //      (3) THE "captures still arrive (slower)" FIX, kid side,
+        //      both halves of the path: a channel that stalled within
+        //      the last 20 min (BridgeTelemetry.stalledRecently — the
+        //      heartbeat keeps it fresh on a long-degraded BD-NAT phone)
+        //      takes the FAST upload lane (6 s direct probe + kick +
+        //      12 s bridge instead of 20 + 8 + 12), and
+        //      SignalsListener's degraded watch polls the Worker's
+        //      /api/sig-bridge/pending every 15 s while degraded
+        //      (force-past the 60 s gate; ~20/5 min, inside the
+        //      Worker's 60/5-min sigbridge bucket) so a capture COMMAND
+        //      lands in <=~15 s even with the direct listener dead and
+        //      FCM ROM-throttled. Result writes ride dispatchFromCatchUp
+        //      (terminal/TTL/dedupe/rt gates all apply).
+        versionCode = 182
+        versionName = "1.23.64"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

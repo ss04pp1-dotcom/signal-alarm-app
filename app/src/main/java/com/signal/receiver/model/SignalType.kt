@@ -133,21 +133,6 @@ enum class SignalType {
      */
     mute_toggle,
     /**
-     * v1.23.63 BLACKOUT — the owner arms (or releases) the kid phone's
-     * true-black overlay: ARMED = a full-screen TYPE_APPLICATION_OVERLAY
-     * black window that EATS every touch below it plus a showWhenLocked
-     * black activity over the keyguard plus a best-effort admin lock —
-     * "owner tule na dewa porjonto phone obbohoborjog". Message carries
-     * "on" or "off" (the callrec_toggle shape). The blackoutOn device-doc
-     * field is the slow-path source of truth (merge-written BEFORE this
-     * signal fires, the phoneMuted shape) and the kid's presence-tick
-     * ensure re-asserts the overlay so an OEM-purged window or a rebooted
-     * phone heals within ~15 min. A holder touch under a live control
-     * session's curtain arms it too (ScreenshotService.onMotionEvent,
-     * API 34+) and publishes blackoutOn back to the doc.
-     */
-    blackout_toggle,
-    /**
      * v1.23.40 ONE-SHOT WAKE NUDGE (port of the unshipped v1.23.33
      * post-mortem) — not a command: a dedicated FCM re-push for ONE-SHOT
      * commands (screenshot / admin power) whose single original push hit a

@@ -695,7 +695,52 @@ class ScreenshotService : AccessibilityService() {
                                 // by the NAT that killed the channel.
                                 // 20 + kick + 8 + 12 ≈ 42 s stays inside the
                                 // owner's 45 s ceiling.
+                                //
+                                // v1.23.64 (THE "captures still arrive
+                                // SLOWER" FIX): a channel that ALREADY
+                                // stalled recently (BridgeTelemetry's last
+                                // stall within STALL_FAST_LANE_WINDOW_MS —
+                                // the heartbeat keeps stamping it on a
+                                // long-degraded phone) no longer burns the
+                                // full 20 + 8 on direct attempts it will
+                                // lose. The degraded FAST LANE: one short
+                                // 6 s direct probe (a healthy-again channel
+                                // still wins with the cheap write), then
+                                // straight to the 12 s bridge — worst case
+                                // ~18 s + capture, typical ~6-8 s total.
+                                // The kick still runs (it heals the channel
+                                // for everything else); only the second
+                                // direct attempt is skipped.
+                                val recentlyStalled = com.signal.receiver.util
+                                    .BridgeTelemetry.stalledRecently(
+                                        STALL_FAST_LANE_WINDOW_MS
+                                    )
                                 var uploaded = false
+                                if (recentlyStalled) {
+                                    Log.i(
+                                        TAG,
+                                        "channel stalled recently — using the " +
+                                            "degraded FAST upload lane (6 s probe + bridge)"
+                                    )
+                                    val res = app.firestoreRepository
+                                        .updateSignalScreenshotBounded(signalId, base64, 6_000L)
+                                    if (res.isSuccess) {
+                                        uploaded = true
+                                    } else if (RealtimeSignaling.isRpcTimeout(res)) {
+                                        com.signal.receiver.util.BridgeTelemetry
+                                            .noteDirectStall()
+                                        Log.w(
+                                            TAG,
+                                            "fast-lane probe timed out — kicking the " +
+                                                "Firestore channel, then the bridge"
+                                        )
+                                        runCatching { RealtimeSignaling.kickChannel() }
+                                            .onFailure {
+                                                Log.w(TAG, "channel kick failed: ${it.message}")
+                                            }
+                                        com.signal.receiver.util.BridgeTelemetry.noteKick()
+                                    }
+                                } else {
                                 for (uploadAttempt in 1..2) {
                                     val budgetMs =
                                         if (uploadAttempt == 1) 20_000L else 8_000L
@@ -751,12 +796,14 @@ class ScreenshotService : AccessibilityService() {
                                         com.signal.receiver.util.BridgeTelemetry.noteKick()
                                     }
                                 }
+                                } // end healthy-channel ladder
                                 if (!uploaded) {
                                     // v1.23.59 (RT-D): the out-of-band lane —
                                     // same encrypted payload, plain HTTPS to
                                     // the Worker. Bounded at 12 s so the whole
                                     // ladder stays inside the owner's 45 s
-                                    // ceiling (20 + kick + 8 + 12).
+                                    // ceiling (20 + kick + 8 + 12; the
+                                    // v1.23.64 fast lane: 6 + kick + 12).
                                     val viaBridge = withTimeoutOrNull(12_000L) {
                                         app.firestoreRepository
                                             .updateSignalScreenshotViaBridge(signalId, base64)
@@ -1339,13 +1386,13 @@ class ScreenshotService : AccessibilityService() {
         if (!dispatched) onAck(ControlProtocol.Ack.Failed("dispatch_refused"))
     }
 
-    /** Navigation keys via the global actions. v1.23.31: "bright" is the
-     *  AUTO-UNLOCK un-dim — not a global action; it swaps the control
-     *  session's near-black display treatment for a normal-brightness one
-     *  (RealtimeService owns the two dim layers). v1.23.63: "arm" is the
-     *  owner's instant BLACKOUT — also not a global action; it routes to
-     *  BlackoutController (the honest no_control_session refusal when no
-     *  control session is live). */
+    /** Navigation keys via the global actions. v1.23.31: "bright" is
+     *  the AUTO-UNLOCK un-dim — not a global action; it swaps the control
+     *  session's display back to normal brightness (RealtimeService owns
+     *  the display layers). v1.23.64: "dim" is its pair — the owner's
+     *  stealth button, near-black until "bright" or the session ends
+     *  (also not a global action; both route to RealtimeService, which
+     *  acks Failed(no_control_session) when no control session is live). */
     private fun runKey(action: String): ControlProtocol.Ack = runCatching {
         if (action == "bright") {
             val ok = com.signal.receiver.realtime.RealtimeService.instance
@@ -1353,9 +1400,9 @@ class ScreenshotService : AccessibilityService() {
             return if (ok) ControlProtocol.Ack.Ok
             else ControlProtocol.Ack.Failed("no_control_session")
         }
-        if (action == "arm") {
-            val ok = com.signal.receiver.blackout.BlackoutController
-                .armFromKey(SignalApp.get(this))
+        if (action == "dim") {
+            val ok = com.signal.receiver.realtime.RealtimeService.instance
+                ?.dimControlDisplay() == true
             return if (ok) ControlProtocol.Ack.Ok
             else ControlProtocol.Ack.Failed("no_control_session")
         }
@@ -1400,6 +1447,16 @@ class ScreenshotService : AccessibilityService() {
          *  while staying UNDER the 550 ms realtime pump cadence so the
          *  pump's rhythm is never stretched by the gate. */
         private const val MIN_SHOT_SPACING_MS = 400L
+
+        /** v1.23.64 (the "captures still arrive slower" fix): how recent a
+         *  detected direct-channel stall must be for the screenshot upload
+         *  to take the degraded FAST lane (6 s direct probe + 12 s bridge)
+         *  instead of the full 20 + 8 + 12 ladder. 20 min comfortably covers
+         *  the heartbeat's ~15-min stall stamping on a long-degraded phone
+         *  (two misses in a row = the stamp is stale and the healthy ladder
+         *  resumes); a single one-off stall ages out and the channel gets
+         *  the full honest treatment again. */
+        private const val STALL_FAST_LANE_WINDOW_MS = 20 * 60_000L
 
         /** v1.23.27: keyguard poll cadence while an unlock burst is open
          *  (unlock-success detection + idle close + control-session

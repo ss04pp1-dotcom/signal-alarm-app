@@ -111,13 +111,14 @@ object ControlProtocol {
 
     /** The navigation keys the kid can run as global actions. v1.23.31:
      *  "bright" is the AUTO-UNLOCK un-dim (handled by RealtimeService,
-     *  not a global action — see ScreenshotService.runKey). v1.23.63:
-     *  "arm" is the owner's instant BLACKOUT (handled by
-     *  BlackoutController — also not a global action; it acks
-     *  Failed(no_control_session) when no control session is live, since
-     *  the owner-side arm-without-session rides the blackout_toggle FCM
-     *  signal instead). */
-    val KEYS = setOf("home", "back", "recents", "lock", "notifs", "bright", "arm")
+     *  not a global action — see ScreenshotService.runKey). v1.23.64:
+     *  "dim" is its pair — the owner's stealth button (the near-black
+     *  display treatment, held until "bright" or the session ends;
+     *  also RealtimeService's, not a global action — both ack
+     *  Failed(no_control_session) when no control session is live).
+     *  v1.23.64: the v1.23.63 "arm" (BLACKOUT) key is RETIRED with the
+     *  whole feature — pinned out by test. */
+    val KEYS = setOf("home", "back", "recents", "lock", "notifs", "bright", "dim")
 
     sealed class Command {
         abstract val seq: Long
@@ -272,19 +273,6 @@ object ControlProtocol {
     const val ERR_PREFIX = "ctrlerr:"
 
     fun encodeError(reason: String): String = ERR_PREFIX + reason.take(120)
-
-    /**
-     * v1.23.63 BLACKOUT: kid→owner session-level ARM notice — "ctlarm"
-     * (bare, no payload). The holder touched the phone under the live
-     * control curtain: the blackout armed (touchable black + keyguard
-     * cover; the feed keeps seeing through the capture-excluded layer).
-     * The owner's control screen turns this into the ARMED banner + the
-     * RELEASE button; old owners ignore the unknown line entirely (the
-     * ugtotal house rule).
-     */
-    const val ARM_PREFIX = "ctlarm"
-
-    fun isArmLine(text: String): Boolean = text == ARM_PREFIX
 
     // ------------------------------------------------------------ builders
 

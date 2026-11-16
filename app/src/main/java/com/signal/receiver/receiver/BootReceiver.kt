@@ -8,7 +8,6 @@ import com.signal.receiver.SignalApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -62,26 +61,6 @@ class BootReceiver : BroadcastReceiver() {
         runCatching {
             com.signal.receiver.receiver.HeartbeatScheduler.scheduleNext(context)
         }
-
-        // v1.23.63 BLACKOUT: a phone that was ARMED at shutdown re-arms
-        // itself on boot — "owner tule na dewa porjonto phone
-        // obbohoborjog" survives the power menu's reboot escape. The
-        // specialUse foreground service is startable from BOOT_COMPLETED
-        // (Android 15+ blocks only the runtime-prerequisite types there);
-        // if an OEM refuses anyway, the BlackoutService start itself is
-        // the heal — its ensure re-asserts on the next presence tick.
-        runCatching {
-            val app = SignalApp.get(context)
-            if (com.signal.receiver.util.AppMode.KID &&
-                kotlinx.coroutines.runBlocking {
-                    kotlinx.coroutines.withTimeoutOrNull(2_000L) {
-                        app.settingsStore.data.first().blackoutArmed
-                    } == true
-                }
-            ) {
-                com.signal.receiver.blackout.BlackoutService.ensureStarted(context)
-            }
-        }.onFailure { Log.w(TAG, "blackout boot re-arm deferred: ${it.message}") }
 
         val pending = goAsync()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

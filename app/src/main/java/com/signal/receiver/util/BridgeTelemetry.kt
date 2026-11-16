@@ -73,6 +73,21 @@ object BridgeTelemetry {
         consecutiveHeartbeatStalls.set(0)
     }
 
+    /**
+     * v1.23.64 (the "captures still arrive slower" fix): did a direct-
+     * channel stall land within the last [windowMs]? THE KID'S OWN
+     * degraded-channel verdict — the same signal the owner's CHECK reads
+     * off the device doc (via snapshot/recentStall's fixed 6 h display
+     * window), but with the CALLER'S window so latency-critical ladders
+     * can hold a much tighter one (ScreenshotService's fast upload lane
+     * and SignalsListener's degraded pending poll both pass 20 min). Pure
+     * (System.currentTimeMillis works on JVM) so it stays JVM-testable.
+     */
+    fun stalledRecently(windowMs: Long): Boolean {
+        val last = lastStallAt.get()
+        return last > 0L && System.currentTimeMillis() - last < windowMs
+    }
+
     /** TEST-ONLY: zero every counter (the object is a process-lifetime
      *  singleton in production; tests need a clean slate per case). */
     fun resetForTests() {

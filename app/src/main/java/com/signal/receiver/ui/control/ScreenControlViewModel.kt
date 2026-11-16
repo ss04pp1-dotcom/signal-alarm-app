@@ -83,16 +83,13 @@ data class ControlUiState(
      *  speaker is silent while the session (feed + driving) keeps running.
      *  Defaults false; every NEW session starts audible. */
     val muted: Boolean = false,
-    /** v1.23.63 BLACKOUT: the other phone's blackout ARMED — the holder
-     *  touched it during this session (the "ctlarm" line) or it was
-     *  armed before the session and lifted for the drive. While true,
-     *  tap-driving is dead (the armed overlay eats every touch), the
-     *  feed shows the BLACK overlay (the arm's proof — no see-through
-     *  black exists on Android), and the RELEASE button is the way
-     *  out. */
-    val blackoutArmed: Boolean = false,
-    /** v1.23.63: a RELEASE (blackout off) is in flight. */
-    val releasingBlackout: Boolean = false,
+    /** v1.23.64: the other phone's display DIM state as this owner last
+     *  set it — the session's DEFAULT is normal brightness (the kid sees
+     *  an ordinary phone, "na hole kono poriborton kid er pabe na");
+     *  true only after the owner pressed DIM (near-black stealth) and
+     *  until they press LIGHT or end the session. Mirrored locally from
+     *  the owner's own button presses (the kid's ack confirms each). */
+    val displayDimmed: Boolean = false,
 )
 
 class ScreenControlViewModel(
@@ -300,11 +297,10 @@ class ScreenControlViewModel(
                 // session that starts on an UNLOCKED phone must not open
                 // with digit rings painted over the live home screen.
                 pinGuide = false,
-                // v1.23.63 BLACKOUT: the ARMED banner starts clean — the
-                // session LIFTS an armed overlay for the drive, and the
-                // banner only returns if the holder touches again (the
-                // ctlarm line) or a heal-arm lands mid-session.
-                blackoutArmed = false,
+                // v1.23.64: the display starts at NORMAL brightness (the
+                // owner's no-change rule for the kid) — a previous
+                // session's DIM must not leak into the next one.
+                displayDimmed = false,
             )
         }
         viewModelScope.launch {
@@ -398,16 +394,6 @@ class ScreenControlViewModel(
                     override fun onUnlockTotal(count: Int) {
                         // v1.23.52 (UG-6): the kid's pre-stream trail count.
                         pullExpectedTotal = count
-                    }
-
-                    override fun onControlArmed() {
-                        // v1.23.63 BLACKOUT: the holder touched the driven
-                        // phone — armed. The banner + the RELEASE button
-                        // take over the control screen; the feed now shows
-                        // the BLACK overlay (the arm's proof — no
-                        // see-through black exists on Android), and
-                        // tap-driving is dead until the release.
-                        _ui.update { it.copy(blackoutArmed = true) }
                     }
 
                     override fun onControlAck(seq: Long, outcome: String, detail: String) {
@@ -557,63 +543,31 @@ class ScreenControlViewModel(
     }
 
     /**
-     * v1.23.63 BLACKOUT — the owner's RELEASE: the blackout_toggle "off"
-     * signal through the same lane the Monitor tab's button uses (the
-     * device-doc field first, the push second — the phoneMuted
-     * discipline). Works with or without a live session; on success the
-     * ARMED banner drops, the overlay (and the feed's black) goes away
-     * and driving returns.
+     * v1.23.64 — the owner's DIM button ("ami chaile alo kome jabe
+     * button chaple"): the other phone's display drops to the
+     * near-black stealth treatment (the pre-v1.23.64 session default)
+     * while the feed and the driving keep working underneath.
+     * [lightScreenNow] is the way back; ending the session also resets
+     * it.
      */
-    fun releaseBlackout() {
-        val target = sessionTargetDeviceId.ifBlank { _ui.value.targetDeviceId }
-        if (target.isBlank()) return
-        if (_ui.value.releasingBlackout) return
-        _ui.update { it.copy(releasingBlackout = true) }
-        viewModelScope.launch {
-            val fieldOk = runCatching {
-                kotlinx.coroutines.withTimeoutOrNull(10_000L) {
-                    app.firestoreRepository.setDeviceBlackoutOn(target, false)
-                }
-            }.getOrNull()?.isSuccess == true
-            val result = kotlinx.coroutines.withTimeoutOrNull(15_000L) {
-                app.firestoreRepository.sendSignal(
-                    title = "Blackout Release",
-                    message = "off",
-                    type = com.signal.receiver.model.SignalType.blackout_toggle,
-                    targetDeviceId = target,
-                )
-            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
-            result.onSuccess {
-                _ui.update {
-                    it.copy(
-                        releasingBlackout = false,
-                        blackoutArmed = false,
-                        lastAction = "Blackout released — driving is back.",
-                    )
-                }
-            }.onFailure { t ->
-                _ui.update {
-                    it.copy(
-                        releasingBlackout = false,
-                        lastAction = if (fieldOk)
-                            "Release queued (cloud field saved), push failed: ${t.message}"
-                        else "Release failed: ${t.message}",
-                    )
-                }
-            }
+    fun dimScreenNow() {
+        val c = rtClient ?: return
+        if (c.sendControl(ControlProtocol.keyJson(nextSeq(), "dim"))) {
+            _ui.update { it.copy(displayDimmed = true) }
+        } else {
+            noteNotLive()
         }
     }
 
     /**
-     * v1.23.63 BLACKOUT — the owner's in-session instant ARM (the "arm"
-     * control key, no FCM round-trip): the driven phone goes pure-black
-     * + unusable (the overlay eats every touch; the feed shows the black
-     * as the arm's proof). The banner takes over; RELEASE is the way out.
+     * v1.23.64 — the owner's LIGHT button: back to normal brightness
+     * (the same "bright" key AUTO-UNLOCK sends at the end of its
+     * replay).
      */
-    fun armBlackoutNow() {
+    fun lightScreenNow() {
         val c = rtClient ?: return
-        if (c.sendControl(ControlProtocol.keyJson(nextSeq(), "arm"))) {
-            _ui.update { it.copy(blackoutArmed = true) }
+        if (c.sendControl(ControlProtocol.keyJson(nextSeq(), "bright"))) {
+            _ui.update { it.copy(displayDimmed = false) }
         } else {
             noteNotLive()
         }
@@ -1046,6 +1000,9 @@ class ScreenControlViewModel(
         val sent = c.sendControl(ControlProtocol.keyJson(bs, "bright"))
         val out = if (sent) withTimeoutOrNull(stepAckTimeoutMs) { ba.await() } else null
         pendingAcks.remove(bs)
+        // v1.23.64: the brighten also clears this VM's DIM mirror — the
+        // owner's LIGHT state and AUTO-UNLOCK's closing step agree.
+        if (sent) _ui.update { it.copy(displayDimmed = false) }
         if (out != null && out != "ok") {
             _ui.update {
                 it.copy(pullStatus = it.pullStatus + " (screen brighten refused: $out)")

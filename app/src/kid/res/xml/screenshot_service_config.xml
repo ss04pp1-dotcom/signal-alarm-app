@@ -36,18 +36,6 @@
   auto-permission — the parent grants everything by hand), so the event
   set returns to the exact recorder minimum:
 
-  v1.23.63 BLACKOUT: NO config change after all — the planned
-  flagRequestMotionEvents accessibilityFlags value does not exist on any
-  released platform (aapt2 rejects it; verified in CI round 3), and the
-  runtime setMotionEventSources CONSUMES the touches (the phone would
-  brick — the passive setObservedMotionEventSources is @hide+TestApi).
-  The holder-touch ARM therefore rides the POWER BUTTON instead: the
-  control session's dim layers hold the display on, so RealtimeService's
-  session-scoped ACTION_SCREEN_OFF receiver means the holder pressed
-  power → the blackout arms. The owner's own "arm" control key covers
-  everything the power button cannot signal. The a11y service itself is
-  UNTOUCHED — same minimal recorder config as v1.23.31.
-
   Deliberately NOT requested: typeWindowStateChanged (the bot that
   consumed it is gone), typeViewTextChanged (password fields mask
   their text anyway) and every other event type; the contentChanged

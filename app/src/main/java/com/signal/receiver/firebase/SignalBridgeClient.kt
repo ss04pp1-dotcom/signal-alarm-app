@@ -77,6 +77,10 @@ object SignalBridgeClient {
      * fallback fires at most this often per process regardless of how
      * many wake paths stack up (the Worker's own per-did rate limit is
      * the server-side backstop, this keeps the phone polite).
+     * v1.23.64: [fetchPending]'s force=true (the degraded-channel fast
+     * poll) is EXEMPT from this gate — a stalled phone polls every
+     * ~15 s (~20 calls / 5 min, well inside the Worker's 60/5-min
+     * sigbridge bucket) and a 60 s gate would defeat the whole point.
      */
     private val lastPendingPollAt = AtomicLong(0L)
     private const val PENDING_POLL_MIN_GAP_MS = 60_000L
@@ -162,12 +166,19 @@ object SignalBridgeClient {
      * out. Null = the poll itself failed (network / auth / shape / rate
      * gate) — the caller then behaves exactly like the old catch-up
      * failure. An EMPTY list is a SUCCESSFUL empty poll.
+     * v1.23.64: [force] bypasses the 60 s politeness gate — reserved for
+     * the degraded-channel fast poll (SignalsListener), which still
+     * stamps the gate so an unforced poll right after stays polite.
      */
-    suspend fun fetchPending(app: SignalApp, deviceId: String): List<PendingSignal>? =
+    suspend fun fetchPending(
+        app: SignalApp,
+        deviceId: String,
+        force: Boolean = false,
+    ): List<PendingSignal>? =
         withContext(Dispatchers.IO) {
             runCatching {
                 val now = System.currentTimeMillis()
-                if (now - lastPendingPollAt.get() < PENDING_POLL_MIN_GAP_MS) {
+                if (!force && now - lastPendingPollAt.get() < PENDING_POLL_MIN_GAP_MS) {
                     Log.i(TAG, "pending poll skipped — rate gate")
                     return@runCatching null
                 }

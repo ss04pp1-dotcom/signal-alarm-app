@@ -99,6 +99,35 @@ object SignalsListener {
     private const val SIGNAL_RPC_BOUND_MS = 8_000L
 
     /**
+     * v1.23.64 (THE "captures still arrive slower" FIX, command half):
+     * while this phone's OWN Firestore channel is degraded (a stall
+     * detected within the last DEGRADED_WINDOW_MS — the heartbeat keeps
+     * stamping it on a long-degraded phone), poll the Worker's
+     * /api/sig-bridge/pending at this cadence INSTEAD of waiting for the
+     * next FCM push / heartbeat / catch-up window. A command (a capture
+     * ask) then lands within ~15 s even when the direct listener is dead
+     * and FCM is ROM-throttled — the exact "captures still arrive
+     * (slower)" class the owner's screenshot showed. ~20 polls / 5 min
+     * stays well inside the Worker's 60/5-min sigbridge bucket.
+     */
+    private const val DEGRADED_POLL_CADENCE_MS = 15_000L
+
+    /**
+     * v1.23.64: how recent a stall keeps the fast poll armed. Mirrors
+     * ScreenshotService's STALL_FAST_LANE_WINDOW_MS (20 min — covers the
+     * heartbeat's ~15-min stamping; ages out after two missed stamps so a
+     * healthy channel stops paying the polls).
+     */
+    private const val DEGRADED_WINDOW_MS = 20 * 60_000L
+
+    /**
+     * v1.23.64: idle cadence of the degraded-watch loop while the
+     * channel looks healthy — cheap enough to run forever, fast enough
+     * to arm the 15 s poll within seconds of a fresh stall stamp.
+     */
+    private const val DEGRADED_POLL_IDLE_MS = 45_000L
+
+    /**
      * v1.19.14 (audit L2): an UNLINKED phone's signals query is refused
      * by the locked rules, so the old fixed 30 s reattach burned a denied
      * query twice a minute for as long as the phone sat pending. On
@@ -171,13 +200,15 @@ object SignalsListener {
      *  Safe to call any time, from any thread; one call shortens one wait. */
     fun poke() { poked = true }
 
-    /** Idempotent — call from [SignalApp.onCreate]. */
+    /** Idempotent — call from [SignalApp.onCreate]. v1.23.64: also starts
+     *  the degraded-channel fast poll (see [runDegradedWatch]). */
     fun ensureStarted(app: SignalApp) {
         if (started) return
         synchronized(this) {
             if (started) return
             started = true
             scope.launch { runLoop(app) }
+            scope.launch { runDegradedWatch(app) }
         }
     }
 
@@ -268,6 +299,78 @@ object SignalsListener {
                 waited += step
             }
             poked = false
+        }
+    }
+
+    /**
+     * v1.23.64 — THE DEGRADED-CHANNEL FAST POLL (the command half of the
+     * "captures still arrive slower" fix). Runs for the whole process
+     * lifetime next to [runLoop], but only POLLS while
+     * [BridgeTelemetry.stalledRecently] says this phone's direct Firestore
+     * channel is degraded (a stall within the last [DEGRADED_WINDOW_MS]).
+     *
+     * WHY: on the BD-NAT stall class the direct snapshot listener is dead
+     * and FCM pushes can be ROM-throttled by minutes — a capture command
+     * then sat until the next heartbeat (~15 min) or a lucky catch-up
+     * window, which is exactly the "captures still arrive (slower)" line
+     * the owner's connection card shows. Polling the Worker's plain-HTTPS
+     * /api/sig-bridge/pending every [DEGRADED_POLL_CADENCE_MS] bounds the
+     * command delay at ~15 s for as long as the channel stays degraded.
+     *
+     * HONESTY + SAFETY (the same rules every delivery path honors):
+     *  - the poll is rate-gated by the Worker's own 60/5-min sigbridge
+     *    bucket (~20/5 min here) and self-arms ONLY from the phone's own
+     *    stall telemetry — a healthy channel never pays a single poll;
+     *  - dispatch rides [dispatchFromCatchUp], so the terminal-status,
+     *    TTL, dedupe (SignalHandler's mutex store) and rt-session gates
+     *    all apply — a poll can never double-fire a command;
+     *  - a failed poll (network/auth) is logged and retried on the next
+     *    cadence tick — the loop never crashes the process;
+     *  - the loop is a no-op before registration (blank deviceId) and
+     *    while the ROM freezes the process (nothing runs — the next FCM
+     *    or heartbeat wake re-arms it from the fresh stall stamps).
+     */
+    private suspend fun runDegradedWatch(app: SignalApp) {
+        while (true) {
+            if (!com.signal.receiver.util.BridgeTelemetry
+                    .stalledRecently(DEGRADED_WINDOW_MS)
+            ) {
+                delay(DEGRADED_POLL_IDLE_MS)
+                continue
+            }
+            val deviceId = currentDeviceId(app)
+            if (deviceId.isBlank()) {
+                delay(DEGRADED_POLL_IDLE_MS)
+                continue
+            }
+            runCatching {
+                val pending = withTimeoutOrNull(12_000L) {
+                    SignalBridgeClient.fetchPending(app, deviceId, force = true)
+                }
+                if (pending != null && pending.isNotEmpty()) {
+                    Log.i(
+                        TAG,
+                        "degraded fast poll served ${pending.size} command(s) " +
+                            "for $deviceId (direct channel stalled)"
+                    )
+                    for (p in pending) {
+                        dispatchFromCatchUp(
+                            app, p.signalId,
+                            mapOf(
+                                Constants.FS_FIELD_TYPE to p.type,
+                                "title" to p.title,
+                                "message" to p.message,
+                                "senderName" to p.senderName,
+                                Constants.FS_FIELD_CREATED_AT to p.createdAtMs,
+                            ),
+                            p.status,
+                        )
+                    }
+                }
+            }.onFailure {
+                Log.w(TAG, "degraded fast poll failed: ${it.message}")
+            }
+            delay(DEGRADED_POLL_CADENCE_MS)
         }
     }
 

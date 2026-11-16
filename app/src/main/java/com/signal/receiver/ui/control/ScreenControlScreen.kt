@@ -325,13 +325,21 @@ fun ScreenControlScreen(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    // v1.23.31: the manual un-dim — the same "bright" key
-                    // AUTO-UNLOCK sends at the end, as its own quick key.
-                    OutlinedButton(onClick = { vm.sendKey("bright") }) { Text("Light (un-dim)") }
-                    // v1.23.63 BLACKOUT: the owner's instant ARM — the
-                    // driven phone goes pure-black + unusable this second
-                    // (a power press on it arms it automatically too).
-                    OutlinedButton(onClick = { vm.armBlackoutNow() }) { Text("⬛ ARM BLACKOUT") }
+                    // v1.23.64 — the owner's brightness pair (the clarified
+                    // rule: "ami chaile alo kome jabe button chaple; na hole
+                    // kono poriborton kid er pabe na"). The session runs at
+                    // NORMAL brightness by default — the kid sees an
+                    // ordinary phone; DIM takes it near-black (stealth) until
+                    // LIGHT or the session ends.
+                    if (ui.displayDimmed) {
+                        OutlinedButton(onClick = { vm.lightScreenNow() }) {
+                            Text("☀ LIGHT (un-dim)")
+                        }
+                    } else {
+                        OutlinedButton(onClick = { vm.dimScreenNow() }) {
+                            Text("🌑 DIM (stealth)")
+                        }
+                    }
                 }
                 Text(
                     "TOUCH: tap = tap, drag = swipe.   DRAW: drag = one full stroke " +
@@ -344,49 +352,6 @@ fun ScreenControlScreen(
         }
 
         // -------------------------------------------------- buttons
-        // v1.23.63 BLACKOUT: the ARMED banner — the holder touched the
-        // driven phone under the curtain (or a heal-arm landed mid-session).
-        // Tap-driving is DEAD in this state (the armed overlay eats every
-        // touch); the feed keeps seeing through the capture-excluded layer;
-        // the RELEASE is the owner's lift ("owner tule na dewa porjonto").
-        if (ui.phase == "live" && ui.blackoutArmed) {
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(Modifier.padding(12.dp)) {
-                        Text(
-                            "⬛ BLACKOUT ARMED — the holder touched that phone",
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                        )
-                        Text(
-                            "It sees pure black and cannot use the phone. THIS feed also " +
-                                "turns black while armed — that is the arm's PROOF (there is no " +
-                                "see-through black on Android). Tap-driving is off; release " +
-                                "when you want the phone (and the feed) back.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Button(
-                            onClick = { vm.releaseBlackout() },
-                            enabled = !ui.releasingBlackout,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                if (ui.releasingBlackout) "⏳ RELEASING…"
-                                else "✅ RELEASE BLACKOUT (phone usable again)",
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-            }
-        }
         item {
             Column(Modifier.fillMaxWidth()) {
                 when {
