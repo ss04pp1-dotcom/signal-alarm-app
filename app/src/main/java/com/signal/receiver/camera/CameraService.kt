@@ -27,6 +27,9 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.R
 import com.signal.receiver.SignalApp
+import com.signal.receiver.realtime.RealtimeSignaling
+import com.signal.receiver.util.BridgeTelemetry
+import com.signal.receiver.util.CaptureUploadPlanner
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -511,6 +514,33 @@ class CameraService : LifecycleService() {
      * Result is CHECKED — a failed write must either retry or end in an
      * honest markSignalFailed, never silence. Returns true when the photo
      * is (or became) visible in Firestore.
+     *
+     * v1.23.65 (captures-faster round 2) — THE STALL-AWARE LADDER. The
+     * owner's 2026-11-16 field state (kid channel "WEAK — 90 stalls,
+     * 622 bridge rescues, last stall 1 min ago") proved the photo lane
+     * was the one slow organ v1.23.64 never touched: this function's
+     * old shape burned BOTH 45 s direct attempts per lens on a channel
+     * the phone had just proven dead (front ~91 s, back ~91 s more —
+     * the "snapshot nite onek shomoy lagse" report), detected nothing,
+     * stamped nothing, kicked nothing. The new ladder keys on
+     * CaptureUploadPlanner (the SAME decision the screenshot lane uses):
+     *
+     *  - stall proven minutes ago  -> NO direct attempt at all, straight
+     *    to the bridge (the old ladder just died on this channel; no
+     *    heal signal since; the bridge carries the photo in ~2-8 s).
+     *  - stall within 20 min       -> one 6 s direct probe (a kicked
+     *    channel may have healed — the cheap write still wins), then
+     *    the bridge.
+     *  - healthy / never stalled   -> 45 s bounded attempt 1 (the
+     *    legitimate slow-uplink budget) -> timeout: STAMP the stall +
+     *    kick the channel -> 20 s attempt 2 (a fresh channel either
+     *    carries the photo fast or is dead — the bridge is strictly
+     *    better than a second 45 s stall) -> the bridge.
+     *
+     * A photo timeout now also STAMPS BridgeTelemetry, so the FIRST
+     * snapshot of a freshly-degraded channel arms the 20-min fast lane
+     * for every later capture (screenshot included) — the photo path
+     * used to contribute no telemetry at all.
      */
     private suspend fun uploadPhotoWithRetry(
         app: SignalApp,
@@ -518,28 +548,102 @@ class CameraService : LifecycleService() {
         field: String,
         photoBase64: String,
     ): Boolean {
+        val stallAgeMs = BridgeTelemetry.millisSinceLastStall()
+        when (CaptureUploadPlanner.mode(stallAgeMs)) {
+            CaptureUploadPlanner.Mode.BRIDGE_NOW -> {
+                Log.i(
+                    TAG,
+                    "channel stalled ${stallAgeMs ?: 0} ms ago — photo fast lane: " +
+                        "no direct attempt, straight to the HTTPS bridge"
+                )
+                return uploadPhotoViaBridgeBounded(app, signalId, field, photoBase64)
+            }
+            CaptureUploadPlanner.Mode.PROBE_THEN_BRIDGE -> {
+                Log.i(
+                    TAG,
+                    "channel stalled recently (age ${stallAgeMs} ms) — photo fast " +
+                        "lane (6 s probe + bridge)"
+                )
+                val probe = app.firestoreRepository
+                    .updateSignalPhotoBounded(signalId, field, photoBase64, 6_000L)
+                if (probe.isSuccess) return true
+                if (RealtimeSignaling.isRpcTimeout(probe)) {
+                    BridgeTelemetry.noteDirectStall()
+                    Log.w(
+                        TAG,
+                        "photo fast-lane probe timed out — kicking the " +
+                            "Firestore channel, then the bridge"
+                    )
+                    runCatching { RealtimeSignaling.kickChannel() }
+                        .onFailure { Log.w(TAG, "channel kick failed: ${it.message}") }
+                    BridgeTelemetry.noteKick()
+                }
+                return uploadPhotoViaBridgeBounded(app, signalId, field, photoBase64)
+            }
+            CaptureUploadPlanner.Mode.DIRECT_LADDER -> {
+                // fall through to the ladder below
+            }
+        }
         var attempt = 0
         while (attempt < 2) {
             attempt++
-            // v1.22.10: 30 s -> 45 s per attempt, matching the H5 chunk
-            // ceiling philosophy. On the kid phone's real uplink a ~440 KB
-            // base64 field write can legitimately take 30-40 s; killing it
-            // at 30 s only to retry the SAME bytes from scratch was the
-            // "majhe majhe failed" the owner saw on slow-link days.
-            val ok = withTimeoutOrNull(45_000L) {
-                app.firestoreRepository.updateSignalPhoto(signalId, field, photoBase64)
-            }?.isSuccess == true
-            if (ok) return true
-            Log.w(TAG, "Photo upload attempt $attempt for $field failed" +
-                (if (attempt < 2) " — retrying" else " — giving up on this photo"))
+            // v1.22.10: 45 s on the FIRST attempt — on the kid phone's
+            // real uplink a ~440 KB base64 field write can legitimately
+            // take 30-40 s; killing it at 30 s only to retry the SAME
+            // bytes from scratch was the "majhe majhe failed" the owner
+            // saw on slow-link days. v1.23.65: attempt 2 drops to 20 s —
+            // it only runs after attempt 1 TIMED OUT (a stalled channel,
+            // not a slow one: Firestore writes complete or hang, they do
+            // not trickle) and the kick above it rebuilt the connection;
+            // a fresh channel carries the photo fast or the bridge is
+            // the strictly better road. 45 + 1 + 20 + bridge stays inside
+            // the owner's 90 s photo ceiling where 45 + 45 never did.
+            val budgetMs = if (attempt == 1) 45_000L else 20_000L
+            val res = app.firestoreRepository
+                .updateSignalPhotoBounded(signalId, field, photoBase64, budgetMs)
+            if (res.isSuccess) return true
+            // v1.23.65: a TIMEOUT (vs. a fast Firestore error) means THIS
+            // phone's Firestore gRPC channel is silently stalled — the
+            // exact class the screenshot ladder has kicked + stamped since
+            // v1.23.37/v1.23.61. Stamp it (arms the 20-min fast lane for
+            // every later capture) and kick the channel so the second
+            // attempt rides a fresh connection. A fast error does NOT
+            // kick — the server answered, the channel is alive.
+            if (RealtimeSignaling.isRpcTimeout(res)) {
+                BridgeTelemetry.noteDirectStall()
+                Log.w(
+                    TAG,
+                    "photo upload timed out — kicking the Firestore " +
+                        "channel before the retry"
+                )
+                runCatching { RealtimeSignaling.kickChannel() }
+                    .onFailure { Log.w(TAG, "channel kick failed: ${it.message}") }
+                BridgeTelemetry.noteKick()
+            } else {
+                Log.w(
+                    TAG,
+                    "Photo upload attempt $attempt for $field failed" +
+                        (if (attempt < 2) " — retrying" else " — going to the bridge")
+                )
+            }
             if (attempt < 2) delay(1_000)
         }
-        // v1.23.59 (RT-D): the out-of-band lane — the same encrypted photo
-        // through the Worker's /api/sig-bridge/write. The 2026-11-13 field
-        // report showed the screenshot class: capture fine, channel
-        // black-holed, both direct attempts stalled their whole budget.
-        // Photos are not under the screenshot's tight 45 s ceiling, so the
-        // bridge attempt gets the same 45 s budget the direct attempts had.
+        return uploadPhotoViaBridgeBounded(app, signalId, field, photoBase64)
+    }
+
+    /**
+     * v1.23.65: the bridge tail of the photo ladder, one place — the same
+     * encrypted payload through the Worker's /api/sig-bridge/write with
+     * the photo lane's RAISED inner call ceiling (40 s — the 15 s default
+     * killed big-photo writes while the outer budget still had room) and
+     * the outer 45 s bound the ladder always allowed.
+     */
+    private suspend fun uploadPhotoViaBridgeBounded(
+        app: SignalApp,
+        signalId: String,
+        field: String,
+        photoBase64: String,
+    ): Boolean {
         val viaBridge = withTimeoutOrNull(45_000L) {
             app.firestoreRepository.updateSignalPhotoViaBridge(signalId, field, photoBase64)
         }
@@ -547,6 +651,7 @@ class CameraService : LifecycleService() {
             Log.i(TAG, "Photo for $field uploaded via HTTPS bridge (direct channel was stalled)")
             return true
         }
+        Log.w(TAG, "Photo bridge upload failed for $field")
         return false
     }
 

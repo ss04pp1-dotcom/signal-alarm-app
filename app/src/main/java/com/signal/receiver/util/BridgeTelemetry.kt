@@ -88,6 +88,25 @@ object BridgeTelemetry {
         return last > 0L && System.currentTimeMillis() - last < windowMs
     }
 
+    /**
+     * v1.23.65 (captures-faster round 2): HOW LONG AGO the last detected
+     * stall was — the age the capture upload ladders key their FAST lane
+     * on. Null when nothing ever stalled this process. A NEGATIVE age
+     * (the wall clock jumped backwards past the stamp) is tolerated the
+     * same way [stalledRecently] tolerates it: the stall counts as fresh,
+     * never as "aged out". Pure (the caller passes the clock) so the
+     * JVM suite can pin it; [millisSinceLastStall] is the production
+     * one-arg form.
+     */
+    fun millisSinceLastStall(nowMs: Long): Long? {
+        val last = lastStallAt.get()
+        return if (last > 0L) nowMs - last else null
+    }
+
+    /** Production form — see [millisSinceLastStall]. */
+    fun millisSinceLastStall(): Long? =
+        millisSinceLastStall(System.currentTimeMillis())
+
     /** TEST-ONLY: zero every counter (the object is a process-lifetime
      *  singleton in production; tests need a clean slate per case). */
     fun resetForTests() {

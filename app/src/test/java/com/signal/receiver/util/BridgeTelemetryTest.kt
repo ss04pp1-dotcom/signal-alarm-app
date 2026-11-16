@@ -63,4 +63,37 @@ class BridgeTelemetryTest {
         assertNotNull(clean)
         assertFalse(clean!!.recentStall(System.currentTimeMillis()))
     }
+
+    /**
+     * v1.23.65 — the AGE surface the capture-upload ladders key on. Null
+     * when nothing ever stalled; an exact age otherwise (the caller passes
+     * the clock, so the test is deterministic); a backwards clock jump
+     * (age < 0) is tolerated, never "aged out".
+     */
+    @Test
+    fun millisSinceLastStallIsNullBeforeFirstStallAndExactAfter() {
+        BridgeTelemetry.resetForTests()
+        assertNull(BridgeTelemetry.millisSinceLastStall(System.currentTimeMillis()))
+
+        BridgeTelemetry.noteDirectStall()
+        val stampedAt = BridgeTelemetry.parse(BridgeTelemetry.snapshot())!!.lastStallAtMs
+        assertTrue(stampedAt > 0L)
+        // The age is exact for any caller-supplied clock...
+        assertEquals(5_000L, BridgeTelemetry.millisSinceLastStall(stampedAt + 5_000L))
+        assertEquals(
+            CaptureUploadPlanner.FAST_LANE_WINDOW_MS,
+            BridgeTelemetry.millisSinceLastStall(stampedAt + CaptureUploadPlanner.FAST_LANE_WINDOW_MS),
+        )
+        // ...including a clock that jumped BACKWARDS past the stamp —
+        // the age is negative, and both this surface and
+        // stalledRecently treat that as "fresh", never "aged out".
+        val negativeAge = BridgeTelemetry.millisSinceLastStall(stampedAt - 60_000L)
+        assertNotNull(negativeAge)
+        assertTrue(negativeAge!! < 0L)
+        assertTrue(BridgeTelemetry.stalledRecently(20 * 60_000L))
+
+        // resetForTests clears the stamp again.
+        BridgeTelemetry.resetForTests()
+        assertNull(BridgeTelemetry.millisSinceLastStall(System.currentTimeMillis()))
+    }
 }

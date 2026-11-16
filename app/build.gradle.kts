@@ -1240,8 +1240,33 @@ android {
         //      lands in <=~15 s even with the direct listener dead and
         //      FCM ROM-throttled. Result writes ride dispatchFromCatchUp
         //      (terminal/TTL/dedupe/rt gates all apply).
-        versionCode = 182
-        versionName = "1.23.64"
+        //
+        //      v1.23.65 (captures-faster round 2 — the 2026-11-16 field
+        //      report "snapshot ar screenshot nite akhon onek shomoy
+        //      lagse", taken ON v1.23.64): the kid channel line read
+        //      "WEAK — 90 stalls, 622 bridge rescues, last stall 1 min
+        //      ago" yet photos took MINUTES — the PHOTO lane never got
+        //      the v1.23.64 fast lane (2 x 45 s direct stalls per lens,
+        //      sequential lenses, no stamp, no kick: front ~91 s + back
+        //      ~91 s before the bridge rescued each). THE FIX, one
+        //      shared decision both lanes key on now
+        //      (CaptureUploadPlanner, pure + JVM-pinned):
+        //        stall minutes old  -> BRIDGE_NOW (no direct attempt);
+        //        stall 3-20 min old -> 6 s probe + bridge;
+        //        healthy/aged-out   -> bounded ladder (photos 45 + 20
+        //                             with stamp+kick between, bridge
+        //                             last) — a photo timeout now ALSO
+        //                             stamps BridgeTelemetry (the photo
+        //                             path used to contribute none).
+        //      The photo bridge's inner call ceiling rises 15 s -> 40 s
+        //      (PHOTO_CALL_TIMEOUT_MS — the DA-3 audio reasoning one
+        //      size down; the old 15 s default killed big-photo bridge
+        //      writes while the caller's 45 s outer budget still had
+        //      room). Expected field latency on the degraded phone:
+        //      photos ~3-4 MIN -> ~20-40 s; screenshots ~15-25 s ->
+        //      ~6-14 s.
+        versionCode = 183
+        versionName = "1.23.65"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

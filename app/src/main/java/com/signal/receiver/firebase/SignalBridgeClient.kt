@@ -56,6 +56,17 @@ object SignalBridgeClient {
      *  [writeSignal]'s callTimeoutMs. */
     const val AUDIO_CALL_TIMEOUT_MS = 65_000L
 
+    /** v1.23.65 (captures-faster round 2): the PHOTO bridge's raised
+     *  whole-call ceiling — the same DA-3 reasoning one size down. A
+     *  ~330 KB raw photo lands as a ~440 KB Base64 envelope; on a
+     *  slow-but-alive uplink that legitimately outlives the 15 s
+     *  default (which used to kill the photo's LAST-resort lane while
+     *  the outer 45 s ladder budget still had room — the write died at
+     *  the inner ceiling no matter what the caller allowed). The
+     *  writeTimeout gap-bound (30 s of zero progress) still catches
+     *  the black-holed NAT class. */
+    const val PHOTO_CALL_TIMEOUT_MS = 40_000L
+
     /**
      * v1.23.59: one row of /api/sig-bridge/pending — exactly the fields
      * SignalsListener's parse + dispatch funnel consume. [createdAtMs] is

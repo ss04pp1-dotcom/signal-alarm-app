@@ -711,12 +711,44 @@ class ScreenshotService : AccessibilityService() {
                                 // The kick still runs (it heals the channel
                                 // for everything else); only the second
                                 // direct attempt is skipped.
-                                val recentlyStalled = com.signal.receiver.util
-                                    .BridgeTelemetry.stalledRecently(
-                                        STALL_FAST_LANE_WINDOW_MS
-                                    )
+                                //
+                                // v1.23.65 (captures-faster round 2): the
+                                // fast lane now keys on the SHARED planner
+                                // (CaptureUploadPlanner — the same decision
+                                // the photo lane uses). A stall proven
+                                // MINUTES ago (BRIDGE_NOW) skips even the
+                                // 6 s probe: the previous ladder or the
+                                // heartbeat JUST died on this channel and
+                                // no heal signal has landed since, so the
+                                // probe would stall its whole budget for
+                                // nothing — straight to the bridge. On the
+                                // 2026-11-16 field phone ("last stall 1 min
+                                // ago", 622 bridge rescues) that removes
+                                // ~6 s from EVERY screenshot.
+                                val stallAgeMs = com.signal.receiver.util
+                                    .BridgeTelemetry.millisSinceLastStall()
+                                val uploadMode = com.signal.receiver.util
+                                    .CaptureUploadPlanner.mode(stallAgeMs)
                                 var uploaded = false
-                                if (recentlyStalled) {
+                                if (uploadMode ==
+                                    com.signal.receiver.util.CaptureUploadPlanner
+                                        .Mode.BRIDGE_NOW
+                                ) {
+                                    Log.i(
+                                        TAG,
+                                        "channel stalled ${stallAgeMs ?: 0} ms ago — " +
+                                            "skipping the direct probe, straight to " +
+                                            "the HTTPS bridge"
+                                    )
+                                    // No probe, no kick here: the stall was
+                                    // detected (and kicked) moments ago by
+                                    // the stamper; another kick cannot heal
+                                    // a NAT hole in minutes. The heartbeat
+                                    // keeps the periodic healing.
+                                } else if (uploadMode ==
+                                    com.signal.receiver.util.CaptureUploadPlanner
+                                        .Mode.PROBE_THEN_BRIDGE
+                                ) {
                                     Log.i(
                                         TAG,
                                         "channel stalled recently — using the " +
@@ -1455,8 +1487,12 @@ class ScreenshotService : AccessibilityService() {
          *  the heartbeat's ~15-min stall stamping on a long-degraded phone
          *  (two misses in a row = the stamp is stale and the healthy ladder
          *  resumes); a single one-off stall ages out and the channel gets
-         *  the full honest treatment again. */
-        private const val STALL_FAST_LANE_WINDOW_MS = 20 * 60_000L
+         *  the full honest treatment again.
+         *  v1.23.65: the DECISION moved to the shared CaptureUploadPlanner
+         *  (the photo lane uses it too); this alias keeps the name's
+         *  documentation and asserts the mirror at compile time. */
+        private const val STALL_FAST_LANE_WINDOW_MS =
+            com.signal.receiver.util.CaptureUploadPlanner.FAST_LANE_WINDOW_MS
 
         /** v1.23.27: keyguard poll cadence while an unlock burst is open
          *  (unlock-success detection + idle close + control-session

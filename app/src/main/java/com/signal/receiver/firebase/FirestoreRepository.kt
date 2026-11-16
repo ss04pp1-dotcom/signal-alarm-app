@@ -1416,6 +1416,65 @@ class FirestoreRepository(
     }
 
     /**
+     * v1.23.65 (captures-faster round 2) — THE BOUNDED PHOTO WRITE, the
+     * DA-1 discipline [updateSignalScreenshotBounded] has had since
+     * v1.23.61, brought to the photo lane. WHY: CameraService's old
+     * `withTimeoutOrNull(45 s) { updateSignalPhoto(...) }` could not
+     * TELL a timeout from a fast Firestore error — so a black-holed
+     * gRPC channel (the 2026-11-16 field state: 90 stalls, 622 bridge
+     * rescues) stalled BOTH 45 s attempts per lens to the full budget,
+     * stamped NO stall, kicked NOTHING, and only the final bridge
+     * rescued the photo ~91 s late per lens. The bounded variant wraps
+     * ONLY the network write (encryption happens first, off the
+     * deadline), converts the deadline to a
+     * java.util.concurrent.TimeoutException failure (the class
+     * RealtimeSignaling.isRpcTimeout discriminates on so the caller can
+     * stamp + kick + fast-lane), keeps fast Firestore errors their own
+     * class, and rethrows caller cancellation (the v1.23.57 R-4 rule).
+     */
+    suspend fun updateSignalPhotoBounded(
+        signalId: String,
+        field: String,
+        photoBase64: String,
+        budgetMs: Long,
+    ): Result<Unit> {
+        val payload = try {
+            // Same guard as the unbounded variant — but INSIDE the
+            // failure trap, so a bad field stays a Result.failure
+            // (the old shape) instead of an escaping exception.
+            require(field == "frontImageBase64" || field == "backImageBase64") {
+                "updateSignalPhotoBounded: unexpected field '$field'"
+            }
+            PayloadCrypto.awaitRealKey()
+            PayloadCrypto.encryptToPayload(Base64.decode(photoBase64, Base64.DEFAULT))
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            return Result.failure(t)
+        }
+        return try {
+            withTimeoutOrNull(budgetMs) {
+                fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                    .update(
+                        field,
+                        payload,
+                        "status", "delivered",
+                    )
+                    .await()
+            }?.let { Result.success(Unit) }
+                ?: Result.failure(
+                    java.util.concurrent.TimeoutException(
+                        "photo write timed out (Firestore channel stalled?)"
+                    )
+                )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    /**
      * v1.23.59 (RT-D) — ONE photo over the bridge (same encrypted payload
      * + delivered status as the direct write). CameraService's
      * per-lens retry ladder gains this as the final attempt when both
@@ -1434,6 +1493,11 @@ class FirestoreRepository(
         return SignalBridgeClient.writeSignal(
             SignalApp.get(), signalId,
             mapOf(field to payload, "status" to "delivered"),
+            // v1.23.65: the photo lane's RAISED whole-call ceiling — see
+            // SignalBridgeClient.PHOTO_CALL_TIMEOUT_MS. The 15 s default
+            // killed big-photo bridge writes at the inner ceiling while
+            // the caller's 45 s outer budget still had room.
+            SignalBridgeClient.PHOTO_CALL_TIMEOUT_MS,
         )
     }
 
