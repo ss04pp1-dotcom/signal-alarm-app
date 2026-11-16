@@ -13,9 +13,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * v1.19.1 — WORKER PAIRING CHANNEL: the delivery path for the shared owner
@@ -70,8 +67,6 @@ import java.net.URL
  */
 object PairLinkClient {
     private const val TAG = "PairLinkClient"
-    private const val CONNECT_MS = 8_000
-    private const val READ_MS = 10_000
 
     /** v1.19.4: after a FAILED apply, wait this long before re-serving the
      *  same signal — stops the poller burning the worker's serves at one
@@ -270,29 +265,13 @@ object PairLinkClient {
         else -> v // String / Int / Long / Boolean pass through as-is
     }
 
-    /** POST JSON with the Bearer token; parse the JSON response ({} on error). */
-    private fun postJson(urlStr: String, bearer: String, body: JSONObject): JSONObject {
-        val conn = URL(urlStr).openConnection() as HttpURLConnection
-        return try {
-            conn.connectTimeout = CONNECT_MS
-            conn.readTimeout = READ_MS
-            conn.requestMethod = "POST"
-            conn.doOutput = true
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.setRequestProperty("Authorization", "Bearer $bearer")
-            OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
-            val code = conn.responseCode
-            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()?.use { it.readText() } ?: ""
-            if (code !in 200..299) {
-                Log.w(TAG, "$urlStr -> $code $text")
-            }
-            if (text.isBlank()) JSONObject()
-            else runCatching { JSONObject(text) }.getOrDefault(JSONObject())
-        } finally {
-            conn.disconnect()
-        }
-    }
+    /** POST JSON with the Bearer token; parse the JSON response ({} on
+     *  error). v1.23.61 (DA-3): rides the shared OkHttp transport — the
+     *  write timeout HttpURLConnection cannot express, plus call-level
+     *  cancellation wiring (see BridgeTransport's header). Same JSON-in
+     *  / JSON-out contract, now a suspend fun (every caller already was). */
+    private suspend fun postJson(urlStr: String, bearer: String, body: JSONObject): JSONObject =
+        BridgeTransport.postJson(urlStr, bearer, body)
 }
 
 /**

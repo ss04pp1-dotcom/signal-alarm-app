@@ -1156,8 +1156,45 @@ android {
         //      and stamps deliveredAt from its own clock.
         //      BOTH phones must update: the kid carries the lanes; the
         //      owner's LIVE card / map / report ages read the honest state.
-        versionCode = 178
-        versionName = "1.23.60"
+        // v1.23.61 (audit round-07 execution — "banner bade shob gula"):
+        //      the deep-audit fix train + strength ideas, banner excluded:
+        //   DA-1 the screenshot kick-gate was DEAD CODE (runCatching
+        //      swallowed the timeout inside withTimeoutOrNull, so the
+        //      `res == null` discriminator never fired) — the repo's
+        //      updateSignalScreenshotBounded makes the deadline a java
+        //      TimeoutException failure isRpcTimeout discriminates on;
+        //   DA-3 every bridge POST moved to ONE shared OkHttp transport
+        //      (BridgeTransport) — HttpURLConnection has NO write timeout,
+        //      so a stalled ~900 KB live-chunk/recording write parked its
+        //      thread up to the kernel's ~15 min TCP ceiling, immune to
+        //      coroutine cancellation; OkHttp's writeTimeout + callTimeout
+        //      + enqueue-with-cancel wiring bounds the whole call;
+        //   RT-F (idea 4) the OWNER's reads get the out-of-band lane at
+        //      last: /api/read-bridge/get (signals | rt_sessions |
+        //      devices, role/ownership-bound) backs the last-chance
+        //      result reads, the realtime answer poll (readSession
+        //      -> readSessionResilient), the CHECK device peek, and a
+        //      starved-chunk POLLER inside observeLiveChunks (3 s cadence
+        //      when the listener goes quiet, shared dedup gate);
+        //   idea 2 channel telemetry: BridgeTelemetry counts stalls /
+        //      bridge rescues / kicks per process, the heartbeat ships it
+        //      as btel on the device doc, CHECK renders the receiver's
+        //      cloud-link line (lastSeen alone cannot see a phone living
+        //      on the rescue lane — the bridge keeps lastSeen fresh);
+        //   idea 3 proactive self-heal: two consecutive heartbeat direct
+        //      timeouts kick the Firestore channel between heartbeats;
+        //   idea 5 the R2 media lane ships as worker routes + app client
+        //      (staged: 503 r2_not_configured until the bucket binding
+        //      exists); idea 7 App Check verdict counters + the
+        //      owner-only /api/appcheck-stats readout; idea 8 the zombie
+        //      device sweep (30-day-stale kid docs with no push token).
+        //      Worker twin-fixes: DA-2 dev-bridge locEnc lane metering
+        //      (the shared 30/5-min bucket was exhausted by a moving
+        //      tracker's 10 s cadence — the "deeply asleep" lie again),
+        //      DA-4 transactional candidate appends, DA-5 tighter
+        //      live-parent cache.
+        versionCode = 179
+        versionName = "1.23.61"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -1411,6 +1448,12 @@ dependencies {
     // DataStore + Serialization
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.kotlinx.serialization.json)
+    // v1.23.61 (audit DA-3): the shared bridge transport's HTTP client —
+    // explicitly declared (Firebase drags okhttp in transitively, but an
+    // implementation-scoped transitive dep is not compile-visible). See
+    // BridgeTransport.kt for why HttpURLConnection could no longer stand
+    // (no write timeout; cancellation cannot free a parked socket write).
+    implementation(libs.okhttp)
 
     // Firebase
     implementation(platform(libs.firebase.bom))

@@ -257,6 +257,46 @@ object Constants {
     const val LIVE_BRIDGE_WRITE_URL =
         "https://signal-alarm-push.salman61902.workers.dev/api/live-bridge/write"
 
+    /**
+     * v1.23.61 (RT-F) — THE OWNER-SIDE READ BRIDGE. Every prior lane
+     * rescued the KID's writes; the owner's reads (the last-chance
+     * result reads, the realtime answer poll, the LIVE chunk listener)
+     * stayed gRPC-only — and the owner rides the same BD carrier NAT.
+     * One plain-HTTPS POST with a doc path from a fixed family
+     * (signals/<id>, rt_sessions/<id>, devices/<did>), answered with the
+     * collection's read whitelist under the same role/ownership binding
+     * the write lanes enforce. FALLBACK-ONLY at every call site.
+     */
+    const val READ_BRIDGE_GET_URL =
+        "https://signal-alarm-push.salman61902.workers.dev/api/read-bridge/get"
+
+    /**
+     * v1.23.61 (audit idea 5) — THE R2 MEDIA LANE (infrastructure;
+     * staged activation). /api/media/put uploads one ENCRYPTED blob to
+     * the Worker's R2 bucket (create-only, did-bound), /api/media/get
+     * streams it back, /api/media/delete sweeps it. The routes answer
+     * 503 r2_not_configured until the MEDIA_R2 binding is created —
+     * the same staged-activation pattern the RATE_LIMIT_KV binding
+     * shipped with in v1.23.6. The app-side MediaLaneClient exists and
+     * is parse-tested; the file-manager migration is the next train.
+     */
+    const val MEDIA_PUT_URL =
+        "https://signal-alarm-push.salman61902.workers.dev/api/media/put"
+    const val MEDIA_GET_URL =
+        "https://signal-alarm-push.salman61902.workers.dev/api/media/get"
+    const val MEDIA_DELETE_URL =
+        "https://signal-alarm-push.salman61902.workers.dev/api/media/delete"
+
+    /**
+     * v1.23.61 (audit idea 7) — the App Check telemetry readout. The
+     * Worker counts per-day verdicts (ok / absent / invalid) in KV as
+     * each route runs; this owner-only route returns the recent
+     * windows so the ENFORCE_APP_CHECK flip becomes a DATA decision
+     * instead of a guess.
+     */
+    const val APPCHECK_STATS_URL =
+        "https://signal-alarm-push.salman61902.workers.dev/api/appcheck-stats"
+
     // v1.21.10 (audit H): RT_STALE_SKIP_MS REMOVED — dead since v1.19.3,
     // when the realtime staleness checks went CLOCK-FREE (they read the
     // rt_sessions doc's terminal status instead of comparing wall clocks;

@@ -889,6 +889,18 @@ private fun AlertTab(
                         )
                     }
                 }
+                // v1.23.61 (audit idea 2): the receiver's CLOUD-CHANNEL line —
+                // its own bridge telemetry (btel), reported by the heartbeat.
+                // "Alive" above can be a phone living on the HTTPS rescue lane
+                // (the bridge keeps lastSeen fresh); this line says so before
+                // the owner burns a LIVE attempt on a degraded channel.
+                c.channelNote?.let { note ->
+                    Text(
+                        note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (c.channelDegraded == true) Amber else Success,
+                    )
+                }
                 if (c.internet == true && c.firebase == true && c.backend == true) {
                     Text("All good — signals will go through.", style = MaterialTheme.typography.bodySmall, color = Success)
                 } else if (c.internet == false) {

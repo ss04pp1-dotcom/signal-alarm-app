@@ -2,6 +2,7 @@ package com.signal.receiver.ui.sender
 
 import android.util.Log
 import com.signal.receiver.SignalApp
+import com.signal.receiver.firebase.FirestoreRepository
 import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.realtime.RealtimeSignaling
@@ -140,6 +141,26 @@ internal class SenderCaptureController(
      *  device per screen life (a NEW pending capture that lands while
      *  this screen is open is handled by the live observers). */
     private val recoveredDevices = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * v1.23.61 (RT-F): the last-chance one-shot result read with the
+     *  OWNER's out-of-band fallback. Every ceiling ladder below already
+     *  re-reads the doc when its watch stream starves — but that read
+     *  rides the SAME gRPC channel, and when the OWNER's channel is the
+     *  black-holed one (the mirror of the kid-side disease RT-C/D/E
+     *  cured), an ALREADY-UPLOADED screenshot/photo/audio died as
+     *  "capture lost". Direct first (healthy = zero new cost); when the
+     *  direct read cannot answer in time, ONE plain-HTTPS read through
+     *  the Worker's /api/read-bridge/get. Same [signal result] shape
+     *  either way — the ladders' verdict logic is untouched.
+     */
+    private suspend fun readResultOnceResilient(
+        signalId: String,
+        timeoutMs: Long = 5_000L,
+    ): FirestoreRepository.SignalResultOnce? =
+        runCatching { app.firestoreRepository.readSignalResultOnce(signalId, timeoutMs) }
+            .getOrNull()
+            ?: app.firestoreRepository.readSignalResultOnceViaBridge(signalId)
 
     fun startAudioRecording() {
         if (readState().targetDeviceId.isBlank()) return
@@ -423,7 +444,7 @@ internal class SenderCaptureController(
                             // is a no-op the per-lens latches absorb.
                             if (finished.get() || stale()) return@launch
                             val last = runCatching {
-                                app.firestoreRepository.readSignalResultOnce(signalId, 5_000L)
+                                readResultOnceResilient(signalId, 5_000L)
                             }.getOrNull()
                             if (finished.get() || stale()) return@launch
                             val lateFront = last?.frontImageBase64
@@ -503,7 +524,7 @@ internal class SenderCaptureController(
                     // no-op the ceiling ladder has always tolerated — and
                     // THEN the wipe runs.
                     runCatching {
-                        app.firestoreRepository.readSignalResultOnce(signalId, 5_000L)
+                        readResultOnceResilient(signalId, 5_000L)
                     }.getOrNull()?.let { last ->
                         if (!last.frontImageBase64.isNullOrBlank() ||
                             !last.backImageBase64.isNullOrBlank()
@@ -548,7 +569,7 @@ internal class SenderCaptureController(
             kotlinx.coroutines.delay(PHOTO_WAIT_TIMEOUT_MS)
             if (finished.get() || stale()) return@launch
             var once = runCatching {
-                app.firestoreRepository.readSignalResultOnce(signalId)
+                readResultOnceResilient(signalId)
             }.getOrNull()
             var front = once?.frontImageBase64
             var back = once?.backImageBase64
@@ -563,7 +584,7 @@ internal class SenderCaptureController(
                         Log.w("CaptureCtrl", "last-chance kick failed: ${it.message}")
                     }
                 once = runCatching {
-                    app.firestoreRepository.readSignalResultOnce(signalId)
+                    readResultOnceResilient(signalId)
                 }.getOrNull()
                 front = once?.frontImageBase64
                 back = once?.backImageBase64
@@ -614,7 +635,7 @@ internal class SenderCaptureController(
                 kotlinx.coroutines.delay(FileTransfer.NUDGE_INTERVAL_MS)
                 if (finished.get() || stale()) return@launch
                 once = runCatching {
-                    app.firestoreRepository.readSignalResultOnce(signalId)
+                    readResultOnceResilient(signalId)
                 }.getOrNull()
                 front = once?.frontImageBase64
                 back = once?.backImageBase64
@@ -830,7 +851,7 @@ internal class SenderCaptureController(
             kotlinx.coroutines.delay(SCREENSHOT_WAIT_TIMEOUT_MS)
             if (finished.get() || stale()) return@launch
             var once = runCatching {
-                app.firestoreRepository.readSignalResultOnce(signalId)
+                readResultOnceResilient(signalId)
             }.getOrNull()
             var b64 = once?.screenshotBase64
             if (b64 == null) {
@@ -844,7 +865,7 @@ internal class SenderCaptureController(
                         Log.w("CaptureCtrl", "last-chance kick failed: ${it.message}")
                     }
                 once = runCatching {
-                    app.firestoreRepository.readSignalResultOnce(signalId)
+                    readResultOnceResilient(signalId)
                 }.getOrNull()
                 b64 = once?.screenshotBase64
             }
@@ -902,7 +923,7 @@ internal class SenderCaptureController(
                 kotlinx.coroutines.delay(FileTransfer.NUDGE_INTERVAL_MS)
                 if (finished.get() || stale()) return@launch
                 once = runCatching {
-                    app.firestoreRepository.readSignalResultOnce(signalId)
+                    readResultOnceResilient(signalId)
                 }.getOrNull()
                 b64 = once?.screenshotBase64
                 if (b64 != null) {
@@ -1028,7 +1049,7 @@ internal class SenderCaptureController(
             kotlinx.coroutines.delay(durationSec * 1000L + 60_000L)
             if (finished.get() || stale()) return@launch
             var once = runCatching {
-                app.firestoreRepository.readSignalResultOnce(signalId)
+                readResultOnceResilient(signalId)
             }.getOrNull()
             var a64 = once?.audioBase64
             if (a64 == null) {
@@ -1042,7 +1063,7 @@ internal class SenderCaptureController(
                         Log.w("CaptureCtrl", "last-chance kick failed: ${it.message}")
                     }
                 once = runCatching {
-                    app.firestoreRepository.readSignalResultOnce(signalId)
+                    readResultOnceResilient(signalId)
                 }.getOrNull()
                 a64 = once?.audioBase64
             }
@@ -1079,7 +1100,7 @@ internal class SenderCaptureController(
                 kotlinx.coroutines.delay(FileTransfer.NUDGE_INTERVAL_MS)
                 if (finished.get() || stale()) return@launch
                 once = runCatching {
-                    app.firestoreRepository.readSignalResultOnce(signalId)
+                    readResultOnceResilient(signalId)
                 }.getOrNull()
                 a64 = once?.audioBase64
                 if (a64 != null) {

@@ -164,6 +164,29 @@ class FirestoreRepository(
     )
 
     /**
+     * v1.23.61 (RT-F) — the OWNER's out-of-band result read. The
+     * v1.23.37/40 last-chance ladders already re-read the doc when the
+     * watch stream starves, but those reads ride the SAME gRPC channel
+     * — when the OWNER's channel is the black-holed one (the mirror of
+     * the kid-side disease every RT-C/D/E lane cured), the ladder's
+     * one-shot get stalls too and an ALREADY-UPLOADED screenshot died as
+     * "capture lost". This is the final rescue step: one plain-HTTPS
+     * read through the Worker's /api/read-bridge/get (fresh request, no
+     * channel state). Null = the bridge could not answer; the caller
+     * keeps its honest verdict.
+     */
+    suspend fun readSignalResultOnceViaBridge(
+        signalId: String,
+        timeoutMs: Long = 7_000L,
+    ): SignalResultOnce? = try {
+        withTimeoutOrNull(timeoutMs) {
+            ReadBridgeClient.getSignalResult(SignalApp.get(), signalId)
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
      * v1.22.16: ONE-SHOT device status read (no listener). Feeds the owner's
      * "command still stuck at Sent" diagnostic — after ~25 s of a signal not
      * being picked up, the sender reads the target's LAST heartbeat state
@@ -567,7 +590,39 @@ class FirestoreRepository(
             withTimeout(SIGNAL_RPC_BOUND_MS) {
                 doc.set(data.toMap(), com.google.firebase.firestore.SetOptions.merge()).await()
             }
+            // v1.23.61 (audit idea 3 — the self-heal heal half): the direct
+            // write LANDED, so the channel is alive again — clear the
+            // consecutive-stall streak the kick below arms on.
+            com.signal.receiver.util.BridgeTelemetry.noteHeartbeatDirectSuccess()
         } catch (direct: Exception) {
+            // v1.23.61 (audit idea 3 — the self-heal ARM half): a TIMEOUT
+            // here (vs. a fast permission error — the rules' honest 403)
+            // means this phone's Firestore gRPC channel is silently
+            // stalled, the exact disease every bridge lane exists for.
+            // The ladders kick on demand at their gates; this is the
+            // PROACTIVE version: two consecutive heartbeat timeouts kick
+            // the channel between heartbeats, BEFORE the next
+            // user-facing command has to discover the stall the hard
+            // way. The first direct success clears the streak (the
+            // noteHeartbeatDirectSuccess above). Caller cancellation is
+            // a plain CancellationException — it does NOT match
+            // TimeoutCancellationException and never kicks.
+            if (direct is kotlinx.coroutines.TimeoutCancellationException) {
+                val streak = com.signal.receiver.util.BridgeTelemetry.noteHeartbeatStall()
+                if (streak >= 2) {
+                    Log.w(
+                        "FirestoreRepository",
+                        "heartbeat direct write timed out " + streak +
+                            "x in a row — proactively kicking the Firestore channel",
+                    )
+                    runCatching {
+                        com.signal.receiver.realtime.RealtimeSignaling.kickChannel()
+                    }.onFailure {
+                        Log.w("FirestoreRepository", "proactive kick failed: ${it.message}")
+                    }
+                    com.signal.receiver.util.BridgeTelemetry.noteKick()
+                }
+            }
             // v1.19.1 WORKER PAIRING FALLBACK: under the LOCKED rules an
             // unlinked (anonymous) phone is denied every Firestore write —
             // including this registration. That must not brick a freshly
@@ -618,6 +673,10 @@ class FirestoreRepository(
                             @Suppress("UNCHECKED_CAST")
                             put("perm", perm as Map<String, Boolean>)
                         }
+                        // v1.23.61 (idea 2): the telemetry travels on the
+                        // rescue lane too — otherwise the moment the direct
+                        // channel dies is exactly the moment btel freezes.
+                        put("btel", com.signal.receiver.util.BridgeTelemetry.snapshot())
                     }
                     val viaDevBridge = com.signal.receiver.firebase.SignalBridgeClient
                         .refreshPresence(com.signal.receiver.SignalApp.get(), device.deviceId, liveness)
@@ -680,6 +739,14 @@ class FirestoreRepository(
             "wifi" to status.wifiSsid,
             "updatedAt" to Timestamp.now(),
             "lastSeen" to Timestamp.now(),
+            // v1.23.61 (audit idea 2): the channel telemetry snapshot —
+            // "stalls,bridgeWrites,lastStallEpochMs,kicks" (BridgeTelemetry).
+            // A liveness-adjacent string the kid rules' device-update branch
+            // accepts (no identity field); the owner's CHECK screen renders
+            // it as an honest "direct channel degraded / bridge in use"
+            // line instead of a healthy-looking phone living on the rescue
+            // lane. merge() keeps the last value when absent.
+            "btel" to com.signal.receiver.util.BridgeTelemetry.snapshot(),
         )
         // v1.23.33 (audit M-07): a FAILED read (rule-denied under the
         // locked rules) used to fall into "field absent" and stamp
@@ -1285,9 +1352,14 @@ class FirestoreRepository(
     suspend fun updateSignalAudioViaBridge(signalId: String, rawBase64: String): Result<Unit> {
         PayloadCrypto.awaitRealKey()
         val payload = PayloadCrypto.encryptToPayload(Base64.decode(rawBase64, Base64.DEFAULT))
+        // v1.23.61 (DA-3): the raised whole-call ceiling — a ~900 KB audio
+        // envelope on a slow-but-alive uplink legitimately takes tens of
+        // seconds; the transport's write-gap bound still catches the
+        // black-holed NAT class.
         return SignalBridgeClient.writeSignal(
             SignalApp.get(), signalId,
             mapOf("audioBase64" to payload, "status" to "delivered"),
+            callTimeoutMs = SignalBridgeClient.AUDIO_CALL_TIMEOUT_MS,
         )
     }
 
@@ -1457,6 +1529,63 @@ class FirestoreRepository(
                 "status", "delivered",
             )
             .await()
+    }
+
+    /**
+     * v1.23.61 (audit round-07, DA-1) — THE BOUNDED SCREENSHOT WRITE with
+     * a DETERMINISTIC timeout discriminator.
+     *
+     * THE BUG: ScreenshotService wrapped THIS repo's runCatching-fun in
+     * withTimeoutOrNull and keyed its channel-kick gate on `res == null`
+     * — but runCatching catches the TimeoutCancellationException INSIDE
+     * the block, so the deadline surfaced as Result.failure (never null)
+     * and the kick gate was DEAD CODE: every timed-out first attempt
+     * rode the same black-holed channel again, the honest "timed out —
+     * kicking" log never fired, and only the 12 s bridge lane (RT-D)
+     * rescued the picture.
+     *
+     * THE CURE — the RealtimeSignaling.runBounded discipline applied at
+     * the repository: the timeout wraps ONLY the network write (the
+     * encryption happens first, off the deadline), a timeout becomes a
+     * java.util.concurrent.TimeoutException failure (the exact class
+     * RealtimeSignaling.isRpcTimeout discriminates on), a fast Firestore
+     * error keeps its own class, and caller cancellation is RETHROWN
+     * (the v1.23.57 R-4 rule — a cancelled caller must not keep running
+     * its ladder on a dead coroutine).
+     */
+    suspend fun updateSignalScreenshotBounded(
+        signalId: String,
+        screenshotBase64: String,
+        budgetMs: Long,
+    ): Result<Unit> {
+        val payload = try {
+            PayloadCrypto.awaitRealKey()
+            PayloadCrypto.encryptToPayload(Base64.decode(screenshotBase64, Base64.DEFAULT))
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            return Result.failure(t)
+        }
+        return try {
+            withTimeoutOrNull(budgetMs) {
+                fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                    .update(
+                        "screenshotBase64",
+                        payload,
+                        "status", "delivered",
+                    )
+                    .await()
+            }?.let { Result.success(Unit) }
+                ?: Result.failure(
+                    java.util.concurrent.TimeoutException(
+                        "screenshot write timed out (Firestore channel stalled?)"
+                    )
+                )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
     }
 
     /**
@@ -1703,12 +1832,47 @@ class FirestoreRepository(
         )
     }
 
+    /** v1.23.61 (RT-F): one live-chunk doc read over the Worker's
+     *  /api/read-bridge/get — the OWNER's out-of-band rescue for a
+     *  starved chunk listener. Returns (kind, dataBase64-of-envelope) or
+     *  null (missing / unreadable). The envelope stays encrypted end to
+     *  end; the bridge relays ciphertext exactly like every lane. */
+    suspend fun readLiveChunkOnceViaBridge(
+        streamSignalId: String,
+        seq: Int,
+    ): Pair<String, String>? =
+        ReadBridgeClient.getLiveChunk(SignalApp.get(), streamSignalId, seq)
+
+    /** v1.23.61 (RT-F): dedup + ordering guard shared by the listener and
+     *  the starved-poller below — a chunk the listener already delivered
+     *  must never be re-fed by the poller (and vice versa), regardless of
+     *  the lexicographic doc-id ordering quirk ("c10" < "c2"). */
+    private class LiveChunkGate {
+        val delivered = java.util.Collections.synchronizedSet(HashSet<Int>())
+        var maxSeq = -1
+            get() = synchronized(delivered) { field }
+            set(v) = synchronized(delivered) { field = v }
+
+        /** Feed-through ONLY unseen seqs; updates the watermark. */
+        fun admit(seq: Int): Boolean = synchronized(delivered) {
+            if (!delivered.add(seq)) return false
+            if (seq > field) field = seq
+            true
+        }
+    }
+
     /** Sender side: live chunk stream (audio or video) for one live signal. */
     fun observeLiveChunks(
         streamSignalId: String,
         onChunk: (seq: Int, kind: String, dataBase64: String) -> Unit,
         onError: (Throwable) -> Unit = {},
     ): kotlinx.coroutines.flow.Flow<Nothing?> = kotlinx.coroutines.flow.callbackFlow {
+        // v1.23.61 (RT-F): the shared dedup gate + quiet watermark — declared
+        // BEFORE the listener because both the listener and the
+        // starved-poller below run on other threads the moment they are
+        // registered/launched.
+        val chunkGate = LiveChunkGate()
+        val lastChunkAt = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
         val reg = fs.collection(Constants.FS_COLLECTION_SIGNALS)
             .whereEqualTo(LiveStream.LIVE_FIELD_STREAM_ID, streamSignalId)
             .addSnapshotListener { snapshot, error ->
@@ -1729,9 +1893,65 @@ class FirestoreRepository(
                         val seq = (doc.get("seq") as? Long)?.toInt() ?: return@forEach
                         val kind = doc.getString("kind") ?: return@forEach
                         val data = doc.getString("data") ?: return@forEach
-                        onChunk(seq, kind, data)
+                        // v1.23.61 (RT-F): through the shared gate — the
+                        // starved-poller below must never double-deliver.
+                        if (chunkGate.admit(seq)) {
+                            lastChunkAt.set(System.currentTimeMillis())
+                            onChunk(seq, kind, data)
+                        }
                     }
             }
+
+        // v1.23.61 (RT-F) — THE STARVED-CHUNK POLLER (the owner-side mirror
+        // of the kid's writeLiveChunkResilient sticky lane). The listener
+        // above is the fast path, but its watch stream rides the SAME
+        // silently-stallable gRPC channel every bridge lane was built
+        // around: when the OWNER's channel black-holes, the kid's chunks
+        // (uploaded perfectly, possibly over the kid's OWN bridge) never
+        // arrive and the LIVE card freezes mid-stream. This poller wakes
+        // whenever the stream goes quiet for 3 s: it fetches the NEXT
+        // expected seq through the Worker's read-bridge (plain HTTPS, no
+        // channel state), feeds it through the SAME dedup gate, and goes
+        // back to sleep. Ten consecutive misses (~30 s of nothing on
+        // EITHER path) park it at a 15 s cadence until the listener
+        // speaks again — the stream's own honesty timer owns the final
+        // verdict. A healthy stream never polls (every listener delivery
+        // resets the quiet window); a starved one keeps flowing at ~3 s
+        // cadence.
+        launch {
+            var misses = 0
+            while (!isClosedForSend) {
+                delay(3_000L)
+                if (isClosedForSend) break
+                val now = System.currentTimeMillis()
+                if (now - lastChunkAt.get() < 3_000L) {
+                    misses = 0
+                    continue
+                }
+                val next = chunkGate.maxSeq + 1
+                val fetched = runCatching {
+                    withTimeoutOrNull(7_000L) {
+                        readLiveChunkOnceViaBridge(streamSignalId, next)
+                    }
+                }.getOrNull()
+                if (fetched != null) {
+                    misses = 0
+                    lastChunkAt.set(System.currentTimeMillis())
+                    if (chunkGate.admit(next)) {
+                        onChunk(next, fetched.first, fetched.second)
+                    }
+                } else {
+                    misses++
+                    if (misses >= 10) {
+                        // Park: nothing on either path for ~30 s. Drop to a
+                        // 15 s poll cadence; a listener delivery
+                        // (lastChunkAt moves) restores the 3 s cadence.
+                        misses = 10
+                        delay(15_000L)
+                    }
+                }
+            }
+        }
         awaitClose { reg.remove() }
     }
 

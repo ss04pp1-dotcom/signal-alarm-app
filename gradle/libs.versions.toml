@@ -17,6 +17,13 @@ datastore = "1.1.1"
 serialization = "1.7.3"
 serializationPlugin = "2.4.21"
 firebaseBom = "33.3.0"
+# v1.23.61 (audit DA-3): the shared bridge transport's HTTP client.
+#   Declared EXPLICITLY even though Firebase's gRPC stack drags okhttp in
+#   transitively — an `implementation`-scoped transitive dep is NOT
+#   compile-visible, and relying on it would break on any SDK bump.
+#   4.12.0: current stable 4.x, minSdk 21+ (we need 26+). Zero net APK
+#   cost: the classes were already on the runtime classpath.
+okhttp = "4.12.0"
 googleServices = "4.5.0"
 workManager = "2.9.1"
 accompanistPermissions = "0.34.0"
@@ -48,6 +55,7 @@ androidx-navigation-compose = { group = "androidx.navigation", name = "navigatio
 androidx-datastore-preferences = { group = "androidx.datastore", name = "datastore-preferences", version.ref = "datastore" }
 
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "serialization" }
+okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
 
 firebase-bom = { group = "com.google.firebase", name = "firebase-bom", version.ref = "firebaseBom" }
 firebase-messaging-ktx = { group = "com.google.firebase", name = "firebase-messaging-ktx" }

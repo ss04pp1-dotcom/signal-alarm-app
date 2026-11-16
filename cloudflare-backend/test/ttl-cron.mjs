@@ -37,18 +37,39 @@ globalThis.fetch = async (url, init = {}) => {
     console.error(`  query ${collection} on ${field} < ${cutoff}`);
     // Collection-aware: one expired doc per collection, ONLY on the primary
     // (createdAt) field — the fallback fields must never be reached here.
-    const docs =
-      field === 'createdAt'
-        ? [
-            {
-              document: {
-                name: `projects/mock-project/databases/(default)/documents/${collection}/${collection}-1`,
-                fields: {},
-              },
-            },
-          ]
-        : [];
-    return mkJson(docs);
+    if (field === 'createdAt') {
+      return mkJson([
+        {
+          document: {
+            name: `projects/mock-project/databases/(default)/documents/${collection}/${collection}-1`,
+            fields: {},
+          },
+        },
+      ]);
+    }
+    // v1.23.61 (DA-6): the devices/lastSeen queries — TWO different
+    // cutoffs run per cron pass: the v1.23.11 watchdog's 4 h probe
+    // (answers []) and the NEW 30-day zombie sweep. Distinguish by
+    // cutoff age; only the zombie sweep gets rows, and they exercise
+    // every filter branch: kid+no-token (deleted), kid+token (kept),
+    // full-flavor (kept — owner docs are never swept).
+    if (field === 'lastSeen' && Date.parse(cutoff) < Date.now() - 5 * 86400000) {
+      const mk = (id, appType, fcmToken) => ({
+        document: {
+          name: `projects/mock-project/databases/(default)/documents/devices/${id}`,
+          fields: {
+            appType: { stringValue: appType },
+            fcmToken: { stringValue: fcmToken },
+          },
+        },
+      });
+      return mkJson([
+        mk('zombie_kid', 'kid', ''),
+        mk('tokened_kid', 'kid', 'still-registered'),
+        mk('owner_full', 'full', ''),
+      ]);
+    }
+    return mkJson([]);
   }
   if (u.includes('firestore.googleapis.com') && (init.method || 'GET') === 'DELETE') {
     console.error('  DELETE ' + u.split('/documents/')[1]);
@@ -109,19 +130,24 @@ const report = {
 const ok =
   !waitUntilError &&
   tokens.length === 1 &&
-  queries.length === 3 &&
-  deletes.length === 2 &&
+  queries.length === 4 &&
+  deletes.length === 3 &&
   deletes.some((d) => d.url.includes('/signals/signals-1')) &&
-  deletes.some((d) => d.url.includes('/rt_sessions/rt_sessions-1'));
+  deletes.some((d) => d.url.includes('/rt_sessions/rt_sessions-1')) &&
+  deletes.some((d) => d.url.includes('/devices/zombie_kid')) &&
+  !deletes.some((d) => d.url.includes('/devices/tokened_kid')) &&
+  !deletes.some((d) => d.url.includes('/devices/owner_full'));
 
 console.error('report: ' + JSON.stringify(report));
 if (waitUntilError) console.error('waitUntil error: ' + (waitUntilError && waitUntilError.message));
 
 if (!ok) {
   console.error(
-    'FAIL: expected 1 token call, 3 queries (signals + rt_sessions on ' +
-      'createdAt + the v1.23.11 watchdog devices/lastSeen probe), ' +
-      '2 deletes (signals/signals-1 + rt_sessions/rt_sessions-1)'
+    'FAIL: expected 1 token call, 4 queries (signals + rt_sessions on ' +
+      'createdAt + the v1.23.11 watchdog devices/lastSeen probe + the ' +
+      'v1.23.61 DA-6 zombie devices/lastSeen sweep), 3 deletes ' +
+      '(signals/signals-1 + rt_sessions/rt_sessions-1 + the 30-day ' +
+      'kid zombie — but NOT the tokened kid and NOT the full-flavor owner doc)'
   );
   process.exit(1);
 }

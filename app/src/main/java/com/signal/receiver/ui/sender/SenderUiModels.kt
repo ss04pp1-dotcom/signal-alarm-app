@@ -25,6 +25,18 @@ data class ConnectionUiState(
      *  while the target phone lay dead in Doze — the exact reason “check
      *  says all OK” but live stayed stuck on “connecting”. */
     val receiverLastSeenMin: Long? = null,
+    /** v1.23.61 (audit idea 2): the TARGET phone's cloud-channel state as
+     *  reported by its own bridge telemetry (btel on the device doc).
+     *  null = unknown (old app / unreadable); true = the phone's direct
+     *  Firestore channel stalled recently and it is living on the HTTPS
+     *  rescue lane; false = healthy. lastSeen alone can NOT tell these
+     *  apart — the bridge KEEPS lastSeen fresh, which is exactly why the
+     *  “deeply asleep” lie of 2026-11-13 was invisible. */
+    val channelDegraded: Boolean? = null,
+    /** v1.23.61 (idea 2): the human-readable one-liner for the above
+     *  (stall/bridge/kick counts + how long ago) — rendered verbatim
+     *  under the receiver line on the CHECK card. */
+    val channelNote: String? = null,
 )
 
 /** State of a LIVE broadcast session (near-live audio, video or screen feed). */

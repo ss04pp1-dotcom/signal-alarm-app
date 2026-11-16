@@ -169,7 +169,9 @@ jobs:
         working-directory: cloudflare-backend
         run: |
           set -e
-          for t in mint-smoke ttl-cron watchdog-cron pair-report pair-rebind media-key-race rt-bridge rec-bridge sig-bridge live-bridge; do
+          # v1.23.61: + read-bridge (RT-F), media-lane (idea 5 R2),
+          # appcheck-stats (idea 7 telemetry).
+          for t in mint-smoke ttl-cron watchdog-cron pair-report pair-rebind media-key-race rt-bridge rec-bridge sig-bridge live-bridge read-bridge media-lane appcheck-stats; do
             echo "== test/$t.mjs =="
             node "test/$t.mjs"
           done

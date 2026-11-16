@@ -651,6 +651,38 @@ init {
                         ?.let { (System.currentTimeMillis() - it.lastSeen) / 60_000L }
                 }
             }.getOrNull()
+            // v1.23.61 (audit idea 2): the target's CHANNEL TELEMETRY — the
+            // heartbeat reports how many direct-channel stalls / bridge
+            // rescues that phone's process lived through (btel on its
+            // device doc). lastSeen alone cannot tell a healthy phone from
+            // one living on the rescue lane: the bridge KEEPS lastSeen
+            // fresh, which is exactly why the 2026-11-13 "deeply asleep"
+            // lie was invisible. Direct doc read first; the read-bridge is
+            // the fallback when THIS phone's channel is the stalled one
+            // (RT-F) — the same direct-then-bridge shape every lane uses.
+            val deviceDoc = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                    app.firestoreRepository.peekDeviceStatus(_ui.value.targetDeviceId)
+                } ?: com.signal.receiver.firebase.ReadBridgeClient
+                    .getDevice(app, _ui.value.targetDeviceId)
+            }.getOrNull()
+            val btel = com.signal.receiver.util.BridgeTelemetry
+                .parse(deviceDoc?.get("btel") as? String)
+            val channelDegraded = btel?.recentStall(System.currentTimeMillis())
+            val channelNote = btel?.let { b ->
+                val minsAgo = if (b.lastStallAtMs <= 0L) null
+                else (System.currentTimeMillis() - b.lastStallAtMs) / 60_000L
+                "Receiver's cloud link: ${if (channelDegraded == true) "WEAK" else "ok"} — " +
+                    "${b.stalls} stall(s), ${b.bridgeWrites} bridge rescue(s), " +
+                    "${b.kicks} channel restart(s)" +
+                    (if (b.lastStallAtMs > 0L && minsAgo != null) {
+                        ", last stall " + (if (minsAgo < 1) "just now" else "$minsAgo min ago")
+                    } else "") +
+                    (if (channelDegraded == true) {
+                        " — it is running on the HTTPS backup lane; captures still arrive " +
+                            "(slower), LIVE may need a retry."
+                    } else "")
+            }
             _ui.update { it.copy(
                 connection = ConnectionUiState(
                     checking = false,
@@ -658,6 +690,8 @@ init {
                     firebase = firebase,
                     backend = backend,
                     receiverLastSeenMin = receiverMin,
+                    channelDegraded = channelDegraded,
+                    channelNote = channelNote,
                 )
             ) }
         }

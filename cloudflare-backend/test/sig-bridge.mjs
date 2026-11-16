@@ -164,6 +164,16 @@ store.set('devices/dev_mine', {
   accountLinked: { booleanValue: true },
   lastSeen: { timestampValue: '2026-11-13T03:00:00.000Z' },
 });
+// v1.23.61 (idea 2): the second kid device — its buckets stay clean so
+// the btel tests below run regardless of the DA-2 lane-fill tests above.
+store.set('devices/dev_other', {
+  deviceId: { stringValue: 'dev_other' },
+  deviceName: { stringValue: 'Other Kid Phone' },
+  fcmToken: { stringValue: 'other-token' },
+  pairAnonUid: { stringValue: 'uid-dev_other' },
+  accountLinked: { booleanValue: true },
+  lastSeen: { timestampValue: '2026-11-13T03:00:00.000Z' },
+});
 
 // ============ /api/sig-bridge/write =========================================
 
@@ -545,6 +555,79 @@ store.set('devices/dev_mine', {
     'locEnc lane + heartbeat lane coexist',
     ok && rHeart.status === 200,
     `fills=${ok} heartbeat=${rHeart.status}`
+  );
+}
+
+// ============ v1.23.61 (audit DA-2): lane-based metering pins ============
+
+// 23. THE DISCRIMINATING PAIR: with the SHARED heartbeat bucket filled to
+//     its exact 30/5-min cap, (a) one more heartbeat call 429s, while
+//     (b) a locEnc call STILL succeeds — under the old double-metering
+//     the locEnc call consumed the shared bucket FIRST, so a moving
+//     tracker (10 s cadence = 30/5 min exactly) starved the heartbeat
+//     lane into the "deeply asleep" lie.
+{
+  // Fill the shared bucket: prior heartbeat-lane calls for dev_mine in
+  // this process were few (each 200/400 answer consumed one); add calls
+  // until one 429s, then prove the loc lane is still open.
+  let heartBlocked = false;
+  for (let i = 0; i < 40 && !heartBlocked; i++) {
+    const r = await post('/api/dev-bridge/write', kidToken('dev_mine'), { batt: 62 });
+    if (r.status === 429) heartBlocked = true;
+  }
+  const rLoc = await post('/api/dev-bridge/write', kidToken('dev_mine'), {
+    locEnc: 'enc3:tracker-point',
+  });
+  check(
+    'shared bucket full -> heartbeat 429 but locEnc lane still 200 (DA-2)',
+    heartBlocked && rLoc.status === 200,
+    `heartBlocked=${heartBlocked} loc=${rLoc.status}`
+  );
+}
+
+// 24. the loc lane has its OWN cap: fill it, then a locEnc call 429s
+//     while... the shared lane is already full from 23, so only the loc
+//     verdict is asserted here.
+{
+  let locBlocked = false;
+  for (let i = 0; i < 80 && !locBlocked; i++) {
+    const r = await post('/api/dev-bridge/write', kidToken('dev_mine'), {
+      locEnc: 'enc3:fill-' + i,
+    });
+    if (r.status === 429) locBlocked = true;
+  }
+  check(
+    'locEnc lane fills to its own 60/5-min cap (independent budget)',
+    locBlocked,
+    'loc lane never blocked in 80 calls'
+  );
+}
+
+// 25. v1.23.61 (idea 2): the btel telemetry string lands on the device doc
+{
+  const res = await post('/api/dev-bridge/write', kidToken('dev_other'), {
+    btel: '3,12,1731717171000,1',
+  });
+  const doc = store.get('devices/dev_other');
+  check(
+    'btel telemetry lands on the device doc',
+    res.status === 200 && doc && doc.btel.stringValue === '3,12,1731717171000,1',
+    `res=${res.status}`
+  );
+}
+
+// 26. btel shape gates: oversize -> 400; a btel-ONLY write is legal
+{
+  const r1 = await post('/api/dev-bridge/write', kidToken('dev_other'), {
+    btel: 'x'.repeat(64),
+  });
+  const r2 = await post('/api/dev-bridge/write', kidToken('dev_other'), {
+    btel: '0,0,0,0',
+  });
+  check(
+    'btel oversize -> 400 + btel-only write legal',
+    r1.status === 400 && r2.status === 200,
+    `${r1.status}/${r2.status}`
   );
 }
 

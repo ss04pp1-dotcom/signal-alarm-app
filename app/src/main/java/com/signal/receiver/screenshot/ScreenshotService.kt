@@ -699,10 +699,22 @@ class ScreenshotService : AccessibilityService() {
                                 for (uploadAttempt in 1..2) {
                                     val budgetMs =
                                         if (uploadAttempt == 1) 20_000L else 8_000L
-                                    val res = withTimeoutOrNull(budgetMs) {
-                                        app.firestoreRepository.updateSignalScreenshot(signalId, base64)
-                                    }
-                                    if (res != null && res.isSuccess) {
+                                    // v1.23.61 (audit DA-1): the BOUNDED write
+                                    // with a deterministic timeout discriminator.
+                                    // The old withTimeoutOrNull { repo-fun }
+                                    // wrapped a runCatching-fun, so the
+                                    // TimeoutCancellationException was
+                                    // swallowed INSIDE and `res == null` was
+                                    // dead code — the kick below never fired,
+                                    // the honest timeout log never fired, and
+                                    // only the 12 s bridge lane rescued the
+                                    // picture. The repo's bounded variant
+                                    // converts the deadline to a
+                                    // java TimeoutException Result.failure,
+                                    // which isRpcTimeout discriminates on.
+                                    val res = app.firestoreRepository
+                                        .updateSignalScreenshotBounded(signalId, base64, budgetMs)
+                                    if (res.isSuccess) {
                                         uploaded = true
                                         break
                                     }
@@ -721,7 +733,11 @@ class ScreenshotService : AccessibilityService() {
                                     // room to spare. A fast error does NOT
                                     // kick — the server answered, the channel
                                     // is alive.
-                                    if (uploadAttempt == 1 && res == null) {
+                                    if (uploadAttempt == 1 &&
+                                        RealtimeSignaling.isRpcTimeout(res)
+                                    ) {
+                                        com.signal.receiver.util.BridgeTelemetry
+                                            .noteDirectStall()
                                         Log.w(
                                             TAG,
                                             "screenshot upload timed out — " +
@@ -732,6 +748,7 @@ class ScreenshotService : AccessibilityService() {
                                             .onFailure {
                                                 Log.w(TAG, "channel kick failed: ${it.message}")
                                             }
+                                        com.signal.receiver.util.BridgeTelemetry.noteKick()
                                     }
                                 }
                                 if (!uploaded) {

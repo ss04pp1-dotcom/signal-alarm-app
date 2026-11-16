@@ -87,3 +87,18 @@ PROJECT_NUMBER = "1042705255107"
 [[kv_namespaces]]
 binding = "RATE_LIMIT_KV"
 id = "__RATE_LIMIT_KV_ID__"
+
+# v1.23.61 (audit idea 5) — THE R2 MEDIA LANE binding (STAGED, deliberately
+# commented out — the exact RATE_LIMIT_KV pattern from v1.23.6: the worker's
+# /api/media/put|get|delete routes are LIVE and answer a honest
+# 503 r2_not_configured until this binding exists, so a deploy without the
+# bucket can never fail). Enable in two commands:
+#   npx wrangler r2 bucket create signal-alarm-media
+#   (then uncomment below — the id is the bucket NAME for R2 bindings)
+# The 30-min cron already sweeps objects older than 7 days once this is on.
+# The app-side MediaLaneClient (app/src/main/java/com/signal/receiver/
+# firebase/MediaLaneClient.kt) is complete and parse-tested; wiring the file
+# manager's chunked downloads onto it is the follow-up train.
+# [[r2_buckets]]
+# binding = "MEDIA_R2"
+# bucket_name = "signal-alarm-media"

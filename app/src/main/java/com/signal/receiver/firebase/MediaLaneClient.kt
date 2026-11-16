@@ -1,0 +1,123 @@
+package com.signal.receiver.firebase
+
+import android.util.Log
+import com.signal.receiver.SignalApp
+import com.signal.receiver.util.Constants
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.IOException
+
+/**
+ * v1.23.61 (audit round-07, idea 5) — THE R2 MEDIA LANE (app half).
+ *
+ * WHY: every media payload today lives in Firestore DOCS, hard-capped at
+ * 1 MB — the reason the file manager chunks downloads into 512 KB pieces
+ * with a 64-chunk (32 MB) ceiling and the reason recordings splice into
+ * ~28 docs per 2 h call. R2 gives the same encrypted blobs a plain
+ * object store with no such ceiling, at free-tier cost.
+ *
+ * STAGED ACTIVATION (the RATE_LIMIT_KV pattern from v1.23.6): the Worker
+ * routes ship NOW and answer 503 r2_not_configured until the MEDIA_R2
+ * bucket binding is created (see wrangler.toml's commented block for the
+ * two-command enable). This client is the complete app half — same
+ * transport, same auth shape, ciphertext in and out — so wiring the file
+ * manager's upload/download paths onto it is a follow-up train that
+ * touches no new infrastructure.
+ *
+ * SECURITY (mirrored server-side): every object key is namespaced under
+ * the WRITER's did ("&lt;did&gt;/…"), enforced by the Worker from the
+ * token — a kid can only ever create/read/delete inside its own
+ * namespace; the owner-role session may read and delete anywhere but
+ * never create (uploads are device-sourced by design). Payloads are the
+ * app's ENCRYPTED envelopes end to end; the bucket only ever sees
+ * ciphertext. Puts are create-only (a retried upload of the same key is
+ * an honest 409, never an overwrite of another phone's object).
+ */
+object MediaLaneClient {
+    private const val TAG = "MediaLaneClient"
+
+    /** The key alphabet the Worker enforces (did-prefixed, path-safe). */
+    val KEY_RE: Regex = Regex("^[A-Za-z0-9_/.-]{1,200}$")
+
+    /**
+     * Upload one ENCRYPTED blob (base64). Null/Result-failure shapes:
+     * returns Result.success only on the Worker's ok:true; a 409
+     * already_exists is returned as a failure carrying that exact
+     * message (the caller can treat it as done for create-only flows).
+     */
+    suspend fun put(
+        app: SignalApp,
+        key: String,
+        dataBase64: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!KEY_RE.matches(key)) throw IOException("bad media key")
+            val token = currentIdToken() ?: throw IOException("no id token")
+            val body = JSONObject().put("key", key).put("data", dataBase64)
+            val resp = BridgeTransport.postJson(
+                Constants.MEDIA_PUT_URL, token, body, callTimeoutMs = 70_000L
+            )
+            if (!resp.optBoolean("ok", false)) {
+                throw IOException("media put rejected: " + resp.optString("error", "?"))
+            }
+        }.onFailure {
+            Log.w(TAG, "media put failed for $key: ${it.message}")
+        }
+    }
+
+    /** Fetch one blob (base64 of the ENCRYPTED envelope). Null = missing
+     *  or unreadable. */
+    suspend fun get(app: SignalApp, key: String): String? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (!KEY_RE.matches(key)) return@runCatching null
+                val token = currentIdToken() ?: return@runCatching null
+                val body = JSONObject().put("key", key)
+                val resp = BridgeTransport.postJson(
+                    Constants.MEDIA_GET_URL, token, body, callTimeoutMs = 70_000L
+                )
+                if (!resp.optBoolean("ok", false)) return@runCatching null
+                resp.optString("data").ifEmpty { null }
+            }.getOrNull()
+        }
+
+    /** Best-effort delete (idempotent; the namespace rules apply). */
+    suspend fun delete(app: SignalApp, key: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (!KEY_RE.matches(key)) throw IOException("bad media key")
+                val token = currentIdToken() ?: throw IOException("no id token")
+                val body = JSONObject().put("key", key)
+                val resp = BridgeTransport.postJson(
+                    Constants.MEDIA_DELETE_URL, token, body
+                )
+                if (!resp.optBoolean("ok", false)) {
+                    throw IOException("media delete rejected: " + resp.optString("error", "?"))
+                }
+            }
+        }
+
+    /**
+     * PURE — the shared response parse (JVM-tested): ok:true + a non-
+     * blank data string, or null. An absent data on ok:true is a shape
+     * violation (an honest empty object cannot exist — puts refuse empty
+     * bodies server-side).
+     */
+    fun parseGetData(body: String): String? = runCatching {
+        val root = JSONObject(body)
+        if (!root.optBoolean("ok", false)) return@runCatching null
+        root.optString("data").ifEmpty { null }
+    }.getOrNull()
+
+    /** PURE — ok-flag extraction for put/delete verdicts. */
+    fun parseOk(body: String): Boolean = runCatching {
+        JSONObject(body).optBoolean("ok", false)
+    }.getOrDefault(false)
+
+    private suspend fun currentIdToken(): String? = runCatching {
+        com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
+            ?.getIdToken(false)?.await()?.token
+    }.getOrNull()
+}

@@ -1,0 +1,124 @@
+package com.signal.receiver.util
+
+/**
+ * v1.23.61 (audit round-07, idea 2 + idea 3) — THE CHANNEL TELEMETRY.
+ *
+ * Every bridge lane shipped since RT-C cures the same disease: the local
+ * Firestore gRPC channel stalls SILENTLY (BD carrier / Wi-Fi NAT), the
+ * direct write burns its whole budget, and the HTTPS bridge rescues it.
+ * But all of that was INVISIBLE: the owner's CHECK could only see
+ * lastSeen (kept fresh BY the bridge itself), so a phone that had been
+ * living on the rescue lane for hours looked perfectly healthy — and
+ * nobody could tell a one-off stall from a permanently degraded channel.
+ *
+ * This object counts, per process:
+ *   [bridgeWrites]  every bridge POST that actually left the phone
+ *                   (hooked in the ONE shared transport, BridgeTransport);
+ *   [directStalls]  every detected direct-channel stall (a kick arming, a
+ *                   bounded write timing out at a ladder gate);
+ *   [kicks]         every Firestore channel kick that ran;
+ *   [lastStallAt]   when the last stall was detected.
+ *
+ * The heartbeat reports the snapshot on the device doc as `btel`
+ * ("stalls,bridgeWrites,lastStallEpochMs,kicks" — always < 64 chars), the
+ * Worker's dev-bridge schema accepts exactly that one string, and the
+ * owner's CHECK screen renders it as an honest channel line. A counter
+ * reset happens only at process death — the numbers are cumulative for
+ * the process lifetime, and [Snapshot.recentStall] (6 h window) is the
+ * freshness signal.
+ *
+ * idea 3 (self-heal) rides the same counter: the heartbeat's direct write
+ * path tracks CONSECUTIVE timeouts; two in a row kick the Firestore
+ * channel proactively (before any user-facing ladder has to), and the
+ * first direct success clears the streak.
+ *
+ * PURE COUNTERS ONLY (no Android imports) so the parse/format pair is
+ * JVM-testable; the epoch calls are the single android-ish surface
+ * (System.currentTimeMillis works on both).
+ */
+object BridgeTelemetry {
+
+    private val bridgeWrites = java.util.concurrent.atomic.AtomicInteger(0)
+    private val directStalls = java.util.concurrent.atomic.AtomicInteger(0)
+    private val kicks = java.util.concurrent.atomic.AtomicInteger(0)
+    private val lastStallAt = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /** Consecutive heartbeat direct-write timeouts (the self-heal armer). */
+    private val consecutiveHeartbeatStalls = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun noteBridgeWrite() {
+        bridgeWrites.incrementAndGet()
+    }
+
+    /** A direct Firestore path was detected as stalled (kick armed or a
+     *  bounded ladder gate fired). */
+    fun noteDirectStall() {
+        directStalls.incrementAndGet()
+        lastStallAt.set(System.currentTimeMillis())
+    }
+
+    fun noteKick() {
+        kicks.incrementAndGet()
+    }
+
+    /** The heartbeat's direct write timed out again — returns the NEW
+     *  consecutive-stall count (the caller kicks at >= 2). */
+    fun noteHeartbeatStall(): Int {
+        noteDirectStall()
+        return consecutiveHeartbeatStalls.incrementAndGet()
+    }
+
+    /** The heartbeat's direct write landed — the channel is alive again. */
+    fun noteHeartbeatDirectSuccess() {
+        consecutiveHeartbeatStalls.set(0)
+    }
+
+    /** TEST-ONLY: zero every counter (the object is a process-lifetime
+     *  singleton in production; tests need a clean slate per case). */
+    fun resetForTests() {
+        bridgeWrites.set(0)
+        directStalls.set(0)
+        kicks.set(0)
+        lastStallAt.set(0L)
+        consecutiveHeartbeatStalls.set(0)
+    }
+
+    /** The wire form for the device doc's btel field. */
+    fun snapshot(): String =
+        directStalls.get().toString() + "," +
+            bridgeWrites.get() + "," +
+            lastStallAt.get() + "," +
+            kicks.get()
+
+    /** One parsed row of [snapshot]. */
+    data class Snapshot(
+        val stalls: Int,
+        val bridgeWrites: Int,
+        val lastStallAtMs: Long,
+        val kicks: Int,
+    ) {
+        /** A stall inside the last 6 h marks the channel as currently
+         *  degraded; older stalls are history, not state. */
+        fun recentStall(nowMs: Long): Boolean =
+            lastStallAtMs > 0L && nowMs - lastStallAtMs < 6 * 60 * 60 * 1000L
+    }
+
+    /**
+     * PURE — the parse half of the wire pair (JVM-tested). Null on any
+     * shape deviation; negative counts are clamped away rather than
+     * trusted. `1,0,0,0` (stalled once, never needed the bridge) parses
+     * fine — a single transient stall is not a degraded channel by
+     * itself, [Snapshot.recentStall] carries that judgment.
+     */
+    fun parse(raw: String?): Snapshot? {
+        if (raw == null) return null
+        val parts = raw.split(",")
+        if (parts.size != 4) return null
+        val stalls = parts[0].toIntOrNull() ?: return null
+        val writes = parts[1].toIntOrNull() ?: return null
+        val last = parts[2].toLongOrNull() ?: return null
+        val kicks = parts[3].toIntOrNull() ?: return null
+        if (stalls < 0 || writes < 0 || last < 0L || kicks < 0) return null
+        return Snapshot(stalls, writes, last, kicks)
+    }
+}

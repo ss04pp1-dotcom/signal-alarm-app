@@ -17,8 +17,6 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.TimeoutException
 
 /**
@@ -523,11 +521,20 @@ object RealtimeSignaling {
      * into an [RtSession]. PURE (no Android deps) — covered by the JVM
      * RtBridgeParseTest. Null on any shape deviation; JSON nulls and
      * absent keys both map to the data class defaults.
+     * v1.23.61 (RT-F): the field mapping now lives in [parseSessionDoc]
+     * so the owner's read-bridge parse shares it (the anti-drift rule —
+     * two copies of a wire parse are how M-27 was born).
      */
     fun parseBridgeSession(body: String): RtSession? = runCatching {
         val root = JSONObject(body)
         if (!root.optBoolean("ok", false)) return@runCatching null
         val s = root.optJSONObject("session") ?: return@runCatching null
+        parseSessionDoc(s)
+    }.getOrNull()
+
+    /** v1.23.61 (RT-F): the session-doc field mapping shared by the
+     *  kid-bridge and read-bridge parsers — one wire shape, one parse. */
+    fun parseSessionDoc(s: JSONObject): RtSession {
         fun str(key: String): String? =
             if (s.isNull(key)) null else s.optString(key).ifEmpty { null }
         fun arr(key: String): List<String> {
@@ -538,7 +545,7 @@ object RealtimeSignaling {
                 }
             }
         }
-        RtSession(
+        return RtSession(
             kind = str("kind") ?: "",
             offerSdp = str("offerSdp"),
             answerSdp = str("answerSdp"),
@@ -550,7 +557,7 @@ object RealtimeSignaling {
             kidIce = str("kidIce"),
             stopReason = str("stopReason"),
         )
-    }.getOrNull()
+    }
 
     /**
      * v1.23.54 (RT-C): one plain-HTTPS POST to the Worker bridge. Mirrors
@@ -567,41 +574,24 @@ object RealtimeSignaling {
             com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
                 ?.getIdToken(false)?.await()?.token
         }.getOrNull()
-        val appCheckToken = runCatching {
-            com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
-                .getAppCheckToken(false)?.await()?.token
-        }.getOrNull()?.takeIf { it.isNotBlank() }
         // v1.23.57 (full audit R-4): the M-02 gate this function's own comment
         // promised — a caller cancelled mid-token-await must not fire the
         // blocking, auth-less HTTPS request afterwards (up to 8 s of socket
         // timeouts on an IO thread for the Worker to reject).
         currentCoroutineContext().ensureActive()
-        return runCatching {
-            val conn = URL(url).openConnection() as HttpURLConnection
-            try {
-                conn.connectTimeout = 4_000
-                conn.readTimeout = 4_000
-                conn.requestMethod = "POST"
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.setRequestProperty("X-Rt-Bridge-Client", "signal-alarm")
-                if (!idToken.isNullOrBlank()) {
-                    conn.setRequestProperty("Authorization", "Bearer $idToken")
-                }
-                if (appCheckToken != null) {
-                    conn.setRequestProperty("X-Firebase-AppCheck", appCheckToken)
-                }
-                conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
-                val code = conn.responseCode
-                if (code != 200) {
-                    Log.i("RealtimeSignaling", "rt-bridge responded $code for $url")
-                    return null
-                }
-                conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
-            } finally {
-                conn.disconnect()
-            }
-        }.getOrNull()
+        // v1.23.61 (DA-3): the HttpURLConnection body moved to the shared
+        // OkHttp transport — the write timeout HttpURLConnection cannot
+        // express (a stalled TCP write used to park this lane's thread for
+        // up to the kernel's ~15 min TCP ceiling, immune to coroutine
+        // cancellation) plus call-level cancellation wiring. The lane's
+        // client marker header and the 2xx-or-null contract are unchanged.
+        return com.signal.receiver.firebase.BridgeTransport.postForBody(
+            url,
+            idToken,
+            jsonBody,
+            clientHeader = "X-Rt-Bridge-Client" to "signal-alarm",
+            callTimeoutMs = BRIDGE_RPC_BOUND_MS,
+        )
     }
 
     /**
@@ -618,13 +608,24 @@ object RealtimeSignaling {
         timeoutMs: Long = RPC_BOUND_MS,
     ): RtSession? {
         readSession(sessionId, timeoutMs)?.let { return it }
-        return readBounded(BRIDGE_RPC_BOUND_MS) {
+        // v1.23.61 (RT-F): the OWNER's lane. The kid-bridge below 403s a
+        // non-kid session, so on the owner side this used to be a dead
+        // fallback — the owner's poll/watchdog reads were DIRECT-ONLY and
+        // a black-holed owner channel starved the answer forever (the
+        // mirror of the kid-side disease RT-C cured). The generic
+        // /api/read-bridge/get serves EITHER role with the same
+        // targetDid/ownership binding, so it runs after the kid-bridge:
+        // the kid keeps its proven lane, the owner finally gets one.
+        val viaKidBridge = readBounded(BRIDGE_RPC_BOUND_MS) {
             val body = bridgePost(
                 Constants.RT_BRIDGE_SESSION_URL,
                 JSONObject().put("sessionId", sessionId).toString(),
             )
             body?.let { parseBridgeSession(it) }
         }
+        if (viaKidBridge != null) return viaKidBridge
+        return com.signal.receiver.firebase.ReadBridgeClient
+            .getSession(com.signal.receiver.SignalApp.get(), sessionId)
     }
 
     /** v1.23.54 (RT-C): the owner-shared TURN credential read with the

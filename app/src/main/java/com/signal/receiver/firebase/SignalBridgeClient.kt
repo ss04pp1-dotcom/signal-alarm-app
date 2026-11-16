@@ -8,8 +8,6 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -49,8 +47,14 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object SignalBridgeClient {
     private const val TAG = "SignalBridgeClient"
-    private const val CONNECT_MS = 4_000
-    private const val READ_MS = 10_000
+    /** v1.23.61 (DA-3): the audio bridge's RAISED whole-call ceiling — a
+     *  ~900 KB recording envelope on a slow-but-alive uplink legitimately
+     *  takes tens of seconds, and the old read-timeout-per-gap semantics
+     *  (which tolerated that) must not regress into a flat 15 s call
+     *  kill. The writeTimeout gap-bound (30 s of zero progress) still
+     *  catches the black-holed NAT class. Callers pass this to
+     *  [writeSignal]'s callTimeoutMs. */
+    const val AUDIO_CALL_TIMEOUT_MS = 65_000L
 
     /**
      * v1.23.59: one row of /api/sig-bridge/pending — exactly the fields
@@ -122,13 +126,16 @@ object SignalBridgeClient {
      * schema accepts exactly the kid-writable result fields with the
      * rules' caps (mediaFieldsBounded). Payload values are the app's
      * ENCRYPTED envelope strings, never plaintext. The caller bounds the
-     * whole call (withTimeoutOrNull at the ladder level); the socket
-     * timeouts below are the inner bound.
+     * whole call (withTimeoutOrNull at the ladder level); the transport's
+     * callTimeout is the inner bound (audio passes
+     * [AUDIO_CALL_TIMEOUT_MS] — a big recording on a slow-but-alive
+     * uplink legitimately outlives the 15 s default).
      */
     suspend fun writeSignal(
         app: SignalApp,
         signalId: String,
         fields: Map<String, Any?>,
+        callTimeoutMs: Long = BridgeTransport.DEFAULT_CALL_TIMEOUT_MS,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val token = currentIdToken() ?: throw IOException("no id token")
@@ -140,7 +147,7 @@ object SignalBridgeClient {
                     else -> throw IOException("unsupported bridge field type: $k")
                 }
             }
-            val resp = postJson(Constants.SIG_BRIDGE_WRITE_URL, token, body)
+            val resp = BridgeTransport.postJson(Constants.SIG_BRIDGE_WRITE_URL, token, body, callTimeoutMs)
             if (!resp.optBoolean("ok", false)) {
                 throw IOException("sig-bridge rejected: " + resp.optString("error", "?"))
             }
@@ -166,7 +173,7 @@ object SignalBridgeClient {
                 }
                 val token = currentIdToken() ?: return@runCatching null
                 val body = JSONObject().put("deviceId", deviceId)
-                val resp = postJson(Constants.SIG_BRIDGE_PENDING_URL, token, body)
+                val resp = BridgeTransport.postJson(Constants.SIG_BRIDGE_PENDING_URL, token, body)
                 if (!resp.optBoolean("ok", false)) return@runCatching null
                 lastPendingPollAt.set(now)
                 parsePendingList(resp.toString(), System.currentTimeMillis())
@@ -207,7 +214,7 @@ object SignalBridgeClient {
                     else -> throw IOException("unsupported presence field type: $k")
                 }
             }
-            val resp = postJson(Constants.DEV_BRIDGE_WRITE_URL, token, body)
+            val resp = BridgeTransport.postJson(Constants.DEV_BRIDGE_WRITE_URL, token, body)
             if (!resp.optBoolean("ok", false)) {
                 throw IOException("dev-bridge rejected: " + resp.optString("error", "?"))
             }
@@ -250,7 +257,7 @@ object SignalBridgeClient {
                 .put("seq", seq)
                 .put("kind", kind)
                 .put("data", data)
-            val resp = postJson(Constants.LIVE_BRIDGE_WRITE_URL, token, body)
+            val resp = BridgeTransport.postJson(Constants.LIVE_BRIDGE_WRITE_URL, token, body)
             if (!resp.optBoolean("ok", false)) {
                 throw IOException("live-bridge rejected: " + resp.optString("error", "?"))
             }
@@ -270,41 +277,11 @@ object SignalBridgeClient {
     }.getOrNull()
 
     /**
-     * One plain-HTTPS POST — mirrors PairLinkClient.postJson (proven on
-     * the pairing routes since v1.19.1) plus the App Check header the
-     * rt-bridge carries (best-effort: the Worker is in observation mode).
-     * The response body is parsed as JSON ({} on blank / unparseable);
-     * HTTP errors are logged and RETURNED as the parsed body so callers
-     * can surface the Worker's honest error.
+     * v1.23.61 (DA-3): the old private HttpURLConnection postJson moved to
+     * [BridgeTransport] — one shared OkHttp client for every lane, with
+     * the write timeout HttpURLConnection cannot express (see
+     * BridgeTransport's header for the full stall anatomy). This object
+     * keeps only the lane schemas; the auth shape (Bearer + best-effort
+     * App Check) is the transport's.
      */
-    private suspend fun postJson(urlStr: String, bearer: String, body: JSONObject): JSONObject {
-        val appCheckToken = runCatching {
-            com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
-                .getAppCheckToken(false)?.await()?.token
-        }.getOrNull()?.takeIf { it.isNotBlank() }
-        val conn = URL(urlStr).openConnection() as HttpURLConnection
-        return try {
-            conn.connectTimeout = CONNECT_MS
-            conn.readTimeout = READ_MS
-            conn.requestMethod = "POST"
-            conn.doOutput = true
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.setRequestProperty("X-Sig-Bridge-Client", "signal-alarm")
-            conn.setRequestProperty("Authorization", "Bearer $bearer")
-            if (appCheckToken != null) {
-                conn.setRequestProperty("X-Firebase-AppCheck", appCheckToken)
-            }
-            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()?.use { it.readText() } ?: ""
-            if (code !in 200..299) {
-                Log.w(TAG, "$urlStr -> $code $text")
-            }
-            if (text.isBlank()) JSONObject()
-            else runCatching { JSONObject(text) }.getOrDefault(JSONObject())
-        } finally {
-            conn.disconnect()
-        }
-    }
 }

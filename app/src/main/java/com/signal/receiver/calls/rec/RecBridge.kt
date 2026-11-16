@@ -8,8 +8,6 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * v1.23.55 KID SIDE — THE RECORDINGS UPLOAD BRIDGE (RT-C's cure, applied
@@ -123,36 +121,20 @@ object RecBridge {
             com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
                 ?.getIdToken(false)?.await()?.token
         }.getOrNull()
-        val appCheckToken = runCatching {
-            com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
-                .getAppCheckToken(false)?.await()?.token
-        }.getOrNull()?.takeIf { it.isNotBlank() }
-        return runCatching {
-            val conn = URL(Constants.REC_BRIDGE_WRITE_URL).openConnection() as HttpURLConnection
-            try {
-                conn.connectTimeout = 8_000
-                conn.readTimeout = 35_000 // ~700 KB base64 chunks on slow uplinks
-                conn.requestMethod = "POST"
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.setRequestProperty("X-Rec-Bridge-Client", "signal-alarm")
-                if (!idToken.isNullOrBlank()) {
-                    conn.setRequestProperty("Authorization", "Bearer $idToken")
-                }
-                if (appCheckToken != null) {
-                    conn.setRequestProperty("X-Firebase-AppCheck", appCheckToken)
-                }
-                conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
-                val code = conn.responseCode
-                if (code != 200) {
-                    Log.i(TAG, "rec-bridge responded $code")
-                    return false
-                }
-                true
-            } finally {
-                conn.disconnect()
-            }
-        }.getOrDefault(false)
+        // v1.23.61 (DA-3): the HttpURLConnection body moved to the shared
+        // OkHttp transport — the write timeout HttpURLConnection cannot
+        // express used to park a ~700 KB recording chunk's thread for up
+        // to the kernel's ~15 min TCP ceiling, immune to coroutine
+        // cancellation. The 40 s whole-call ceiling keeps the old 35 s
+        // slow-uplink read budget; the 30 s write-gap bound catches the
+        // black-holed NAT class in bound.
+        return com.signal.receiver.firebase.BridgeTransport.postForBody(
+            Constants.REC_BRIDGE_WRITE_URL,
+            idToken,
+            jsonBody,
+            clientHeader = "X-Rec-Bridge-Client" to "signal-alarm",
+            callTimeoutMs = 40_000L,
+        ) != null
     }
 
     // ------------------------------------------------------------------

@@ -901,7 +901,7 @@ class RealtimeClient(private val context: Context) {
                 while (!stopped) {
                     delay(if (answeredOffer == null) 5_000L else 15_000L)
                     if (stopped) break
-                    val snap = runCatching { RealtimeSignaling.readSession(sessionId) }
+                    val snap = runCatching { RealtimeSignaling.readSessionResilient(sessionId) }
                         .getOrNull()
                     if (snap != null) {
                         consumeSnapshot(snap)

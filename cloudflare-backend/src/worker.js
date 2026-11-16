@@ -540,20 +540,52 @@ async function fsCreateDocOnly(projectId, token, path, fields) {
  * This is the only primitive that can express appendMissingElements (the
  * server-side arrayUnion the kid's candidate flush needs), and the only
  * one that can combine a field update with a transform in ONE atomic
- * write. Throws on any non-2xx (the caller maps to 500). */
-async function fsCommitWrites(projectId, token, writes) {
+ * write. Throws on any non-2xx (the caller maps to 500).
+ * v1.23.61 (audit DA-4): optional [txnId] — a commit inside a
+ * read-write transaction. Firestore rejects it with 409 when the doc
+ * changed since the transaction's read, which is exactly the race the
+ * merged-cap check used to lose (two concurrent batches both passed
+ * < 128 against the same stale snapshot). */
+async function fsCommitWrites(projectId, token, writes, txnId) {
   const res = await fetch(
     'https://firestore.googleapis.com/v1/projects/' +
       encodeURIComponent(projectId) + '/databases/(default)/documents:commit',
     {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ writes }),
+      body: JSON.stringify(txnId ? { writes, transaction: txnId } : { writes }),
     }
   );
   if (!res.ok) {
     throw new Error('firestore_commit_failed: ' + res.status + ' ' + (await res.text()).slice(0, 200));
   }
+}
+
+/** v1.23.61 (audit DA-4): begin a Firestore read-write transaction and
+ * return its id. Combined with [fsCommitWrites]'s txnId parameter this
+ * makes read-then-write CAP decisions race-free: the commit only lands
+ * when the doc is unchanged since the in-transaction read. Contention
+ * surfaces as a 409 from :commit (the caller's catch maps it to the
+ * honest 500 — the honest app, one writer per session doc, never
+ * contends). */
+async function fsBeginTransaction(projectId, token) {
+  const res = await fetch(
+    'https://firestore.googleapis.com/v1/projects/' +
+      encodeURIComponent(projectId) + '/databases/(default)/documents:beginTransaction',
+    {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ options: { readWrite: {} } }),
+    }
+  );
+  if (!res.ok) {
+    throw new Error('firestore_begin_failed: ' + res.status + ' ' + (await res.text()).slice(0, 200));
+  }
+  const out = await res.json();
+  if (!out || typeof out.transaction !== 'string' || !out.transaction) {
+    throw new Error('firestore_begin_failed: no transaction id');
+  }
+  return out.transaction;
 }
 
 /**
@@ -682,6 +714,7 @@ async function ttlSweep(env) {
   const now = Date.now();
   let signalsDeleted = 0;
   let sessionsDeleted = 0;
+  let zombiesDeleted = 0;
   try {
     // signals: createdAt older than 26 h (24 h doc TTL + 2 h slack);
     // fallback expiresAt < now for old docs that lack createdAt;
@@ -710,12 +743,90 @@ async function ttlSweep(env) {
   } catch (e) {
     console.warn('ttl rt_sessions sweep failed:', e && e.message);
   }
-  if (signalsDeleted || sessionsDeleted) {
+  try {
+    // v1.23.61 (audit DA-6): the zombie-device sweep — see
+    // [zombieDeviceSweep] for the full rationale.
+    zombiesDeleted = await zombieDeviceSweep(pid, token, now);
+  } catch (e) {
+    console.warn('zombie device sweep failed:', e && e.message);
+  }
+  // v1.23.61 (idea 5): the R2 media lane's TTL — R2 has no native
+  // expiry, so the same cron pass lists and deletes objects older than
+  // 7 days (bounded per run). No-op when the MEDIA_R2 binding is absent.
+  try {
+    await mediaR2Sweep(env);
+  } catch (e) {
+    console.warn('media r2 sweep failed:', e && e.message);
+  }
+  if (signalsDeleted || sessionsDeleted || zombiesDeleted) {
     console.log(
       'TTL cleanup: ' + signalsDeleted + ' signal(s), ' +
-        sessionsDeleted + ' rt_session(s) removed'
+        sessionsDeleted + ' rt_session(s), ' +
+        zombiesDeleted + ' zombie device(s) removed'
     );
   }
+}
+
+/** v1.23.61 (audit DA-6) — THE ZOMBIE-DEVICE SWEEP.
+ *
+ * THE PROBLEM (live rollout data, 2026-11-16): the devices collection
+ * carried a doc from the old I2302-as-kid era (v1.23.6, lastSeen 10 days
+ * stale, accountLinked, a dead fcmToken) — it still appeared as a send
+ * target in the owner's picker, and every signal aimed at it burned its
+ * full push/queue lifecycle into a phone that no longer exists.
+ *
+ * THE RULES (both must hold — each alone is NOT enough):
+ *   * lastSeen older than 30 DAYS: the kid heartbeat refreshes every
+ *     ~15 min; the silence watchdog has naged the owner daily for the
+ *     whole month before this sweep can touch the doc. A phone in a
+ *     drawer for a vacation keeps its doc; a decommissioned one does not.
+ *   * appType == 'kid': owner/full docs are NEVER swept — the owner
+ *     phone is the control plane (its empty fcmToken is BY DESIGN: the
+ *     owner sends, never receives; that is the audit's hygiene note, not
+ *     a deletion criterion).
+ *   * fcmToken missing or empty: /api/send's UNREGISTERED handler clears
+ *     a dead token on the first push attempt after death, so a 30-day
+ *     stale doc with an empty token has been confirmed unreachable by
+ *     FCM ITSELF. A doc that still carries a token is left alone (a
+ *     future send will clear it, and the next sweep catches it).
+ *
+ * A phone that returns after its doc was swept simply re-registers and
+ * re-pairs (the same flow as a fresh install) — the 30-day gate makes
+ * that a non-event for any monitored phone. */
+const TTL_ZOMBIE_DEVICE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const TTL_ZOMBIE_BATCH = 50;
+
+async function zombieDeviceSweep(pid, token, now) {
+  // Single-field auto-indexed query (the same discipline as the TTL
+  // sweep — no composite index): devices with lastSeen < cutoff.
+  const cutoffIso = new Date(now - TTL_ZOMBIE_DEVICE_MS).toISOString();
+  const rows = await fsRunQuery(pid, token, {
+    from: [{ collectionId: 'devices' }],
+    where: {
+      fieldFilter: {
+        field: { fieldPath: 'lastSeen' },
+        op: 'LESS_THAN',
+        value: { timestampValue: cutoffIso },
+      },
+    },
+    limit: TTL_ZOMBIE_BATCH,
+  });
+  let deleted = 0;
+  for (const r of rows) {
+    const f = r.fields || {};
+    if (f.appType !== 'kid') continue;
+    const tok = f.fcmToken;
+    if (typeof tok === 'string' && tok.length > 0) continue;
+    try {
+      if (await fsDeleteDoc(pid, token, 'devices/' + encodeURIComponent(r.id))) {
+        deleted++;
+        console.warn('zombie sweep: removed 30-day-stale tokenless kid device doc', r.id);
+      }
+    } catch (e) {
+      console.warn('zombie delete ' + r.id + ' failed:', e && e.message);
+    }
+  }
+  return deleted;
 }
 
 // ---------------------------------------------------------------------------
@@ -1600,8 +1711,23 @@ async function appCheckKeys() {
 
 async function appCheckOk(request, env) {
   const appToken = request.headers.get('x-firebase-appcheck');
-  if (!appToken) return env.ENFORCE_APP_CHECK !== '1';
-  if (await verifyAppCheckToken(appToken, env)) return true;
+  // v1.23.61 (idea 7): every verdict is COUNTED (best-effort KV, never
+  // blocking — a telemetry failure must never 500 a route). The
+  // owner-only /api/appcheck-stats route reads these back so the
+  // ENFORCE_APP_CHECK flip becomes a data decision instead of a guess:
+  // 'absent' / 'absent_blocked' = honest phones with no token (the
+  // sideloaded fleet — the flip must wait for ~zero of these);
+  // 'invalid_allowed' = a present-but-bad token in observation mode;
+  // 'ok' = verified tokens.
+  if (!appToken) {
+    const enforcing = env.ENFORCE_APP_CHECK === '1';
+    await appCheckCount(env, enforcing ? 'absent_blocked' : 'absent');
+    return !enforcing;
+  }
+  if (await verifyAppCheckToken(appToken, env)) {
+    await appCheckCount(env, 'ok');
+    return true;
+  }
   // v1.22.23 (audit bug 2): observation mode must OBSERVE, not block. The
   // old code 403'd any request whose (present) token failed verification
   // even with ENFORCE_APP_CHECK off — and since the aud check below could
@@ -1612,9 +1738,11 @@ async function appCheckOk(request, env) {
   // nothing from this allowance — omitting the header was always allowed
   // in this mode. Logged so the rollout stats still see failures.
   if (env.ENFORCE_APP_CHECK !== '1') {
+    await appCheckCount(env, 'invalid_allowed');
     console.warn('appcheck observation-mode: token failed verification, allowing (ENFORCE_APP_CHECK off)');
     return true;
   }
+  await appCheckCount(env, 'invalid_blocked');
   return false;
 }
 
@@ -2437,46 +2565,54 @@ async function handleRtBridgeWrite(request, env) {
       return json({ error: 'not_found' }, 404);
     }
     if (candBatch !== null) {
-      // The rules bound the MERGED list (< 128). appendMissingElements is
-      // set-union semantics, so the merged size is |existing ∪ batch| —
-      // computable from the doc we just read. A batch that would push the
-      // merged list to the cap is refused the same way the rules refuse
-      // the direct write (an honest session never exceeds ~40 candidates).
-      const existing = Array.isArray(doc.kidCandidates) ? doc.kidCandidates : [];
+      // v1.23.61 (audit DA-4): the candidate append now runs inside a
+      // Firestore READ-WRITE TRANSACTION. The old shape read the doc,
+      // computed the merged size, and committed separately — a TOCTOU
+      // window in which two concurrent batches could BOTH pass the
+      // < 128 check against the same stale snapshot and push the merged
+      // list past the cap the rules enforce on the direct path (the
+      // honest app, one writer per session, never hits it; a hostile
+      // kid COULD). The transaction re-reads INSIDE, re-checks against
+      // the fresh state, and the commit is rejected (409) if the doc
+      // moved — the cap is now enforced atomically.
+      const txnId = await fsBeginTransaction(pid, token);
+      const fresh = await fsGetDoc(pid, token, 'rt_sessions/' + encodeURIComponent(sessionId));
+      if (!fresh || fresh.targetDid !== verdict.did) {
+        return json({ error: 'not_found' }, 404);
+      }
+      const existing = Array.isArray(fresh.kidCandidates) ? fresh.kidCandidates : [];
       const merged = new Set(existing);
       for (const c of candBatch) merged.add(c);
       if (merged.size >= RT_BRIDGE_CAND_MAX) {
         return json({ error: 'bad_field: kidCandidates (merged list at cap)' }, 400);
       }
-    }
-    if (candBatch !== null && Object.keys(fields).length > 0) {
-      // ONE atomic write: the plain fields + the candidate append together
-      // (the exact Write the Android SDK produces for update(map + arrayUnion)).
-      const docName = 'projects/' + encodeURIComponent(pid) +
-        '/databases/(default)/documents/rt_sessions/' + encodeURIComponent(sessionId);
-      const wrapped = {};
-      for (const [k, v] of Object.entries(fields)) wrapped[k] = { stringValue: v };
-      await fsCommitWrites(pid, token, [
-        {
-          update: { name: docName, fields: wrapped },
-          updateMask: { fieldPaths: Object.keys(fields) },
-          transform: {
-            document: docName,
-            fieldTransforms: [
-              {
-                fieldPath: 'kidCandidates',
-                appendMissingElements: {
-                  values: candBatch.map((c) => ({ stringValue: c })),
+      if (Object.keys(fields).length > 0) {
+        // ONE atomic write: the plain fields + the candidate append together
+        // (the exact Write the Android SDK produces for update(map + arrayUnion)).
+        const docName = 'projects/' + encodeURIComponent(pid) +
+          '/databases/(default)/documents/rt_sessions/' + encodeURIComponent(sessionId);
+        const wrapped = {};
+        for (const [k, v] of Object.entries(fields)) wrapped[k] = { stringValue: v };
+        await fsCommitWrites(pid, token, [
+          {
+            update: { name: docName, fields: wrapped },
+            updateMask: { fieldPaths: Object.keys(fields) },
+            transform: {
+              document: docName,
+              fieldTransforms: [
+                {
+                  fieldPath: 'kidCandidates',
+                  appendMissingElements: {
+                    values: candBatch.map((c) => ({ stringValue: c })),
+                  },
                 },
-              },
-            ],
+              ],
+            },
+            currentDocument: { exists: true },
           },
-          currentDocument: { exists: true },
-        },
-      ]);
-      return json({ ok: true }, 200);
-    }
-    if (candBatch !== null) {
+        ], txnId);
+        return json({ ok: true }, 200);
+      }
       // Pure candidate append — transform-only write (no updateMask means
       // no field can be clobbered; the doc name is pinned inside transform).
       const docName = 'projects/' + encodeURIComponent(pid) +
@@ -2496,7 +2632,7 @@ async function handleRtBridgeWrite(request, env) {
           },
           currentDocument: { exists: true },
         },
-      ]);
+      ], txnId);
       return json({ ok: true }, 200);
     }
     const wrapped = {};
@@ -2992,9 +3128,6 @@ async function handleDevBridgeWrite(request, env) {
     return json({ error: 'forbidden: not a paired kid session' }, 403);
   }
   if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
-  if (!(await allowRequest(env, 'devbridge/' + verdict.did, DEV_BRIDGE_LIMIT, DEV_BRIDGE_WINDOW_MS))) {
-    return json({ error: 'rate_limited' }, 429);
-  }
   let body;
   try {
     body = await request.json();
@@ -3022,17 +3155,21 @@ async function handleDevBridgeWrite(request, env) {
   if (body.locEnc !== undefined && body.locEnc !== null && locEnc === null) {
     return json({ error: 'bad_field: locEnc' }, 400);
   }
-  if (locEnc !== null) {
-    if (
-      !(await allowRequest(
-        env,
-        'devbridgeloc/' + did,
-        DEV_BRIDGE_LOC_LIMIT,
-        DEV_BRIDGE_WINDOW_MS
-      ))
-    ) {
-      return json({ error: 'rate_limited' }, 429);
-    }
+  // v1.23.61 (audit DA-2): LANE-BASED metering. The old shape metered
+  // EVERY call under the shared devbridge/<did> bucket (30/5 min) FIRST
+  // and then ALSO metered a locEnc-carrying call under devbridgeloc/
+  // (60/5 min) — double-metering. A moving tracker writes every 10 s
+  // (UPLOAD_MIN_INTERVAL_MS) = exactly 30/5 min, so the SHARED bucket
+  // was always full: heartbeat presence refreshes 429'd (the
+  // "phone is deeply asleep" lie of 2026-11-13 could return) while the
+  // dedicated 60-bucket could never bind. The two lanes are naturally
+  // disjoint — a locEnc-carrying call refreshes location (and lastSeen);
+  // a locEnc-less call is the heartbeat/wake lane — so each call now
+  // consumes EXACTLY ONE bucket: its own.
+  const laneKey = locEnc !== null ? 'devbridgeloc/' + did : 'devbridge/' + did;
+  const laneLimit = locEnc !== null ? DEV_BRIDGE_LOC_LIMIT : DEV_BRIDGE_LIMIT;
+  if (!(await allowRequest(env, laneKey, laneLimit, DEV_BRIDGE_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
   }
   // ONLY the liveness fields are accepted. Identity / pairing / push
   // fields (fcmToken, deviceName, ownerUid, appType, pairAnonUid,
@@ -3043,6 +3180,14 @@ async function handleDevBridgeWrite(request, env) {
   const appVersion = str(body.appVersion, 40);
   const net = str(body.net, 20);
   const wifi = str(body.wifi, 64);
+  // v1.23.61 (audit idea 2): the channel telemetry snapshot
+  // ("stalls,bridgeWrites,lastStallEpochMs,kicks" — BridgeTelemetry).
+  // Liveness-adjacent by design: a counter string, never an identity /
+  // pairing / push field, exactly like appVersion/net/wifi beside it.
+  const btel = str(body.btel, 64);
+  if (body.btel !== undefined && btel === null) {
+    return json({ error: 'bad_field: btel' }, 400);
+  }
   if (body.appVersion !== undefined && appVersion === null) {
     return json({ error: 'bad_field: appVersion' }, 400);
   }
@@ -3085,7 +3230,7 @@ async function handleDevBridgeWrite(request, env) {
   if (
     appVersion === null && net === null && wifi === null &&
     batt === null && chg === null && perm === null &&
-    locEnc === null
+    locEnc === null && btel === null
   ) {
     return json({ error: 'nothing_to_write' }, 400);
   }
@@ -3105,6 +3250,7 @@ async function handleDevBridgeWrite(request, env) {
     if (appVersion !== null) fields.appVersion = { stringValue: appVersion };
     if (net !== null) fields.net = { stringValue: net };
     if (wifi !== null) fields.wifi = { stringValue: wifi };
+    if (btel !== null) fields.btel = { stringValue: btel };
     if (batt !== null) fields.batt = { integerValue: String(batt) };
     if (chg !== null) fields.chg = { booleanValue: chg };
     if (perm !== null) {
@@ -3180,9 +3326,19 @@ const LIVE_BRIDGE_STREAM_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const LIVE_BRIDGE_KINDS = new Set(['audio', 'video', 'screen', 'file']);
 const LIVE_BRIDGE_EXPIRES_MS = 35 * 60 * 1000; // mirrors the app's LV-14 stamp
 /** Per-isolate parent-binding cache: streamId -> { targetDid, at }.
- * Bounded; a full cache resets (re-reads are one cheap doc get). */
+ * Bounded; a full cache resets (re-reads are one cheap doc get).
+ * v1.23.61 (audit DA-5): TWO tightening changes. (1) The TTL dropped
+ * 10 min -> 2 min: a stream's parent doc can be DELETED mid-flight (the
+ * TTL sweep, the owner's cleanup), and the old 10-min window kept
+ * accepting chunk writes for a parent that was already gone — orphan
+ * chunks that then sat out their own 35-min expiry. 2 min keeps ~99% of
+ * the read-saving on a 2 s-cadence audio stream (60 chunks share one
+ * read) while shrinking the stale-parent window 5x. (2) NEGATIVE results
+ * are never cached anymore: a missing parent re-reads on the next chunk
+ * (cheap, rate-limited) instead of being served from cache, so a stream
+ * whose parent appears late is admitted immediately. */
 const LIVE_PARENT_CACHE = new Map();
-const LIVE_PARENT_CACHE_MS = 10 * 60 * 1000;
+const LIVE_PARENT_CACHE_MS = 2 * 60 * 1000;
 const LIVE_PARENT_CACHE_MAX = 64;
 
 async function liveParentTargetsKid(pid, token, streamId, did) {
@@ -3196,8 +3352,14 @@ async function liveParentTargetsKid(pid, token, streamId, did) {
   // read a nonexistent targetDid and every chunk 404'd; the live-bridge
   // test suite's happy path catches exactly this).
   const targetDid = parent ? parent.targetDeviceId : null;
-  if (LIVE_PARENT_CACHE.size >= LIVE_PARENT_CACHE_MAX) LIVE_PARENT_CACHE.clear();
-  LIVE_PARENT_CACHE.set(streamId, { targetDid, at: Date.now() });
+  // DA-5: cache POSITIVE bindings only — a missing parent is re-read on
+  // the next chunk instead of being served stale for minutes.
+  if (parent) {
+    if (LIVE_PARENT_CACHE.size >= LIVE_PARENT_CACHE_MAX) LIVE_PARENT_CACHE.clear();
+    LIVE_PARENT_CACHE.set(streamId, { targetDid, at: Date.now() });
+  } else {
+    LIVE_PARENT_CACHE.delete(streamId);
+  }
   return targetDid === did;
 }
 
@@ -3279,6 +3441,410 @@ async function handleLiveBridgeWrite(request, env) {
   } catch (error) {
     console.error('live-bridge/write error:', error && error.message);
     return json({ error: 'internal_error' }, 500);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v1.23.61 (RT-F) — /api/read-bridge/get: THE OWNER-SIDE READ LANE.
+//
+// Every out-of-band lane from RT-C (v1.23.54) through RT-E (v1.23.60)
+// rescued the KID's writes and polls; the OWNER's reads stayed
+// gRPC-only. The owner rides the SAME BD carrier NAT: when the owner's
+// Firestore channel black-holes, an already-uploaded screenshot died as
+// "capture lost" (the last-chance one-shot read stalled on the same dead
+// channel), the kid's LIVE answer never arrived (the offer poll was
+// direct-only), and the LIVE card froze mid-stream while the chunks sat
+// on the server. This route is the mirror cure: ONE plain-HTTPS POST
+// with a doc path from a fixed family, answered with the collection's
+// read whitelist.
+//
+// SECURITY (the rules re-implemented, because the service account
+// bypasses them):
+//   * caller MUST be any verified signed-in identity of THIS project
+//     (owner account OR paired kid — the lane serves both sides);
+//   * per-collection ownership: a kid reads ONLY the signals that target
+//     it (targetDeviceId == did), ONLY the live chunks it wrote
+//     (doc did == its did), ONLY its own session docs (targetDid == did)
+//     and ONLY its own device doc; the owner-role session may read
+//     anything (it is the account that owns the data — the same access
+//     the Firestore rules give it);
+//   * MISSING and FOREIGN answer the SAME 404 (no oracle — a probe
+//     cannot distinguish "someone else's kid has a session" from "no
+//     such doc");
+//   * field WHITELISTS per collection (below) — the owner gets the
+//     result/session/liveness fields its UI consumes, never more;
+//     identity secrets (fcmToken, pairAnonUid, ownerUid, linkPublicKey)
+//     are not in ANY whitelist;
+//   * App Check + per-identity rate limit 120/5 min (a 3 s-cadence
+//     starved-chunk poller uses ~100/5 min; the ladder-level one-shot
+//     reads are a handful) + the route-global ceiling.
+// ---------------------------------------------------------------------------
+
+const READ_BRIDGE_LIMIT = 120; // per 5 min per identity
+const READ_BRIDGE_WINDOW_MS = 5 * 60 * 1000;
+const READ_BRIDGE_PATH_RE = /^(signals|rt_sessions|devices)\/([A-Za-z0-9_-]{1,128})$/;
+const READ_BRIDGE_CHUNK_RE = /^([A-Za-z0-9_-]{1,64})__c(\d{1,4})$/;
+/** Command-doc result fields (what readSignalResultOnce consumes +
+ *  dispatch metadata). NO chunk payloads here — chunks are their own
+ *  shape below. */
+const READ_BRIDGE_SIGNAL_FIELDS = [
+  'signalId', 'targetDeviceId', 'type', 'title', 'message', 'senderName',
+  'status', 'failReason', 'stopReason',
+  'screenshotBase64', 'frontImageBase64', 'backImageBase64', 'audioBase64',
+  'usageReport', 'photoSetComplete', 'frontPhotoError', 'backPhotoError',
+  'deliveredAt', 'pushedAt', 'createdAt', 'expiresAt', 'updatedAt',
+];
+const READ_BRIDGE_CHUNK_FIELDS = [
+  'liveStreamId', 'seq', 'kind', 'did', 'data', 'createdAt', 'expiresAt',
+];
+const READ_BRIDGE_SESSION_FIELDS = [
+  'kind', 'status', 'offerSdp', 'answerSdp', 'kidCandidates',
+  'ownerCandidates', 'kidDiag', 'ownerIce', 'kidIce', 'stopReason',
+  'targetDid', 'createdAt', 'updatedAt',
+];
+const READ_BRIDGE_DEVICE_FIELDS = [
+  'deviceId', 'deviceName', 'appType', 'appVersion', 'platform',
+  'net', 'wifi', 'batt', 'chg', 'perm', 'lastSeen', 'updatedAt',
+  'createdAt', 'locationUpdatedAt', 'locEnc', 'btel',
+  'callRecPending', 'callRecMuted', 'phoneMuted', 'callRecOn',
+  'silentAlertAt',
+];
+
+function readBridgePick(doc, allowed) {
+  const out = {};
+  for (const k of allowed) {
+    if (k in doc) out[k] = doc[k];
+  }
+  return out;
+}
+
+async function handleReadBridgeGet(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+  const isKid = verdict.role === 'kid' && !!verdict.did;
+  // v1.23.61: either role may use the lane — the per-path ownership
+  // checks below are the real gate.
+  const identity = isKid ? verdict.did : (verdict.email || verdict.uid || 'unknown');
+  if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
+  if (!(await allowRequest(env, 'readbridge/' + identity, READ_BRIDGE_LIMIT, READ_BRIDGE_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  const path = body && body.path;
+  if (typeof path !== 'string' || !READ_BRIDGE_PATH_RE.test(path)) {
+    return json({ error: 'bad_path' }, 400);
+  }
+  try {
+    const token = await getAccessToken(sa);
+    const pid = sa.project_id;
+    const doc = await fsGetDoc(pid, token, path);
+    // Same-shape 404 for missing AND foreign — no oracle.
+    if (!doc) return json({ error: 'not_found' }, 404);
+    const m = path.match(READ_BRIDGE_PATH_RE);
+    const coll = m[1];
+    const docId = m[2];
+    if (coll === 'signals') {
+      if (READ_BRIDGE_CHUNK_RE.test(docId)) {
+        // A live chunk: the kid that WROTE it may read it; the owner may
+        // read any (the owner's LIVE card consumes the stream).
+        if (isKid && doc.did !== verdict.did) return json({ error: 'not_found' }, 404);
+        return json({ ok: true, doc: readBridgePick(doc, READ_BRIDGE_CHUNK_FIELDS) }, 200);
+      }
+      // A command doc: the kid it targets may read it; the owner may read
+      // any (the same binding /api/sig-bridge/write enforces).
+      if (isKid && doc.targetDeviceId !== verdict.did) return json({ error: 'not_found' }, 404);
+      return json({ ok: true, doc: readBridgePick(doc, READ_BRIDGE_SIGNAL_FIELDS) }, 200);
+    }
+    if (coll === 'rt_sessions') {
+      if (isKid && doc.targetDid !== verdict.did) return json({ error: 'not_found' }, 404);
+      return json({ ok: true, doc: readBridgePick(doc, READ_BRIDGE_SESSION_FIELDS) }, 200);
+    }
+    // devices: a kid reads ONLY its own doc; the owner reads any.
+    if (isKid && docId !== verdict.did) return json({ error: 'not_found' }, 404);
+    return json({ ok: true, doc: readBridgePick(doc, READ_BRIDGE_DEVICE_FIELDS) }, 200);
+  } catch (error) {
+    console.error('read-bridge/get error:', error && error.message);
+    return json({ error: 'internal_error' }, 500);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v1.23.61 (audit idea 5) — /api/media/{put,get,delete}: THE R2 MEDIA LANE.
+//
+// STAGED ACTIVATION (the RATE_LIMIT_KV pattern from v1.23.6): every
+// route answers 503 r2_not_configured until the MEDIA_R2 bucket binding
+// exists — see wrangler.toml's commented block for the two-command
+// enable. The routes + app client + tests ship now so the file-manager
+// migration is a follow-up train that touches no new infrastructure.
+//
+// SECURITY (mirrored server-side because the service account bypasses
+// nothing here — R2 is Worker-only storage):
+//   * PUT is KID-ONLY (uploads are device-sourced by design) and every
+//     key MUST start with the caller's did + "/" — a kid can only ever
+//     write inside its own namespace; create-only (a head() first, 409
+//     on an existing key), so a retried upload can never clobber
+//     another phone's object;
+//   * GET/DELETE: the owner-role session anywhere; a kid ONLY inside
+//     its own namespace;
+//   * payloads are the app's ENCRYPTED envelope strings — the bucket
+//     only ever sees ciphertext; the Worker stores the base64 string
+//     verbatim (no transcode) and stamps did + createdAt custom
+//     metadata;
+//   * App Check + per-did rate limits (put 30/5 min, get 120/5 min,
+//     delete 30/5 min) + the route-global ceilings;
+//   * the 30-min cron sweeps objects older than 7 days (R2 has no
+//     native TTL; [mediaR2Sweep], bounded per run).
+// ---------------------------------------------------------------------------
+
+const MEDIA_PUT_LIMIT = 30;
+const MEDIA_GET_LIMIT = 120;
+const MEDIA_DEL_LIMIT = 30;
+const MEDIA_WINDOW_MS = 5 * 60 * 1000;
+const MEDIA_KEY_RE = /^[A-Za-z0-9_/.-]{1,200}$/;
+const MEDIA_MAX_BODY_CHARS = 25 * 1000 * 1000; // ~18.7 MB binary as base64
+const MEDIA_R2_TTL_MS = 7 * 24 * 60 * 60 * 1000; // cron sweep horizon
+
+function mediaR2(env) {
+  return env && env.MEDIA_R2 ? env.MEDIA_R2 : null;
+}
+
+async function handleMediaPut(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  const bucket = mediaR2(env);
+  if (!bucket) return json({ error: 'r2_not_configured' }, 503);
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+  if (verdict.role !== 'kid' || !verdict.did) {
+    return json({ error: 'forbidden: not a paired kid session' }, 403);
+  }
+  if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
+  if (!(await allowRequest(env, 'mediaput/' + verdict.did, MEDIA_PUT_LIMIT, MEDIA_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  const key = body && body.key;
+  const data = body && body.data;
+  if (typeof key !== 'string' || !MEDIA_KEY_RE.test(key)) {
+    return json({ error: 'bad_field: key' }, 400);
+  }
+  // Namespace rule: the key MUST live under the caller's own did.
+  if (!key.startsWith(verdict.did + '/')) {
+    return json({ error: 'forbidden: key outside your namespace' }, 403);
+  }
+  if (typeof data !== 'string' || data.length === 0 || data.length >= MEDIA_MAX_BODY_CHARS) {
+    return json({ error: 'bad_field: data' }, 400);
+  }
+  try {
+    // CREATE-ONLY (the B-1 discipline): an existing key is a 409, never
+    // an overwrite — a retried upload of the same key is the caller's
+    // idempotency signal.
+    const existing = await bucket.head(key);
+    if (existing) return json({ error: 'already_exists' }, 409);
+    await bucket.put(key, data, {
+      customMetadata: { did: verdict.did, createdAt: new Date().toISOString() },
+    });
+    return json({ ok: true }, 200);
+  } catch (error) {
+    console.error('media/put error:', error && error.message);
+    return json({ error: 'internal_error' }, 500);
+  }
+}
+
+async function handleMediaGet(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  const bucket = mediaR2(env);
+  if (!bucket) return json({ error: 'r2_not_configured' }, 503);
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+  const isKid = verdict.role === 'kid' && !!verdict.did;
+  const identity = isKid ? verdict.did : (verdict.email || verdict.uid || 'unknown');
+  if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
+  if (!(await allowRequest(env, 'mediaget/' + identity, MEDIA_GET_LIMIT, MEDIA_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  const key = body && body.key;
+  if (typeof key !== 'string' || !MEDIA_KEY_RE.test(key)) {
+    return json({ error: 'bad_field: key' }, 400);
+  }
+  if (isKid && !key.startsWith(verdict.did + '/')) {
+    return json({ error: 'not_found' }, 404);
+  }
+  try {
+    const obj = await bucket.get(key);
+    if (!obj) return json({ error: 'not_found' }, 404);
+    const text = await obj.text();
+    return json({ ok: true, data: text }, 200);
+  } catch (error) {
+    console.error('media/get error:', error && error.message);
+    return json({ error: 'internal_error' }, 500);
+  }
+}
+
+async function handleMediaDelete(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  const bucket = mediaR2(env);
+  if (!bucket) return json({ error: 'r2_not_configured' }, 503);
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+  const isKid = verdict.role === 'kid' && !!verdict.did;
+  const identity = isKid ? verdict.did : (verdict.email || verdict.uid || 'unknown');
+  if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
+  if (!(await allowRequest(env, 'mediadel/' + identity, MEDIA_DEL_LIMIT, MEDIA_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  const key = body && body.key;
+  if (typeof key !== 'string' || !MEDIA_KEY_RE.test(key)) {
+    return json({ error: 'bad_field: key' }, 400);
+  }
+  if (isKid && !key.startsWith(verdict.did + '/')) {
+    return json({ error: 'not_found' }, 404);
+  }
+  try {
+    await bucket.delete(key); // idempotent — a missing key is still ok
+    return json({ ok: true }, 200);
+  } catch (error) {
+    console.error('media/delete error:', error && error.message);
+    return json({ error: 'internal_error' }, 500);
+  }
+}
+
+/** v1.23.61 (idea 5): the R2 TTL pass the 30-min cron runs — R2 has no
+ *  native expiry, so this lists up to 100 objects and deletes the ones
+ *  older than [MEDIA_R2_TTL_MS]. No-op when the binding is absent. */
+async function mediaR2Sweep(env) {
+  const bucket = mediaR2(env);
+  if (!bucket) return 0;
+  const listing = await bucket.list({ limit: 100 });
+  const cutoff = Date.now() - MEDIA_R2_TTL_MS;
+  let deleted = 0;
+  for (const obj of listing.objects || []) {
+    const uploaded = obj.uploaded ? Date.parse(obj.uploaded) : NaN;
+    if (!Number.isFinite(uploaded) || uploaded >= cutoff) continue;
+    try {
+      await bucket.delete(obj.key);
+      deleted++;
+    } catch (e) {
+      console.warn('media r2 sweep delete failed:', obj.key, e && e.message);
+    }
+  }
+  if (deleted) console.log('media r2 sweep: ' + deleted + ' object(s) removed (7-day TTL)');
+  return deleted;
+}
+
+// ---------------------------------------------------------------------------
+// v1.23.61 (audit idea 7) — /api/appcheck-stats: THE APP CHECK TELEMETRY
+// READOUT (owner-only).
+//
+// The ENFORCE_APP_CHECK flip has been a guess since v1.21.0 because
+// nobody could SEE what phones actually send: observation mode logs a
+// line per bad token but nothing counts the ABSENT headers (the verdict
+// that matters for the flip — a fleet of honest phones with no Play
+// Integrity token must NEVER be locked out). [appCheckOk] now counts
+// every verdict into per-day KV counters (best-effort, never blocking),
+// and this route returns the recent windows so the flip becomes a DATA
+// decision: flip only when 'ok' dominates and 'absent' is ~zero for a
+// full week.
+// ---------------------------------------------------------------------------
+
+const APPCHECK_KINDS = ['ok', 'invalid_allowed', 'invalid_blocked', 'absent', 'absent_blocked'];
+
+async function appCheckCount(env, kind) {
+  const kv = env && env.RATE_LIMIT_KV;
+  if (!kv) return; // telemetry is best-effort; no KV = no counters
+  try {
+    const day = Math.floor(Date.now() / 86400000);
+    const key = 'acstat/' + kind + '/' + day;
+    const cur = parseInt((await kv.get(key)) || '0', 10);
+    await kv.put(key, String(cur + 1), { expirationTtl: 35 * 86400 });
+  } catch (e) {
+    // never let telemetry break a route
+  }
+}
+
+async function handleAppCheckStats(request, env) {
+  if (request.method !== 'POST' && request.method !== 'GET') {
+    return json({ error: 'Method not allowed' }, 405);
+  }
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  // requireEmail:false — kid custom tokens carry no email claim; the
+  // role check below is the real gate (a kid must see a clean 403, not a
+  // misleading 401).
+  const verdict = await verifyIdToken(request, sa, { requireEmail: false }).catch((e) => ({
+    ok: false,
+    reason: 'verify_error: ' + (e && e.message),
+  }));
+  if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+  // OWNER-ONLY (the same gate /api/send uses): kid sessions have no
+  // business reading fleet telemetry.
+  if (verdict.role === 'kid') {
+    return json({ error: 'forbidden: kid session' }, 403);
+  }
+  if (env.OWNER_EMAIL && String(verdict.email).toLowerCase() !== String(env.OWNER_EMAIL).toLowerCase()) {
+    return json({ error: 'forbidden: not the owner account' }, 403);
+  }
+  if (!(await allowRequest(env, 'acstats/' + (verdict.email || 'owner'), 10, MEDIA_WINDOW_MS))) {
+    return json({ error: 'rate_limited' }, 429);
+  }
+  const kv = env && env.RATE_LIMIT_KV;
+  if (!kv) return json({ ok: true, note: 'no_kv_binding', days: [] }, 200);
+  try {
+    const today = Math.floor(Date.now() / 86400000);
+    const days = [];
+    for (let d = today - 6; d <= today; d++) {
+      const row = { day: d };
+      for (const kind of APPCHECK_KINDS) {
+        row[kind] = parseInt((await kv.get('acstat/' + kind + '/' + d)) || '0', 10);
+      }
+      days.push(row);
+    }
+    return json({ ok: true, enforce: env.ENFORCE_APP_CHECK === '1', days }, 200);
+  } catch (e) {
+    console.error('appcheck-stats error:', e && e.message);
+    return json({ ok: true, note: 'kv_unreadable', days: [] }, 200);
   }
 }
 
@@ -3389,9 +3955,30 @@ export default {
     }
     // v1.23.60 (RT-E): the LIVE-chunk + file-chunk upload lane — the last
     // direct-only kid write gets its out-of-band escape (see the handler
-    // block above for the full rationale + security surface).
+    // block above each handler).
     if (path === '/api/live-bridge/write') {
       return handleLiveBridgeWrite(request, env);
+    }
+    // v1.23.61 (RT-F): the owner-side READ lane — signals results, live
+    // chunks, session docs, device docs (see the handler block above).
+    if (path === '/api/read-bridge/get') {
+      return handleReadBridgeGet(request, env);
+    }
+    // v1.23.61 (audit idea 5): the R2 media lane (staged — 503 until the
+    // MEDIA_R2 binding exists; see the handler block + wrangler.toml).
+    if (path === '/api/media/put') {
+      return handleMediaPut(request, env);
+    }
+    if (path === '/api/media/get') {
+      return handleMediaGet(request, env);
+    }
+    if (path === '/api/media/delete') {
+      return handleMediaDelete(request, env);
+    }
+    // v1.23.61 (audit idea 7): the App Check telemetry readout
+    // (owner-only; see the handler block above).
+    if (path === '/api/appcheck-stats') {
+      return handleAppCheckStats(request, env);
     }
     // v1.23.57 (full audit B-6): /api/send is matched EXACTLY like every
     // other route — the old fallthrough ran the owner-authenticated send

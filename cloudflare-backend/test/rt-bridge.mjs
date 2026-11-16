@@ -51,6 +51,9 @@ const plainToken = () => mintToken({ sub: 'owner-uid', user_id: 'owner-uid' });
 
 // --- in-memory Firestore
 const store = new Map();
+// v1.23.61 (DA-4): transaction bookkeeping for the :beginTransaction mock.
+let txnCounter = 0;
+const openTxns = new Set();
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
@@ -72,11 +75,32 @@ globalThis.fetch = async (url, init = {}) => {
     Object.assign(store.get(path) || (store.set(path, {}), store.get(path)), body.fields || {});
     return mkJson({});
   }
+  // v1.23.61 (audit DA-4): :beginTransaction — the read-write transaction
+  // the candidate-append path now opens before its merged-cap check.
+  // Tracks issued ids so the :commit handler can enforce the pairing.
+  if (u.includes('firestore.googleapis.com') && u.endsWith(':beginTransaction')) {
+    const txn = 'mock-txn-' + (++txnCounter);
+    openTxns.add(txn);
+    return mkJson({ transaction: txn });
+  }
   // v1.23.59 (RT-D): :commit — update+updateMask fields, transform
   // fieldTransforms (appendMissingElements with set-union semantics),
   // currentDocument exists:true. Applies writes in order, same as Firestore.
+  // v1.23.61 (DA-4): a commit carrying a `transaction` id is only valid
+  // when that id was issued by :beginTransaction and not yet consumed
+  // (one-shot) — anything else is a 409, mirroring Firestore's contention
+  // rejection.
   if (u.includes('firestore.googleapis.com') && u.endsWith(':commit')) {
     const body = JSON.parse(init.body);
+    if (body.transaction !== undefined) {
+      if (typeof body.transaction !== 'string' || !openTxns.has(body.transaction)) {
+        return new Response(JSON.stringify({ error: { code: 409, message: 'TRANSACTION' } }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      openTxns.delete(body.transaction);
+    }
     for (const w of body.writes || []) {
       const name = (w.update && w.update.name) || (w.transform && w.transform.document);
       if (!name) return mkJson({ error: 'bad write' }, 400);
@@ -430,6 +454,88 @@ store.set('rt_sessions/sess_other', {
     "offer/candidates to someone else's session -> 404 + no write",
     res.status === 404 && JSON.stringify(store.get('rt_sessions/sess_other')) === before,
     'got ' + res.status
+  );
+}
+
+// ============ v1.23.61 (audit DA-4): the transactional candidate append ==
+
+// 21. a candidate append now opens a :beginTransaction and commits WITH
+//     the issued transaction id (the merged-cap check is race-free only
+//     inside a transaction — a bare read+commit was a TOCTOU window).
+{
+  const txnBefore = txnCounter;
+  const res = await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_own',
+    kidCandidates: ['candidate:txn-1'],
+  });
+  const doc = store.get('rt_sessions/sess_own');
+  const cands = (doc.kidCandidates.arrayValue.values || []).map((v) => v.stringValue);
+  check(
+    'candidate append rides a one-shot transaction',
+    res.status === 200 &&
+      txnCounter === txnBefore + 1 && // exactly one begin
+      cands.includes('candidate:txn-1'),
+    `res=${res.status} begins=${txnCounter - txnBefore}`
+  );
+}
+
+// 22. the merged-cap check runs against the FRESH in-transaction read:
+//     a doc already carrying 127 candidates refuses a 2-entry batch (the
+//     pre-DA-4 code checked the same number, but against a snapshot that
+//     could be stale — this pins that the fresh read is what counts).
+{
+  const capped = {
+    targetDid: { stringValue: 'dev_mine' },
+    kind: { stringValue: 'check' },
+    status: { stringValue: 'pending' },
+    kidCandidates: {
+      arrayValue: { values: Array.from({ length: 127 }, (_, i) => ({ stringValue: 'c' + i })) },
+    },
+  };
+  store.set('rt_sessions/sess_cap', capped);
+  const res = await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_cap',
+    kidCandidates: ['candidate:over-1', 'candidate:over-2'],
+  });
+  check(
+    'merged-cap refused against the fresh in-txn read (127 + 2 >= 128)',
+    res.status === 400,
+    'got ' + res.status
+  );
+}
+
+// 23. a plain-field write (NO candidates) stays on the plain PATCH path —
+//     no transaction is opened for writes without a cap decision to make.
+{
+  const txnBefore = txnCounter;
+  const res = await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_own',
+    kidDiag: 'plain write must not open a transaction',
+  });
+  check(
+    'plain field write opens no transaction',
+    res.status === 200 && txnCounter === txnBefore,
+    `res=${res.status} begins=${txnCounter - txnBefore}`
+  );
+}
+
+// 24. combined fields+candidates commit also carries the transaction id
+//     (ONE atomic write, now also race-free).
+{
+  const txnBefore = txnCounter;
+  const res = await post('/api/rt-bridge/write', kidToken('dev_mine'), {
+    sessionId: 'sess_own',
+    kidDiag: 'combined with candidates',
+    kidCandidates: ['candidate:txn-2'],
+  });
+  const doc = store.get('rt_sessions/sess_own');
+  const cands = (doc.kidCandidates.arrayValue.values || []).map((v) => v.stringValue);
+  check(
+    'combined fields+candidates commit is transactional too',
+    res.status === 200 && txnCounter === txnBefore + 1 &&
+      doc.kidDiag.stringValue === 'combined with candidates' &&
+      cands.includes('candidate:txn-2'),
+    `res=${res.status} begins=${txnCounter - txnBefore}`
   );
 }
 
