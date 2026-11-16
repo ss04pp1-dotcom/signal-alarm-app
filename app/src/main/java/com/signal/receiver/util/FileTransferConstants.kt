@@ -45,7 +45,7 @@ object FileTransfer {
     /** File manager: lighter budget (3 pushes ≈ 50 s). */
     const val FILES_WAKE_MAX_PUSHES = 3
 
-    // --- v1.23.40 ONE-SHOT WAKE NUDGE -------------------------------------
+    /** v1.23.40 ONE-SHOT WAKE NUDGE -------------------------------------*/
     // THE GAP THIS CLOSES (port of the unshipped v1.23.33 post-mortem,
     // riding on the v1.23.39 late-verdict watch): the cold-wake ladder
     // above protects REALTIME and LIVE — but a ONE-SHOT command (screenshot
@@ -65,4 +65,65 @@ object FileTransfer {
     const val NUDGE_INTERVAL_MS = 75_000L
     /** Screenshot / power: up to 4 nudges ≈ 5 extra minutes of waking. */
     const val NUDGE_MAX_SENDS = 4
+
+    // --- v1.23.62 (RT-H) THE R2 MEDIA LANE DOWNLOAD -----------------------
+    // The file manager's chunked downloads move their PAYLOAD off Firestore
+    // (hard 1 MB/doc cap → 512 KB chunks + the 20 MB ceiling) onto the
+    // Worker's R2 media lane (/api/media/put|get|delete, activated 2026-11-
+    // 16 — deploy #79). One R2 object per chunk, keys "<did>/<signalId>/
+    // <seq>" (the Worker enforces the writer's did namespace). The tiny
+    // per-chunk NOTIFICATION doc (kind "file", EMPTY data — ~400 bytes via
+    // the same writeLiveChunkResilient ladder) keeps the owner's live
+    // progress UX and the done-marker settle flow byte-identical to the
+    // Firestore lane; only the payload carrier changes.
+    /** One R2 chunk (raw bytes) before encryption. 8 MB → ~10.7 MB envelope
+     *  string, far under the Worker's 25M-char body cap; 8 puts for a max
+     *  file also clears the Worker's 30-puts-per-5-min kid limit easily. */
+    const val R2_FILE_CHUNK_BYTES = 8L * 1024 * 1024
+    /** Largest single file on the R2 lane (owner assembles in RAM — do not
+     *  raise without streaming the assemble to disk first). */
+    const val R2_FILE_MAX_BYTES = 64L * 1024 * 1024
+    /** Per-chunk R2 upload ceiling on the kid (8 MB on a slow uplink is
+     *  honest work; the old 45 s Firestore budget would abort it). */
+    const val R2_FILE_PUT_BUDGET_MS = 120_000L
+    /** Owner settle window at the done marker for the R2 lane — missing
+     *  seqs are PULLED from R2 here, and 8 MB pulls are slow. The old
+     *  15 s window only waited for already-delivered chunk docs. */
+    const val R2_FILE_SETTLE_BUDGET_MS = 360_000L
+    /** The wire suffix that opts a download into the R2 lane (appended to
+     *  the command's path, exactly the peek "|pos=<ms>" pattern). */
+    const val R2_FLAG_SUFFIX = "|r2=1"
+    /** First kid version that understands [R2_FLAG_SUFFIX]. The owner only
+     *  appends the flag when the TARGET device's doc reports >= this —
+     *  an old kid would jail "path|r2=1" as a literal path and fail. */
+    const val R2_MIN_KID_VERSION = "1.23.62"
+
+    /**
+     * PURE (JVM-tested) — does the target kid's reported appVersion speak
+     * the R2 lane? ANCHORED at the start (flavor suffixes like "-kid"
+     * trail; a "v1.23.62" style string is NOT a version this app writes);
+     * unparseable/blank/missing versions answer FALSE (the old Firestore
+     * lane — never break a download on a version guess).
+     */
+    fun kidSupportsR2Lane(appVersion: String?): Boolean {
+        val m = Regex("""^(\d+)\.(\d+)\.(\d+)""").find(appVersion.orEmpty()) ?: return false
+        val (maj, min, pat) = m.destructured
+        val want = R2_MIN_KID_VERSION.split('.').map { it.toInt() }
+        val have = listOf(maj.toInt(), min.toInt(), pat.toInt())
+        return have >= want
+    }
+
+    /**
+     * PURE (JVM-tested) — split an incoming download path into (path, r2).
+     * The flag is only recognized at the very END (a legitimate jailed
+     * path can never end in "|" — the jail alphabet rejects it).
+     */
+    fun stripR2Flag(rawPath: String): Pair<String, Boolean> =
+        if (rawPath.endsWith(R2_FLAG_SUFFIX))
+            rawPath.removeSuffix(R2_FLAG_SUFFIX) to true
+        else rawPath to false
+
+    /** PURE (JVM-tested) — the R2 object key for one chunk. */
+    fun r2ChunkKey(kidDid: String, signalId: String, seq: Int): String =
+        "$kidDid/$signalId/$seq"
 }

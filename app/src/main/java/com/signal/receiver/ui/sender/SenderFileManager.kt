@@ -267,15 +267,35 @@ internal class SenderFileManager(
 
     /**
      * Download ONE file from the kid phone. The kid streams it back as
-     * encrypted chunk docs (kind = "file"); this collects the chunks as
-     * they arrive (deleting each consumed doc), then assembles + saves the
-     * file the moment the done-marker lands.
+     * encrypted chunks; this collects the chunks as they arrive (deleting
+     * each consumed notification), then assembles + saves the file the
+     * moment the done-marker lands.
+     *
+     * v1.23.62 (RT-H) — THE LANE PICK: when the TARGET kid's device doc
+     * reports >= 1.23.62, the command carries "|r2=1" and the payload
+     * rides the Worker's R2 media lane (chunks as R2 objects, tiny empty
+     * notification docs for progress, 64 MB ceiling). Anything else —
+     * older kid, unknown version — sends the exact v1.23.61 bytes and the
+     * Firestore chunk-doc lane. The gate is per-download and both phones'
+     * fallback is the OLD lane, so ANY mixed-version pair keeps working.
      */
     fun download(entry: FileEntry) {
         if (readState().targetDeviceId.isBlank() || entry.isDir) return
         fileDownloadJob?.cancel()
         val gate = newGate()
         fileDownloadJob = gate
+
+        // The lane verdict lives ONCE here, before the first push: every
+        // re-send of the cold-wake loop reuses it. SELF-TARGET guard: the
+        // Worker's media/put accepts only kid-role sessions, so a download
+        // from the owner's OWN phone (the device picker can select it)
+        // stays on the Firestore lane where owner-role writes are legal.
+        val kidDid = readState().targetDeviceId
+        val kidVersion = readState().devices
+            .firstOrNull { it.deviceId == kidDid }?.appVersion
+        val useR2Lane = kidDid != readState().ownDeviceId &&
+            FileTransfer.kidSupportsR2Lane(kidVersion)
+        val wirePath = if (useR2Lane) entry.path + FileTransfer.R2_FLAG_SUFFIX else entry.path
 
         scope.launch(gate) {
             updateState { it.copy(
@@ -297,9 +317,9 @@ internal class SenderFileManager(
                 val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                     app.firestoreRepository.sendSignal(
                         title = "File download",
-                        message = entry.path,
+                        message = wirePath,
                         type = SignalType.file_download,
-                        targetDeviceId = readState().targetDeviceId,
+                        targetDeviceId = kidDid,
                     )
                 } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
@@ -314,7 +334,7 @@ internal class SenderFileManager(
                                     "${FileTransfer.FILES_WAKE_MAX_PUSHES} sent…",
                         ),
                     ) }
-                    collectFileChunks(signalId, gate)
+                    collectFileChunks(signalId, gate, useR2Lane, kidDid)
                 }.onFailure { t ->
                     if (!sentAny) {
                         updateState { it.copy(
@@ -337,12 +357,39 @@ internal class SenderFileManager(
     }
 
     /** Collect the encrypted chunks of one download + react to done/failed.
-     *  [gate] is the download's own job — cancelled by cancelFileDownload. */
-    private fun collectFileChunks(signalId: String, gate: Job) {
+     *  [gate] is the download's own job — cancelled by cancelFileDownload.
+     *
+     *  v1.23.62 (RT-H): [useR2Lane] swaps ONLY the payload carrier — the
+     *  notification docs, the dedup map, the settle window, the assemble
+     *  and the cleanup skeleton stay byte-identical. Firestore lane: the
+     *  chunk doc's data field IS the payload. R2 lane: the notification
+     *  doc's data is an EMPTY envelope; the real bytes are PULLED from
+     *  /api/media/get keyed "<kidDid>/<signalId>/<seq>". */
+    private fun collectFileChunks(
+        signalId: String,
+        gate: Job,
+        useR2Lane: Boolean = false,
+        kidDid: String = "",
+    ) {
         // The chunk listener and the done-marker listener run on DIFFERENT
         // Firestore callback threads — every touch of [chunks] is locked.
         val fileLock = Any()
         val chunks = sortedMapOf<Int, ByteArray>()
+
+        // v1.23.62 (RT-H): one R2 pull with a bounded retry — used by both
+        // the notification consumer and the done-marker settle loop.
+        // Returns the decoded bytes or null (missing / unreadable / bad
+        // envelope — all honest "not there (yet)" shapes).
+        suspend fun pullR2Chunk(seq: Int, attempts: Int = 2): ByteArray? {
+            val key = FileTransfer.r2ChunkKey(kidDid, signalId, seq)
+            repeat(attempts) { attempt ->
+                val envelope = com.signal.receiver.firebase.MediaLaneClient.get(app, key)
+                val plain = envelope?.let { PayloadCrypto.decodePayload(it) }
+                if (plain != null && plain.isNotEmpty()) return plain
+                if (attempt < attempts - 1) kotlinx.coroutines.delay(1_500L)
+            }
+            return null
+        }
 
         // v1.22.3 (audit H8): the decode used to runBlocking() INSIDE the
         // Firestore event-thread callback — one slow decrypt stalled EVERY
@@ -356,8 +403,14 @@ internal class SenderFileManager(
         )
         scope.launch(gate + Dispatchers.IO) {
             for (msg in decodePipe) {
-                val plain = PayloadCrypto.decodePayload(msg.second)
-                if (plain == null) continue
+                val plain = if (useR2Lane) {
+                    // R2 lane: the doc was only a NOTIFICATION — the payload
+                    // comes from the media lane.
+                    pullR2Chunk(msg.first)
+                } else {
+                    PayloadCrypto.decodePayload(msg.second)
+                }
+                if (plain == null || plain.isEmpty()) continue
                 val dup = synchronized(fileLock) {
                     if (chunks.containsKey(msg.first)) true
                     else { chunks[msg.first] = plain; false }
@@ -366,10 +419,12 @@ internal class SenderFileManager(
                 updateState { it.copy(
                     fileDownload = readState().fileDownload.copy(
                         bytesReceived = readState().fileDownload.bytesReceived + plain.size,
-                        statusText = "Streaming…",
+                        statusText = "Streaming" +
+                            if (useR2Lane) " (media lane)…" else "…",
                     ),
                 ) }
-                // Consume server-side (keeps Firestore storage clean).
+                // Consume the notification server-side (keeps Firestore
+                // clean — the R2 OBJECT is swept after the assemble).
                 app.firestoreRepository.deleteLiveChunk(signalId, msg.first)
             }
         }
@@ -403,11 +458,45 @@ internal class SenderFileManager(
                 // Firestore delivers the two listeners on different threads —
                 // the last chunk snapshot may still be in flight when the
                 // done-marker lands. Settle up to 15 s for the full set.
-                val settled = kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                // v1.23.62 (RT-H): the R2 lane settles HARDER — a notification
+                // the listener missed (swept, dropped, racing the marker)
+                // still names a PULLABLE object, so the settle loop RE-PULLS
+                // missing seqs from the media lane inside a 6-min budget
+                // (8 MB pulls are slow — the Firestore lane's 15 s would
+                // flunk an honest tail).
+                val settled = kotlinx.coroutines.withTimeoutOrNull(
+                    if (useR2Lane) FileTransfer.R2_FILE_SETTLE_BUDGET_MS else 15_000L
+                ) {
                     while (true) {
                         val have = synchronized(fileLock) { chunks.size }
                         if (have >= chunkCount) return@withTimeoutOrNull true
-                        kotlinx.coroutines.delay(250L)
+                        if (useR2Lane) {
+                            // Pull the first MISSING seq right here (the
+                            // notification consumer may already be racing
+                            // for it — the map dedup arbitrates).
+                            val missing = (0 until chunkCount)
+                                .firstOrNull { seq ->
+                                    synchronized(fileLock) { !chunks.containsKey(seq) }
+                                } ?: return@withTimeoutOrNull true
+                            val plain = pullR2Chunk(missing)
+                            if (plain != null) {
+                                synchronized(fileLock) {
+                                    if (!chunks.containsKey(missing)) {
+                                        chunks[missing] = plain
+                                    }
+                                }
+                                updateState { it.copy(
+                                    fileDownload = readState().fileDownload.copy(
+                                        bytesReceived = readState().fileDownload.bytesReceived + plain.size,
+                                        statusText = "Streaming (media lane)…",
+                                    ),
+                                ) }
+                            } else {
+                                kotlinx.coroutines.delay(2_000L)
+                            }
+                        } else {
+                            kotlinx.coroutines.delay(250L)
+                        }
                     }
                     @Suppress("UNREACHABLE_CODE")
                     false
@@ -455,9 +544,22 @@ internal class SenderFileManager(
                     ),
                 ) }
                 // Cleanup: sweep any leftover chunk docs + wipe the marker.
+                // v1.23.62 (RT-H): the R2 lane also sweeps the OBJECTS
+                // (best-effort, owner may delete anywhere per the lane's
+                // namespace rules; leftovers fall to the Worker's 7-day
+                // cron sweep anyway).
                 wipeCloudPayload {
                     app.firestoreRepository.clearSignalFileDoneField(signalId)
                     runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
+                    if (useR2Lane) {
+                        for (seq in 0 until chunkCount) {
+                            runCatching {
+                                com.signal.receiver.firebase.MediaLaneClient.delete(
+                                    app, FileTransfer.r2ChunkKey(kidDid, signalId, seq)
+                                )
+                            }
+                        }
+                    }
                 }
                 gate.cancel()
             }

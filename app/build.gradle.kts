@@ -1193,8 +1193,26 @@ android {
         //      tracker's 10 s cadence — the "deeply asleep" lie again),
         //      DA-4 transactional candidate appends, DA-5 tighter
         //      live-parent cache.
-        versionCode = 179
-        versionName = "1.23.61"
+        // v1.23.62 (RT-H) — THE R2 MEDIA LANE DOWNLOAD (the RT-G bucket
+        //      went live 2026-11-16, deploy #79): the file manager's
+        //      chunked downloads switch their PAYLOAD from Firestore chunk
+        //      docs (1 MB doc cap → 512 KB chunks, 20 MB ceiling) to R2
+        //      objects (8 MB chunks, 64 MB ceiling) with did-namespaced
+        //      create-only keys "<did>/<signalId>/<seq>". Per-chunk TINY
+        //      empty notification docs keep the owner's live progress UX
+        //      + settle flow identical; the done marker stamps lane:"r2".
+        //      LANE PICK: the owner appends "|r2=1" to the command path
+        //      ONLY when the kid's device doc reports >= 1.23.62 (the
+        //      peek "|pos=" pattern) — mixed-version pairs keep the old
+        //      Firestore lane on BOTH sides, so any rollout order works.
+        //      Idempotence: a retried put that hits the create-only 409
+        //      already_exists counts as success. Owner settle re-pulls
+        //      missing seqs from R2 (6-min budget); cleanup deletes the
+        //      objects (best-effort; the Worker's 7-day cron is the
+        //      backstop). Peek stays on Firestore (single ~200 KB chunk,
+        //      latency-sensitive — no reason to move it).
+        versionCode = 180
+        versionName = "1.23.62"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -18,10 +18,12 @@ import com.signal.receiver.SignalApp
 import com.signal.receiver.util.FileTransfer
 import com.signal.receiver.util.LiveStream
 import com.signal.receiver.util.ForegroundGate
+import com.signal.receiver.util.PayloadCrypto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -262,13 +264,22 @@ class FileService : LifecycleService() {
     private suspend fun runDownload(signalId: String, rawPath: String?) {
         val app = SignalApp.get(this)
 
-        if (rawPath.isNullOrBlank()) {
+        // v1.23.62 (RT-H): the owner appends "|r2=1" when IT speaks the
+        // R2 lane AND this kid's device doc reported >= 1.23.62 — the
+        // payload then rides the Worker's R2 media objects (keys "<did>/
+        // <signalId>/<seq>") instead of Firestore chunk docs, and only a
+        // TINY empty notification doc per chunk keeps the owner's progress
+        // UX alive. No flag (old owner, or version unknown) = the exact
+        // v1.23.61 Firestore bytes.
+        val (path, useR2Lane) = FileTransfer.stripR2Flag(rawPath.orEmpty())
+
+        if (path.isBlank()) {
             reportFailure(signalId, "file_path_rejected")
             return
         }
         // v1.23.33 (audit M-46): the ONE shared jail (FileBrowser.jailedFile)
         // — this was the third drifting copy of the check.
-        val file = FileBrowser.jailedFile(rawPath) ?: run {
+        val file = FileBrowser.jailedFile(path) ?: run {
             reportFailure(signalId, "file_path_rejected")
             return
         }
@@ -281,21 +292,33 @@ class FileService : LifecycleService() {
             reportFailure(signalId, "file_read_failed")
             return
         }
-        if (size > FileTransfer.FILE_DOWNLOAD_MAX_BYTES) {
+        // v1.23.62 (RT-H): the lane picks BOTH the chunk size and the file
+        // ceiling — the R2 lane has no Firestore 1 MB doc cap to honor.
+        // (Long on BOTH branches — the Firestore const is an Int.)
+        val chunkBytes: Long = if (useR2Lane) FileTransfer.R2_FILE_CHUNK_BYTES
+            else FileTransfer.FILE_DOWNLOAD_CHUNK_BYTES.toLong()
+        val maxBytes = if (useR2Lane) FileTransfer.R2_FILE_MAX_BYTES
+            else FileTransfer.FILE_DOWNLOAD_MAX_BYTES
+        if (size > maxBytes) {
             reportFailure(signalId, "file_too_large")
             return
         }
-
-        val chunkBytes = FileTransfer.FILE_DOWNLOAD_CHUNK_BYTES
         val expectedChunks = ((size + chunkBytes - 1) / chunkBytes).toInt()
         if (expectedChunks > FileTransfer.FILE_DOWNLOAD_MAX_CHUNKS) {
             reportFailure(signalId, "file_too_large")
             return
         }
 
-        Log.i(TAG, "Download ${file.name}: $size bytes in $expectedChunks chunks")
+        Log.i(TAG, "Download ${file.name}: $size bytes in $expectedChunks chunks" +
+            if (useR2Lane) " (R2 media lane)" else "")
 
-        val buffer = ByteArray(chunkBytes)
+        // The R2 lane needs this phone's did for the object-key namespace
+        // (the Worker enforces it against the kid token's did claim).
+        val myDid = if (useR2Lane) {
+            app.settingsStore.data.first().deviceId
+        } else ""
+
+        val buffer = ByteArray(chunkBytes.toInt())
         try {
             FileInputStream(file).use { input ->
                 var seq = 0
@@ -317,7 +340,6 @@ class FileService : LifecycleService() {
                         return
                     }
                     val slice = if (off == buffer.size) buffer else buffer.copyOf(off)
-                    val b64 = Base64.encodeToString(slice, Base64.DEFAULT)
                     // Sequential (awaited) write — the done marker must never
                     // overtake a chunk. A single failure aborts the whole
                     // download with a clear reason.
@@ -329,9 +351,42 @@ class FileService : LifecycleService() {
                     // black-holed gRPC channel costs ONE stall, not one per
                     // chunk (the download no longer dies halfway while the
                     // bytes sit in memory).
-                    val wrote = withTimeoutOrNull(45_000L) {
-                        app.firestoreRepository.writeLiveChunkResilient(signalId, seq, KIND_FILE, b64)
-                    }?.isSuccess == true
+                    //
+                    // v1.23.62 (RT-H) splits the two lanes:
+                    //  FIRESTORE lane (old): the payload itself rides the
+                    //   chunk doc (base64 of the slice) — 45 s per chunk,
+                    //   unchanged bytes.
+                    //  R2 lane: the payload goes to /api/media/put FIRST
+                    //   (120 s budget — 8 MB on a slow uplink is honest
+                    //   work; a 409 already_exists from a retried upload of
+                    //   the same key counts as DONE, the create-only
+                    //   contract), and only then a TINY EMPTY notification
+                    //   doc (same writeLiveChunkResilient ladder) tells the
+                    //   owner the seq exists. The notification never lies:
+                    //   it is written only after the object landed.
+                    val wrote = if (useR2Lane) {
+                        val envelope = PayloadCrypto.encryptToPayload(slice)
+                        val key = FileTransfer.r2ChunkKey(myDid, signalId, seq)
+                        val put = withTimeoutOrNull(FileTransfer.R2_FILE_PUT_BUDGET_MS) {
+                            com.signal.receiver.firebase.MediaLaneClient.put(app, key, envelope)
+                        }
+                        when {
+                            put == null -> false
+                            put.isSuccess -> true
+                            // Create-only idempotence: a retried chunk whose
+                            // object already landed is a SUCCESS (the owner
+                            // will pull exactly those bytes).
+                            put.exceptionOrNull()?.message?.contains("already_exists") == true -> true
+                            else -> false
+                        } && withTimeoutOrNull(45_000L) {
+                            app.firestoreRepository.writeLiveChunkResilient(signalId, seq, KIND_FILE, "")
+                        }?.isSuccess == true
+                    } else {
+                        val b64 = Base64.encodeToString(slice, Base64.DEFAULT)
+                        withTimeoutOrNull(45_000L) {
+                            app.firestoreRepository.writeLiveChunkResilient(signalId, seq, KIND_FILE, b64)
+                        }?.isSuccess == true
+                    }
                     if (!wrote) {
                         reportFailure(signalId, "file_upload_failed")
                         return
@@ -343,11 +398,15 @@ class FileService : LifecycleService() {
                     if (off < buffer.size) break // EOF reached — done
                 }
                 // All chunks landed — tell the owner the byte count + chunk
-                // count so the assemble step can verify completeness.
+                // count so the assemble step can verify completeness. The
+                // R2 lane stamps "lane":"r2" (diagnostics only — the owner
+                // already knows from the flag it sent; an old owner's
+                // done-parse ignores the extra key).
                 val done = org.json.JSONObject()
                     .put("name", file.name)
                     .put("size", size)
                     .put("chunks", seq)
+                    .apply { if (useR2Lane) put("lane", "r2") }
                     .toString()
                 val marked = withTimeoutOrNull(45_000L) {
                     app.firestoreRepository.updateSignalFileDoneResilient(signalId, done)

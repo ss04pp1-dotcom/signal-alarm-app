@@ -42,22 +42,27 @@ object MediaLaneClient {
     val KEY_RE: Regex = Regex("^[A-Za-z0-9_/.-]{1,200}$")
 
     /**
-     * Upload one ENCRYPTED blob (base64). Null/Result-failure shapes:
-     * returns Result.success only on the Worker's ok:true; a 409
-     * already_exists is returned as a failure carrying that exact
-     * message (the caller can treat it as done for create-only flows).
+     * Upload one ENCRYPTED envelope (the PayloadCrypto string itself —
+     * "enc3:<id>:<iv||ct>"; ASCII, JSON-safe, NO double base64). Failure
+     * shapes: returns Result.success only on the Worker's ok:true; a 409
+     * already_exists is returned as a failure carrying that exact message
+     * (the caller can treat it as done for create-only flows — v1.23.62's
+     * file-download lane does exactly that).
      */
     suspend fun put(
         app: SignalApp,
         key: String,
-        dataBase64: String,
+        dataEnvelope: String,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             if (!KEY_RE.matches(key)) throw IOException("bad media key")
             val token = currentIdToken() ?: throw IOException("no id token")
-            val body = JSONObject().put("key", key).put("data", dataBase64)
+            val body = JSONObject().put("key", key).put("data", dataEnvelope)
+            // v1.23.62 (RT-H): 110 s — the file lane's 8 MB chunks (~10.7 MB
+            // envelope body) need honest slow-uplink room; bounded just
+            // under FileService's 120 s per-chunk coroutine budget.
             val resp = BridgeTransport.postJson(
-                Constants.MEDIA_PUT_URL, token, body, callTimeoutMs = 70_000L
+                Constants.MEDIA_PUT_URL, token, body, callTimeoutMs = 110_000L
             )
             if (!resp.optBoolean("ok", false)) {
                 throw IOException("media put rejected: " + resp.optString("error", "?"))
@@ -67,7 +72,7 @@ object MediaLaneClient {
         }
     }
 
-    /** Fetch one blob (base64 of the ENCRYPTED envelope). Null = missing
+    /** Fetch one blob (the ENCRYPTED envelope string). Null = missing
      *  or unreadable. */
     suspend fun get(app: SignalApp, key: String): String? =
         withContext(Dispatchers.IO) {
@@ -75,8 +80,10 @@ object MediaLaneClient {
                 if (!KEY_RE.matches(key)) return@runCatching null
                 val token = currentIdToken() ?: return@runCatching null
                 val body = JSONObject().put("key", key)
+                // v1.23.62 (RT-H): 110 s — symmetric with put: the owner's
+                // 8 MB pulls need slow-downlink room too.
                 val resp = BridgeTransport.postJson(
-                    Constants.MEDIA_GET_URL, token, body, callTimeoutMs = 70_000L
+                    Constants.MEDIA_GET_URL, token, body, callTimeoutMs = 110_000L
                 )
                 if (!resp.optBoolean("ok", false)) return@runCatching null
                 resp.optString("data").ifEmpty { null }
