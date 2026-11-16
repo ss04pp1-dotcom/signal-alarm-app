@@ -92,7 +92,9 @@ id = "__RATE_LIMIT_KV_ID__"
 # workflow (.github/workflows/deploy-backends.yml, "Ensure R2 media
 # bucket" step) finds-or-creates the signal-alarm-media bucket via the
 # Cloudflare API right before `wrangler deploy` — the exact
-# find-or-create pattern RATE_LIMIT_KV got in v1.23.7. If the token
+# find-or-create pattern RATE_LIMIT_KV got in v1.23.7. (Deploy #78
+# lesson: the R2 list endpoint returns result as an OBJECT —
+# result.buckets — the step's parser reads that shape now.) If the token
 # lacks Workers R2 Storage permission that step strips this block and
 # the Worker keeps answering 503 r2_not_configured on /api/media/*
 # (fail-open — a permission gap can never block the Worker deploy).

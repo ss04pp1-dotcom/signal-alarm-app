@@ -252,7 +252,13 @@ jobs:
           # R2-not-activated-on-account vs anything else) — the bodies hold
           # no secrets (the API never echoes the token).
           LIST_JSON="$(curl -s -H "$AUTH" "$API?per_page=100" || true)"
-          STATE="$(printf '%s' "$LIST_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("yes" if any((b or {}).get("name")=="signal-alarm-media" for b in (d.get("result") or [])) else ("no" if d.get("success") else "denied"))' || echo denied)"
+          # R2 shape lesson (deploy #78): the R2 list endpoint returns
+          # result as an OBJECT — {"result":{"buckets":[...]}} — unlike the
+          # KV list whose result IS the array. Iterating the object crashed
+          # the first parser into its '|| echo denied' fallback, so a
+          # healthy token with full R2 access read as "denied" and the
+          # binding was stripped. Read result.buckets now.
+          STATE="$(printf '%s' "$LIST_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); bs=(d.get("result") or {}).get("buckets") or []; print("yes" if any((b or {}).get("name")=="signal-alarm-media" for b in bs) else ("no" if d.get("success") else "denied"))' || echo denied)"
           CREATE_JSON=""
           if [ "$STATE" = "no" ]; then
             CREATE_JSON="$(curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
