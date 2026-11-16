@@ -112,3 +112,15 @@ npx wrangler dev   # http://127.0.0.1:8787
   email matches `OWNER_EMAIL` (with kid-role sessions rejected since
   v1.21.2/v1.21.4), plus per-identity rate limits and App Check
   (verified when present, required after `ENFORCE_APP_CHECK='1'`).
+
+## R2 media lane (RT-G, 2026-11-16)
+
+`wrangler.toml` ships the `MEDIA_R2` binding (`signal-alarm-media` bucket)
+and `deploy-backends.yml` ensures the bucket exists right before
+`wrangler deploy`. The lane is deliberately OPTIONAL at deploy time:
+when the Cloudflare token cannot list/create the bucket the workflow
+strips the binding, deploys anyway, and `/api/media/*` keeps answering
+`503 r2_not_configured` (the fail-open doctrine `RATE_LIMIT_KV` got in
+v1.23.7). Deploy #76 (6cc6e10) hit exactly that branch — the token lacks
+R2 access; the step now prints Cloudflare's own error body on failure so
+the next run names the blocker (token permission vs account activation).
