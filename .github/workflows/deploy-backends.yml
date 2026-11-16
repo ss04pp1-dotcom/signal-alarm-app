@@ -247,11 +247,17 @@ jobs:
           AUTH="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
           # One-liner parsers only (the v1.23.7 fixup lesson): yes = found,
           # no = listed fine but absent, denied = API refused the token.
-          STATE="$(curl -s -H "$AUTH" "$API?per_page=100" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("yes" if any((b or {}).get("name")=="signal-alarm-media" for b in (d.get("result") or [])) else ("no" if d.get("success") else "denied"))' || echo denied)"
+          # The raw response bodies are KEPT so the failure branch can print
+          # Cloudflare's own error code+message (authentication error vs
+          # R2-not-activated-on-account vs anything else) — the bodies hold
+          # no secrets (the API never echoes the token).
+          LIST_JSON="$(curl -s -H "$AUTH" "$API?per_page=100" || true)"
+          STATE="$(printf '%s' "$LIST_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("yes" if any((b or {}).get("name")=="signal-alarm-media" for b in (d.get("result") or [])) else ("no" if d.get("success") else "denied"))' || echo denied)"
+          CREATE_JSON=""
           if [ "$STATE" = "no" ]; then
-            CREATE="$(curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+            CREATE_JSON="$(curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
               -d '{"name":"signal-alarm-media"}' "$API" || true)"
-            CREATED="$(printf '%s' "$CREATE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("yes" if d.get("success") else "no")' || echo no)"
+            CREATED="$(printf '%s' "$CREATE_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("yes" if d.get("success") else "no")' || echo no)"
             if [ "$CREATED" = "yes" ]; then
               STATE="yes"
               echo 'Created new R2 bucket: signal-alarm-media'
@@ -260,7 +266,12 @@ jobs:
           if [ "$STATE" = "yes" ]; then
             echo 'R2 media bucket bound: signal-alarm-media (MEDIA_R2)'
           else
-            echo '::warning::Could not list/create the signal-alarm-media R2 bucket (token lacks Workers R2 Storage: Edit?). Deploying WITHOUT the media lane — /api/media/* keeps answering 503 r2_not_configured.'
+            echo "R2 ensure state: $STATE"
+            echo "list response body: $(printf '%s' "$LIST_JSON" | head -c 500)"
+            if [ -n "$CREATE_JSON" ]; then
+              echo "create response body: $(printf '%s' "$CREATE_JSON" | head -c 500)"
+            fi
+            echo '::warning::Could not list/create the signal-alarm-media R2 bucket (token lacks Workers R2 Storage: Edit, or R2 is not activated on the account?). Deploying WITHOUT the media lane — /api/media/* keeps answering 503 r2_not_configured.'
             sed -i '/^\[\[r2_buckets\]\]$/,$d' wrangler.toml
           fi
 
