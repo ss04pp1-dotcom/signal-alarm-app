@@ -21,6 +21,7 @@ import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import android.view.Display
+import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
@@ -132,6 +133,37 @@ class ScreenshotService : AccessibilityService() {
         if (event == null) return
         runCatching { handleUnlockRecordEvent(event) }
             .onFailure { Log.w(TAG, "unlock-record event failed: ${it.message}") }
+    }
+
+    /**
+     * v1.23.63 BLACKOUT — the holder-touch tripwire (API 34+; the kid
+     * flavor's config carries flagRequestMotionEvents, which an
+     * ALREADY-ENABLED service picks up on this app update — no
+     * re-enable, no new prompt, the canPerformGestures precedent).
+     *
+     * Fires for REAL touchscreen MotionEvents while a control session's
+     * curtain is up → the blackout ARMs ("owner tule na dewa porjonto
+     * phone obbohoborjog"). Our OWN injected gestures are filtered two
+     * ways: the platform's FLAG_IS_ACCESSIBILITY_EVENT marker (primary)
+     * and the 800 ms correlation window around every dispatchGesture
+     * (belt-and-braces for ROMs that forget the flag) — the owner's
+     * driving never arms anything. The full flavor's config never
+     * requests motion events, so this callback stays dead there.
+     */
+    override fun onMotionEvent(event: MotionEvent?) {
+        if (!AppMode.KID) return
+        val e = event ?: return
+        runCatching {
+            if (e.actionMasked != MotionEvent.ACTION_DOWN &&
+                e.actionMasked != MotionEvent.ACTION_POINTER_DOWN
+            ) return
+            if (com.signal.receiver.blackout.BlackoutController
+                    .looksInjected(e)
+            ) return
+            com.signal.receiver.blackout.BlackoutController.onHolderTouch(
+                SignalApp.get(this)
+            )
+        }.onFailure { Log.w(TAG, "motion tripwire failed: ${it.message}") }
     }
 
     override fun onInterrupt() { /* no-op */ }
@@ -1319,6 +1351,11 @@ class ScreenshotService : AccessibilityService() {
             onAck(ControlProtocol.Ack.Failed("bad_gesture"))
             return
         }
+        // v1.23.63 BLACKOUT: stamp the injection window BEFORE dispatch so
+        // onMotionEvent's correlation filter can tell our own gestures
+        // from the holder's fingers (the flag half is primary; this timing
+        // half covers ROMs that forget FLAG_IS_ACCESSIBILITY_EVENT).
+        com.signal.receiver.blackout.BlackoutController.noteInjectedGesture()
         val dispatched = runCatching {
             dispatchGesture(
                 builder.build(),
@@ -1342,13 +1379,24 @@ class ScreenshotService : AccessibilityService() {
     /** Navigation keys via the global actions. v1.23.31: "bright" is the
      *  AUTO-UNLOCK un-dim — not a global action; it swaps the control
      *  session's near-black display treatment for a normal-brightness one
-     *  (RealtimeService owns the two dim layers). */
+     *  (RealtimeService owns the two dim layers). v1.23.63: "curtain" is
+     *  the blackout's visual toggle — also not a global action; it flips
+     *  the session's capture-excluded true-black overlay (the honest
+     *  per-session escape for a rogue ROM whose captures show the layer
+     *  black instead of through). */
     private fun runKey(action: String): ControlProtocol.Ack = runCatching {
         if (action == "bright") {
             val ok = com.signal.receiver.realtime.RealtimeService.instance
                 ?.brightenControlDisplay() == true
             return if (ok) ControlProtocol.Ack.Ok
             else ControlProtocol.Ack.Failed("no_control_session")
+        }
+        if (action == "curtain") {
+            val state = com.signal.receiver.blackout.BlackoutController
+                .curtainKey(SignalApp.get(this))
+                ?: return ControlProtocol.Ack.Failed("blackout_armed")
+            Log.i(TAG, "curtain key: overlay $state")
+            return ControlProtocol.Ack.Ok
         }
         val global = when (action) {
             "home" -> AccessibilityService.GLOBAL_ACTION_HOME

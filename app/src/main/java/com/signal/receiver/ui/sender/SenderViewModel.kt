@@ -2057,6 +2057,106 @@ init {
         }
     }
 
+    /**
+     * v1.23.63 BLACKOUT — the owner arms (or releases) the other phone's
+     * true-black overlay from the Monitor tab: ARMED = the phone shows
+     * nothing, eats every touch below the overlay, covers the keyguard and
+     * (best-effort) locks — until this same button releases it. The
+     * phoneMuted discipline exactly: the blackoutOn device-doc field is
+     * merge-written BEFORE the signal (a kid that is offline right now
+     * still arms within ~15 min of returning), then the fast-path push.
+     */
+    fun toggleBlackoutPhone(deviceId: String, on: Boolean) {
+        if (deviceId.isBlank()) return
+        if (ui.value.sending || ui.value.isSendingBlackout) return
+        viewModelScope.launch {
+            _ui.update { it.copy(
+                sending = true, isError = false, resultText = "", isSendingBlackout = true,
+            ) }
+            // Slow path first (the callrec_toggle discipline): the device-doc
+            // field survives a kid that is offline right now.
+            val fieldOk = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    app.firestoreRepository.setDeviceBlackoutOn(deviceId, on)
+                }
+            }.getOrNull()?.isSuccess == true
+            val result = kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Blackout",
+                    message = if (on) "on" else "off",
+                    type = SignalType.blackout_toggle,
+                    targetDeviceId = deviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+            result.onSuccess { signalId ->
+                _ui.update { it.copy(
+                    sending = false, isSendingBlackout = false,
+                    resultText = if (on)
+                        "Arming the blackout on that phone… (pure black, unusable, until you release it)"
+                    else "Releasing the blackout on that phone…",
+                ) }
+                observeBlackoutResult(signalId, on)
+            }.onFailure { t ->
+                _ui.update { it.copy(
+                    sending = false, isSendingBlackout = false, isError = true,
+                    resultText = if (fieldOk)
+                        "Command queued (cloud field saved), but the push failed: ${t.message}"
+                    else "Failed to send blackout command: ${t.message}",
+                ) }
+            }
+        }
+    }
+
+    /** The blackout_toggle result observer (the observeMuteResult shape). */
+    private fun observeBlackoutResult(signalId: String, on: Boolean) {
+        val gate = newGate()
+        viewModelScope.launch(gate) {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    when (status) {
+                        SignalStatus.delivered -> {
+                            _ui.update { it.copy(
+                                resultText = if (on)
+                                    "⬛ Blackout ARMED — that phone shows nothing and " +
+                                        "cannot be used until you release it."
+                                else "✅ Blackout released — that phone is usable again.",
+                                isError = false,
+                            ) }
+                            gate.cancel()
+                        }
+                        SignalStatus.failed -> {
+                            _ui.update { it.copy(
+                                resultText = "Blackout command failed on that phone" +
+                                    (reason?.let { " ($it)" } ?: "") + ".",
+                                isError = true,
+                            ) }
+                            gate.cancel()
+                        }
+                        SignalStatus.expired -> {
+                            _ui.update { it.copy(
+                                resultText = "Blackout command expired (phone unreachable) — " +
+                                    "it applies automatically when that phone returns.",
+                                isError = true,
+                            ) }
+                            gate.cancel()
+                        }
+                        else -> Unit
+                    }
+                }
+        }
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(10 * 60_000L)
+            if (resultBarStillWaiting()) {
+                _ui.update { it.copy(
+                    isError = true,
+                    resultText = "Blackout command still traveling — the phone will " +
+                        "pick it up when it comes back online.",
+                ) }
+            }
+        }
+    }
+
     /** Dedicated MUTE result watcher — delivered means the streams were
      *  silenced (or restored) on the other phone; failed carries the
      *  machine reason. Terminal statuses end the listener. */

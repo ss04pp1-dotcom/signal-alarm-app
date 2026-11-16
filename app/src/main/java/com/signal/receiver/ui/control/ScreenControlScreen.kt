@@ -327,7 +327,19 @@ fun ScreenControlScreen(
                 ) {
                     // v1.23.31: the manual un-dim — the same "bright" key
                     // AUTO-UNLOCK sends at the end, as its own quick key.
+                    // v1.23.63: "Light" now also drops the true-black
+                    // CURTAIN (the blackout's visual layer) — normal
+                    // brightness behind a black overlay would be a feed the
+                    // owner cannot see.
                     OutlinedButton(onClick = { vm.sendKey("bright") }) { Text("Light (un-dim)") }
+                    // v1.23.63 BLACKOUT: the curtain toggle — the session's
+                    // capture-excluded true-black overlay OFF for this
+                    // session (the honest per-session escape for a rogue ROM
+                    // whose captures show the layer black instead of
+                    // through). While a holder-touch ARM holds the screen it
+                    // acks failed:blackout_armed — the RELEASE button below
+                    // is the way out of THAT state.
+                    OutlinedButton(onClick = { vm.sendKey("curtain") }) { Text("Curtain") }
                 }
                 Text(
                     "TOUCH: tap = tap, drag = swipe.   DRAW: drag = one full stroke " +
@@ -340,6 +352,48 @@ fun ScreenControlScreen(
         }
 
         // -------------------------------------------------- buttons
+        // v1.23.63 BLACKOUT: the ARMED banner — the holder touched the
+        // driven phone under the curtain (or a heal-arm landed mid-session).
+        // Tap-driving is DEAD in this state (the armed overlay eats every
+        // touch); the feed keeps seeing through the capture-excluded layer;
+        // the RELEASE is the owner's lift ("owner tule na dewa porjonto").
+        if (ui.phase == "live" && ui.blackoutArmed) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(
+                            "⬛ BLACKOUT ARMED — the holder touched that phone",
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Text(
+                            "It sees pure black and cannot use the phone; you can " +
+                                "still WATCH (the feed sees through the curtain). " +
+                                "Tap-driving is off until you release.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = { vm.releaseBlackout() },
+                            enabled = !ui.releasingBlackout,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                if (ui.releasingBlackout) "⏳ RELEASING…"
+                                else "✅ RELEASE BLACKOUT (phone usable again)",
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
         item {
             Column(Modifier.fillMaxWidth()) {
                 when {

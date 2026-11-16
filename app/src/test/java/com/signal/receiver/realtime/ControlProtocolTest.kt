@@ -71,6 +71,32 @@ class ControlProtocolTest {
         assertEquals("bright", cmd.action)
     }
 
+    // v1.23.63 BLACKOUT: the curtain toggle is a first-class key with the
+    // same pinning rule — the owner's quick-key row sends it, the kid's
+    // runKey routes it to BlackoutController (not a global action), and an
+    // armed screen answers ctl_fail:blackout_armed (runKey's honest
+    // refusal, protocol-level shape unchanged).
+    @Test
+    fun curtainKeyIsLegalAndPinned() {
+        assertTrue("curtain must be in KEYS", "curtain" in ControlProtocol.KEYS)
+        val cmd = ControlProtocol.parseCommand("""{"t":"key","n":10,"k":"curtain"}""")
+        assertTrue(cmd is ControlProtocol.Command.Key)
+        cmd as ControlProtocol.Command.Key
+        assertEquals("curtain", cmd.action)
+    }
+
+    // v1.23.63 BLACKOUT: the kid->owner ARM notice — a bare "ctlarm" line
+    // (no payload, exact match only; "ctlarm:1" or "ctlarmx" must NOT
+    // trigger — old-owner compat means unknown lines stay unknown).
+    @Test
+    fun armLineIsExactAndBare() {
+        assertTrue(ControlProtocol.isArmLine("ctlarm"))
+        assertFalse(ControlProtocol.isArmLine("ctlarm:1"))
+        assertFalse(ControlProtocol.isArmLine("ctlarmx"))
+        assertFalse(ControlProtocol.isArmLine("ctl_ok:12"))
+        assertFalse(ControlProtocol.isArmLine(""))
+    }
+
     // --------------------------------------------------------- parse: reject
 
     @Test

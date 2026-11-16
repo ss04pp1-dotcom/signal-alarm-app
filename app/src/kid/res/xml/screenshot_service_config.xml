@@ -36,6 +36,18 @@
   auto-permission — the parent grants everything by hand), so the event
   set returns to the exact recorder minimum:
 
+  v1.23.63 BLACKOUT: flagRequestMotionEvents joins (API 34+ devices only
+  deliver onMotionEvent at all) — the holder-touch tripwire. A REAL
+  touch while a control session's curtain is up arms the blackout; the
+  service's OWN injected gestures are filtered by the platform's
+  FLAG_IS_ACCESSIBILITY_EVENT marker + the 800 ms dispatch correlation
+  window, so the owner's driving never arms anything. The flag takes
+  effect on this app update for an ALREADY-ENABLED service (no
+  re-enable, no new prompt — the canPerformGestures precedent from
+  v1.22.0). Devices below API 34 simply never call onMotionEvent: the
+  touch-ARM is unavailable there and the owner's manual blackout button
+  (the blackout_toggle signal) works exactly the same.
+
   Deliberately NOT requested: typeWindowStateChanged (the bot that
   consumed it is gone), typeViewTextChanged (password fields mask
   their text anyway) and every other event type; the contentChanged
@@ -54,6 +66,7 @@
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:accessibilityEventTypes="typeViewClicked|typeAnnouncement|typeWindowContentChanged"
+    android:accessibilityFlags="flagRequestMotionEvents"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:notificationTimeout="100"
     android:description="@string/screenshot_service_description" />

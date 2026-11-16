@@ -111,8 +111,12 @@ object ControlProtocol {
 
     /** The navigation keys the kid can run as global actions. v1.23.31:
      *  "bright" is the AUTO-UNLOCK un-dim (handled by RealtimeService,
-     *  not a global action — see ScreenshotService.runKey). */
-    val KEYS = setOf("home", "back", "recents", "lock", "notifs", "bright")
+     *  not a global action — see ScreenshotService.runKey). v1.23.63:
+     *  "curtain" is the blackout's visual toggle (handled by
+     *  BlackoutController — also not a global action); while a touch-ARM
+     *  holds the screen it acks Failed("blackout_armed") so the owner
+     *  knows exactly why nothing moved. */
+    val KEYS = setOf("home", "back", "recents", "lock", "notifs", "bright", "curtain")
 
     sealed class Command {
         abstract val seq: Long
@@ -267,6 +271,19 @@ object ControlProtocol {
     const val ERR_PREFIX = "ctrlerr:"
 
     fun encodeError(reason: String): String = ERR_PREFIX + reason.take(120)
+
+    /**
+     * v1.23.63 BLACKOUT: kid→owner session-level ARM notice — "ctlarm"
+     * (bare, no payload). The holder touched the phone under the live
+     * control curtain: the blackout armed (touchable black + keyguard
+     * cover; the feed keeps seeing through the capture-excluded layer).
+     * The owner's control screen turns this into the ARMED banner + the
+     * RELEASE button; old owners ignore the unknown line entirely (the
+     * ugtotal house rule).
+     */
+    const val ARM_PREFIX = "ctlarm"
+
+    fun isArmLine(text: String): Boolean = text == ARM_PREFIX
 
     // ------------------------------------------------------------ builders
 

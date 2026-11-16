@@ -83,6 +83,15 @@ data class ControlUiState(
      *  speaker is silent while the session (feed + driving) keeps running.
      *  Defaults false; every NEW session starts audible. */
     val muted: Boolean = false,
+    /** v1.23.63 BLACKOUT: the other phone's blackout ARMED — the holder
+     *  touched it under this session's curtain (the "ctlarm" line) or it
+     *  was armed before the session and lifted to stealth for the drive.
+     *  While true, tap-driving is dead (the armed overlay eats every
+     *  touch) and the RELEASE button is the way out; the feed keeps
+     *  seeing through the capture-excluded layer either way. */
+    val blackoutArmed: Boolean = false,
+    /** v1.23.63: a RELEASE (blackout off) is in flight. */
+    val releasingBlackout: Boolean = false,
 )
 
 class ScreenControlViewModel(
@@ -290,6 +299,11 @@ class ScreenControlViewModel(
                 // session that starts on an UNLOCKED phone must not open
                 // with digit rings painted over the live home screen.
                 pinGuide = false,
+                // v1.23.63 BLACKOUT: the ARMED banner starts clean — the
+                // session LIFTS an armed screen to stealth for the drive,
+                // and the banner only returns if the holder touches again
+                // (the ctlarm line) or a heal-arm lands mid-session.
+                blackoutArmed = false,
             )
         }
         viewModelScope.launch {
@@ -383,6 +397,15 @@ class ScreenControlViewModel(
                     override fun onUnlockTotal(count: Int) {
                         // v1.23.52 (UG-6): the kid's pre-stream trail count.
                         pullExpectedTotal = count
+                    }
+
+                    override fun onControlArmed() {
+                        // v1.23.63 BLACKOUT: the holder touched the driven
+                        // phone under the curtain — armed. The banner + the
+                        // RELEASE button take over the control screen; the
+                        // feed keeps seeing through the capture-excluded
+                        // layer, but tap-driving is dead until the release.
+                        _ui.update { it.copy(blackoutArmed = true) }
                     }
 
                     override fun onControlAck(seq: Long, outcome: String, detail: String) {
@@ -528,6 +551,54 @@ class ScreenControlViewModel(
             recordStep { dt -> RecordedStep("key", action = action, dtMs = dt) }
         } else {
             noteNotLive()
+        }
+    }
+
+    /**
+     * v1.23.63 BLACKOUT — the owner's RELEASE: the blackout_toggle "off"
+     * signal through the same lane the Monitor tab's button uses (the
+     * device-doc field first, the push second — the phoneMuted
+     * discipline). Works with or without a live session; on success the
+     * ARMED banner drops and (with the curtain still on) driving returns
+     * under the stealth black.
+     */
+    fun releaseBlackout() {
+        val target = sessionTargetDeviceId.ifBlank { _ui.value.targetDeviceId }
+        if (target.isBlank()) return
+        if (_ui.value.releasingBlackout) return
+        _ui.update { it.copy(releasingBlackout = true) }
+        viewModelScope.launch {
+            val fieldOk = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    app.firestoreRepository.setDeviceBlackoutOn(target, false)
+                }
+            }.getOrNull()?.isSuccess == true
+            val result = kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Blackout Release",
+                    message = "off",
+                    type = com.signal.receiver.model.SignalType.blackout_toggle,
+                    targetDeviceId = target,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+            result.onSuccess {
+                _ui.update {
+                    it.copy(
+                        releasingBlackout = false,
+                        blackoutArmed = false,
+                        lastAction = "Blackout released — driving is back.",
+                    )
+                }
+            }.onFailure { t ->
+                _ui.update {
+                    it.copy(
+                        releasingBlackout = false,
+                        lastAction = if (fieldOk)
+                            "Release queued (cloud field saved), push failed: ${t.message}"
+                        else "Release failed: ${t.message}",
+                    )
+                }
+            }
         }
     }
 

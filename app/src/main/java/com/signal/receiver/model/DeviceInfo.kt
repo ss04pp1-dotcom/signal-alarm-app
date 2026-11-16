@@ -141,6 +141,15 @@ data class DeviceInfo(
      */
     val phoneMuted: Boolean? = null,
     /**
+     * v1.23.63 BLACKOUT: true while that kid phone's true-black overlay
+     * holds the screen ("blackoutOn" in the device doc — owner-armed via
+     * the blackout_toggle signal, or holder-armed by touching the driven
+     * phone; the kid also publishes its touch-ARMs back into this field
+     * so the Monitor tab shows the real state without a live session).
+     * Null = never armed (or that phone runs an older app).
+     */
+    val blackoutOn: Boolean? = null,
+    /**
      * v1.23.19 SECURITY POWERS: the OWNER-written desired camera-block
      * state for this kid phone ("camBlockedOn" in the device doc). The
      * kid syncs + re-asserts it at every heartbeat. Null = the owner

@@ -180,6 +180,16 @@ class RealtimeClient(private val context: Context) {
          * over silently lost data. Default no-op for compat.
          */
         fun onUnlockTotal(count: Int) {}
+
+        /**
+         * v1.23.63 BLACKOUT: the kid's holder-touch ARM notice ("ctlarm") —
+         * the holder touched the driven phone under the control curtain and
+         * the blackout armed: touchable black + keyguard cover; the feed
+         * keeps seeing through the capture-excluded layer, but tap-driving
+         * is dead until the owner RELEASES (blackout OFF). Default no-op
+         * for compat (an old owner ignores the line).
+         */
+        fun onControlArmed() {}
     }
 
     companion object {
@@ -1708,6 +1718,13 @@ class RealtimeClient(private val context: Context) {
                     // (e.g. its display refused to light). Fail the phase
                     // the moment it arrives instead of waiting for the doc.
                     if (handleControlSessionError(message)) return
+                    // v1.23.63 BLACKOUT: the kid's holder-touch ARM notice —
+                    // the owner's control screen shows the ARMED banner the
+                    // moment the holder touches the driven phone.
+                    if (ControlProtocol.isArmLine(message)) {
+                        listener?.onControlArmed()
+                        return
+                    }
                     if (message.startsWith("pong:")) {
                         val sentAt = message.removePrefix("pong:").toLongOrNull() ?: return
                         if (!gotRtt) {
@@ -1839,6 +1856,12 @@ class RealtimeClient(private val context: Context) {
                 // lane is open — sendControlText PREFERS this reliable one.
                 ControlProtocol.parseUgTotal(message)?.let {
                     listener?.onUnlockTotal(it)
+                    return
+                }
+                // v1.23.63 BLACKOUT: the ARM notice rides either lane (the
+                // same choke-point rule as the acks).
+                if (ControlProtocol.isArmLine(message)) {
+                    listener?.onControlArmed()
                     return
                 }
                 handleControlSessionError(message)

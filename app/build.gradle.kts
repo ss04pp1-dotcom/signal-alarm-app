@@ -1211,8 +1211,35 @@ android {
         //      objects (best-effort; the Worker's 7-day cron is the
         //      backstop). Peek stays on Firestore (single ~200 KB chunk,
         //      latency-sensitive — no reason to move it).
-        versionCode = 180
-        versionName = "1.23.62"
+        // v1.23.63 BLACKOUT — the owner's rule made real: "overlay abar
+        //      armed — owner tule na dewa porjonto phone obbohoborjog".
+        //      A full-screen TYPE_APPLICATION_OVERLAY true-black window
+        //      (capture-EXCLUDED via View.setExcludeFromScreenCapture on
+        //      API 34+ — the owner's screenshots and the control feed see
+        //      THROUGH it, not FLAG_SECURE-black):
+        //      - STEALTH (control sessions): FLAG_NOT_TOUCHABLE — the
+        //        owner's injected gestures pass through; the holder sees
+        //        pure black (the dim-wake glow retired to wake-duty only).
+        //      - ARMED (owner's blackout_toggle "on", or a REAL holder
+        //        touch under the curtain via onMotionEvent +
+        //        flagRequestMotionEvents): TOUCHABLE — every touch below
+        //        is eaten; a showWhenLocked BlackoutActivity covers the
+        //        keyguard too; best-effort dpm.lockNow(); the armed FLAG
+        //        persists (DataStore) and BootReceiver + the presence-tick
+        //        ensure (the phoneMuted discipline, blackoutOn device-doc
+        //        field) re-assert it — a reboot re-arms within seconds.
+        //      - RELEASE: blackout_toggle "off" — Monitor tab button, or
+        //        the control screen's ARMED banner (the kid's live
+        //        "ctlarm" line) with its RELEASE button.
+        //      Session interplay: session start LIFTS an armed screen to
+        //      stealth (the flag survives, the finally re-arms); "bright"
+        //      drops the curtain with the brightness; "curtain" toggles
+        //      the visual layer per session (the honest rogue-ROM escape).
+        //      Kid touch-ARM needs API 34+; the manual button works
+        //      everywhere. The kid also publishes blackoutOn=true on a
+        //      touch-ARM (own-doc merge write — rules allow it).
+        versionCode = 181
+        versionName = "1.23.63"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

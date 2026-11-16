@@ -426,6 +426,9 @@ class FirestoreRepository(
                 // desired mute state (music/ring/notification silenced,
                 // alarm untouched).
                 phoneMuted = doc.getBoolean("phoneMuted"),
+                // v1.23.63 BLACKOUT (absent on old versions): owner-written
+                // desired blackout state (true-black armed overlay).
+                blackoutOn = doc.getBoolean("blackoutOn"),
                 // v1.23.19 SECURITY POWERS (absent on old versions):
                 // owner-written camera-block desired state + kid-reported
                 // watch-login telemetry.
@@ -2740,6 +2743,30 @@ class FirestoreRepository(
     suspend fun readDevicePhoneMuted(deviceId: String): Boolean? = runCatching {
         fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
             .get().await().getBoolean("phoneMuted")
+    }.getOrNull()
+
+    /**
+     * v1.23.63 BLACKOUT — owner side: flip the desired blackout state for
+     * ONE kid phone (field "blackoutOn" on its device doc) — the exact
+     * setDevicePhoneMuted discipline: merge-written BEFORE the signal
+     * fires so the fast path and the ~15-min slow path agree even when
+     * the kid phone is offline right now.
+     */
+    suspend fun setDeviceBlackoutOn(deviceId: String, on: Boolean): Result<Unit> = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .set(mapOf("blackoutOn" to on), com.google.firebase.firestore.SetOptions.merge())
+            .await()
+    }
+
+    /**
+     * v1.23.63 BLACKOUT — kid side: read the owner's desired blackout
+     * state from THIS phone's device doc. Null when the owner never
+     * armed it / the doc is unreadable — the caller then keeps its local
+     * flag (a touch-ARM publishes itself back into the field instead).
+     */
+    suspend fun readDeviceBlackoutOn(deviceId: String): Boolean? = runCatching {
+        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+            .get().await().getBoolean("blackoutOn")
     }.getOrNull()
 
     /**
