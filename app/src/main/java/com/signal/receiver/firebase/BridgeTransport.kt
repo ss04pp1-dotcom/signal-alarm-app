@@ -7,6 +7,7 @@ import kotlinx.coroutines.tasks.await
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -52,7 +53,7 @@ object BridgeTransport {
     private const val TAG = "BridgeTransport"
 
     private val JSON_CT: MediaType =
-        MediaType.get("application/json; charset=utf-8")
+        "application/json; charset=utf-8".toMediaType()
 
     /** Default whole-call ceiling: sits ABOVE every ladder-level
      *  withTimeoutOrNull bound (12 s screenshot bridge, 9 s rt-bridge),

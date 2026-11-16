@@ -1846,17 +1846,23 @@ class FirestoreRepository(
     /** v1.23.61 (RT-F): dedup + ordering guard shared by the listener and
      *  the starved-poller below — a chunk the listener already delivered
      *  must never be re-fed by the poller (and vice versa), regardless of
-     *  the lexicographic doc-id ordering quirk ("c10" < "c2"). */
+     *  the lexicographic doc-id ordering quirk ("c10" < "c2"). The
+     *  watermark lives behind the same lock as the set (a custom accessor
+     *  cannot reach `field` from inside the synchronized lambda — the CI
+     *  lesson of this train: the plain private var + a nextSeq accessor
+     *  keeps the invariant honest without the language quirk). */
     private class LiveChunkGate {
-        val delivered = java.util.Collections.synchronizedSet(HashSet<Int>())
-        var maxSeq = -1
-            get() = synchronized(delivered) { field }
-            set(v) = synchronized(delivered) { field = v }
+        private val delivered = java.util.Collections.synchronizedSet(HashSet<Int>())
+        private var maxSeq = -1
+
+        /** The next seq the poller should ask the bridge for. */
+        val nextSeq: Int
+            get() = synchronized(delivered) { maxSeq + 1 }
 
         /** Feed-through ONLY unseen seqs; updates the watermark. */
         fun admit(seq: Int): Boolean = synchronized(delivered) {
             if (!delivered.add(seq)) return false
-            if (seq > field) field = seq
+            if (seq > maxSeq) maxSeq = seq
             true
         }
     }
@@ -1928,7 +1934,7 @@ class FirestoreRepository(
                     misses = 0
                     continue
                 }
-                val next = chunkGate.maxSeq + 1
+                val next = chunkGate.nextSeq
                 val fetched = runCatching {
                     withTimeoutOrNull(7_000L) {
                         readLiveChunkOnceViaBridge(streamSignalId, next)

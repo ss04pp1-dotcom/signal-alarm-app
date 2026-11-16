@@ -288,6 +288,8 @@ EXPECTED = {
     "app/src/main/java/com/signal/receiver/ui/sender/SenderScreen.kt",
     "app/src/test/java/com/signal/receiver/firebase/ReadBridgeParseTest.kt",
     "scripts/verify_v1_23_61.py",
+    "scripts/ci_watch_v1_23_61.py",
+    "scripts/ci_v1_23_61_failure.py",
 }
 diff = subprocess.run(
     ["git", "diff", "--name-only", "HEAD"], cwd=ROOT, capture_output=True, text=True
