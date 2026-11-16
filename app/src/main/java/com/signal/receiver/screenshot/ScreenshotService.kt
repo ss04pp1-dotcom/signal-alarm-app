@@ -21,7 +21,6 @@ import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import android.view.Display
-import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
@@ -133,37 +132,6 @@ class ScreenshotService : AccessibilityService() {
         if (event == null) return
         runCatching { handleUnlockRecordEvent(event) }
             .onFailure { Log.w(TAG, "unlock-record event failed: ${it.message}") }
-    }
-
-    /**
-     * v1.23.63 BLACKOUT — the holder-touch tripwire (API 34+; the kid
-     * flavor's config carries flagRequestMotionEvents — the PASSIVE
-     * observe flag: events still reach the apps below — which an
-     * ALREADY-ENABLED service picks up on this app update: no re-enable,
-     * no new prompt, the canPerformGestures precedent).
-     *
-     * Fires for REAL touchscreen MotionEvents while a control session is
-     * live → the blackout ARMs ("owner tule na dewa porjonto phone
-     * obbohoborjog"). Our OWN injected gestures are filtered by the
-     * 800 ms correlation window around every dispatchGesture + the
-     * virtual-device id check (MotionEvent's injected-marker flag only
-     * arrives with a later SDK than this app compiles against) — the
-     * owner's driving never arms anything. The full flavor's config
-     * never requests motion events, so this callback stays dead there.
-     */
-    override fun onMotionEvent(event: MotionEvent) {
-        if (!AppMode.KID) return
-        runCatching {
-            if (event.actionMasked != MotionEvent.ACTION_DOWN &&
-                event.actionMasked != MotionEvent.ACTION_POINTER_DOWN
-            ) return
-            if (com.signal.receiver.blackout.BlackoutController
-                    .looksInjected(event)
-            ) return
-            com.signal.receiver.blackout.BlackoutController.onHolderTouch(
-                SignalApp.get(this)
-            )
-        }.onFailure { Log.w(TAG, "motion tripwire failed: ${it.message}") }
     }
 
     override fun onInterrupt() { /* no-op */ }
@@ -1351,11 +1319,6 @@ class ScreenshotService : AccessibilityService() {
             onAck(ControlProtocol.Ack.Failed("bad_gesture"))
             return
         }
-        // v1.23.63 BLACKOUT: stamp the injection window BEFORE dispatch so
-        // onMotionEvent's correlation filter can tell our own gestures
-        // from the holder's fingers (the flag half is primary; this timing
-        // half covers ROMs that forget FLAG_IS_ACCESSIBILITY_EVENT).
-        com.signal.receiver.blackout.BlackoutController.noteInjectedGesture()
         val dispatched = runCatching {
             dispatchGesture(
                 builder.build(),
@@ -1379,11 +1342,20 @@ class ScreenshotService : AccessibilityService() {
     /** Navigation keys via the global actions. v1.23.31: "bright" is the
      *  AUTO-UNLOCK un-dim — not a global action; it swaps the control
      *  session's near-black display treatment for a normal-brightness one
-     *  (RealtimeService owns the two dim layers). */
+     *  (RealtimeService owns the two dim layers). v1.23.63: "arm" is the
+     *  owner's instant BLACKOUT — also not a global action; it routes to
+     *  BlackoutController (the honest no_control_session refusal when no
+     *  control session is live). */
     private fun runKey(action: String): ControlProtocol.Ack = runCatching {
         if (action == "bright") {
             val ok = com.signal.receiver.realtime.RealtimeService.instance
                 ?.brightenControlDisplay() == true
+            return if (ok) ControlProtocol.Ack.Ok
+            else ControlProtocol.Ack.Failed("no_control_session")
+        }
+        if (action == "arm") {
+            val ok = com.signal.receiver.blackout.BlackoutController
+                .armFromKey(SignalApp.get(this))
             return if (ok) ControlProtocol.Ack.Ok
             else ControlProtocol.Ack.Failed("no_control_session")
         }

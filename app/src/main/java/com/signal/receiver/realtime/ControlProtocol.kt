@@ -111,8 +111,13 @@ object ControlProtocol {
 
     /** The navigation keys the kid can run as global actions. v1.23.31:
      *  "bright" is the AUTO-UNLOCK un-dim (handled by RealtimeService,
-     *  not a global action — see ScreenshotService.runKey). */
-    val KEYS = setOf("home", "back", "recents", "lock", "notifs", "bright")
+     *  not a global action — see ScreenshotService.runKey). v1.23.63:
+     *  "arm" is the owner's instant BLACKOUT (handled by
+     *  BlackoutController — also not a global action; it acks
+     *  Failed(no_control_session) when no control session is live, since
+     *  the owner-side arm-without-session rides the blackout_toggle FCM
+     *  signal instead). */
+    val KEYS = setOf("home", "back", "recents", "lock", "notifs", "bright", "arm")
 
     sealed class Command {
         abstract val seq: Long

@@ -8,11 +8,9 @@ import android.graphics.Point
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import com.signal.receiver.SignalApp
@@ -57,12 +55,18 @@ import kotlinx.coroutines.launch
  *  - Owner-initiated: the blackout_toggle FCM signal ("on"/"off", the
  *    callrec_toggle wire shape). The owner arms (bedtime: phone black +
  *    locked) or releases from the Monitor tab or the control screen.
- *  - Holder-initiated: ScreenshotService.onMotionEvent (kid a11y config
- *    carries flagRequestMotionEvents, API 34+; the passive-observe flag —
- *    events still reach the apps below) sees a REAL touch while a
- *    control session is live → ARM (no lockNow there: the display must
- *    stay lit so the owner's feed keeps proving the arm; the session's
- *    finally re-arms with the lock).
+ *  - Owner's in-session fast path: the "arm" control key — the owner
+ *    sees the holder reach for the driven phone and arms instantly,
+ *    over the session's data channel (no FCM round-trip).
+ *  - Holder-initiated: the control session's SCREEN-OFF tripwire. There
+ *    is NO public passive touch observer on Android (API 34's
+ *    setMotionEventSources CONSUMES the events — the phone would brick;
+ *    the passive setObservedMotionEventSources is @hide+TestApi), so the
+ *    reliable public signal is the POWER BUTTON: the session's dim
+ *    layers hold the display on, so a display that goes dark mid-session
+ *    means the holder pressed power — the moment that broadcast lands,
+ *    the blackout arms (no lockNow needed; the display is already dark)
+ *    and the "ctlarm" line tells the owner live.
  *
  * SESSION INTERPLAY: a control session START lifts an armed overlay (the
  * owner regains driving; the armed FLAG survives); the finally re-arms
@@ -86,10 +90,10 @@ import kotlinx.coroutines.launch
  *    dial from the keyguard keeps working — a safety feature, not a hole.
  *  - HIDE_OVERLAY_WINDOWS apps (banking et al.) may hide app overlays
  *    over their own windows.
- *  - The touch tripwire needs Android 14+ (onMotionEvent); on older
- *    devices the manual blackout button works exactly the same, and on
- *    future platforms that drop the flagRequestMotionEvents XML value
- *    the tripwire simply goes quiet.
+ *  - The touch tripwire story is honest: no passive public touch
+ *    observer exists (see above), so the auto-arm rides the power
+ *    button; the owner's own "arm" key covers the rest. The manual
+ *    blackout button works on every Android version.
  *
  * Fully isolated: every entry point is wrapped; a crash here can never
  * touch the monitoring stack sharing the tick. Needs only the overlay
@@ -130,10 +134,6 @@ object BlackoutController {
 
     /** The one overlay view. */
     @Volatile private var overlayView: View? = null
-
-    /** Wall-clock (uptime) of the last injected gesture — the onMotionEvent
-     *  correlation filter's primary timing half. */
-    @Volatile private var lastInjectUptimeMs = 0L
 
     /** True while a control session is live (RealtimeService sets it). */
     @Volatile private var sessionActive = false
@@ -230,51 +230,46 @@ object BlackoutController {
     }
 
     /**
-     * ScreenshotService.onMotionEvent → a REAL (non-injected) touch.
-     * Arms ONLY while a control session is live (a bare phone in the
-     * holder's hands is their phone — the owner never asked to arm
-     * every touch). No lockNow here: the display must stay lit so the
-     * owner's feed keeps showing the arm (the black overlay is proof);
-     * the session's finally does the locking.
+     * v1.23.63: the owner's in-session fast path — the "arm" control key
+     * (the owner sees the holder reach for the phone). Arms without
+     * lockNow while a session holds the display lit (the feed keeps
+     * showing the arm's black); the finally locks with the re-arm.
      */
-    fun onHolderTouch(app: SignalApp) {
-        if (!AppMode.KID) return
-        if (!sessionActive) return
-        if (mode == Mode.ARMED) return
+    fun armFromKey(app: SignalApp): Boolean {
+        if (!AppMode.KID) return false
+        if (!sessionActive) return false
         ctlHandler.post {
             runCatching {
-                Log.i(TAG, "holder touch during the drive — ARMING")
+                Log.i(TAG, "owner ARM key — arming")
                 armPersistLocked(app, lockNow = false)
                 setModeLocked(app, Mode.ARMED, lockNow = false)
-                // Tell the owner live, over the session's data channel
-                // (old owners ignore the unknown line — the house rule).
+            }.onFailure { Log.e(TAG, "arm key failed: ${it.message}") }
+        }
+        return true
+    }
+
+    /**
+     * v1.23.63: the SCREEN-OFF tripwire — RealtimeService's session-scoped
+     * ACTION_SCREEN_OFF receiver calls this. The session's dim layers hold
+     * the display on, so a dark display mid-drive means the holder pressed
+     * power: arm now (no lockNow — it is already dark), notify the owner
+     * over the session's channel (the ctlarm line).
+     */
+    fun armFromScreenOff(app: SignalApp) {
+        if (!AppMode.KID) return
+        if (!sessionActive) return
+        ctlHandler.post {
+            runCatching {
+                if (mode == Mode.ARMED) return@post
+                Log.i(TAG, "display went dark mid-session — ARMING")
+                armPersistLocked(app, lockNow = false)
+                setModeLocked(app, Mode.ARMED, lockNow = false)
                 runCatching {
                     com.signal.receiver.realtime.RealtimeService
                         .notifyControlLine(ARM_LINE)
                 }
-            }.onFailure { Log.e(TAG, "onHolderTouch arm failed: ${it.message}") }
+            }.onFailure { Log.e(TAG, "screen-off arm failed: ${it.message}") }
         }
-    }
-
-    /**
-     * The correlation filter's timing half: performControlCommand stamps
-     * this right before every dispatchGesture; onMotionEvent ignores
-     * events inside the window (no public injected-marker exists inside
-     * compileSdk 37 — MotionEvent.FLAG_IS_ACCESSIBILITY_EVENT arrives with
-     * a later SDK — so timing + the virtual-deviceId check below carry
-     * the whole filter).
-     */
-    fun noteInjectedGesture() {
-        lastInjectUptimeMs = SystemClock.uptimeMillis()
-    }
-
-    /** True when a MotionEvent looks like one of OUR injected gestures. */
-    fun looksInjected(event: MotionEvent): Boolean {
-        // Accessibility-injected events ride the VIRTUAL input device —
-        // a real panel always reports a non-negative id.
-        if (event.deviceId < 0) return true
-        val since = event.eventTime - lastInjectUptimeMs
-        return since in 0..800
     }
 
     // ----------------------------------------------------------- private
@@ -430,7 +425,6 @@ object BlackoutController {
             mode = Mode.NONE
             modeFlow.value = Mode.NONE
             sessionActive = false
-            lastInjectUptimeMs = 0L
         }
         armed.value = false
     }

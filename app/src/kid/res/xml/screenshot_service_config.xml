@@ -36,19 +36,17 @@
   auto-permission — the parent grants everything by hand), so the event
   set returns to the exact recorder minimum:
 
-  v1.23.63 BLACKOUT: flagRequestMotionEvents joins (API 34+ devices only
-  deliver onMotionEvent at all; it is the PASSIVE observe flag — events
-  still reach the apps below) — the holder-touch tripwire. A REAL touch
-  while a control session is live arms the blackout; the service's OWN
-  injected gestures are filtered by the 800 ms dispatch correlation
-  window + the virtual-device id check (no public injected-marker flag
-  exists inside this app's compile SDK), so the owner's driving never
-  arms anything. The flag takes effect on this app update for an
-  ALREADY-ENABLED service (no re-enable, no new prompt — the
-  canPerformGestures precedent from v1.22.0). Devices below API 34
-  simply never call onMotionEvent: the touch-ARM is unavailable there
-  and the owner's manual blackout button (the blackout_toggle signal)
-  works exactly the same.
+  v1.23.63 BLACKOUT: NO config change after all — the planned
+  flagRequestMotionEvents accessibilityFlags value does not exist on any
+  released platform (aapt2 rejects it; verified in CI round 3), and the
+  runtime setMotionEventSources CONSUMES the touches (the phone would
+  brick — the passive setObservedMotionEventSources is @hide+TestApi).
+  The holder-touch ARM therefore rides the POWER BUTTON instead: the
+  control session's dim layers hold the display on, so RealtimeService's
+  session-scoped ACTION_SCREEN_OFF receiver means the holder pressed
+  power → the blackout arms. The owner's own "arm" control key covers
+  everything the power button cannot signal. The a11y service itself is
+  UNTOUCHED — same minimal recorder config as v1.23.31.
 
   Deliberately NOT requested: typeWindowStateChanged (the bot that
   consumed it is gone), typeViewTextChanged (password fields mask
@@ -68,7 +66,6 @@
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:accessibilityEventTypes="typeViewClicked|typeAnnouncement|typeWindowContentChanged"
-    android:accessibilityFlags="flagRequestMotionEvents"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:notificationTimeout="100"
     android:description="@string/screenshot_service_description" />

@@ -604,6 +604,21 @@ class ScreenControlViewModel(
         }
     }
 
+    /**
+     * v1.23.63 BLACKOUT — the owner's in-session instant ARM (the "arm"
+     * control key, no FCM round-trip): the driven phone goes pure-black
+     * + unusable (the overlay eats every touch; the feed shows the black
+     * as the arm's proof). The banner takes over; RELEASE is the way out.
+     */
+    fun armBlackoutNow() {
+        val c = rtClient ?: return
+        if (c.sendControl(ControlProtocol.keyJson(nextSeq(), "arm"))) {
+            _ui.update { it.copy(blackoutArmed = true) }
+        } else {
+            noteNotLive()
+        }
+    }
+
     private fun noteNotLive() {
         _ui.update {
             it.copy(lastAction = "Not connected yet — the tap was NOT sent.")

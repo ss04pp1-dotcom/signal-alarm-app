@@ -47,11 +47,9 @@ checks = [
         "fun apply(app: SignalApp, on: Boolean, lockNow: Boolean)",
         "suspend fun ensure(app: SignalApp, deviceId: String)",
         "fun sessionCurtain(app: SignalApp, active: Boolean)",
-        "fun onHolderTouch(app: SignalApp)",
-        "fun noteInjectedGesture()",
-        "fun looksInjected(event: MotionEvent): Boolean",
-        "event.deviceId < 0",
-        "dpm.lockNow()",
+        "fun armFromKey(app: SignalApp): Boolean",
+        "fun armFromScreenOff(app: SignalApp)",
+                "dpm.lockNow()",
         "BlackoutService.ensureStarted",
         "BlackoutService.stopIt",
         "BlackoutActivity.ensureUp",
@@ -99,16 +97,16 @@ checks = [
     ]),
     # ---- the accessibility service ----------------------------------
     ("screenshot/ScreenshotService.kt", [
-        "override fun onMotionEvent(event: MotionEvent)",
-        "ACTION_POINTER_DOWN",
-        "looksInjected(event)",
-        "BlackoutController.onHolderTouch(",
-        "noteInjectedGesture()",
+        '"arm"',
+        "armFromKey(SignalApp.get(this))",
     ]),
     # ---- the session interplay --------------------------------------
     ("realtime/RealtimeService.kt", [
         "fun notifyControlLine(line: String): Boolean",
         "controlLineSink",
+        "screenOffTripwire",
+        "Intent.ACTION_SCREEN_OFF",
+        "armFromScreenOff(",
         "sessionCurtain(SignalApp.get(this@RealtimeService), true)",
         "sessionCurtain(SignalApp.get(this@RealtimeService), false)",
     ]),
@@ -126,11 +124,14 @@ checks = [
         "val releasingBlackout: Boolean = false",
         "override fun onControlArmed()",
         "fun releaseBlackout()",
+        "fun armBlackoutNow()",
         "blackoutArmed = false,",
     ]),
     ("ui/control/ScreenControlScreen.kt", [
         "BLACKOUT ARMED",
         "vm.releaseBlackout()",
+        "vm.armBlackoutNow()",
+        "ARM BLACKOUT",
     ]),
     ("ui/sender/SenderViewModel.kt", [
         "fun toggleBlackoutPhone(deviceId: String, on: Boolean)",
@@ -157,8 +158,9 @@ extra = [
         'android:foregroundServiceType="specialUse"',
         "PROPERTY_SPECIAL_USE_FGS_SUBTYPE",
     ]),
-    ("kid a11y config motion events", KID_XML.read_text(), [
-        'android:accessibilityFlags="flagRequestMotionEvents"',
+    ("kid a11y config stays minimal", KID_XML.read_text(), [
+        'android:accessibilityEventTypes="typeViewClicked|typeAnnouncement|typeWindowContentChanged"',
+        "NO config change after all",
     ]),
     ("full a11y config stays minimal (no motion events)", FULL_XML.read_text(), [
         'canTakeScreenshot="true"',
@@ -166,10 +168,10 @@ extra = [
     ("gradle version", GRADLE.read_text(), [
         "versionCode = 181",
         'versionName = "1.23.63"',
-        "NO public capture-exclusion API",
+        "setMotionEventSources consumes",
     ]),
     ("control protocol tests", (TESTS / "realtime" / "ControlProtocolTest.kt").read_text(), [
-        "curtainKeyIsRetired",
+        "armKeyIsLegalAndPinned",
         "armLineIsExactAndBare",
         '"curtain" in ControlProtocol.KEYS',
     ]),
@@ -185,6 +187,8 @@ def code_text(text: str) -> str:
     )
 
 negative = [
+    ("kid config must NOT carry the phantom motion flag", KID_XML.read_text(),
+     'android:accessibilityFlags="flagRequestMotionEvents"'),
     ("full-flavor config must NOT request motion events", FULL_XML.read_text(),
      "flagRequestMotionEvents"),
     ("the controller must NOT call the nonexistent exclusion API",

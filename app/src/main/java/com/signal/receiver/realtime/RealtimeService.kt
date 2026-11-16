@@ -238,6 +238,25 @@ class RealtimeService : LifecycleService() {
     private var engineScope: CoroutineScope? = null
 
     /**
+     * v1.23.63 BLACKOUT: the CONTROL session's POWER-BUTTON tripwire.
+     * Registered when a control session's display is lit (the dim layers
+     * hold it ON), unregistered in that session's finally. A dark display
+     * mid-drive means the holder pressed power → the blackout arms and the
+     * owner hears "ctlarm" over the data channel. RECEIVER_NOT_EXPORTED:
+     * a protected system broadcast — the system is exempt from the flag.
+     */
+    private val screenOffTripwire = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
+            if (intent?.action != Intent.ACTION_SCREEN_OFF) return
+            if (runningKind != KIND_CONTROL) return
+            runCatching {
+                com.signal.receiver.blackout.BlackoutController
+                    .armFromScreenOff(SignalApp.get(context ?: this@RealtimeService))
+            }.onFailure { Log.w(TAG, "screen-off arm failed: ${it.message}") }
+        }
+    }
+
+    /**
      * v1.22.0: the CONTROL session's dim wake lock (SCREEN_DIM +
      * ACQUIRE_CAUSES_WAKEUP, session-length). Held while a control session
      * runs so the display never times out mid-control; released by the
@@ -1404,12 +1423,12 @@ class RealtimeService : LifecycleService() {
                 }
                 diag("control display lit (dim) — wokeIt=$controlWokeIt")
                 // v1.23.63 BLACKOUT: register the session's control-line sink
-                // BEFORE any gesture can land — a holder touch in the next
-                // millisecond must be able to tell the owner (the ctlarm
-                // line). It closes over THIS session's current-engine ref, so
-                // relay-retry engine swaps stay current, and the finally
-                // clears it. An ARMED overlay is lifted for the drive (the
-                // armed FLAG survives; the finally re-arms).
+                // BEFORE any gesture can land — the owner must be told the
+                // moment anything arms. It closes over THIS session's
+                // current-engine reference, so relay-retry engine swaps stay
+                // current, and the finally clears it. An ARMED overlay is
+                // lifted for the drive (the armed FLAG survives; the finally
+                // re-arms).
                 controlLineSink = { line ->
                     runCatching { currentEngine.get()?.sendControlText(line) }
                         .onFailure { Log.w(TAG, "control line send failed: ${it.message}") }
@@ -1418,6 +1437,22 @@ class RealtimeService : LifecycleService() {
                     com.signal.receiver.blackout.BlackoutController
                         .sessionCurtain(SignalApp.get(this@RealtimeService), true)
                 }.onFailure { Log.w(TAG, "session-start blackout lift failed: ${it.message}") }
+                // v1.23.63 BLACKOUT: the POWER-BUTTON tripwire. The dim
+                // layers above hold the display ON for the whole session,
+                // so ACTION_SCREEN_OFF mid-drive means the holder pressed
+                // power (there is no public passive touch observer —
+                // setMotionEventSources consumes, setObserved… is @hide —
+                // so the power button IS the holder-detection signal). The
+                // blackout arms + the owner hears "ctlarm" live. Registered
+                // for THIS session only; the finally unregisters.
+                runCatching {
+                    ContextCompat.registerReceiver(
+                        this@RealtimeService,
+                        screenOffTripwire,
+                        android.content.IntentFilter(Intent.ACTION_SCREEN_OFF),
+                        ContextCompat.RECEIVER_NOT_EXPORTED,
+                    )
+                }.onFailure { Log.w(TAG, "screen-off tripwire register failed: ${it.message}") }
             }
 
             // A) Signaling: owner's answer + ICE candidates + remote stop.
@@ -2133,6 +2168,10 @@ class RealtimeService : LifecycleService() {
                     // anyway, and the owner's feed showing the black overlay
                     // is the arm's proof).
                     controlLineSink = null
+                    // v1.23.63: the power-button tripwire goes with it.
+                    runCatching {
+                        unregisterReceiver(screenOffTripwire)
+                    }.onFailure { /* never registered / already gone */ }
                     runCatching {
                         com.signal.receiver.blackout.BlackoutController
                             .sessionCurtain(SignalApp.get(this@RealtimeService), false)

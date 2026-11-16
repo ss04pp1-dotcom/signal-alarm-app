@@ -1215,29 +1215,28 @@ android {
         //      armed — owner tule na dewa porjonto phone obbohoborjog".
         //      A full-screen TYPE_APPLICATION_OVERLAY true-black window,
         //      TOUCHABLE with an eat-all listener:
-        //      - ARMED (owner's blackout_toggle "on", or a REAL holder
-        //        touch during a live control session via onMotionEvent +
-        //        flagRequestMotionEvents): every touch below is eaten; a
-        //        showWhenLocked BlackoutActivity covers the keyguard too;
-        //        best-effort dpm.lockNow(); the armed FLAG persists
-        //        (DataStore) and BootReceiver + the presence-tick ensure
-        //        (the phoneMuted discipline, blackoutOn device-doc field)
-        //        re-assert it — a reboot re-arms within seconds.
+        //      - ARMED (owner's blackout_toggle "on", the in-session "arm"
+        //        control key, or the holder pressing POWER mid-drive — the
+        //        session-scoped ACTION_SCREEN_OFF tripwire): every touch
+        //        below is eaten; a showWhenLocked BlackoutActivity covers
+        //        the keyguard too; best-effort dpm.lockNow() on standalone
+        //        arms; the armed FLAG persists (DataStore) and BootReceiver
+        //        + the presence-tick ensure (the phoneMuted discipline,
+        //        blackoutOn device-doc field) re-assert it — a reboot
+        //        re-arms within seconds.
         //      - RELEASE: blackout_toggle "off" — Monitor tab button, or
         //        the control screen's ARMED banner (the kid's live
         //        "ctlarm" line) with its RELEASE button.
         //      Session interplay: session start LIFTS an armed overlay
         //      (the flag survives; the finally re-arms with lockNow); the
         //      control session's own stealth stays the proven dim-wake
-        //      treatment — the CI round-1 research follow-up proved there
-        //      is NO public capture-exclusion API (setExcludeFromScreenCapture
-        //      is Chromium's Windows/macOS name; AOSP's SKIP_SCREENSHOT is
-        //      @hide), so a black overlay during the DRIVE would blind the
-        //      owner's feed along with the holder. The armed feed showing
-        //      black is the ARM's proof.
-        //      Kid touch-ARM needs Android 14+ (the manual button works
-        //      everywhere); the kid also publishes blackoutOn=true on a
-        //      touch-ARM (own-doc merge write — rules allow it).
+        //      treatment. The CI rounds' honest research outcomes: NO
+        //      public capture-exclusion API exists (the armed feed showing
+        //      black is the ARM's proof), and NO public passive touch
+        //      observer exists (setMotionEventSources consumes — the
+        //      power button is the holder signal; the owner's "arm" key
+        //      covers the rest). The kid also publishes blackoutOn=true
+        //      on a holder-initiated arm (own-doc merge — rules allow it).
         versionCode = 181
         versionName = "1.23.63"
 

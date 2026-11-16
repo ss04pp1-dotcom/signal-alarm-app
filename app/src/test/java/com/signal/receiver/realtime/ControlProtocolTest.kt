@@ -71,15 +71,17 @@ class ControlProtocolTest {
         assertEquals("bright", cmd.action)
     }
 
-    // v1.23.63 BLACKOUT: the curtain idea died in CI round 1's research
-    // follow-up — no public capture-exclusion API exists, so a black
-    // overlay during the drive would blind the owner's feed too. The
-    // control session keeps the proven dim-wake stealth; the blackout
-    // is the ARMED state only. This test pins that "curtain" is NOT a
-    // key (an old owner sending it would get the honest unknown-key
-    // refusal).
+    // v1.23.63 BLACKOUT: "arm" is the owner's instant in-session blackout
+    // key (no FCM round-trip) — pinned like "bright". The phantom
+    // "curtain" story is gone with the see-through overlay (no public
+    // capture-exclusion API), and this test pins it stays gone.
     @Test
-    fun curtainKeyIsRetired() {
+    fun armKeyIsLegalAndPinned() {
+        assertTrue("arm must be in KEYS", "arm" in ControlProtocol.KEYS)
+        val cmd = ControlProtocol.parseCommand("""{"t":"key","n":10,"k":"arm"}""")
+        assertTrue(cmd is ControlProtocol.Command.Key)
+        cmd as ControlProtocol.Command.Key
+        assertEquals("arm", cmd.action)
         assertFalse("curtain must NOT be a key", "curtain" in ControlProtocol.KEYS)
         assertNull(ControlProtocol.parseCommand("""{"t":"key","n":10,"k":"curtain"}"""))
     }

@@ -328,6 +328,10 @@ fun ScreenControlScreen(
                     // v1.23.31: the manual un-dim — the same "bright" key
                     // AUTO-UNLOCK sends at the end, as its own quick key.
                     OutlinedButton(onClick = { vm.sendKey("bright") }) { Text("Light (un-dim)") }
+                    // v1.23.63 BLACKOUT: the owner's instant ARM — the
+                    // driven phone goes pure-black + unusable this second
+                    // (a power press on it arms it automatically too).
+                    OutlinedButton(onClick = { vm.armBlackoutNow() }) { Text("⬛ ARM BLACKOUT") }
                 }
                 Text(
                     "TOUCH: tap = tap, drag = swipe.   DRAW: drag = one full stroke " +
