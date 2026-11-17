@@ -51,7 +51,9 @@ class SignalTtlAgreementTest {
         val sentTimes = listOf(
             1_767_000_000_000L,          // a plausible FCM server clock
             System.currentTimeMillis(),  // "now" as a stand-in sentTime
-            86_400_000L,                 // exactly the TTL — still expired
+            86_400_001L,                 // 1 ms past the TTL — expired (the
+                                         // gate is strict >, exactly-TTL is
+                                         // NOT expired; pinned on purpose)
         )
         for (sent in sentTimes) {
             assertTrue("sentTime $sent must expire ts=0", sent - 0L > ttl)
