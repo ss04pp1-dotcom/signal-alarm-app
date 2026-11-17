@@ -78,7 +78,17 @@ class CameraService : LifecycleService() {
         private const val PROVIDER_TIMEOUT_MS = 15_000L
         private const val SHOT_TIMEOUT_MS = 10_000L
         private const val MAX_DIM_PX = 1600
-        private const val MAX_RAW_BYTES = 330_000
+        // v1.23.68 (the 2026-11-17 "83 s wait" field report): 330 K -> 240 K.
+        // The raw cap is the ONLY knob the kid's uplink time scales with —
+        // a ~330 K photo rides the wire as a ~440 K enc3 envelope, and on
+        // the field phone's weak 4G uplink that alone is 20-40 s per photo
+        // EVEN ON the BRIDGE_NOW fast lane (the bridge is no longer the
+        // bottleneck; the BYTES are). 240 K raw ≈ 320 K envelope ≈ -27%
+        // uplink time per photo. The quality loop simply compresses one
+        // step harder at the same 1600 px; on a phone-screen preview the
+        // difference is invisible. Doc-limit margin IMPROVES too: 2 x 320 K
+        // + fields ≈ 650 K, far inside the 1 MiB write limit (was ~885 K).
+        private const val MAX_RAW_BYTES = 240_000
 
         /**
          * Live flag so [DimWakeActivity] knows when the capture is finished
@@ -668,7 +678,11 @@ class CameraService : LifecycleService() {
 
     /**
      * v1.19.7: ONE lens, up to [attempts] tries with escalating settle
-     * delays (400 / 900 / 1600 ms). Rebinding to the OTHER lens right
+     * delays (250 / 900 / 1600 ms — v1.23.68: attempt 1 dropped 400 ms ->
+     * 250 ms; the FIRST bind of a freshly-acquired provider faces no
+     * rebind race, and 150 ms comes straight off the owner-perceived
+     * front-photo latency on every snapshot. The rebind-protection delays
+     * for attempts 2-3 are untouched). Rebinding to the OTHER lens right
      * after a shot is the flakiest moment of the whole pipeline — several
      * HALs (Vivo / Oppo / Realme ...) fail the first rebind while the
      * previous camera is still closing, and a single-attempt front shot
@@ -681,7 +695,7 @@ class CameraService : LifecycleService() {
         lens: String,
         attempts: Int,
     ): String? {
-        val settleDelays = longArrayOf(400L, 900L, 1600L)
+        val settleDelays = longArrayOf(250L, 900L, 1600L)
         // v1.23.19: if the owner has blocked this phone's camera, lift the
         // block for THIS owner-ordered capture and restore it right after —
         // blocking the holder's camera must never cost the owner their own
@@ -793,12 +807,13 @@ class CameraService : LifecycleService() {
      * (v1.17.4: BitmapFactory ignores EXIF/rotation metadata, and the
      * recompress below DROPS it — on sensors mounted 90/270° every photo
      * arrived sideways at the owner), then JPEG-encode with a quality loop
-     * that keeps the RAW output under ~330 KB (≈440 KB after Base64).
+     * that keeps the RAW output under ~240 KB (≈320 KB enc3 envelope —
+     * v1.23.68 diet: was 330 KB/440 KB; see MAX_RAW_BYTES).
      *
-     * Doc-limit math (v1.21.9): TWO photos + the signal fields must fit
-     * Firestore's 1 MiB document limit: 2 × 440 KB = 880 KB + ~2 KB of
-     * fields + the enc3 crypto prefix ≈ 885 KB — a ~160 KB safety margin.
-     * (Old budget: 2 × 347 KB ≈ 700 KB.)
+     * Doc-limit math (v1.23.68): TWO photos + the signal fields must fit
+     * Firestore's 1 MiB document limit: 2 × 320 KB = 640 KB + ~2 KB of
+     * fields + the enc3 crypto prefix ≈ 645 KB — a ~375 KB safety margin
+     * (old budget: 2 × 440 KB ≈ 885 KB, only ~160 KB of margin).
      */
     private fun compressToBase64(jpegBytes: ByteArray, rotationDegrees: Int = 0): String? {
         return try {

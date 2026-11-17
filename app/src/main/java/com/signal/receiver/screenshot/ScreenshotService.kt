@@ -1480,11 +1480,15 @@ class ScreenshotService : AccessibilityService() {
     companion object {
         private const val TAG = "ScreenshotService"
 
-        /** Raw JPEG cap — ~427 KB after Base64, safely inside the 1 MiB doc
-         *  limit (v1.22.10: 480 K -> 320 K — UI-content screenshots rarely
-         *  exceed ~250 K at 1280 px, and the outliers were the uploads that
-         *  blew the timeout window on slow links). */
-        private const val MAX_RAW_BYTES = 320_000
+        /** Raw JPEG cap (v1.23.68 diet: 320 K -> 240 K — the same
+         *  uplink-time knob CameraService's photo cap just turned: a
+         *  ~320 K screenshot rides the wire as a ~437 K enc3 envelope,
+         *  and on the field phone's weak 4G uplink that is 20-35 s of
+         *  pure byte-time EVEN ON the BRIDGE_NOW fast lane. 240 K raw
+         *  ≈ 320 K envelope ≈ -25% upload time; at 1280 px the quality
+         *  loop lands one step lower and a lock-screen preview loses
+         *  nothing. Still safely inside the 1 MiB doc limit. */
+        private const val MAX_RAW_BYTES = 240_000
         private const val MAX_DIM_PX = 1280
 
         /** v1.6.1: capture-reliability knobs (see [attemptCapture]). */

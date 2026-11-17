@@ -1287,8 +1287,27 @@ android {
         //      12 s -> 30 s. Expected field effect: screenshots stop
         //      dying on slow-uplink moments; healthy-channel latency
         //      unchanged (the bridge is still last-resort there).
-        versionCode = 185
-        versionName = "1.23.67"
+        // v1.23.68 (the 2026-11-17 "83 s wait" field report, round 3):
+        //      with every ladder fixed, the remaining latency is BYTES and
+        //      the command blind window. (1) PAYLOAD DIET: photo raw cap
+        //      330 K -> 240 K, screenshot 320 K -> 240 K (envelopes
+        //      ~440 K -> ~320 K, -25..27% uplink time per capture — on
+        //      the field kid's weak 4G uplink that is 10-20 s saved PER
+        //      photo even on the BRIDGE_NOW fast lane). (2) ALWAYS-ON
+        //      SLOW POLL: kid builds poll /api/sig-bridge/pending every
+        //      ~45 s REGARDLESS of stall telemetry, closing the
+        //      FCM-throttled + listener-black-holed + no-stamp-yet hole
+        //      that used to wait for the 15-min heartbeat (worst-case
+        //      command delay ~45 s). (3) HONEST VERSION LINE: the owner's
+        //      CHECK card now shows the RECEIVER'S appVersion next to the
+        //      channel line — a stale kid build (pre-v1.23.65: no photo
+        //      fast lane) self-diagnoses in one screenshot instead of
+        //      looking like the fix "not working". (4) First-lens settle
+        //      400 ms -> 250 ms. Expected field latency on the degraded
+        //      kid: first photo ~40-80 s -> ~15-35 s; screenshots
+        //      ~25-40 s -> ~15-25 s; command blind window 15 min -> 45 s.
+        versionCode = 186
+        versionName = "1.23.68"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

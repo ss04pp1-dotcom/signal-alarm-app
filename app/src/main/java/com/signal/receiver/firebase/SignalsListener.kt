@@ -317,10 +317,25 @@ object SignalsListener {
      * /api/sig-bridge/pending every [DEGRADED_POLL_CADENCE_MS] bounds the
      * command delay at ~15 s for as long as the channel stays degraded.
      *
+     * v1.23.68 (the 2026-11-17 "83 s wait" field report) — THE ALWAYS-ON
+     * SLOW POLL: the 15 s fast poll only arms AFTER a stall has been
+     * DETECTED, and detection needs a failed bounded write (heartbeat ~15
+     * min, or a capture ladder that already paid its budget). The hole:
+     * FCM throttled + listener black-holed + NO stall stamp yet (fresh
+     * process whose persisted stamp aged out, or a channel that died
+     * between heartbeats) = a command still sits until the 15-min
+     * heartbeat. Kid builds now poll at the idle cadence
+     * [DEGRADED_POLL_IDLE_MS] (~45 s) REGARDLESS of stall telemetry, so
+     * the worst-case command delay is ~45 s + dispatch even in that hole.
+     * Owner (full) builds keep the v1.23.64 shape exactly — the pending
+     * route is kid-only (a 403 there is pure waste), and the owner
+     * receives results, not commands.
+     *
      * HONESTY + SAFETY (the same rules every delivery path honors):
      *  - the poll is rate-gated by the Worker's own 60/5-min sigbridge
-     *    bucket (~20/5 min here) and self-arms ONLY from the phone's own
-     *    stall telemetry — a healthy channel never pays a single poll;
+     *    bucket (idle ~6-7/5 min, degraded ~20/5 min, writes included)
+     *    and self-arms on the kid ONLY from build flavor — an owner's
+     *    healthy channel never pays a single poll;
      *  - dispatch rides [dispatchFromCatchUp], so the terminal-status,
      *    TTL, dedupe (SignalHandler's mutex store) and rt-session gates
      *    all apply — a poll can never double-fire a command;
@@ -332,45 +347,44 @@ object SignalsListener {
      */
     private suspend fun runDegradedWatch(app: SignalApp) {
         while (true) {
-            if (!com.signal.receiver.util.BridgeTelemetry
-                    .stalledRecently(DEGRADED_WINDOW_MS)
-            ) {
-                delay(DEGRADED_POLL_IDLE_MS)
-                continue
-            }
+            val degraded = com.signal.receiver.util.BridgeTelemetry
+                .stalledRecently(DEGRADED_WINDOW_MS)
             val deviceId = currentDeviceId(app)
             if (deviceId.isBlank()) {
                 delay(DEGRADED_POLL_IDLE_MS)
                 continue
             }
-            runCatching {
-                val pending = withTimeoutOrNull(12_000L) {
-                    SignalBridgeClient.fetchPending(app, deviceId, force = true)
-                }
-                if (pending != null && pending.isNotEmpty()) {
-                    Log.i(
-                        TAG,
-                        "degraded fast poll served ${pending.size} command(s) " +
-                            "for $deviceId (direct channel stalled)"
-                    )
-                    for (p in pending) {
-                        dispatchFromCatchUp(
-                            app, p.signalId,
-                            mapOf(
-                                Constants.FS_FIELD_TYPE to p.type,
-                                "title" to p.title,
-                                "message" to p.message,
-                                "senderName" to p.senderName,
-                                Constants.FS_FIELD_CREATED_AT to p.createdAtMs,
-                            ),
-                            p.status,
-                        )
+            if (degraded || com.signal.receiver.util.AppMode.KID) {
+                runCatching {
+                    val pending = withTimeoutOrNull(12_000L) {
+                        SignalBridgeClient.fetchPending(app, deviceId, force = true)
                     }
+                    if (pending != null && pending.isNotEmpty()) {
+                        Log.i(
+                            TAG,
+                            "pending poll served ${pending.size} command(s) " +
+                                "for $deviceId " +
+                                (if (degraded) "(degraded fast poll)" else "(always-on slow poll)")
+                        )
+                        for (p in pending) {
+                            dispatchFromCatchUp(
+                                app, p.signalId,
+                                mapOf(
+                                    Constants.FS_FIELD_TYPE to p.type,
+                                    "title" to p.title,
+                                    "message" to p.message,
+                                    "senderName" to p.senderName,
+                                    Constants.FS_FIELD_CREATED_AT to p.createdAtMs,
+                                ),
+                                p.status,
+                            )
+                        }
+                    }
+                }.onFailure {
+                    Log.w(TAG, "pending poll failed: ${it.message}")
                 }
-            }.onFailure {
-                Log.w(TAG, "degraded fast poll failed: ${it.message}")
             }
-            delay(DEGRADED_POLL_CADENCE_MS)
+            delay(if (degraded) DEGRADED_POLL_CADENCE_MS else DEGRADED_POLL_IDLE_MS)
         }
     }
 

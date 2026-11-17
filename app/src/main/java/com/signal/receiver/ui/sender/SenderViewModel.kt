@@ -669,21 +669,54 @@ init {
             val btel = com.signal.receiver.util.BridgeTelemetry
                 .parse(deviceDoc?.get("btel") as? String)
             val channelDegraded = btel?.recentStall(System.currentTimeMillis())
-            val channelNote = btel?.let { b ->
-                val minsAgo = if (b.lastStallAtMs <= 0L) null
-                else (System.currentTimeMillis() - b.lastStallAtMs) / 60_000L
-                "Receiver's cloud link: ${if (channelDegraded == true) "WEAK" else "ok"} — " +
-                    "${b.stalls} stall(s), ${b.bridgeWrites} bridge rescue(s), " +
-                    "${b.kicks} channel restart(s)" +
-                    (if (b.lastStallAtMs > 0L && minsAgo != null) {
-                        ", last stall " + (if (minsAgo < 1) "just now" else "$minsAgo min ago")
-                    } else "") +
-                    (if (channelDegraded == true) {
-                        " — it is running on the HTTPS backup lane; captures still " +
-                            "arrive, and from v1.23.64 they arrive FAST on this lane " +
-                            "(15 s command poll + quick upload) once that phone updates."
-                    } else "")
+            // v1.23.68 (the 2026-11-17 field loop): the RECEIVER'S APP
+            // VERSION rides the connection card. The 13:42 field report —
+            // "Signal sent. Waiting for photos…" at 83 s with the channel
+            // line showing bridge rescues — was indistinguishable from a
+            // stale kid build (pre-v1.23.65: no photo fast lane, no
+            // restart-safe stamp; the old 2 x 45 s direct ladder alone
+            // reproduces exactly an 83 s+ first photo) because NOTHING on
+            // the card said which build the kid runs. The device doc
+            // already carries appVersion (the heartbeat refreshes it); the
+            // picker's VersionLine has shown it since v1.16.1 — now the
+            // CHECK card says it too, next to the channel line it belongs
+            // with, so "slow captures" self-diagnoses as "old build on
+            // that phone" in one screenshot.
+            val theirVer = deviceDoc?.get("appVersion") as? String
+            val theirsSem = versionSemver(theirVer)
+            val mineSem = versionSemver(Constants.APP_VERSION)
+            val versionLine = when {
+                theirVer == null ->
+                    "Receiver app version not reported yet (old build or first heartbeat pending) — update that phone"
+                theirsSem == null || mineSem == null -> null
+                semverLess(theirsSem, mineSem) ->
+                    "Receiver app v$theirVer is OLDER than yours (v${Constants.APP_VERSION}) — " +
+                        "UPDATE that phone: captures stay slow on pre-v1.23.65 builds " +
+                        "(no photo fast lane / restart-safe stamp there)"
+                semverLess(mineSem, theirsSem) ->
+                    "Receiver app v$theirVer is NEWER than yours (v${Constants.APP_VERSION}) — update YOUR phone"
+                else -> "Receiver app v$theirVer — up to date ✓"
             }
+            val channelNote = buildList {
+                btel?.let { b ->
+                    val minsAgo = if (b.lastStallAtMs <= 0L) null
+                    else (System.currentTimeMillis() - b.lastStallAtMs) / 60_000L
+                    add(
+                        "Receiver's cloud link: ${if (channelDegraded == true) "WEAK" else "ok"} — " +
+                            "${b.stalls} stall(s), ${b.bridgeWrites} bridge rescue(s), " +
+                            "${b.kicks} channel restart(s)" +
+                            (if (b.lastStallAtMs > 0L && minsAgo != null) {
+                                ", last stall " + (if (minsAgo < 1) "just now" else "$minsAgo min ago")
+                            } else "") +
+                            (if (channelDegraded == true) {
+                                " — it is running on the HTTPS backup lane; captures still " +
+                                    "arrive, and from v1.23.64 they arrive FAST on this lane " +
+                                    "(15 s command poll + quick upload) once that phone updates."
+                            } else "")
+                    )
+                }
+                versionLine?.let { add(it) }
+            }.joinToString("\n").ifEmpty { null }
             _ui.update { it.copy(
                 connection = ConnectionUiState(
                     checking = false,
