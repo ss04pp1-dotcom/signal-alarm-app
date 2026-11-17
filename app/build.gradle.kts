@@ -1265,8 +1265,18 @@ android {
         //      room). Expected field latency on the degraded phone:
         //      photos ~3-4 MIN -> ~20-40 s; screenshots ~15-25 s ->
         //      ~6-14 s.
-        versionCode = 183
-        versionName = "1.23.65"
+        // v1.23.66: the last-stall STAMP now survives process death
+        //      (SharedPreferences-seeded fast lane — ROM battery savers
+        //      kill the kid process several times a day, and every restart
+        //      used to re-arm NOTHING, so the first capture of each new
+        //      process re-paid the full 45 s + kick + 20 s direct ladder
+        //      on the permanently-degraded BD-NAT channel). Expected
+        //      field latency: the FIRST snapshot/screenshot after every
+        //      process restart drops from ~60-70 s to ~6-14 s on the
+        //      degraded phone; healthy phones are unchanged (the seed
+        //      ages out through the planner's own 20-min window).
+        versionCode = 184
+        versionName = "1.23.66"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

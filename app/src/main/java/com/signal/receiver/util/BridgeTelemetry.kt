@@ -32,6 +32,21 @@ package com.signal.receiver.util
  * channel proactively (before any user-facing ladder has to), and the
  * first direct success clears the streak.
  *
+ * v1.23.66 (restart-safe fast lane): the last-stall STAMP now survives
+ * process death. The 2026-11-16/17 field pattern: the BD-NAT disease is
+ * PERMANENT on the kid phone, but aggressive ROM battery savers kill the
+ * process several times a day — and every restart zeroed lastStallAt, so
+ * the FIRST capture of every new process paid the full DIRECT_LADDER
+ * (45 s stall + kick + 20 s stall + bridge ≈ 68 s) on a channel the dead
+ * process had already proven dead. The heartbeat re-stamps only after
+ * TWO consecutive ~15-min ticks, so the hole stayed open up to ~30 min
+ * after every restart. [installPersistence] injects a load/save pair
+ * (SignalApp wires it to a tiny SharedPreferences file); the stamp is
+ * seeded on install and saved on every noteDirectStall. Counters stay
+ * process-lifetime (they are diagnostics); ONLY the stamp is state the
+ * fast lane keys on. The persisted stamp ages out through the planner's
+ * own 20-min window — no cleanup needed.
+ *
  * PURE COUNTERS ONLY (no Android imports) so the parse/format pair is
  * JVM-testable; the epoch calls are the single android-ish surface
  * (System.currentTimeMillis works on both).
@@ -54,7 +69,11 @@ object BridgeTelemetry {
      *  bounded ladder gate fired). */
     fun noteDirectStall() {
         directStalls.incrementAndGet()
-        lastStallAt.set(System.currentTimeMillis())
+        val stamp = System.currentTimeMillis()
+        lastStallAt.set(stamp)
+        // v1.23.66: keep the restart-safe copy fresh — the NEXT process
+        // seeds its fast lane from this stamp (see installPersistence).
+        persistStamp(stamp)
     }
 
     fun noteKick() {
@@ -71,6 +90,40 @@ object BridgeTelemetry {
     /** The heartbeat's direct write landed — the channel is alive again. */
     fun noteHeartbeatDirectSuccess() {
         consecutiveHeartbeatStalls.set(0)
+    }
+
+    // ------------------------------------------------------------------
+    // v1.23.66 — the restart-safe stall stamp (injected persistence).
+    // ------------------------------------------------------------------
+
+    /** Best-effort disk saver injected by SignalApp (SharedPreferences).
+     *  Null until [installPersistence] — production code paths never
+     *  depend on it being present. */
+    @Volatile private var saveStampHook: ((Long) -> Unit)? = null
+
+    /**
+     * Seed this process's stall memory from persistent storage. Called
+     * ONCE from SignalApp.onCreate, BEFORE any ladder can run. Seed-only:
+     * a persisted stamp NEVER overwrites a fresher in-memory one (the
+     * process may have detected a stall before the install site ran —
+     * CrashGuard-adjacent early paths cannot stall-detect today, but the
+     * invariant is cheap and future-proof). Both hooks are optional; a
+     * null loader (or a load failure) simply leaves memory-only behavior
+     * — the v1.23.65 semantics, never worse.
+     */
+    fun installPersistence(loadStamp: (() -> Long?)?, saveStamp: ((Long) -> Unit)?) {
+        saveStampHook = saveStamp
+        if (loadStamp != null && lastStallAt.get() == 0L) {
+            runCatching { loadStamp() }.getOrNull()?.let { persisted ->
+                if (persisted > 0L) lastStallAt.set(persisted)
+            }
+        }
+    }
+
+    /** Best-effort persist of the stamp — never throws into a stall
+     *  detector that runs inside sensitive ladders. */
+    private fun persistStamp(stampMs: Long) {
+        saveStampHook?.let { hook -> runCatching { hook(stampMs) } }
     }
 
     /**
@@ -108,13 +161,16 @@ object BridgeTelemetry {
         millisSinceLastStall(System.currentTimeMillis())
 
     /** TEST-ONLY: zero every counter (the object is a process-lifetime
-     *  singleton in production; tests need a clean slate per case). */
+     *  singleton in production; tests need a clean slate per case). Also
+     *  detaches the injected persistence so one test's hooks can never
+     *  leak into the next case. */
     fun resetForTests() {
         bridgeWrites.set(0)
         directStalls.set(0)
         kicks.set(0)
         lastStallAt.set(0L)
         consecutiveHeartbeatStalls.set(0)
+        saveStampHook = null
     }
 
     /** The wire form for the device doc's btel field. */

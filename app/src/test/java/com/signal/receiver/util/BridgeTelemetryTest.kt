@@ -96,4 +96,88 @@ class BridgeTelemetryTest {
         BridgeTelemetry.resetForTests()
         assertNull(BridgeTelemetry.millisSinceLastStall(System.currentTimeMillis()))
     }
+
+    /**
+     * v1.23.66 — the restart-safe stamp. A fresh process seeds its stall
+     * memory from the injected loader (the SharedPreferences hook SignalApp
+     * installs), noteDirectStall persists through the injected saver, the
+     * seed never overwrites a fresher in-memory stamp, a throwing hook is
+     * swallowed, and resetForTests detaches everything.
+     */
+    @Test
+    fun persistedStampSeedsAFreshProcessAndNoteDirectStallSaves() {
+        BridgeTelemetry.resetForTests()
+        // A dead process left a stamp 5 min ago; the new process seeds it
+        // and the capture planner sees exactly that age (>= 5 min, well
+        // inside the 20-min window — a range, since the wall clock may
+        // tick between the stamp and the read).
+        val fiveMinAgo = System.currentTimeMillis() - 5 * 60_000L
+        BridgeTelemetry.installPersistence(loadStamp = { fiveMinAgo }, saveStamp = null)
+        val seededAge = BridgeTelemetry.millisSinceLastStall(System.currentTimeMillis())
+        assertNotNull(seededAge)
+        assertTrue("seeded age $seededAge", seededAge!! >= 5 * 60_000L && seededAge < 6 * 60_000L)
+
+        // A stall detected NOW persists through the saver (the value a
+        // restart would seed from) and keeps memory authoritative.
+        var saved: Long? = null
+        BridgeTelemetry.installPersistence(loadStamp = { fiveMinAgo }, saveStamp = { saved = it })
+        BridgeTelemetry.noteDirectStall()
+        assertNotNull(saved)
+        assertTrue(saved!! > 0L)
+        val stampNow = BridgeTelemetry.parse(BridgeTelemetry.snapshot())!!.lastStallAtMs
+        assertEquals(stampNow, saved)
+
+        // Seed-only: installing an OLDER persisted stamp after a fresher
+        // in-memory one never rewinds the memory (the fresh detection wins).
+        BridgeTelemetry.installPersistence(loadStamp = { fiveMinAgo }, saveStamp = null)
+        assertEquals(stampNow, BridgeTelemetry.parse(BridgeTelemetry.snapshot())!!.lastStallAtMs)
+
+        // A loader that THROWS (corrupt prefs) on a FRESH process leaves
+        // the v1.23.65 memory-only semantics — no stamp, no crash.
+        BridgeTelemetry.resetForTests()
+        BridgeTelemetry.installPersistence(
+            loadStamp = { throw IllegalStateException("prefs blew up") },
+            saveStamp = null,
+        )
+        assertNull(BridgeTelemetry.millisSinceLastStall(System.currentTimeMillis()))
+
+        // Detach: a saver installed BEFORE resetForTests never fires
+        // AFTER it — one test's hooks can never leak into the next case.
+        var fired = false
+        BridgeTelemetry.installPersistence(loadStamp = null, saveStamp = { fired = true })
+        BridgeTelemetry.resetForTests()
+        BridgeTelemetry.noteDirectStall()
+        assertFalse(fired)
+    }
+
+    /**
+     * v1.23.66 — the degraded verdict itself survives a simulated restart:
+     * seed from a 5-min-old stamp (as a fresh process would) and the
+     * planner's fast lane is armed WITHOUT any in-process stall detection.
+     */
+    @Test
+    fun seededStampArmsTheFastLaneLikeAFreshDetection() {
+        BridgeTelemetry.resetForTests()
+        val fiveMinAgo = System.currentTimeMillis() - 5 * 60_000L
+        BridgeTelemetry.installPersistence(loadStamp = { fiveMinAgo }, saveStamp = null)
+        // stalledRecently (the degraded pending poll's arm) ...
+        assertTrue(BridgeTelemetry.stalledRecently(20 * 60_000L))
+        // ... and millisSinceLastStall + the planner agree on PROBE lane,
+        // exactly as if the stall had been detected by THIS process.
+        val age = BridgeTelemetry.millisSinceLastStall(System.currentTimeMillis())
+        assertNotNull(age)
+        assertEquals(
+            CaptureUploadPlanner.Mode.PROBE_THEN_BRIDGE,
+            CaptureUploadPlanner.mode(age),
+        )
+        // A seed inside the 3-min skip-probe window goes straight to the
+        // bridge — the BRIDGE_NOW verdict a fresh detection would earn.
+        val twoMinAgo = System.currentTimeMillis() - 2 * 60_000L
+        BridgeTelemetry.resetForTests()
+        BridgeTelemetry.installPersistence(loadStamp = { twoMinAgo }, saveStamp = null)
+        assertEquals(
+            CaptureUploadPlanner.Mode.BRIDGE_NOW,
+            CaptureUploadPlanner.mode(BridgeTelemetry.millisSinceLastStall(System.currentTimeMillis())),
+        )
+    }
 }

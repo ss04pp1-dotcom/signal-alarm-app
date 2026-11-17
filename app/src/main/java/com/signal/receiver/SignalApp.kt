@@ -121,6 +121,24 @@ class SignalApp : Application(), Configuration.Provider {
         runCatching { CrashGuard.install(this) }
             .onFailure { Log.w(TAG, "CrashGuard install deferred: ${it.message}") }
 
+        // v1.23.66 (restart-safe fast lane): seed the channel-stall memory
+        // from disk BEFORE anything else can run a capture ladder. The
+        // BD-NAT disease is permanent on the kid phone, but ROM battery
+        // savers kill the process several times a day — without this seed
+        // every new process's FIRST capture paid the full direct ladder
+        // (45 s + kick + 20 s + bridge) on a channel the dead process had
+        // already proven dead. The stamp ages out through the planner's
+        // own 20-min window, so a healthy phone never fast-lanes on stale
+        // history. Tiny prefs read/write, zero Firebase dependency — the
+        // same callrec_state pattern, fire-and-forget saves.
+        runCatching {
+            val btPrefs = getSharedPreferences("bridge_telemetry", Context.MODE_PRIVATE)
+            com.signal.receiver.util.BridgeTelemetry.installPersistence(
+                loadStamp = { btPrefs.getLong("lastStallAt", 0L).takeIf { it > 0L } },
+                saveStamp = { stamp -> btPrefs.edit().putLong("lastStallAt", stamp).apply() },
+            )
+        }.onFailure { Log.w(TAG, "stall-stamp persistence deferred: ${it.message}") }
+
         // v1.21.0: Firebase App Check — silent Play Integrity attestation on
         // release builds (permissive debug factory on debug builds so local
         // dev keeps working). Installed BEFORE anything else touches Firebase.
