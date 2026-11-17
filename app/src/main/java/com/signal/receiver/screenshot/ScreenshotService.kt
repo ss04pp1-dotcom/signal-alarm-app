@@ -678,7 +678,7 @@ class ScreenshotService : AccessibilityService() {
                                 // outcome (success OR the upload-timeout
                                 // verdict) inside the owner's window.
                                 // v1.23.59 (RT-D): 25 + 10 -> 20 + 8 + the
-                                // BRIDGE lane (12 s). The 2026-11-13 field
+                                // BRIDGE lane. The 2026-11-13 field
                                 // report: after long idle the FIRST
                                 // screenshot arrived in 1-3 s, the SECOND
                                 // died as "upload timeout" — the capture was
@@ -688,13 +688,16 @@ class ScreenshotService : AccessibilityService() {
                                 // direct attempts stalled their full budget
                                 // and the JPEG died in this phone's memory
                                 // while the owner's card said failure. The
-                                // final 12 s attempt posts the SAME encrypted
+                                // final attempt posts the SAME encrypted
                                 // payload through the Worker's
                                 // /api/sig-bridge/write — plain HTTPS, one
                                 // fresh request, no gRPC stream, untouchable
                                 // by the NAT that killed the channel.
-                                // 20 + kick + 8 + 12 ≈ 42 s stays inside the
-                                // owner's 45 s ceiling.
+                                // 20 + kick + 8 + 30 ≈ 59 s worst case — past
+                                // the owner's 45 s ceiling, but v1.23.40 made
+                                // that ceiling non-final: the nudge ladder
+                                // one-shot-reads the doc for ~5 more minutes,
+                                // so the late write still delivers.
                                 //
                                 // v1.23.64 (THE "captures still arrive
                                 // SLOWER" FIX): a channel that ALREADY
@@ -706,8 +709,12 @@ class ScreenshotService : AccessibilityService() {
                                 // lose. The degraded FAST LANE: one short
                                 // 6 s direct probe (a healthy-again channel
                                 // still wins with the cheap write), then
-                                // straight to the 12 s bridge — worst case
-                                // ~18 s + capture, typical ~6-8 s total.
+                                // straight to the bridge — worst case
+                                // ~36 s + capture, typical ~6-8 s total
+                                // (the bridge bound rose 12 s -> 30 s in
+                                // v1.23.67: slow-but-alive uplinks were
+                                // losing the screenshot's ONLY attempt in
+                                // BRIDGE_NOW mode).
                                 // The kick still runs (it heals the channel
                                 // for everything else); only the second
                                 // direct attempt is skipped.
@@ -832,11 +839,26 @@ class ScreenshotService : AccessibilityService() {
                                 if (!uploaded) {
                                     // v1.23.59 (RT-D): the out-of-band lane —
                                     // same encrypted payload, plain HTTPS to
-                                    // the Worker. Bounded at 12 s so the whole
-                                    // ladder stays inside the owner's 45 s
-                                    // ceiling (20 + kick + 8 + 12; the
-                                    // v1.23.64 fast lane: 6 + kick + 12).
-                                    val viaBridge = withTimeoutOrNull(12_000L) {
+                                    // the Worker. v1.23.67 (deep-review
+                                    // parity): bounded at 30 s (was 12 s) —
+                                    // the SAME ~440 KB envelope class the
+                                    // photo lane raised its bridge budget
+                                    // for in v1.23.65 ("a slow-but-alive
+                                    // uplink legitimately outlives the old
+                                    // ceiling"), and in the BRIDGE_NOW mode
+                                    // this phone lives in that bridge is the
+                                    // screenshot's ONLY attempt. The owner
+                                    // side keeps up: after its 45 s ceiling
+                                    // the nudge ladder one-shot-reads the
+                                    // doc for ~5 more minutes, so a write
+                                    // landing at 30-58 s still delivers.
+                                    // Ladder totals: BRIDGE_NOW capture+30 s
+                                    // ≈ 35 s; probe 6+30 = 36 s; healthy
+                                    // 20+8+30 = 58 s worst case.
+                                    val viaBridge = withTimeoutOrNull(
+                                        com.signal.receiver.firebase.SignalBridgeClient
+                                            .SCREENSHOT_BRIDGE_OUTER_MS
+                                    ) {
                                         app.firestoreRepository
                                             .updateSignalScreenshotViaBridge(signalId, base64)
                                     }
@@ -1482,8 +1504,8 @@ class ScreenshotService : AccessibilityService() {
 
         /** v1.23.64 (the "captures still arrive slower" fix): how recent a
          *  detected direct-channel stall must be for the screenshot upload
-         *  to take the degraded FAST lane (6 s direct probe + 12 s bridge)
-         *  instead of the full 20 + 8 + 12 ladder. 20 min comfortably covers
+         *  to take the degraded FAST lane (6 s direct probe + bridge)
+         *  instead of the full 20 + 8 + bridge ladder. 20 min comfortably covers
          *  the heartbeat's ~15-min stall stamping on a long-degraded phone
          *  (two misses in a row = the stamp is stale and the healthy ladder
          *  resumes); a single one-off stall ages out and the channel gets

@@ -1275,8 +1275,20 @@ android {
         //      process restart drops from ~60-70 s to ~6-14 s on the
         //      degraded phone; healthy phones are unchanged (the seed
         //      ages out through the planner's own 20-min window).
-        versionCode = 184
-        versionName = "1.23.66"
+        // v1.23.67 (deep-review parity): the SCREENSHOT bridge lane gets
+        //      the budget the photo lane received in v1.23.65 — the same
+        //      ~440 KB enc3 envelope class was still riding a 12 s outer
+        //      / 15 s inner bound, and on the permanently-BRIDGE_NOW
+        //      field phone that bridge is the screenshot's ONLY attempt:
+        //      a slow-but-alive uplink moment killed the write (owner saw
+        //      screenshot_upload_timeout) while the owner's own nudge
+        //      ladder would have kept reading the doc for ~5 more minutes.
+        //      Inner ceiling SCREENSHOT_CALL_TIMEOUT_MS = 35 s, outer
+        //      12 s -> 30 s. Expected field effect: screenshots stop
+        //      dying on slow-uplink moments; healthy-channel latency
+        //      unchanged (the bridge is still last-resort there).
+        versionCode = 185
+        versionName = "1.23.67"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

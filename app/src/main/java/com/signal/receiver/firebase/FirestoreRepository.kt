@@ -1659,8 +1659,10 @@ class FirestoreRepository(
      * channel. The 2026-11-13 field report: capture completes in 1-3 s,
      * then 25 s stall -> kick -> 10 s stall -> screenshot_upload_timeout
      * — the JPEG died in the kid's memory while the owner's card showed
-     * failure. This lane is the LAST attempt inside the owner's 45 s
-     * ceiling (direct 20 s + kick + 8 s + bridge 12 s).
+     * failure. v1.23.67: the bridge bound rose to 30 s (see
+     * SCREENSHOT_CALL_TIMEOUT_MS) — the owner's nudge ladder keeps
+     * reading the doc well past its 45 s ceiling, so the slower
+     * last-resort lane still delivers.
      */
     suspend fun updateSignalScreenshotViaBridge(signalId: String, rawBase64: String): Result<Unit> {
         PayloadCrypto.awaitRealKey()
@@ -1668,6 +1670,13 @@ class FirestoreRepository(
         return SignalBridgeClient.writeSignal(
             SignalApp.get(), signalId,
             mapOf("screenshotBase64" to payload, "status" to "delivered"),
+            // v1.23.67 (deep-review parity): the screenshot lane's RAISED
+            // whole-call ceiling — the same ~440 KB envelope class the photo
+            // lane raised PHOTO_CALL_TIMEOUT_MS for in v1.23.65. The 15 s
+            // default killed slow-but-alive-uplink writes at the inner
+            // ceiling; ScreenshotService's outer bound moves to 30 s with
+            // this ceiling just above it.
+            SignalBridgeClient.SCREENSHOT_CALL_TIMEOUT_MS,
         )
     }
 

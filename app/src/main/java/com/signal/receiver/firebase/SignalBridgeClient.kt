@@ -68,6 +68,36 @@ object SignalBridgeClient {
     const val PHOTO_CALL_TIMEOUT_MS = 40_000L
 
     /**
+     * v1.23.67 (deep-review parity): the SCREENSHOT bridge's raised
+     * whole-call ceiling — the photo lane's DA-3 reasoning applied to the
+     * same-size sibling. A ~320 KB raw screenshot lands as a ~440 KB
+     * enc3 envelope, the exact payload class PHOTO_CALL_TIMEOUT_MS was
+     * raised for ("on a slow-but-alive uplink that legitimately outlives
+     * the 15 s default"); yet the screenshot lane kept the 15 s default
+     * inner ceiling and ScreenshotService bounded the outer call at 12 s.
+     * On the field kid phone the planner's BRIDGE_NOW verdict is the
+     * PERMANENT state (the BD-NAT disease), so that 12 s bridge is the
+     * screenshot's ONLY attempt — a slow-uplink moment killed the write
+     * while the owner's nudge ladder (v1.23.40) would have kept reading
+     * the doc for ~5 more minutes. The inner ceiling now sits ABOVE the
+     * service's 30 s outer bound; the writeTimeout gap-bound (30 s of
+     * zero progress) still catches the black-holed NAT class.
+     */
+    const val SCREENSHOT_CALL_TIMEOUT_MS = 35_000L
+
+    /**
+     * v1.23.67: the screenshot ladder's OUTER bound (what ScreenshotService
+     * wraps its bridge call in — the photo lane's 45 s outer twin, one size
+     * down). Kept NEXT TO its inner ceiling so the two can never drift
+     * apart again: the inner ([SCREENSHOT_CALL_TIMEOUT_MS]) must stay
+     * ABOVE this outer, or the transport's callTimeout becomes the
+     * effective killer and the ladder's budget is a lie (the exact
+     * regression class the v1.23.65 photo fix documented). Pinned by the
+     * JVM ScreenshotBridgeBudgetTest.
+     */
+    const val SCREENSHOT_BRIDGE_OUTER_MS = 30_000L
+
+    /**
      * v1.23.59: one row of /api/sig-bridge/pending — exactly the fields
      * SignalsListener's parse + dispatch funnel consume. [createdAtMs] is
      * the doc's createdAt as epoch millis (parsed from the Worker's
