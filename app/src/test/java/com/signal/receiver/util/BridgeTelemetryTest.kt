@@ -27,7 +27,17 @@ class BridgeTelemetryTest {
         BridgeTelemetry.noteDirectStall()
         // A fresh stall is inside every window >= 1 ms.
         assertTrue(BridgeTelemetry.stalledRecently(20 * 60_000L))
-        assertTrue(BridgeTelemetry.stalledRecently(1L))
+        // v1.23.67 (CI flake, run 44004457800): the literal 1 ms window
+        // here is TWO separate clock reads — noteDirectStall() stamps
+        // System.currentTimeMillis() internally and stalledRecently()
+        // re-reads it, and a loaded CI runner can easily burn a full
+        // millisecond between the two (that is exactly what failed this
+        // suite on an otherwise-healthy change). 250 ms keeps the
+        // semantics — "a fresh stall counts in any nonzero window" —
+        // without the race; the EXACT boundary math (age == window,
+        // negative ages count as fresh) stays pinned deterministically
+        // by millisSinceLastStall(nowMs) with its injected clock below.
+        assertTrue(BridgeTelemetry.stalledRecently(250L))
         // A zero-width window never counts (last > 0 but now-last < 0 is
         // false for window 0).
         assertFalse(BridgeTelemetry.stalledRecently(0L))
