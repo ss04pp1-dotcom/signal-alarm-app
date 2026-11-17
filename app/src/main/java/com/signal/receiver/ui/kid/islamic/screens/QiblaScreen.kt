@@ -142,7 +142,7 @@ fun QiblaScreen(onBack: (() -> Unit)? = null) {
                             // took mod-360 of the rotation, but a Float that
                             // grows for hours loses precision until the
                             // smoothing itself starts to jitter.
-                            azimuthDeg = ((prev + 0.25f * d) % 360f + 360f) % 360f
+                            azimuthDeg = (((prev + 0.25f * d.toFloat()) % 360f) + 360f) % 360f
                         } ?: run { azimuthDeg = az }
                     }
                 }

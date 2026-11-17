@@ -680,6 +680,21 @@ object SignalsListener {
                 com.signal.receiver.realtime.RealtimeSignaling.readSessionDocStatus(sid)
             }.getOrNull()
             when (sess) {
+                // v1.23.70: the read itself THREW (runCatching -> null) — the
+                // old `else -> return` shape; a hard read failure is not the
+                // poll-stall Unknown case, so it stays a conservative skip
+                // when the signal is past the optimistic window (and the
+                // young case falls through to the optimistic dispatch
+                // below, same as Unknown).
+                null -> {
+                    val age = com.signal.receiver.util.SignalClock.nowMs() - signal.createdAt
+                    if (age > youngOptimisticMs) return
+                    Log.i(
+                        TAG,
+                        "rt_ signal ${signal.signalId}: session read THREW and " +
+                            "${age / 1000}s old — young, dispatching optimistically (v1.23.70)",
+                    )
+                }
                 is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Found ->
                     if (sess.status == "failed" || sess.status == "stop") return
                 is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Missing -> return
