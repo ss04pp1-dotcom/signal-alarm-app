@@ -1347,8 +1347,27 @@ android {
         //      evicted, and the trail-append RMW is serialized. Tests:
         //      +2 JVM suites (StabilityBudgetTest, PendingAudioLegacyGate
         //      Test) pinning the new budgets and the ASCII gate.
-        versionCode = 188
-        versionName = "1.23.70"
+        // v1.23.71 (audit skip-list closure — "shob complete koro"): the
+        //      two findings deliberately parked in v1.23.70 as by-design
+        //      are now fixed too, because each hid a real dishonesty.
+        //      (1) MediaKeyStore error-vs-empty: /api/key answering 5xx
+        //      used to be flattened into "no keys", which made the OWNER's
+        //      ensureAllKeys return TRUE on a refused Worker — the key
+        //      ring looked ensured when it wasn't. Non-200 now throws, so
+        //      every caller gets the honest Result.failure (same
+        //      retry-next-tick behavior, truthful signal; the kid's
+        //      enc2/enc1 launch fallback is untouched). (2) Worker push
+        //      lane createdAt fallback: a signals doc with a missing or
+        //      unparseable createdAt used to push ts=Date.now() — the FCM
+        //      lane fabricated freshness for a doc the catch-up lane
+        //      (v1.23.47: age-unknown = expired) would have refused. Both
+        //      lanes now agree: ts=0, the app's expiry gate drops it.
+        //      Legit docs never reach either arm (serverTimestamp since
+        //      v1.23.51; the bridge lanes stamp nowIso). The rules
+        //      hygiene edit (isKid/myDid Map.get) rides the same
+        //      v1.23.71 test-gated deploy_rules=true pass.
+        versionCode = 189
+        versionName = "1.23.71"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

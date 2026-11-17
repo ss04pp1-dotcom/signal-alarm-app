@@ -4168,6 +4168,15 @@ export default {
       }
 
       const createdAtMs = signal.createdAt ? Date.parse(signal.createdAt) : NaN;
+      // v1.23.71 (audit follow-through): a doc whose createdAt is missing or
+      // unparseable gets ts=0 — the app's own v1.23.47 verdict ("a doc whose
+      // age cannot be judged is EXPIRED", Signal.isExpired) drops it on the
+      // catch-up lane, and the FCM lane's expiry check (sentTime - 0 > TTL)
+      // now agrees instead of fabricating Date.now() freshness for a doc the
+      // Firestore read path would have refused. Every legit signals doc is
+      // createdAt-stamped (serverTimestamp since v1.23.51, nowIso on the
+      // bridge lanes), so only hostile/legacy writes can reach this arm.
+      const tsForPush = Number.isFinite(createdAtMs) ? createdAtMs : 0;
       const fcmRes = await fetch(
         'https://fcm.googleapis.com/v1/projects/' + encodeURIComponent(pid) + '/messages:send',
         {
@@ -4186,7 +4195,7 @@ export default {
                 title: String(signal.title || ''),
                 message: String(signal.message || ''),
                 sender: String(signal.senderName || signal.senderUid || ''),
-                ts: String(Number.isFinite(createdAtMs) ? createdAtMs : Date.now()),
+                ts: String(tsForPush),
               },
             },
           }),

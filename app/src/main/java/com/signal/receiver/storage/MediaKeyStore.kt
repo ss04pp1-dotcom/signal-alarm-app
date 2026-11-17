@@ -165,7 +165,9 @@ class MediaKeyStore(
     /**
      * OWNER phone: fetch did=all in one call (get-or-creates a key for every
      * device doc on the Worker) and register each as a decode-only key.
-     * Safe to call repeatedly; a no-op while offline (next tick retries).
+     * Safe to call repeatedly; offline or 5xx returns Result.failure
+     * (next tick retries) — v1.23.71: a refused Worker no longer reports
+     * success the way the flattened empty-map used to.
      */
     suspend fun ensureAllKeys(): Result<Boolean> = runCatching {
         // v1.23.33 (audit L-67): load + merge + persist now run INSIDE the
@@ -317,8 +319,21 @@ class MediaKeyStore(
                 attachAuthHeaders(conn)
                 val code = conn.responseCode
                 if (code != 200) {
-                    Log.w(TAG, "/api/key responded $code — keys deferred this tick")
-                    return@withContext FetchedKeys(emptyMap())
+                    // v1.23.71 (audit follow-through): a non-200 is an ERROR,
+                    // not "no keys". The old flattening into an empty map made
+                    // ensureAllKeys return TRUE on a 5xx — the owner phone
+                    // believed its key ring was ensured when the Worker had
+                    // just refused, and the revalidation path logged the same
+                    // "deferred" line as an offline phone. Throwing routes
+                    // every caller down the honest Result.failure path
+                    // (SignalApp logs "deferred", SenderCaptureController
+                    // still retries the decode once, the kid falls back to
+                    // the enc2/enc1 generations for this launch) — exactly
+                    // the same retry-next-tick behavior, now with a truthful
+                    // signal. A 200 whose JSON simply carries no usable key
+                    // entry STILL returns empty — that is the genuine
+                    // "no keys" verdict and keeps its old meaning.
+                    throw IllegalStateException("/api/key responded $code")
                 }
                 // v1.23.57 (full audit F-9): close the response-body reader
                 // (readText does NOT close it; disconnect only releases the
