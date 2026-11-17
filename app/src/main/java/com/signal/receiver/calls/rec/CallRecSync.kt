@@ -71,9 +71,39 @@ object CallRecSync {
                 val alreadyOwned = OwnerCallRecStore.audioFile(app, meta.recId) != null
                 if (alreadyOwned) {
                     // Held locally; finish the interrupted cloud wipe.
+                    // v1.23.69 (stability round): count the wipe only when
+                    // it SUCCEEDED — deleteCallRecDocs keeps the meta
+                    // anchor on partial failure (by design, so the next
+                    // pass re-wipes via this same path), and the old
+                    // unconditional cleanedOnly++ overstated the owner's
+                    // success counters for exactly those failed wipes.
+                    if (app.firestoreRepository.deleteCallRecDocs(
+                            meta.recId, meta.chunkCount
+                        ).isSuccess
+                    ) {
+                        cleanedOnly++
+                        Log.i(TAG, "cleaned leftover cloud docs for ${meta.recId}")
+                    } else {
+                        waiting++
+                        Log.w(TAG, "leftover cloud docs for ${meta.recId} refused to wipe — retrying next pass")
+                    }
+                    return@runCatching
+                }
+                // v1.23.69 (stability round): a meta whose chunkCount is
+                // <= 0 while it claims bytes is a lying/corrupt anchor
+                // (the kid only ever writes a meta after >= 1 chunk) —
+                // the assemble loop below would build an EMPTY buffer,
+                // the byte-verify would fail forever, and the pass would
+                // re-probe this garbage on every sync until the sun
+                // burns out. Say it loudly and take the cloud copy out.
+                if (meta.chunkCount <= 0 && meta.bytes > 0) {
+                    Log.w(
+                        TAG,
+                        "${meta.recId}: meta claims ${meta.bytes} B in ${meta.chunkCount} chunk(s) — " +
+                            "corrupt anchor, deleting the cloud copy"
+                    )
                     app.firestoreRepository.deleteCallRecDocs(meta.recId, meta.chunkCount)
-                    cleanedOnly++
-                    Log.i(TAG, "cleaned leftover cloud docs for ${meta.recId}")
+                    decodeFailures++
                     return@runCatching
                 }
 
@@ -98,7 +128,14 @@ object CallRecSync {
                 }
 
                 // Fetch + decrypt every chunk. Any miss = not ready yet.
-                val buffer = ByteArrayOutputStream(meta.bytes.toInt().coerceAtLeast(1024))
+                // v1.23.69 (stability round): the initial allocation is
+                // CLAMPED — meta.bytes arrives from the wire (a lying or
+                // torn meta could name 64 MB) and ByteArrayOutputStream
+                // would commit it up-front; the cap-math honest case (~14
+                // MB) still grows through normal BAOS doubling.
+                val buffer = ByteArrayOutputStream(
+                    meta.bytes.toInt().coerceIn(1024, 4 * 1024 * 1024)
+                )
                 var ok = true
                 for (seq in 0 until meta.chunkCount.coerceIn(0, com.signal.receiver.util.CallRec.CALLREC_MAX_CHUNKS)) {
                     val payload = withTimeoutOrNull(CHUNK_TIMEOUT_MS) {

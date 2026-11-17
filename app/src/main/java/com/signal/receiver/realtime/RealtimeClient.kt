@@ -2862,14 +2862,21 @@ class RealtimeClient(private val context: Context) {
     // ----------------------------------------------------------------
     // v1.23.20 (POWER & KEEP-ALIVE): owner-side session power.
     //
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
+    // v1.23.69 (stability round): @Volatile + atomic generation — the
+    // service got this in v1.23.57/R-7 but the client never did. These
+    // fields are release-then-reassigned from the caller's thread
+    // (start), the IO renewer, and the teardown path (WebRTC/main/IO):
+    // a stale read on release could miss the renewer's fresh lock
+    // (leaking a HELD lock until its 5-min window) and a lost counter
+    // update let a stale timer release the LIVE session's Wi-Fi lock.
+    @Volatile private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile private var wifiLock: WifiManager.WifiLock? = null
     // v1.23.33 (audit L-01, CI compile fix): WifiLock has NO timeout
     // overload (unlike WakeLock.acquire(ms)) — the delayed release is a
     // Handler callback guarded by a generation counter so a session that
     // was released and re-acquired inside the window never has its NEW
     // lock stolen by the OLD timer.
-    private var wifiLockGeneration = 0
+    private val wifiLockGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     private val wifiTimeoutHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     /** v1.23.53 (RT-B): the owner-side power renewer — re-takes the CPU
@@ -2911,10 +2918,10 @@ class RealtimeClient(private val context: Context) {
             // generation-guarded callback; v1.23.53: the renewer pushes it
             // forward one RT_LOCK_WINDOW_MS at a time — a crashed process
             // still loses it within one window.
-            wifiLockGeneration++
-            val gen = wifiLockGeneration
+            wifiLockGeneration.incrementAndGet()
+            val gen = wifiLockGeneration.get()
             wifiTimeoutHandler.postDelayed({
-                if (gen == wifiLockGeneration) {
+                if (gen == wifiLockGeneration.get()) {
                     runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
                 }
             }, Realtime.RT_LOCK_WINDOW_MS)
@@ -2947,10 +2954,10 @@ class RealtimeClient(private val context: Context) {
             ).apply { acquire(Realtime.RT_LOCK_WINDOW_MS) }
         }.onFailure { Log.w(TAG, "owner wake lock renew failed: ${it.message}") }
         runCatching {
-            wifiLockGeneration++
-            val gen = wifiLockGeneration
+            wifiLockGeneration.incrementAndGet()
+            val gen = wifiLockGeneration.get()
             wifiTimeoutHandler.postDelayed({
-                if (gen == wifiLockGeneration) {
+                if (gen == wifiLockGeneration.get()) {
                     runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
                 }
             }, Realtime.RT_LOCK_WINDOW_MS)
@@ -2972,7 +2979,7 @@ class RealtimeClient(private val context: Context) {
         powerRenewer = null
         // Cancel any pending wifi timeout callback — the session is ending
         // NOW; the lock below is released here, not by a stale timer.
-        wifiLockGeneration++
+        wifiLockGeneration.incrementAndGet()
         wifiTimeoutHandler.removeCallbacksAndMessages(null)
         runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
         wakeLock = null

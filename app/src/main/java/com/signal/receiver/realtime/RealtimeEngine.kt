@@ -419,8 +419,17 @@ class RealtimeEngine(
 
     /** Build everything and create the SDP offer (delivered via callbacks). */
     fun start() {
-        executor.execute {
-            if (stopped) return@execute
+        // v1.23.69 (stability round): the last unguarded enqueue. A stop()
+        // that wins the buildEngine -> .also { start() } race (session
+        // finally answering a late FAILED) can complete the executor
+        // shutdown BEFORE this executes — the bare execute() then threw
+        // RejectedExecutionException on the CALLER's thread, which on the
+        // relay-retry path is a WebRTC native thread (outside every
+        // coroutine + CrashGuard layer: uncaught, process-fatal). post()
+        // swallows the rejection exactly like onRemoteAnswer /
+        // onRemoteCandidate / every other late callback already do.
+        post {
+            if (stopped) return@post
             runCatching {
                 PeerConnectionFactory.initialize(
                     PeerConnectionFactory.InitializationOptions.builder(context)
@@ -904,7 +913,14 @@ class RealtimeEngine(
                 if (sent) return
             }
         }
-        sendText(text)
+        // v1.23.69 (stability round): "rtc" refused or clogged — the
+        // fallback "rt" is the SAME SCTP association, so it inherits the
+        // congestion; when it refuses too, say so instead of losing the
+        // message silently (the owner's re-send + cmdAckMemory make a
+        // dropped ack safe, but the stall should be visible in the log).
+        if (!sendText(text)) {
+            Log.w(TAG, "control text dropped: both rtc and rt refused (${text.length} chars)")
+        }
     }
 
     /**
@@ -1502,12 +1518,26 @@ class RealtimeEngine(
         }
     }
 
-    private fun sendText(message: String) {
-        val dc = dataChannel ?: return
-        if (dc.state() != DataChannel.State.OPEN) return
-        runCatching {
-            dc.send(DataChannel.Buffer(ByteBuffer.wrap(message.toByteArray(Charsets.UTF_8)), false))
-        }
+    private fun sendText(message: String): Boolean {
+        val dc = dataChannel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        // v1.23.69 (stability round): dc.send() returns FALSE when the
+        // send buffer refuses the message (clogged SCTP association) —
+        // the old code discarded the result, so ugrec chunks,
+        // ctl_ok/ctl_fail acks and caminfo silently vanished: the owner's
+        // tap-ack deferred hung until its timeout and pull trails lost
+        // chunks only ugtotal could explain. The Boolean now flows out so
+        // callers can pace/retry; a refused send is logged, never silent.
+        val sent = runCatching {
+            dc.send(
+                DataChannel.Buffer(
+                    ByteBuffer.wrap(message.toByteArray(Charsets.UTF_8)),
+                    false,
+                )
+            )
+        }.getOrDefault(false)
+        if (!sent) Log.w(TAG, "rt lane refused a send (${message.length} chars) — dropped")
+        return sent
     }
 
     /**

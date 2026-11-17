@@ -175,4 +175,15 @@ object Realtime {
      * order as the A3 poll's reads.
      */
     const val RT_UPLINK_DIAG_MS = 15_000L
+    /**
+     * v1.23.69 (stability round): unlock-records pull pacing. The kid's
+     * pull answer streams wire chunks back on the ORDERED reliable "rtc"
+     * control lane; un-paced, a multi-hundred-KB trail clogged the SCTP
+     * buffer and head-of-line-blocked the owner's interactive taps for
+     * the whole transfer on a slow link. Every PULL_CHUNKS_PER_BEAT
+     * chunks the sender pauses PULL_BEAT_MS — shallow buffer, the taps
+     * interleave, and the whole pull still completes in a few seconds.
+     */
+    const val PULL_CHUNKS_PER_BEAT = 8
+    const val PULL_BEAT_MS = 40L
 }

@@ -10,7 +10,9 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
@@ -151,7 +153,14 @@ class SettingsStore(private val context: Context) {
             phoneMutedSavedRing = p[Keys.PHONE_MUTED_SAVED_RING] ?: -1,
             phoneMutedSavedNotif = p[Keys.PHONE_MUTED_SAVED_NOTIF] ?: -1,
         )
-    }
+    }.flowOn(Dispatchers.IO) // v1.23.69 (stability round): the map body runs
+    // Android-Keystore AES-GCM opens (up to FOUR sealed media-key
+    // envelopes — unwrapKey) on the COLLECTING thread, and the hottest
+    // collectors are on Main (AlarmService.startAlarm's siren critical
+    // path, MainActivity's watchdog). The v1.23.33 ANR batch moved every
+    // other Keystore touch off Main; the transform now always runs on IO
+    // regardless of who collects (DataStore's own read was already IO —
+    // only the map was misplaced).
 
     suspend fun setDeviceId(id: String) = context.dataStore.edit { it[Keys.DEVICE_ID] = id }
     suspend fun setDeviceName(name: String) = context.dataStore.edit { it[Keys.DEVICE_NAME] = name }

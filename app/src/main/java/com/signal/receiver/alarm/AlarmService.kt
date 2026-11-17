@@ -266,6 +266,12 @@ class AlarmService : LifecycleService() {
         intent ?: run {
             // Service was restarted by the system; no signal attached. We can't
             // continue without a signal payload — stop.
+            // v1.23.69 (stability round): a sticky restart after a mid-dispatch
+            // process death still carries the startForegroundService() contract —
+            // stopping without ever calling startForeground() crashes the whole
+            // app (RemoteServiceException), the exact class ForegroundGate exists
+            // to kill. LocationService's null-intent branch already did this.
+            satisfyForegroundContract()
             stopSelfSafely()
             return START_NOT_STICKY
         }
@@ -321,6 +327,26 @@ class AlarmService : LifecycleService() {
     private fun startAlarm(intent: Intent) {
         // A START consumes any armed snooze (this IS the re-fire, or a fresh
         // alarm superseding one) — in-memory AND persisted (audit 15).
+        // v1.23.69 (stability round): CONSUME means CANCEL the armed
+        // PendingIntent too. The old code only flipped the flag + cleared
+        // the persisted twin — the AlarmManager entry survived, so after
+        // (1) alarm A rings and is snoozed [PI_A armed for +5 min],
+        // (2) a fresh alarm B STARTs [the record of A is erased here],
+        // (3) the owner STOPs [cancelScheduledSnooze can no longer name
+        // A], PI_A still fired 5 minutes later: a stopped phone re-rang a
+        // dead alarm with no bookkeeping left to explain it.
+        // AlarmManager.cancel matches on action + component + request
+        // code — NOT extras — so rebuilding the PI for the REMEMBERED id
+        // cancels the armed entry (blank persisted id = the legacy slot).
+        runCatching {
+            val supersededId = snoozePrefs(this)
+                .getString(KEY_SNOOZE_SIGNAL_ID, null)?.takeIf { it.isNotBlank() } ?: ""
+            getSystemService<android.app.AlarmManager>()?.cancel(
+                AlarmActionReceiver.pendingIntent(
+                    this, Constants.ACTION_START_ALARM, signalId = supersededId
+                )
+            )
+        }
         snoozeArmed = false
         clearPersistedSnooze(this)
         // v1.23.12 (audit 4): a STOP that raced this service's startup was

@@ -1306,8 +1306,52 @@ android {
         //      400 ms -> 250 ms. Expected field latency on the degraded
         //      kid: first photo ~40-80 s -> ~15-35 s; screenshots
         //      ~25-40 s -> ~15-25 s; command blind window 15 min -> 45 s.
-        versionCode = 186
-        versionName = "1.23.68"
+        // v1.23.69 (the stability round — "aro strong aro stable"): 20
+        //      deep-review fixes, none of them latency work — all of them
+        //      "the app must not die / must not lose data / must not burn
+        //      battery". CRASH CLASS: AlarmService's sticky-restart branch
+        //      satisfies the FGS contract before stopping (the
+        //      whole-process RemoteServiceException on kid phones); the
+        //      capture executor swallows post-shutdown framework
+        //      deliveries instead of throwing RejectedExecutionException
+        //      on the MAIN thread; the kid's relay-retry builds its
+        //      replacement engine inside runCatching (EglBase.create()
+        //      failures on the WebRTC native thread used to kill the
+        //      monitored phone at the exact moment its link was dying);
+        //      the engine's last unguarded enqueue (start) now rides the
+        //      rejection-swallowing post(). ANR CLASS: the 2x600k PBKDF2
+        //      account-key derivations leave the main thread (every first
+        //      setup + re-sign-in blocked it for seconds); SettingsStore's
+        //      Keystore envelope opens leave the collecting thread (the
+        //      siren's critical path collected them on Main). DATA-LOSS
+        //      CLASS: a marker-less v1.21.5-v1.22.12 queue envelope that
+        //      fails its decrypt can no longer be read as "plaintext" and
+        //      uploaded as the audio (ASCII plausibility gate — Corrupt
+        //      instead, every caller already drops that honestly); a call
+        //      recording whose audio hits a TRANSIENT open failure (fd
+        //      exhaustion / EIO) is retried instead of deleted forever
+        //      (3-day bound); the config-change recreation of the camera
+        //      trampoline can no longer double-dispatch the command
+        //      (camera_busy written over a working capture, double sirens).
+        //      RELIABILITY CLASS: the upload wake lock covers the whole
+        //      58 s worst-case ladder it was sized for in v1.23.15 (the
+        //      45 s cap was releasing the CPU mid-bridge-POST);
+        //      attempt-2 terminal paths cancel the session scope directly
+        //      (no more 3-min hot mic on dead channels); the wifi lock
+        //      generation is atomic (a stale timer can no longer release
+        //      the live session's lock); dc.send()'s Boolean is honored
+        //      (acks/ugrec chunks no longer silently vanish); the unlock
+        //      pull is paced + aborts on a dead engine; a superseded
+        //      snooze's PendingIntent is cancelled when a fresh alarm
+        //      consumes it (no more re-ringing after STOP); the pending-
+        //      audio queue honors the bridge's not_found verdict (no more
+        //      infinite retry loops burning battery); callrec sync
+        //      counters count only successful wipes, lying metas are
+        //      evicted, and the trail-append RMW is serialized. Tests:
+        //      +2 JVM suites (StabilityBudgetTest, PendingAudioLegacyGate
+        //      Test) pinning the new budgets and the ASCII gate.
+        versionCode = 187
+        versionName = "1.23.69"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

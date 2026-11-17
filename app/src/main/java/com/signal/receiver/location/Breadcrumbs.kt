@@ -13,6 +13,8 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -47,11 +49,22 @@ object Breadcrumbs {
 
     private const val TAG = "Breadcrumbs"
 
+    // v1.23.69 (stability round): the trail append is a read-modify-write
+    // on the shared device doc, and presenceTick has multiple concurrent
+    // drivers (exact heartbeat alarm, FCM delivery, MainActivity.onResume,
+    // WorkManager backup) with no mutex around the tick body. Two
+    // overlapping ticks both read the same trail, each appends its own
+    // crumb, and the second update() OVERWRITES the first — one history
+    // point silently lost per race. The RMW is serialized here; a lost
+    // race now just waits its turn and re-reads the fresh trail.
+    private val appendMutex = Mutex()
+
     /** One heartbeat tick: maybe append a crumb. Never throws. */
     suspend fun appendIfUseful(context: Context, deviceId: String, fs: FirebaseFirestore) {
-        runCatching {
-            if (deviceId.isBlank()) return
-            if (!hasLocationPermission(context)) return
+        appendMutex.withLock {
+            runCatching {
+                if (deviceId.isBlank()) return@runCatching
+                if (!hasLocationPermission(context)) return@runCatching
 
             val now = System.currentTimeMillis()
             val doc: DocumentSnapshot = fs
@@ -71,7 +84,7 @@ object Breadcrumbs {
 
             val location = locate(context, now) ?: run {
                 Log.d(TAG, "no location this cycle — skipping crumb")
-                return
+                return@runCatching
             }
 
             // Parked at the same place with a fresh crumb → no new point.
@@ -80,7 +93,7 @@ object Breadcrumbs {
                 distanceM(last.lat, last.lng, location.latitude, location.longitude) <
                     Presence.CRUMB_MIN_MOVE_M
             ) {
-                return
+                return@runCatching
             }
 
             // Single source of truth for the shape: DeviceInfo.Crumb (the
@@ -98,7 +111,7 @@ object Breadcrumbs {
             val sealed = encodeCrumbsEnc(updated)
             if (sealed == null) {
                 Log.w(TAG, "crumb skipped — no media key (audit F-06)")
-                return
+                return@runCatching
             }
             fs.collection(Constants.FS_COLLECTION_DEVICES)
                 .document(deviceId)
@@ -108,6 +121,7 @@ object Breadcrumbs {
             // Offline / permission hiccup / transient Firestore issue — the
             // next heartbeat simply tries again.
             Log.d(TAG, "crumb skipped: ${it.message}")
+        }
         }
     }
 

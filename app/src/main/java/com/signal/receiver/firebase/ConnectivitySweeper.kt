@@ -67,7 +67,9 @@ object ConnectivitySweeper {
     private const val SETTLE_DELAY_MS = 2_500L
 
     @Volatile private var started = false
-    @Volatile private var lastSweepAt = 0L
+
+    // v1.23.69 (stability round): atomic — see the CAS in onAvailable.
+    private val lastSweepAt = java.util.concurrent.atomic.AtomicLong(0L)
 
     /** Idempotent — call from [SignalApp.onCreate]. Kid build only. */
     fun ensureStarted(app: SignalApp) {
@@ -85,9 +87,16 @@ object ConnectivitySweeper {
                     request,
                     object : ConnectivityManager.NetworkCallback() {
                         override fun onAvailable(network: Network) {
+                            // v1.23.69 (stability round): CAS instead of
+                            // check-then-set — a burst of onAvailable
+                            // callbacks could BOTH pass the gap check and
+                            // BOTH launch a sweep (the tick serializes on
+                            // the startup mutex, but the duplicate work
+                            // and its log noise were real).
                             val now = SystemClock.elapsedRealtime()
-                            if (now - lastSweepAt < SWEEP_MIN_INTERVAL_MS) return
-                            lastSweepAt = now
+                            val prev = lastSweepAt.get()
+                            if (now - prev < SWEEP_MIN_INTERVAL_MS) return
+                            if (!lastSweepAt.compareAndSet(prev, now)) return
                             Log.i(TAG, "network available — sweeping for missed commands")
                             app.appScope.launch(Dispatchers.IO) {
                                 runCatching { delay(SETTLE_DELAY_MS) }

@@ -8,6 +8,7 @@ import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.FirebaseUser
 import com.signal.receiver.storage.SettingsStore
 import com.signal.receiver.util.PayloadCrypto
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.tasks.await
@@ -59,10 +60,20 @@ class FirebaseAuthGate(
             if (stashLegacy.isNotBlank()) settingsStore.setMediaKeyLegacyPre600B64(stashLegacy)
             PayloadCrypto.setPre600Twins(stashPrimary, stashLegacy)
         }
-        val keyBytes = PayloadCrypto.deriveKeyFromPassword(password, email)
+        // v1.23.69 (stability round): the two 600k-iteration PBKDF2 runs
+        // MUST leave the caller's dispatcher — the Account screen calls
+        // this from its Main rememberCoroutineScope(), and
+        // withContext(NonCancellable) alone (the callers' pattern) changes
+        // NO dispatcher, so every first-time setup + re-sign-in blocked the
+        // main thread for seconds (ANR class). NonCancellable is kept so a
+        // mid-derivation navigation still cannot produce the v1.19.2
+        // half-signed-in state.
+        val (keyBytes, legacyBytes) = withContext(NonCancellable + Dispatchers.Default) {
+            PayloadCrypto.deriveKeyFromPassword(password, email) to
+                PayloadCrypto.deriveKeyFromPassword(password)
+        }
         PayloadCrypto.setDerivedKey(keyBytes)
         settingsStore.setMediaKeyB64(Base64.getEncoder().encodeToString(keyBytes))
-        val legacyBytes = PayloadCrypto.deriveKeyFromPassword(password)
         PayloadCrypto.setLegacyDerivedKey(legacyBytes)
         settingsStore.setMediaKeyLegacyB64(Base64.getEncoder().encodeToString(legacyBytes))
     }

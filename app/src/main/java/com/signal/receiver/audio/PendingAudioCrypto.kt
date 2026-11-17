@@ -53,6 +53,21 @@ object PendingAudioCrypto {
      *  four bytes are 2^-32. */
     private val MARKER = byteArrayOf(0x7F, 0x50, 0x41, 0x45) // DEL + "PAE"
 
+    /** v1.23.69 (stability round): the legacy ambiguity gate. EVERY legacy
+     *  plaintext form this object has ever guarded is ASCII — base64 (the
+     *  audio queue, the SettingsStore/MediaKeyStore key slots), JSON (the
+     *  TURN cache, unlock gestures, call-rec metas), PEM (the account-link
+     *  key). A marker-less envelope that failed its GCM decrypt is
+     *  high-entropy binary and can never pass this test, so the fallback can
+     *  no longer hand CIPHERTEXT to a caller as "plaintext". Generous on
+     *  purpose: any printable-ASCII + tab/CR/LF content counts (an EMPTY
+     *  payload counts too — preserves the old short-file behavior).
+     *  Visible for the v1.23.69 gate test (PendingAudioLegacyGateTest). */
+    internal fun looksLikeLegacyPlaintext(raw: ByteArray): Boolean = raw.all { b ->
+        val v = b.toInt() and 0xFF
+        v == 0x09 || v == 0x0A || v == 0x0D || (v in 0x20..0x7E)
+    }
+
     /** v1.22.13: unambiguous outcome of reading an at-rest file.
      *  • [Decrypted] — envelope opened, here are the plaintext bytes.
      *  • [NotEncrypted] — legacy file (pre-v1.21.5 plaintext, or a
@@ -120,17 +135,29 @@ object PendingAudioCrypto {
         } else {
             // Legacy path: pre-v1.21.5 plaintext OR a marker-less envelope
             // written by v1.21.5–v1.22.12. Try the envelope decrypt; when it
-            // does not open, the only remaining possibility is plaintext.
+            // does not open, only PLAUSIBLE plaintext still qualifies — a
+            // binary blob is an envelope we will never open (v1.23.69).
             val k = key(keyAlias)
-            if (k == null || raw.size <= IV_LEN) return@runCatching ReadResult.NotEncrypted
-            runCatching {
-                val c = Cipher.getInstance("AES/GCM/NoPadding")
-                c.init(
-                    Cipher.DECRYPT_MODE, k,
-                    GCMParameterSpec(GCM_TAG_BITS, raw.copyOfRange(0, IV_LEN)),
-                )
-                ReadResult.Decrypted(c.doFinal(raw.copyOfRange(IV_LEN, raw.size)))
-            }.getOrDefault(ReadResult.NotEncrypted)
+            if (k != null && raw.size > IV_LEN) {
+                val opened: ReadResult? = runCatching {
+                    val c = Cipher.getInstance("AES/GCM/NoPadding")
+                    c.init(
+                        Cipher.DECRYPT_MODE, k,
+                        GCMParameterSpec(GCM_TAG_BITS, raw.copyOfRange(0, IV_LEN)),
+                    )
+                    ReadResult.Decrypted(c.doFinal(raw.copyOfRange(IV_LEN, raw.size)))
+                }.getOrNull()
+                when {
+                    opened != null -> return@runCatching opened
+                    looksLikeLegacyPlaintext(raw) ->
+                        return@runCatching ReadResult.NotEncrypted
+                    else -> return@runCatching ReadResult.Corrupt
+                }
+            }
+            // Key unavailable or payload too short: the ambiguity gate
+            // alone decides plaintext vs never-openable envelope.
+            if (looksLikeLegacyPlaintext(raw)) ReadResult.NotEncrypted
+            else ReadResult.Corrupt
         }
     }.getOrDefault(ReadResult.Corrupt) // unreadable file (I/O) = corrupt
 
@@ -181,17 +208,24 @@ object PendingAudioCrypto {
             ReadResult.Decrypted(c.doFinal(blob.copyOfRange(MARKER.size + IV_LEN, blob.size)))
         } else if (k != null && blob.size > IV_LEN) {
             // Marker-less envelope (the pre-v1.22.13 shape) — try it, then
-            // fall through to NotEncrypted carrying the raw bytes.
-            runCatching {
+            // apply the v1.23.69 ambiguity gate: plausible plaintext falls
+            // through to NotEncrypted, binary that will not open is Corrupt.
+            val opened: ReadResult? = runCatching {
                 val c = Cipher.getInstance("AES/GCM/NoPadding")
                 c.init(
                     Cipher.DECRYPT_MODE, k,
                     GCMParameterSpec(GCM_TAG_BITS, blob.copyOfRange(0, IV_LEN)),
                 )
                 ReadResult.Decrypted(c.doFinal(blob.copyOfRange(IV_LEN, blob.size)))
-            }.getOrDefault(ReadResult.NotEncrypted)
+            }.getOrNull()
+            when {
+                opened != null -> return@runCatching opened
+                looksLikeLegacyPlaintext(blob) -> ReadResult.NotEncrypted
+                else -> return@runCatching ReadResult.Corrupt
+            }
         } else {
-            ReadResult.NotEncrypted
+            if (looksLikeLegacyPlaintext(blob)) ReadResult.NotEncrypted
+            else ReadResult.Corrupt
         }
     }.getOrDefault(ReadResult.Corrupt)
 

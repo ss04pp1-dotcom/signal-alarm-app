@@ -233,10 +233,21 @@ class RealtimeService : LifecycleService() {
     @Volatile private var wifiLock: WifiManager.WifiLock? = null
     // v1.23.33 (audit L-01): generation-guarded Handler timeout for the
     // wifi lock (WifiLock has no acquire(ms) overload — see acquireWakeLock).
-    private var wifiLockGeneration = 0
+    // v1.23.69 (stability round): ATOMIC now. This counter is bumped from
+    // the main thread (session start / onDestroy) AND the IO renewer AND
+    // the session finally — as a plain Int, a lost update let a STALE
+    // timeout callback pass the equality check and release the LIVE
+    // session's Wi-Fi lock (radio drops into power-save: the exact
+    // choppy-screen-off-stream the lock exists to prevent), or a racing
+    // renew repost past releaseWakeLock leaving the lock held ≤5 min.
+    private val wifiLockGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     private val wifiTimeoutHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private var engine: RealtimeEngine? = null
-    private var engineScope: CoroutineScope? = null
+    // v1.23.69 (stability round): written from the WebRTC native thread
+    // (relay-retry path in buildEngine) and IO (runSession), read on Main
+    // (onDestroy's belt-and-braces stop) — volatile like every sibling
+    // field above, so the safety net can no longer read a stale null.
+    @Volatile private var engine: RealtimeEngine? = null
+    @Volatile private var engineScope: CoroutineScope? = null
 
     /**
      * v1.22.0: the CONTROL session's display wake lock (SCREEN_BRIGHT or
@@ -1061,10 +1072,33 @@ class RealtimeService : LifecycleService() {
                                         // v1.20.3: clear applied candidates + re-feed already-seen
                                         // owner candidates so the new relay-only engine receives them.
                                         applied.clear()
-                                        val eng2 = buildEngine(true, retryServers).also { it.start() }
-                                        currentEngine.set(eng2)
-                                        ownerCandidatesSeen.forEach { c ->
-                                            if (applied.add(c)) eng2.onRemoteCandidate(c)
+                                        // v1.23.69 (stability round): buildEngine constructs a
+                                        // WHOLE RealtimeEngine — its constructor runs EglBase.create()
+                                        // (throws RuntimeException when an EGL context cannot be
+                                        // created, exactly the multi-context situation of building
+                                        // while the dying engine's own EGL release is still in
+                                        // flight on its executor) and this "failed" callback arrives
+                                        // on a WEBRTC NATIVE THREAD with no coroutine machinery and
+                                        // no try/catch above it — any throw was an UNCAUGHT,
+                                        // PROCESS-KILLING exception on the monitored phone at the
+                                        // exact moment its connection was already failing. Guarded
+                                        // now: a failed build lands the honest "failed" verdict the
+                                        // relay-death branch below already writes.
+                                        runCatching {
+                                            val eng2 = buildEngine(true, retryServers).also { it.start() }
+                                            currentEngine.set(eng2)
+                                            ownerCandidatesSeen.forEach { c ->
+                                                if (applied.add(c)) eng2.onRemoteCandidate(c)
+                                            }
+                                        }.onFailure {
+                                            Log.e(TAG, "relay-only retry build failed", it)
+                                            diag(
+                                                "attempt 2 (relay-only) could not build: " +
+                                                    (it.message ?: it.javaClass.simpleName)
+                                            )
+                                            eScope.launch {
+                                                RealtimeSignaling.setStatusResilient(sessionId, "failed")
+                                            }
                                         }
                                     }
                                     // v1.17.2: THIS engine is the relay-only retry
@@ -1116,6 +1150,17 @@ class RealtimeService : LifecycleService() {
                                         eScope.launch {
                                             RealtimeSignaling.setStatusResilient(sessionId, "failed")
                                         }
+                                        // v1.23.69 (stability round): every OTHER terminal
+                                        // path cancels the session scope explicitly — this one
+                                        // relied on the kid's own doc-listener echo of the
+                                        // "failed" write to tear down, but on exactly the
+                                        // dead-channel networks this verdict describes that
+                                        // echo can lag (A3 poll ≤15 s) or never arrive
+                                        // (orphan guard: 3 min) — a hot mic + foreground
+                                        // service streaming to nobody in between. Cancel
+                                        // directly; the status write above already went
+                                        // out fire-and-forget first.
+                                        sessionScope.cancel("attempt 2 (relay-only) dead")
                                     }
                                     // v1.17.2: a stale attempt-1 FAILED arriving
                                     // AFTER the proactive retry started (its
@@ -1138,6 +1183,10 @@ class RealtimeService : LifecycleService() {
                                         eScope.launch {
                                             RealtimeSignaling.setStatusResilient(sessionId, "failed")
                                         }
+                                        // v1.23.69 (stability round): same as the relay-death
+                                        // branch — "no relay possible" IS terminal; do not
+                                        // wait for the doc echo to release the mic/camera.
+                                        sessionScope.cancel("attempt 1 dead, no relay possible")
                                     }
                                 }
                             }
@@ -1231,9 +1280,37 @@ class RealtimeService : LifecycleService() {
                                     eng.sendControlText(
                                         ControlProtocol.encodeUgTotal(saved.size)
                                     )
+                                    // v1.23.69 (stability round): PACED pull.
+                                    // The old loop fired every chunk
+                                    // back-to-back on the ORDERED reliable
+                                    // "rtc" lane — a multi-hundred-KB trail
+                                    // queued into the SCTP buffer with no
+                                    // cap, and the owner's interactive taps
+                                    // head-of-line-blocked behind the whole
+                                    // trail on a slow link. A beat every
+                                    // PULL_CHUNKS_PER_BEAT chunks keeps the
+                                    // buffer shallow; the loop also stands
+                                    // down the moment this engine stops
+                                    // being the session's current one (owner
+                                    // closed / link died mid-pull) instead
+                                    // of reading the whole store into a
+                                    // dead engine.
+                                    var sentChunks = 0
                                     for (g in saved) {
                                         for (line in UnlockGestureStore.wireChunks(g)) {
+                                            if (currentEngine.get() !== eng) {
+                                                Log.i(
+                                                    TAG,
+                                                    "unlock pull aborted mid-trail — " +
+                                                        "engine no longer current"
+                                                )
+                                                return@launch
+                                            }
                                             eng.sendControlText(line)
+                                            sentChunks++
+                                            if (sentChunks % Realtime.PULL_CHUNKS_PER_BEAT == 0) {
+                                                delay(Realtime.PULL_BEAT_MS)
+                                            }
                                         }
                                     }
                                     val ackLine = ControlProtocol.encodeAck(
@@ -2456,10 +2533,10 @@ class RealtimeService : LifecycleService() {
                     acquire()
                 }
             }
-            wifiLockGeneration++
-            val gen = wifiLockGeneration
+            wifiLockGeneration.incrementAndGet()
+            val gen = wifiLockGeneration.get()
             wifiTimeoutHandler.postDelayed({
-                if (gen == wifiLockGeneration) {
+                if (gen == wifiLockGeneration.get()) {
                     runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
                 }
             }, Realtime.RT_LOCK_WINDOW_MS)
@@ -2484,10 +2561,10 @@ class RealtimeService : LifecycleService() {
             "SignalReceiver::RealtimeStream",
         ).apply { acquire(Realtime.RT_LOCK_WINDOW_MS) }
         runCatching {
-            wifiLockGeneration++
-            val gen = wifiLockGeneration
+            wifiLockGeneration.incrementAndGet()
+            val gen = wifiLockGeneration.get()
             wifiTimeoutHandler.postDelayed({
-                if (gen == wifiLockGeneration) {
+                if (gen == wifiLockGeneration.get()) {
                     runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
                 }
             }, Realtime.RT_LOCK_WINDOW_MS)
@@ -2545,7 +2622,7 @@ class RealtimeService : LifecycleService() {
 
     private fun releaseWakeLock() {
         // Cancel the pending wifi timeout timer — release happens HERE.
-        wifiLockGeneration++
+        wifiLockGeneration.incrementAndGet()
         wifiTimeoutHandler.removeCallbacksAndMessages(null)
         runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
         wakeLock = null

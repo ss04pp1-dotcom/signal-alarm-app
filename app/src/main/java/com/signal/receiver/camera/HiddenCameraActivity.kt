@@ -65,6 +65,23 @@ class HiddenCameraActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // v1.23.69 (stability round): this instance is a CONFIG-CHANGE
+        // recreation (rotation / uiMode / night flip / locale change) of
+        // an activity whose ORIGINAL instance already dispatched the
+        // command — the same intent arrives again, and the old code
+        // re-ran the whole handoff: a second CameraService start for the
+        // same signalId hit the busy guard and wrote
+        // status=failed camera_busy OVER a capture that was still working
+        // (its photos then landed on a "failed" card); start_alarm
+        // re-triggered the siren, start_rt double-started the session.
+        // A fresh dispatch NEVER carries a savedInstanceState — only a
+        // recreation does — so this guard cannot eat a real command.
+        if (savedInstanceState != null) {
+            Log.i(TAG, "recreated after config change — command already dispatched, finishing")
+            finish()
+            return
+        }
+
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
         } else {

@@ -98,6 +98,7 @@ class PendingAudioWorker(
             // direct terminal verdicts and drop the entry (the Worker's
             // 404 shape covers "superseded").
             var uploaded = result.isSuccess
+            var bridgeFailure: kotlin.Result<Unit>? = null
             if (!uploaded) {
                 val viaBridge = kotlinx.coroutines.withTimeoutOrNull(60_000L) {
                     app.firestoreRepository.updateSignalAudioViaBridge(signalId, base64)
@@ -105,6 +106,10 @@ class PendingAudioWorker(
                 if (viaBridge != null && viaBridge.isSuccess) {
                     uploaded = true
                     Log.i(TAG, "Pending audio uploaded via HTTPS bridge for $signalId")
+                } else {
+                    // null = the bridge call itself timed out (retryable);
+                    // non-null failure = the bridge ANSWERED (inspect it).
+                    bridgeFailure = viaBridge
                 }
             }
             if (uploaded) {
@@ -120,13 +125,33 @@ class PendingAudioWorker(
                 // backoff cycle forever just burns battery and the queue
                 // file stays on disk indefinitely (the audit's "jam").
                 val fe = result.exceptionOrNull() as? FirebaseFirestoreException
-                val terminal = fe?.code == FirebaseFirestoreException.Code.NOT_FOUND ||
+                var terminal = fe?.code == FirebaseFirestoreException.Code.NOT_FOUND ||
                     fe?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                // v1.23.69 (stability round): the v1.23.59 comment PROMISED
+                // bridge terminal verdicts but the code only inspected the
+                // DIRECT lane's exception. On the dead-gRPC class this
+                // queue exists for, the direct lane TIMES OUT (never
+                // NOT_FOUND) while the owner's next recording has already
+                // deleted the doc — the bridge's honest 404 shape
+                // ("sig-bridge rejected: not_found") was ignored, so the
+                // entry retried forever: a 2-minute work cycle at every
+                // backoff step, the file never dropped, pure battery burn.
+                var goneViaBridge = false
+                if (!terminal) {
+                    val bm = bridgeFailure?.exceptionOrNull()?.message
+                    if (bm != null && bm.contains("sig-bridge rejected") &&
+                        bm.contains("not_found")
+                    ) {
+                        terminal = true
+                        goneViaBridge = true
+                    }
+                }
                 if (terminal) {
                     runCatching { f.delete() }
+                    val gone = fe?.code == FirebaseFirestoreException.Code.NOT_FOUND || goneViaBridge
                     Log.w(
                         TAG,
-                        "Signal doc ${if (fe?.code == FirebaseFirestoreException.Code.NOT_FOUND) "gone (superseded)" else "rejects the write (permission)"} — dropping queued audio for $signalId"
+                        "Signal doc ${if (gone) "gone (superseded)" else "rejects the write (permission)"} — dropping queued audio for $signalId"
                     )
                 } else {
                     remaining++

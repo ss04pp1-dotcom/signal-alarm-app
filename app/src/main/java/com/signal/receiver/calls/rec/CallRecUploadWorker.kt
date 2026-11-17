@@ -139,10 +139,34 @@ class CallRecUploadWorker(
             var dropped = false
             val input = runCatching { RandomAccessFile(file, "r") }.getOrNull()
             if (input == null) {
-                // Unreadable today — the old readBytes() failure dropped
-                // the pair the same way.
-                runCatching { CallRecStore.remove(applicationContext, entry.recId) }
-                if (file !== reportedFile) runCatching { file.delete() }
+                // v1.23.69 (stability round): an open failure can be
+                // TRANSIENT — fd exhaustion (EMFILE/ENFILE, realistic while
+                // other threads park on stalled sockets), EIO on emulated
+                // storage, a direct-boot state. The old code deleted the
+                // pair permanently here ("unreadable today" handled as
+                // "unreadable forever") — a 2 h recording the owner
+                // contractually expects, gone before a single upload was
+                // ever attempted. Retry now (the same remaining++ path a
+                // failed chunk takes); only a recording that has stayed
+                // unopenable for OPEN_FAIL_DROP_MS is admitted dead —
+                // real corruption still drops earlier via the empty-file
+                // and truncation guards.
+                val ageMs = System.currentTimeMillis() - entry.startedAt
+                if (ageMs > OPEN_FAIL_DROP_MS) {
+                    Log.e(
+                        TAG,
+                        "audio for ${entry.recId} unopenable for " +
+                            "${ageMs / 86_400_000} day(s) — dropping the pair"
+                    )
+                    runCatching { CallRecStore.remove(applicationContext, entry.recId) }
+                    if (file !== reportedFile) runCatching { file.delete() }
+                    continue
+                }
+                Log.w(
+                    TAG,
+                    "audio for ${entry.recId} not openable right now (transient?) — will retry"
+                )
+                remaining++
                 continue
             }
             try {
@@ -258,6 +282,13 @@ class CallRecUploadWorker(
          * and re-pushes the same idempotent chunk docs.
          */
         private const val RUN_BUDGET_MS = 8 * 60_000L
+
+        /** v1.23.69: how long a recording that will not OPEN at all stays
+         *  retryable before it is admitted dead (transient fd/EIO
+         *  conditions clear in minutes; anything still unopenable after
+         *  three days is genuinely gone). Visible for the v1.23.69 budget
+         *  test (StabilityBudgetTest). */
+        internal const val OPEN_FAIL_DROP_MS = 3L * 24 * 3_600_000L
 
         /** Enqueue/refresh. Safe to call repeatedly (REPLACE re-arms an
          *  old long-backoff schedule the same way PendingAudioWorker's

@@ -47,6 +47,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import com.signal.receiver.util.safeStartActivity
 
@@ -107,7 +108,7 @@ class ScreenshotService : AccessibilityService() {
         saveOpenUnlockBurst()
         // v1.23.33 (kid ANR batch): retire the two helper threads with the
         // service instance (it is going away for good).
-        runCatching { captureExecutor.shutdown() }
+        runCatching { captureExecutorImpl.shutdown() }
         runCatching { patternThread.quitSafely() }
         super.onDestroy()
     }
@@ -173,9 +174,26 @@ class ScreenshotService : AccessibilityService() {
      * dedicated thread delivers all of them now; the three callers share
      * ONE queue, so their calls still never overlap (the rate gate's
      * invariant moves with it, off the a11y main looper).
+     *
+     * v1.23.69 (stability round): the executor is handed to the FRAMEWORK
+     * — AccessibilityService.takeScreenshot delivers its result through
+     * executor.execute(r) from the system's own callback dispatch. After
+     * onDestroy()'s shutdown() a late in-flight delivery (service toggled
+     * off / ROM unbind mid-capture) threw RejectedExecutionException ON
+     * THE MAIN THREAD — uncaught, whole-process crash. The handle below
+     * keeps shutdown()'s thread-retirement while SWALLOWING any
+     * post-shutdown framework dispatch instead of letting it kill the
+     * process; the capture it belonged to is already unsalvageable with
+     * the service gone.
      */
-    private val captureExecutor = Executors.newSingleThreadExecutor { r ->
+    private val captureExecutorImpl = Executors.newSingleThreadExecutor { r ->
         Thread(r, "shot-capture")
+    }
+    private val captureExecutor: Executor = Executor { r ->
+        runCatching { captureExecutorImpl.execute(r) }
+            .onFailure {
+                Log.w(TAG, "late capture delivery dropped (service gone): ${it.message}")
+            }
     }
 
     /** Guard against scheduling the pattern ticker twice. */
@@ -601,6 +619,20 @@ class ScreenshotService : AccessibilityService() {
         attempt: Int,
         wokeIt: Boolean,
     ) {
+        // v1.23.69 (stability round): this runs from a postDelayed on the
+        // COMPANION mainHandler — those survive onDestroy (only the two
+        // helper threads retire with the instance). A retry firing after
+        // the service died used to run the whole wake ladder anyway: it
+        // lit the kid's display (wake lock + DimWakeActivity — a visible
+        // flash), called takeScreenshot on a dead service (the throw was
+        // caught, but reportFailure then wrote screenshot_launch_failed
+        // into a LIVE signal doc — a misleading verdict) and left the
+        // display to time out on its own. Bail silently: the
+        // accessibility service is gone and nothing here can succeed.
+        if (instance == null) {
+            Log.i(TAG, "capture retry skipped — accessibility service gone")
+            return
+        }
         withScreenAwake(wokeIt) { actuallyWoke ->
             doTakeScreenshot(appContext, signalId, attempt, actuallyWoke)
         }
@@ -1545,8 +1577,21 @@ class ScreenshotService : AccessibilityService() {
          *  late-succeeding second attempt landed after the owner had
          *  already given up: the picture never showed AND its cloud copy
          *  was left behind. 25 + 10 + compress + capture-ladder slack
-         *  fits inside the owner's window with margin). */
-        private const val UPLOAD_WAKE_CAP_MS = 45_000L
+         *  fits inside the owner's window with margin).
+         *  v1.23.69 (stability round): the ladder GREW and the cap did
+         *  not follow. The bridge tail (SCREENSHOT_BRIDGE_OUTER_MS =
+         *  30 s, v1.23.59/67) rides AFTER the two direct attempts, and
+         *  the code's own ladder math says "healthy 20+8+30 = 58 s worst
+         *  case" — the 45 s auto-release cut the bridge POST off mid-
+         *  flight on a dozing, screen-off phone (the exact condition the
+         *  lock exists for), turning a deliverable screenshot into
+         *  screenshot_upload_timeout. 65 s covers the 58 s ladder +
+         *  key-await (2.5 s) + channel-kick (0.4 s) + margin; the
+         *  owner-visible ceiling is unaffected (the owner gives up at
+         *  45 s but the CLOUD copy still lands, which is what the nudge
+         *  ladder's one-shot read picks up). Visible for the
+         *  v1.23.69 budget test (StabilityBudgetTest). */
+        internal const val UPLOAD_WAKE_CAP_MS = 65_000L
 
         /** v1.22.1: injected tap duration (ms) — fast, but with a little
          *  more down-time than the original 48 ms so slower apps still
