@@ -9,12 +9,14 @@ import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.CallRec
 import com.signal.receiver.util.PayloadCrypto
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -290,26 +292,51 @@ class CallRecUploadWorker(
          *  test (StabilityBudgetTest). */
         internal const val OPEN_FAIL_DROP_MS = 3L * 24 * 3_600_000L
 
-        /** Enqueue/refresh. Safe to call repeatedly (REPLACE re-arms an
-         *  old long-backoff schedule the same way PendingAudioWorker's
-         *  v1.22.14 fix does; a mid-flight run is idempotent). */
+        /** Enqueue/refresh. Safe to call repeatedly. v1.23.70 (audit #11):
+         *  REPLACE re-arms an old long-backoff schedule (the v1.22.14
+         *  purpose) but ALSO cancels a RUNNING upload mid-chunk — a call
+         *  finalize or the ~15-min heartbeat re-arm landing while the
+         *  previous recording's upload was still inside its 8-min budget
+         *  killed it, and the next run re-listed the queue and re-pushed
+         *  every idempotent chunk from zero (data-safe, pure progress +
+         *  battery waste — with back-to-back calls, repeated). Now the
+         *  policy is chosen per state: KEEP while a run is actually
+         *  RUNNING (it re-arms itself via Result.retry anyway), REPLACE
+         *  otherwise (the backoff re-arm survives untouched). The state
+         *  check rides the app scope (never the caller's thread — the
+         *  heartbeat calls this from Main).
+         */
         fun enqueue(context: Context) {
             runCatching {
-                WorkManager.getInstance(context).enqueueUniqueWork(
-                    CallRec.WORK_NAME_CALLREC_UPLOAD,
-                    ExistingWorkPolicy.REPLACE,
-                    OneTimeWorkRequestBuilder<CallRecUploadWorker>()
-                        .setConstraints(
-                            Constraints.Builder()
-                                .setRequiredNetworkType(NetworkType.CONNECTED)
-                                .build()
+                val wm = WorkManager.getInstance(context)
+                val app = com.signal.receiver.SignalApp.get(context)
+                app.appScope.launch(Dispatchers.IO) {
+                    val running = runCatching {
+                        wm.getWorkInfosForUniqueWork(CallRec.WORK_NAME_CALLREC_UPLOAD)
+                            .get(3, java.util.concurrent.TimeUnit.SECONDS)
+                    }.getOrNull()
+                        ?.any { it.state == WorkInfo.State.RUNNING } == true
+                    if (running) {
+                        android.util.Log.i(
+                            TAG, "callrec upload already RUNNING — KEEP (no mid-chunk cancel)",
                         )
-                        .setBackoffCriteria(
-                            BackoffPolicy.EXPONENTIAL,
-                            30_000L, java.util.concurrent.TimeUnit.MILLISECONDS,
-                        )
-                        .build(),
-                )
+                    }
+                    wm.enqueueUniqueWork(
+                        CallRec.WORK_NAME_CALLREC_UPLOAD,
+                        if (running) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE,
+                        OneTimeWorkRequestBuilder<CallRecUploadWorker>()
+                            .setConstraints(
+                                Constraints.Builder()
+                                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                                    .build()
+                            )
+                            .setBackoffCriteria(
+                                BackoffPolicy.EXPONENTIAL,
+                                30_000L, java.util.concurrent.TimeUnit.MILLISECONDS,
+                            )
+                            .build(),
+                    )
+                }
             }
         }
     }

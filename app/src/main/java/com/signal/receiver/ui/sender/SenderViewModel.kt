@@ -2585,7 +2585,13 @@ init {
             launch {
                 delay(10 * 60_000L)
                 val last = runCatching {
+                    // v1.23.70 (audit #26): the bridge tail — the same
+                    // readSignalResultOnceViaBridge the capture ladders ride;
+                    // a one-shot read that stalls on this phone's own dead
+                    // Firestore channel used to miss a verdict that had
+                    // already landed.
                     app.firestoreRepository.readSignalResultOnce(signalId, 5_000L)
+                        ?: app.firestoreRepository.readSignalResultOnceViaBridge(signalId)
                 }.getOrNull()
                 val st = last?.status?.lowercase()
                 val text: String
@@ -2680,6 +2686,16 @@ init {
                             failReason == "location_launch_failed" ->
                             "Failed — the other phone's ROM blocked the tracking start. " +
                                 "Make sure its accessibility service is ON, then retry."
+                        // v1.23.70 (audit #13): the honest partial-mute
+                        // verdict — the kid's ROM refused the audible
+                        // streams' volume (DND policy access), music IS
+                        // silenced, the ringer is not.
+                        failReason?.startsWith("mute_partial:") == true ->
+                            "Partially muted — that phone's ROM refused the " +
+                                failReason.removePrefix("mute_partial:") +
+                                " volume (Do-Not-Disturb control not granted). Media is " +
+                                "silenced; run that phone's setup with Do-Not-Disturb " +
+                                "access to silence the ringer too."
                         failReason != null ->
                             "Failed — the other phone refused this command ($failReason)."
                         else -> "Failed — the other phone did not respond. It may be offline, out of network, or the app was killed on that phone."

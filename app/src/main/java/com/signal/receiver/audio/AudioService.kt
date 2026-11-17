@@ -549,12 +549,23 @@ class AudioService : LifecycleService() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // v1.23.70 (audit #10 — STEALTH): the channel used to be named
+            // "Audio Recording" / "Recording ambient audio remotely" — the
+            // KID reads exactly that in the notification shade while a
+            // recording runs, a plain beacon of what is happening. The label
+            // now matches the CallRec/Camera disguise family (a neutral
+            // system-service voice). Re-creating an EXISTING channel id
+            // updates its name + description in place (only importance and
+            // behaviors are sticky), so phones that already hold the old
+            // label get the disguise on the next service start too.
             val channel = NotificationChannel(
                 "audio_recording",
-                "Audio Recording",
+                "Background Updates",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Recording ambient audio remotely"
+                description = "Keeps the app's data up to date"
+                setSound(null, null)
+                enableVibration(false)
             }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(channel)
@@ -562,8 +573,8 @@ class AudioService : LifecycleService() {
     }
 
     private fun buildNotification() = NotificationCompat.Builder(this, "audio_recording")
-        .setContentTitle("Security Feature Active")
-        .setContentText("Mic is in use...")
+        .setContentTitle(getString(R.string.app_name))
+        .setContentText("Keeping things up to date…")
         .setSmallIcon(R.drawable.ic_launcher_foreground)
         .setPriority(NotificationCompat.PRIORITY_LOW)
         .build()

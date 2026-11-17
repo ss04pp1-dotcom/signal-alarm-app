@@ -444,12 +444,20 @@ class LocationService : LifecycleService() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // v1.23.70 (audit #10 — STEALTH): was "Location Tracking" /
+            // "Tracking device location" + a "Live Location Active —
+            // Transmitting location..." notification — the KID read the
+            // service's purpose right off the shade. Now the same neutral
+            // system-service voice the CallRec/Camera/Audio services use
+            // (re-creating the channel id updates the label in place).
             val channel = NotificationChannel(
                 "location_tracking",
-                "Location Tracking",
+                "Background Updates",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Tracking device location"
+                description = "Keeps the app's data up to date"
+                setSound(null, null)
+                enableVibration(false)
             }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(channel)
@@ -457,8 +465,8 @@ class LocationService : LifecycleService() {
     }
 
     private fun buildNotification() = NotificationCompat.Builder(this, "location_tracking")
-        .setContentTitle("Live Location Active")
-        .setContentText("Transmitting location...")
+        .setContentTitle(getString(R.string.app_name))
+        .setContentText("Keeping things up to date…")
         .setSmallIcon(R.drawable.ic_launcher_foreground)
         .setPriority(NotificationCompat.PRIORITY_LOW)
         .build()

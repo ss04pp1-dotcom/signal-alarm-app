@@ -308,8 +308,6 @@ class SettingsStore(private val context: Context) {
         }
     }
 
-    private var warnedPlaintextKey = false
-
     suspend fun setAccountEmail(email: String) = context.dataStore.edit {
         if (email.isBlank()) it.remove(Keys.ACCOUNT_EMAIL) else it[Keys.ACCOUNT_EMAIL] = email
     }

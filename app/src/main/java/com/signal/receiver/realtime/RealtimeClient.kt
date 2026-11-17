@@ -354,6 +354,20 @@ class RealtimeClient(private val context: Context) {
      */
     @Volatile private var remoteMuted = false
 
+    /** v1.23.70 (audit #9): identity-dedup for inbound tracks. Both
+     *  onTrack AND onAddTrack are implemented (which one fires "depends
+     *  on the negotiator's mood"), and on some ROM/stack combinations
+     *  BOTH fire for the SAME track — the old handlers each ran the
+     *  same body, double-adding the audio track to [remoteAudioTracks]
+     *  and double-invoking listener.onVideoTrack (a second surface
+     *  attach for the same VideoTrack). An identity set (not equals —
+     *  native tracks have no meaningful equals) keeps the first arrival
+     *  and makes the second a no-op. */
+    private val attachedTrackIds =
+        java.util.Collections.newSetFromMap(
+            java.util.concurrent.ConcurrentHashMap<org.webrtc.MediaStreamTrack, Boolean>()
+        )
+
     /** v1.23.56: the remote AudioTracks currently attached to the live
      *  (or being-negotiated) pc. CopyOnWriteArrayList — written from the
      *  WebRTC signaling thread (onTrack), read/toggled from Main. */
@@ -1499,6 +1513,7 @@ class RealtimeClient(private val context: Context) {
             override fun onTrack(transceiver: RtpTransceiver?) {
                 if (!current()) return
                 val track = transceiver?.receiver?.track() ?: return
+                if (!attachedTrackIds.add(track)) return // v1.23.70 (audit #9): twin-callback dedup
                 if (track is VideoTrack) {
                     listener?.onVideoTrack(track)
                 } else if (track is AudioTrack) {
@@ -1520,7 +1535,8 @@ class RealtimeClient(private val context: Context) {
 
             override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
                 if (!current()) return
-                val track = receiver?.track()
+                val track = receiver?.track() ?: return
+                if (!attachedTrackIds.add(track)) return // v1.23.70 (audit #9): twin-callback dedup
                 if (track is VideoTrack) listener?.onVideoTrack(track)
                 else if (track is AudioTrack) {
                     // v1.23.56: same capture on the legacy callback — which
@@ -2811,6 +2827,10 @@ class RealtimeClient(private val context: Context) {
         // disposed native object reachable and let a late toggle touch
         // freed memory.
         remoteAudioTracks.clear()
+        // v1.23.70 (audit #9): same disposal discipline for the dedup set —
+        // a rebuilt pc mints fresh native tracks, the old identities are
+        // dead weight (and would pin disposed natives).
+        attachedTrackIds.clear()
         executor.execute {
             // v1.23.32 (audit H-06): capture the CURRENT references, then
             // null the FIELDS in the same executor turn that disposes them.

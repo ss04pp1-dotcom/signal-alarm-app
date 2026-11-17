@@ -655,24 +655,54 @@ object SignalsListener {
         // one means the session is over — skip. (Catch-up is minutes late
         // by definition, so rt sessions are almost always dead by the
         // time we look.)
-        if (signal.type.name.startsWith("rt_")) {
+                if (signal.type.name.startsWith("rt_")) {
             val sid = signal.message.trim()
             // v1.21.10 (audit F): tri-state doc read. Found+terminal ->
             // skip; Missing (session ran + was deleted at its end) ->
-            // skip; Unknown (offline read) -> skip too: catch-up is
-            // minutes late by definition, rt sessions are almost always
-            // over, and an optimistic start here would build a zombie
-            // engine streaming to nobody.
+            // skip; Unknown (offline read) -> historically skip too.
+            // v1.23.70 (audit #6): Unknown no longer drops a YOUNG wake.
+            // The always-on slow poll (v1.23.68) serves commands exactly
+            // when the Firestore channel is stalled — the same condition
+            // that makes this read (and, now, its bridge fallback in
+            // readSessionDocStatus) answer Unknown — so the poll-served
+            // rt_start / rt_check wakes were ALL dropped on the very path
+            // built for them. A wake younger than the owner's whole
+            // patience window (RT_CHECK_TIMEOUT 45 s + one poll gap
+            // 60 s) now dispatches OPTIMISTICALLY: worst case (the owner
+            // already gave up and the session doc is gone) the kid-side
+            // engine's own watchdogs reap it in ~40-60 s — the exact
+            // trade the pre-v1.21.10 FCM path made deliberately. An
+            // Unknown older than that window stays a skip (catch-up is
+            // minutes late by definition there).
+            val youngOptimisticMs =
+                com.signal.receiver.util.Realtime.RT_CHECK_TIMEOUT_MS + 60_000L
             val sess = runCatching {
                 com.signal.receiver.realtime.RealtimeSignaling.readSessionDocStatus(sid)
             }.getOrNull()
             when (sess) {
                 is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Found ->
                     if (sess.status == "failed" || sess.status == "stop") return
-                else -> return
+                is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Missing -> return
+                is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Unknown -> {
+                    val age =
+                        com.signal.receiver.util.SignalClock.nowMs() - signal.createdAt
+                    if (age > youngOptimisticMs) {
+                        Log.i(
+                            TAG,
+                            "rt_ signal ${signal.signalId}: session unreadable (Unknown) " +
+                                "and ${age / 1000}s old — past the optimistic window, skipping",
+                        )
+                        return
+                    }
+                    Log.i(
+                        TAG,
+                        "rt_ signal ${signal.signalId}: session unreadable (Unknown) but " +
+                            "only ${age / 1000}s old — dispatching optimistically (v1.23.70)",
+                    )
+                }
             }
         }
-        Log.i(TAG, "Catch-up dispatch of ${signal.type} signal ${signal.signalId}")
+Log.i(TAG, "Catch-up dispatch of ${signal.type} signal ${signal.signalId}")
         scope.launch {
             // v1.23.48 (audit F-18): bounded concurrency — see
             // [catchUpDispatchGate]. The permit is held for the whole

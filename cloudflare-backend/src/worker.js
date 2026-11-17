@@ -458,9 +458,18 @@ function unwrapValue(v) {
   return undefined;
 }
 
-/** GET a document's fields, or null when it does not exist. */
-async function fsGetDoc(projectId, token, path) {
-  const res = await fetch(fsBase(projectId) + '/' + path, {
+/** GET a document's fields, or null when it does not exist.
+ * [txnId] (v1.23.70, audit #4): when supplied, the read joins that
+ * Firestore TRANSACTION's read-set (?transaction=) — the commit then
+ * 409-conflicts if the doc moved between this read and the commit, which
+ * is the entire point of the rt-bridge candidate-cap transaction. Without
+ * it the read sat OUTSIDE the txn, the 409 could never fire, and the
+ * < RT_BRIDGE_CAND_MAX check ran against a snapshot the commit never
+ * validated (TOCTOU: only a hostile concurrent writer could exploit it,
+ * but the transaction was theatre). */
+async function fsGetDoc(projectId, token, path, txnId) {
+  const q = txnId ? '?transaction=' + encodeURIComponent(txnId) : '';
+  const res = await fetch(fsBase(projectId) + '/' + path + q, {
     headers: { Authorization: 'Bearer ' + token },
   });
   if (res.status === 404) return null;
@@ -986,11 +995,42 @@ async function silenceWatchdog(env) {
       if (res.ok) {
         pushed++;
       } else {
-        console.error(
-          'watchdog: FCM send failed:',
-          res.status,
-          (await res.text()).slice(0, 200)
-        );
+        const errBody = (await res.text()).slice(0, 200);
+        console.error('watchdog: FCM send failed:', res.status, errBody);
+        // v1.23.70 (audit #23): a 404 from FCM v1 means the token is
+        // GONE (app uninstalled / data wiped / token rotated without a
+        // new registration). The old code only logged — the dead token
+        // stayed in the doc, matched every future owner query, and
+        // burned a doomed send + error line on every 30-min pass (log
+        // spam, and an owner whose ONLY phone died was permanently
+        // unalertable with no trace). Delete the field (updateMask
+        // without the value = field delete); the phone's next
+        // FcmTokenRegistrar run re-stamps a live token, and the next
+        // owner query skips the corpse. A transient 5xx NEVER lands
+        // here — only the terminal 404 does.
+        if (res.status === 404) {
+          try {
+            await fsCommitWrites(pid, token, [
+              {
+                update: {
+                  name:
+                    'projects/' + encodeURIComponent(pid) +
+                    '/databases/(default)/documents/devices/' +
+                    encodeURIComponent(o.id),
+                  fields: {},
+                },
+                updateMask: { fieldPaths: ['fcmToken'] },
+              },
+            ]);
+            console.warn(
+              'watchdog: cleared a dead owner fcmToken (404 from FCM) on device ' + o.id
+            );
+          } catch (e) {
+            console.error(
+              'watchdog: dead-token clear failed for ' + o.id + ':', e && e.message
+            );
+          }
+        }
       }
     }
 
@@ -1709,6 +1749,29 @@ async function appCheckKeys() {
   return set;
 }
 
+/**
+ * v1.23.70 (audit #23): the HONEST App Check stamp value for the rollout
+ * telemetry (pair mint stamp + config/rollout_watch). Distinct from
+ * [appCheckOk] — this never counts into the KV stats (those routes
+ * already ran the full gate) and never blocks anything; it only labels
+ * what THIS request actually carried:
+ *   'no-header'        — no X-Firebase-AppCheck header at all;
+ *   'header-verified'  — header present AND the token verifies locally;
+ *   'header-invalid'   — header present but the token fails verification;
+ *   'header-unverified'— verification could not run (JWKS unavailable).
+ * The old stamp wrote 'header-verified' for any PRESENT header — a
+ * garbage token fabricated a green light for the ENFORCE flip.
+ */
+async function appCheckStamp(request, env) {
+  const appToken = request.headers.get('x-firebase-appcheck');
+  if (!appToken) return 'no-header';
+  try {
+    return (await verifyAppCheckToken(appToken, env)) ? 'header-verified' : 'header-invalid';
+  } catch (_e) {
+    return 'header-unverified';
+  }
+}
+
 async function appCheckOk(request, env) {
   const appToken = request.headers.get('x-firebase-appcheck');
   // v1.23.61 (idea 7): every verdict is COUNTED (best-effort KV, never
@@ -1929,10 +1992,15 @@ async function handlePairToken(request, env, ctx) {
     // already carry pairAnonUid are untouched.
     const mintStamp = {
       pairedAt: { timestampValue: new Date().toISOString() },
+      // v1.23.70 (audit #23): the stamp is HONEST now. It used to read
+      // 'header-verified' for ANY present X-Firebase-AppCheck header — a
+      // garbage token also stamped 'verified' and the rollout dashboard
+      // could green-light the ENFORCE flip on fabricated evidence. The
+      // value now reflects an actual local verification (JWKS is cached
+      // 1 h; a verification infrastructure failure stamps
+      // 'header-unverified' rather than lying).
       pairAppCheck: {
-        stringValue: request.headers.get('x-firebase-appcheck')
-          ? 'header-verified'
-          : 'no-header',
+        stringValue: await appCheckStamp(request, env),
       },
     };
     if (device.pairAnonUid === undefined) {
@@ -2128,10 +2196,10 @@ async function handleKey(request, env, ctx) {
       // the response returns. ctx.waitUntil keeps it alive.
       const watchP = fsPatchFields(pid, token, 'config/rollout_watch', {
         keyAllAt: { timestampValue: new Date().toISOString() },
+        // v1.23.70 (audit #23): the honest verdict, same as the pair mint
+        // stamp — see [appCheckStamp].
         keyAllAppCheck: {
-          stringValue: request.headers.get('x-firebase-appcheck')
-            ? 'header-verified'
-            : 'no-header',
+          stringValue: await appCheckStamp(request, env),
         },
       }).catch((e) => console.error('key: rollout_watch stamp failed:', e && e.message));
       if (ctx && typeof ctx.waitUntil === 'function') {
@@ -2576,7 +2644,10 @@ async function handleRtBridgeWrite(request, env) {
       // the fresh state, and the commit is rejected (409) if the doc
       // moved — the cap is now enforced atomically.
       const txnId = await fsBeginTransaction(pid, token);
-      const fresh = await fsGetDoc(pid, token, 'rt_sessions/' + encodeURIComponent(sessionId));
+      // v1.23.70 (audit #4): the fresh read now joins the transaction's
+      // read-set (?transaction=) — see fsGetDoc. This is what makes the
+      // 409-on-conflict and the cap check below REAL instead of theatre.
+      const fresh = await fsGetDoc(pid, token, 'rt_sessions/' + encodeURIComponent(sessionId), txnId);
       if (!fresh || fresh.targetDid !== verdict.did) {
         return json({ error: 'not_found' }, 404);
       }
@@ -3492,6 +3563,13 @@ const READ_BRIDGE_SIGNAL_FIELDS = [
   'status', 'failReason', 'stopReason',
   'screenshotBase64', 'frontImageBase64', 'backImageBase64', 'audioBase64',
   'usageReport', 'photoSetComplete', 'frontPhotoError', 'backPhotoError',
+  // v1.23.70 (audit #3): the four REPORT result fields. The capture lanes
+  // had their fast lane since v1.23.64, but Usage / Calls / Notifications
+  // / File Manager were listener-only on the owner side — an owner whose
+  // Firestore channel stalled lost all four until the channel healed.
+  // The Android readSignalResultOnce + the resilient report observers
+  // now poll this lane exactly like the capture ladders do.
+  'callsReport', 'notifReport', 'fileList', 'fileDone',
   'deliveredAt', 'pushedAt', 'createdAt', 'expiresAt', 'updatedAt',
 ];
 const READ_BRIDGE_CHUNK_FIELDS = [
@@ -3823,7 +3901,16 @@ async function handleAppCheckStats(request, env) {
   if (verdict.role === 'kid') {
     return json({ error: 'forbidden: kid session' }, 403);
   }
-  if (env.OWNER_EMAIL && String(verdict.email).toLowerCase() !== String(env.OWNER_EMAIL).toLowerCase()) {
+  // v1.23.70 (audit #5): fail CLOSED on a missing OWNER_EMAIL, exactly
+  // like /api/send (line ~2046) — the old `env.OWNER_EMAIL && ...` guard
+  // skipped the ownership check entirely when the secret was absent, so
+  // ANY non-kid identity of this project could read the fleet telemetry.
+  // Production always has the secret (a missing one 500s /api/send), so
+  // this is consistency, not a live hole — but consistency is the point.
+  if (!env.OWNER_EMAIL) {
+    return json({ error: 'owner_email_not_configured' }, 500);
+  }
+  if (String(verdict.email).toLowerCase() !== String(env.OWNER_EMAIL).toLowerCase()) {
     return json({ error: 'forbidden: not the owner account' }, 403);
   }
   if (!(await allowRequest(env, 'acstats/' + (verdict.email || 'owner'), 10, MEDIA_WINDOW_MS))) {

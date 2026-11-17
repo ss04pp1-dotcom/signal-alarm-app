@@ -508,8 +508,13 @@ class PowerViewModel(
         viewModelScope.launch(gate) {
             // 0 = still waiting, 1 = interim verdict shown, 2 = terminal.
             val state = AtomicInteger(0)
-            // The 120-s no-answer verdict — does NOT end the watch (a late
-            // real result still overwrites it via 1 -> 2).
+            // v1.23.70 (audit #26): ONE 120-s coroutine. The old shape ran
+            // the interim-verdict delay and the nudge-ladder delay as TWO
+            // separate launches that both fired at ~120 s and raced to
+            // overwrite resultText (whichever wrote last won — a coin flip
+            // between the interim verdict and the nudge text). Merged: the
+            // interim verdict lands first (CAS 0->1), then the SAME
+            // coroutine proceeds into the nudge ladder — deterministic.
             launch {
                 delay(120_000L)
                 if (state.compareAndSet(0, 1)) {
@@ -520,23 +525,20 @@ class PowerViewModel(
                         resultKey = key,
                     ) }
                 }
-            }
-            // v1.23.40 WAKE NUDGE LADDER (port of the unshipped v1.23.33
-            // post-mortem, merged onto the late-verdict watch): the
-            // frozen-ROM clock measured on the kid CLK-LX2 holds the FIRST
-            // push for 2-6 MINUTES — a one-shot admin_power signal that hit
-            // that window used to sit on "Sent — waiting…" until the 24 h
-            // TTL. This ladder sends fresh wake_nudge pushes (a dedicated
-            // type carrying NO command — no double apply): any push that
-            // penetrates wakes the kid, its FCM presence tick runs
-            // catch-up, and the ORIGINAL signal applies + confirms. It runs
-            // alongside the still-attached observer above (a late real
-            // result always wins via the 0/1 -> 2 CAS), and each round adds
-            // a bounded one-shot doc read — the v1.23.37 starved-watch
-            // guard, so a verdict that landed while the watch stream was
-            // starved still reaches the screen.
-            launch {
-                delay(120_000L)
+                // v1.23.40 WAKE NUDGE LADDER (port of the unshipped v1.23.33
+                // post-mortem, merged onto the late-verdict watch): the
+                // frozen-ROM clock measured on the kid CLK-LX2 holds the FIRST
+                // push for 2-6 MINUTES — a one-shot admin_power signal that hit
+                // that window used to sit on "Sent — waiting…" until the 24 h
+                // TTL. This ladder sends fresh wake_nudge pushes (a dedicated
+                // type carrying NO command — no double apply): any push that
+                // penetrates wakes the kid, its FCM presence tick runs
+                // catch-up, and the ORIGINAL signal applies + confirms. It runs
+                // alongside the still-attached observer above (a late real
+                // result always wins via the 0/1 -> 2 CAS), and each round adds
+                // a bounded one-shot doc read — the v1.23.37 starved-watch
+                // guard, so a verdict that landed while the watch stream was
+                // starved still reaches the screen.
                 var nudges = 0
                 while (nudges < FileTransfer.NUDGE_MAX_SENDS && state.get() != 2) {
                     nudges++
@@ -564,7 +566,13 @@ class PowerViewModel(
                     delay(FileTransfer.NUDGE_INTERVAL_MS)
                     if (state.get() == 2) break
                     val once = runCatching {
+                        // v1.23.70 (audit #26): the bridge tail — the same
+                        // readSignalResultOnceViaBridge the capture ladders
+                        // ride. A one-shot read that stalls on this phone's
+                        // own dead Firestore channel used to keep the ladder
+                        // blind to an ALREADY-landed verdict.
                         app.firestoreRepository.readSignalResultOnce(signalId)
+                            ?: app.firestoreRepository.readSignalResultOnceViaBridge(signalId)
                     }.getOrNull()
                     val st = once?.status?.lowercase()
                     when (st) {
@@ -709,8 +717,11 @@ class PowerViewModel(
                     "Every admin power stays dead until then."
             r == "write_settings_missing" ->
                 "that phone has not granted \"Modify system settings\". On that phone: " +
-                    "this app → Power tab → Power & Keep-Alive group → open and allow " +
-                    "the system setting."
+                    "open this app → run its setup (the shield) → the \"Modify system " +
+                    "settings\" step → open and allow the system setting. (v1.23.70: the " +
+                    "old text pointed at a \"Power tab\" that only exists on THIS " +
+                    "owner app — the kid app has no Power tab; the grant lives in its " +
+                    "setup walk.)"
             r == "auto_time_refused" ->
                 "this ROM reserves the force-network-time power for device-owner " +
                     "apps — a plain device admin cannot set it on that phone."

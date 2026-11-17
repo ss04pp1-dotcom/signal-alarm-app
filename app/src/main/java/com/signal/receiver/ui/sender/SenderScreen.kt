@@ -2690,7 +2690,8 @@ private fun MonitorTab(
                         "database — the listing is read fresh each time). Tap a photo to VIEW " +
                         "it instantly in-app (the other phone sends a compressed preview — no " +
                         "download needed), or tap any file to download it straight to this " +
-                        "phone's Downloads (up to 20 MB). " +
+                        "phone's Downloads (up to 64 MB on an up-to-date phone; 20 MB on an " +
+                        "older app). " +
                         "Needs a ONE-TIME grant on that phone: this app -> Setup -> " +
                         "\"10. All Files Access\".",
                     style = MaterialTheme.typography.bodySmall,

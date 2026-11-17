@@ -381,11 +381,35 @@ object RealtimeSignaling {
         object Unknown : SessionDocStatus
     }
 
-    suspend fun readSessionDocStatus(sessionId: String): SessionDocStatus = try {
-        val snap = readBounded { doc(sessionId).get(Source.SERVER).await() }
-            ?: return SessionDocStatus.Unknown
-        if (snap.exists()) SessionDocStatus.Found(snap.getString("status"))
-        else SessionDocStatus.Missing
+    suspend fun readSessionDocStatus(sessionId: String): SessionDocStatus {
+        val snap = try {
+            readBounded { doc(sessionId).get(Source.SERVER).await() }
+                ?: return bridgeStatus(sessionId) // stalled direct read
+        } catch (t: Exception) {
+            return bridgeStatus(sessionId)
+        }
+        if (snap.exists()) return SessionDocStatus.Found(snap.getString("status"))
+        return SessionDocStatus.Missing
+    }
+
+    /**
+     * v1.23.70 (audit #6): the BRIDGE fallback for a stalled/failed direct
+     * session-doc read. The always-on slow poll (v1.23.68) serves commands
+     * exactly when the Firestore channel is stalled — which is also when
+     * this read fails — so the old code answered Unknown on the one path
+     * that needed the verdict the most, and [dispatchFromCatchUp] dropped
+     * every rt_ wake it served. One plain-HTTPS read through the Worker's
+     * /api/read-bridge/get (a kid may read its OWN session docs; the
+     * whitelist carries `status`). Still Unknown when the bridge cannot
+     * answer either — the optimistic path in the caller covers that.
+     */
+    private suspend fun bridgeStatus(sessionId: String): SessionDocStatus = try {
+        val doc = com.signal.receiver.firebase.ReadBridgeClient.getDoc(
+            com.signal.receiver.SignalApp.get(), "rt_sessions/$sessionId",
+        ) ?: return SessionDocStatus.Unknown
+        // A present doc without a status field is a half-written doc —
+        // Found(null), the same verdict the direct path gives.
+        SessionDocStatus.Found(if (doc.isNull("status")) null else doc.optString("status"))
     } catch (t: Exception) {
         SessionDocStatus.Unknown
     }

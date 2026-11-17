@@ -753,11 +753,14 @@ class ScreenControlViewModel(
                     it.copy(pullStatus = "Replaying ${trailLabel(best)} — step 0/${best.steps.size}…")
                 }
                 val counts = replayTrail(c, best)
-                brightenAfterUnlock(c)
                 val done = minOf(best.steps.size, counts.ok + counts.failed + counts.slow + counts.aborted)
                 val label = trailLabel(best)
                 // v1.23.52 (UG-6): the kid's announced count vs what actually
                 // assembled — an honest incomplete verdict over silent loss.
+                // v1.23.70 (audit #24): the final status is written BEFORE
+                // brightenAfterUnlock — the brighten's refused-warning APPENDS
+                // to pullStatus, and the old order let this whole-block
+                // update overwrite it a moment later (the warning vanished).
                 val expected = pullExpectedTotal
                 val lossNote = if (expected != null && expected > got) {
                     " WARNING: that phone holds $expected trail(s) but only $got " +
@@ -775,6 +778,9 @@ class ScreenControlViewModel(
                             "unlock (wrong trail or the PIN changed).",
                     )
                 }
+                // v1.23.70 (audit #24): AFTER the final status — its
+                // "(screen brighten refused: ...)" append now survives.
+                brightenAfterUnlock(c)
             } finally {
                 _ui.update { it.copy(pulling = false) }
             }
@@ -875,18 +881,24 @@ class ScreenControlViewModel(
                     )
                 }
                 val counts = replayTrail(c, trail)
-                brightenAfterUnlock(c)
+                // v1.23.70 (audit #24 — TWO bugs in one line): the status is
+                // written FIRST (the brighten's refused-warning append must
+                // survive, not be overwritten a beat later), and the broken
+                // "$counts.ok} ok" interpolation — which printed the raw
+                // object ("TrailCounts@...") into the AUTO-UNLOCK status —
+                // is now "${counts.ok} ok".
                 _ui.update {
                     it.copy(
                         pullStatus = "AUTO-UNLOCK: sent ${trailLabel(trail)} " +
                             "(${counts.ok + counts.failed + counts.slow + counts.aborted}/${trail.steps.size} steps — " +
-                            "$counts.ok} ok, ${counts.failed} failed, ${counts.slow} slow" +
+                            "${counts.ok} ok, ${counts.failed} failed, ${counts.slow} slow" +
                             (if (counts.aborted > 0) ", ${counts.aborted} aborted" else "") + ") and brought the " +
                             "screen back to normal brightness. WATCH THE FEED: home screen = " +
                             "unlocked; still the lock screen = the trail is stale (the PIN " +
                             "changed) — pull again after its holder unlocks once more.",
                     )
                 }
+                brightenAfterUnlock(c)
             } finally {
                 _ui.update { it.copy(pulling = false) }
             }
@@ -1064,6 +1076,14 @@ class ScreenControlViewModel(
      * fresh. Stops the moment the phone answers (offer seen / ended).
      */
     private suspend fun rtWakeRetryLoop(sessionId: String, answered: () -> Boolean) {
+        // v1.23.70 (audit #24): the target is FROZEN at loop start. The old
+        // read at push time picked up a mid-session device-picker change —
+        // every retry push after that went to the WRONG phone (the session
+        // was with A; the pushes woke B), and A's answer never came while
+        // B's phone lit up for nothing. The session's own frozen target
+        // (CT-2) is the truth; the picker value is only the pre-session
+        // fallback, exactly as every other in-session decision reads it.
+        val target = sessionTargetDeviceId.ifBlank { _ui.value.targetDeviceId }
         var pushes = 1
         while (pushes < FileTransfer.WAKE_RETRY_MAX_PUSHES) {
             delay(FileTransfer.WAKE_RETRY_INTERVAL_MS)
@@ -1076,7 +1096,7 @@ class ScreenControlViewModel(
                     title = "Screen control session (wake retry)",
                     message = sessionId,
                     type = SignalType.rt_control,
-                    targetDeviceId = _ui.value.targetDeviceId,
+                    targetDeviceId = target,
                 )
             }
             if (sent?.isSuccess != true) continue

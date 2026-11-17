@@ -1179,12 +1179,25 @@ class LiveStreamService : LifecycleService() {
         // power-save (long DTIM beacons) and LIVE chunk uploads turn into
         // choppy bursts. No timeout variant exists; it rides the same
         // releaseWakeLock as the CPU lock.
+        // v1.23.70 (audit #20): LOW_LATENCY only on Android 10+ — on API
+        // 26-28 (kid fleet has Android 8/9 phones) createWifiLock with
+        // WIFI_MODE_FULL_LOW_LATENCY throws IllegalArgumentException, the
+        // runCatching swallowed it, and the stream ran with NO Wi-Fi lock
+        // at all: exactly the choppy screen-off LIVE the lock exists to
+        // prevent. Below Q the deprecated FULL_HIGH_PERF mode is the
+        // supported low-DTIM lock (the same wifiLockMode() choice
+        // RealtimeService/RealtimeClient have always made).
         runCatching {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE)
                 as? WifiManager ?: return
             if (wifiLock?.isHeld != true) {
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                else
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
                 wifiLock = wm.createWifiLock(
-                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
+                    mode,
                     "SignalReceiver::LiveStreamWifi",
                 ).apply {
                     setReferenceCounted(false)

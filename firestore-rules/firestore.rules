@@ -130,16 +130,24 @@ service cloud.firestore {
     }
 
     // v1.21.0: a paired kid session (custom token from /api/pair/token).
+    // v1.23.70 (audit #2): the claim is read through Map.get() with a
+    // safe default. Direct token.role access RAISES a rules error (not
+    // null) on any token WITHOUT the claim — the owner's email/password
+    // token, an anonymous session — and while CEL treats an error inside
+    // a deny branch as deny (so no legitimate traffic was ever blocked),
+    // every future rule-debug session had to reason about error paths.
+    // The safe read keeps isKid() a plain false for non-kid tokens.
     function isKid() {
       return request.auth != null
-        && request.auth.token.role == 'kid';
+        && request.auth.token.get('role', '') == 'kid';
     }
 
     // The deviceId claim of the calling kid session ('' for owner sessions).
+    // v1.23.70 (audit #2): same Map.get() hygiene as isKid().
     function myDid() {
       return request.auth != null
-        && request.auth.token.did != null
-        ? request.auth.token.did : '';
+        && request.auth.token.get('did', '') != null
+        ? request.auth.token.get('did', '') : '';
     }
 
     match /devices/{deviceId} {

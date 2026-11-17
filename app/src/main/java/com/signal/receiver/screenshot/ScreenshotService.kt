@@ -1034,6 +1034,15 @@ class ScreenshotService : AccessibilityService() {
             )
             true
         }.getOrDefault(false)
+        // v1.23.70 (audit #21): a FAILED launch must not leave the flag
+        // latched. The old code set dimWakeActive=true BEFORE the start
+        // attempt and only cleared it on the capture's own completion
+        // paths — a refused launch (background-activity restrictions, a
+        // locked ROM) left the mirror saying "dim overlay is up" while
+        // nothing was, so the owner's LIGHT toggle and the next capture's
+        // skip-dim logic both misread the screen state until that
+        // completion path eventually ran.
+        if (!launched) dimWakeActive.value = false
         Log.i(
             TAG,
             if (launched) "Wake lock insufficient — waking display via DimWakeActivity"

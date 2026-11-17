@@ -182,6 +182,42 @@ object AdminPowers {
     }
 
     /**
+     * v1.23.70 (audit #12 — keyguard wipe): the MERGED fast path. The old
+     * [applyOne] sent a ONE-key map — fine for every DPM/Settings setter
+     * (they are independent), but setKeyguardDisabledFeatures REPLACES the
+     * admin's whole keyguard policy, so toggling ONE keyguard key (say
+     * nf=1) with a one-key map WIPED every other keyguard block (fp / fc /
+     * sm / cm / sc) until the next presence-tick ensure re-asserted the
+     * full map ~15 min later — a silent weekly-ish un-protect window on
+     * every keyguard toggle. This variant reads the phone's STORED full
+     * cfg (the device-doc field the owner merge-writes before sending the
+     * signal — the exact source [ensure] re-asserts from) and applies the
+     * whole thing with this key overridden, so the keyguard policy is
+     * always written WHOLE. Non-keyguard keys keep the exact one-key apply
+     * (nothing to merge — their setters are independent). A failed/blank
+     * doc read degrades to the one-key apply: the ensure heals within one
+     * tick, the same as it always did.
+     */
+    suspend fun applyOneMerged(
+        app: com.signal.receiver.SignalApp,
+        deviceId: String,
+        key: String,
+        value: Long,
+    ): String? {
+        if (key !in KEYS) return "power_unknown_key"
+        val keyguardFamily = key == "fp" || key == "fc" || key == "sm" ||
+            key == "nf" || key == "cm" || key == "sc"
+        if (!keyguardFamily) return applyOne(app, key, value)
+        val raw = runCatching {
+            app.firestoreRepository.readDevicePowerCfg(deviceId)
+        }.getOrNull()
+        val cfg = if (raw.isNullOrBlank()) HashMap() else HashMap(parse(raw))
+        cfg[key] = value
+        if (cfg.isEmpty()) return applyOne(app, key, value) // unreachable; safety
+        return applyAll(app, cfg)
+    }
+
+    /**
      * Apply a whole cfg map (slow path — the presence-tick ensure).
      * Returns the FIRST failure reason (null = everything applied), so
      * the caller surfaces one honest string instead of a wall of text;
@@ -417,9 +453,20 @@ object AdminPowers {
                 }
                 so?.let { on ->
                     runCatching {
-                        Settings.System.putInt(
+                        // v1.23.70 (audit #12): STAY_ON_WHILE_PLUGGED_IN moved
+                        // to Settings.Global in API 17 — the old
+                        // Settings.System write could never succeed for an
+                        // app (the toggle reported "refused" on every phone,
+                        // forever). The Global write is the real home; it
+                        // succeeds when this install holds
+                        // WRITE_SECURE_SETTINGS (an adb-granted privileged
+                        // install), and throws an honest SecurityException
+                        // otherwise — which surfaces as stay_on_refused, the
+                        // same honest reason as before, except now the power
+                        // actually works where it CAN work.
+                        Settings.Global.putInt(
                             context.contentResolver,
-                            Settings.System.STAY_ON_WHILE_PLUGGED_IN,
+                            Settings.Global.STAY_ON_WHILE_PLUGGED_IN,
                             if (on != 0L) 7 else 0, // AC | USB | WIRELESS
                         )
                     }.onFailure { fail("stay_on_refused") }

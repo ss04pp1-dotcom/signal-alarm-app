@@ -84,13 +84,31 @@ class LinkApplyService : Service() {
             // started via startForegroundService, so proceeding would crash
             // within the 5 s window. Drop the apply quietly (the owner's
             // watcher reports the timeout) instead of crashing the app.
+            // v1.23.70 (audit #15): complete() FIRST — a re-delivery whose
+            // caller is already parked in `pending` was released only by
+            // onDestroy's 2 s grace before; the direct false is instant and
+            // the poll-serve machinery retries sooner.
             Log.e(TAG, "startForeground failed on both types — dropping the link apply")
+            complete(signalId, false)
             stopSelfClean()
             return START_NOT_STICKY
         }
         if (signalId.isNullOrBlank() || payload.isNullOrBlank()) {
             complete(signalId, false)
             stopSelfClean()
+            return START_NOT_STICKY
+        }
+        // v1.23.70 (audit #15): SINGLE-FLIGHT. onStartCommand can run again
+        // while a first apply is still in flight (a re-delivered account_link
+        // signal — FCM + poll-serve, or a duplicate push); the old code just
+        // overwrote the applyJob REFERENCE, leaving TWO concurrent
+        // applyLinkPayload runs (parallel sign-ins + deletes racing each
+        // other). A second start now completes false immediately — its
+        // caller (the poll-serve machinery) re-drives it on a later pass,
+        // and by then the first apply has usually consumed the doc anyway.
+        if (applyJob?.isActive == true) {
+            Log.w(TAG, "link apply already running — completing this start false (retry later)")
+            complete(signalId, false)
             return START_NOT_STICKY
         }
         acquireWakeLock()

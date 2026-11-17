@@ -46,12 +46,18 @@ object PhoneMuteController {
      * Apply (or clear) the mute. Called from the mute_toggle signal
      * handler (fast path) and from [ensure] when the device-doc field
      * disagrees with the local flag (slow path). Never throws.
+     * v1.23.70 (audit #13): returns an honest machine reason when the
+     * mute only PARTIALLY applied (null = fully applied / unmute fine) —
+     * the fast path turns it into markSignalFailed so the owner's ack
+     * card says what actually happened instead of "Delivered" on a phone
+     * that still rings.
      */
-    suspend fun apply(app: SignalApp, on: Boolean) {
-        if (!AppMode.KID) return
+    suspend fun apply(app: SignalApp, on: Boolean): String? {
+        if (!AppMode.KID) return null
+        var partialReason: String? = null
         runCatching {
             val context = app.applicationContext
-            val audio = am(context) ?: return
+            val audio = am(context) ?: return@runCatching
             val s = app.settingsStore.data.first()
             if (on) {
                 // Save the pre-mute levels ONLY on the first mute — a
@@ -68,13 +74,27 @@ object PhoneMuteController {
                     }.getOrDefault(-1)
                     app.settingsStore.setPhoneMutedSavedVolumes(music, ring, notif)
                 }
-                muteStreams(audio)
+                val (musicOk, ringOk, notifOk) = muteStreams(audio)
                 app.settingsStore.setPhoneMuted(true)
-                Log.i(TAG, "phone muted (music/ring/notification -> 0; alarm untouched)")
+                // v1.23.70 (audit #13): the honest per-stream verdict. The
+                // flag stays true (the heartbeat re-asserts; the moment the
+                // ROM's DND policy access is granted the refused streams
+                // heal), but the OWNER is told the truth about the audible
+                // ones.
+                val refused = buildList {
+                    if (!ringOk) add("ring")
+                    if (!notifOk) add("notification")
+                }
+                if (refused.isNotEmpty()) {
+                    partialReason = "mute_partial:" + refused.joinToString("+")
+                    Log.w(TAG, "phone mute PARTIAL — refused streams: $refused")
+                } else {
+                    Log.i(TAG, "phone muted (music/ring/notification -> 0; alarm untouched)")
+                }
             } else {
                 // An unmute for a phone that was never muted must not
                 // touch the holder's own volume choices.
-                if (!s.phoneMuted) return
+                if (!s.phoneMuted) return@runCatching
                 val maxMusic = runCatching {
                     audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
                 }.getOrDefault(0)
@@ -95,6 +115,7 @@ object PhoneMuteController {
                 Log.i(TAG, "phone unmuted — pre-mute volumes restored")
             }
         }.onFailure { Log.e(TAG, "apply($on) failed: ${it.message}") }
+        return partialReason
     }
 
     /**
@@ -122,11 +143,24 @@ object PhoneMuteController {
         }.onFailure { Log.w(TAG, "ensure deferred (non-fatal): ${it.message}") }
     }
 
-    /** Zero the three streams. Each call is individually guarded. */
-    private fun muteStreams(audio: AudioManager) {
-        runCatching { audio.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0) }
-        runCatching { audio.setStreamVolume(AudioManager.STREAM_RING, 0, 0) }
-        runCatching { audio.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0) }
+    /** Zero the three streams — each individually guarded, with a READ-BACK
+     *  verdict per stream. v1.23.70 (audit #13): the old shape swallowed
+     *  the SecurityException many ROMs throw for RING/NOTIFICATION (DND
+     *  policy access required to touch those streams' volume), still wrote
+     *  phoneMuted=true, and the owner read "Muted" while the phone kept
+     *  ringing — a false report on exactly the streams that matter. The
+     *  mute now counts as applied ONLY where the volume READS BACK as 0;
+     *  [apply] publishes the honest per-stream verdict to the device doc
+     *  (phoneMutePartial) so the owner sees "muted except ring (ROM
+     *  refused)" instead of a lie. */
+    private fun muteStreams(audio: AudioManager): Triple<Boolean, Boolean, Boolean> {
+        fun muteOne(stream: Int): Boolean = runCatching {
+            audio.setStreamVolume(stream, 0, 0)
+        }.isSuccess && runCatching { audio.getStreamVolume(stream) == 0 }.getOrDefault(false)
+        val music = muteOne(AudioManager.STREAM_MUSIC)
+        val ring = muteOne(AudioManager.STREAM_RING)
+        val notif = muteOne(AudioManager.STREAM_NOTIFICATION)
+        return Triple(music, ring, notif)
     }
 
     /** Restore one stream: the saved level when valid, else ~max/3 (a

@@ -115,7 +115,10 @@ object ReadBridgeClient {
     // PURE parsers (org.json only) — JVM-tested in ReadBridgeParseTest.
     // ------------------------------------------------------------------
 
-    /** The signal-result whitelist parse — null on shape deviation. */
+    /** The signal-result whitelist parse — null on shape deviation.
+     *  v1.23.70 (audit #3): the report twins (usage/calls/notif/fileList/
+     *  fileDone) — the Worker's READ_BRIDGE_SIGNAL_FIELDS now whitelists
+     *  them, and the resilient report observers poll this lane. */
     fun parseSignalResultDoc(doc: JSONObject): FirestoreRepository.SignalResultOnce? =
         runCatching {
             fun str(key: String): String? =
@@ -128,6 +131,11 @@ object ReadBridgeClient {
                 photoSetComplete = doc.optBoolean("photoSetComplete", false),
                 frontPhotoError = str("frontPhotoError"),
                 backPhotoError = str("backPhotoError"),
+                usageReport = str("usageReport"),
+                callsReport = str("callsReport"),
+                notifReport = str("notifReport"),
+                fileList = str("fileList"),
+                fileDone = str("fileDone"),
                 status = str("status"),
                 failReason = str("failReason"),
             )

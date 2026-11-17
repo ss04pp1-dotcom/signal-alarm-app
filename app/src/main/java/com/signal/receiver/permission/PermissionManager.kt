@@ -104,14 +104,18 @@ class PermissionManager(private val context: Context) {
             android.content.pm.PackageManager.PERMISSION_GRANTED
     }
 
-    // --- Local network (Android 17 / targetSdk 37) ---
+    // --- Local network (Android 16+ enforcement; targetSdk 37) ---
 
-    /** v1.22.35: ACCESS_LOCAL_NETWORK — Android 17 enforces it for apps
-     *  targeting API 37+: without the grant, LAN / link-local sockets are
-     *  blocked, so the realtime WebRTC host candidates (both phones on one
-     *  Wi-Fi) die and the link falls back to the STUN/TURN relay. The
-     *  permission only exists from API 36 (Android 16, opt-in there) —
-     *  below that there is nothing to hold, so the check reports granted. */
+    /** v1.22.35: ACCESS_LOCAL_NETWORK — the permission EXISTS from API 36
+     *  (Android 16, opt-in there for 36-targeting apps) and Android 17
+     *  enforces it for apps targeting API 37+: without the grant, LAN /
+     *  link-local sockets are blocked, so the realtime WebRTC host
+     *  candidates (both phones on one Wi-Fi) die and the link falls back
+     *  to the STUN/TURN relay. v1.23.70 (audit #26): comment corrected —
+     *  the old header said "Android 17" while the check gates on BAKLAVA
+     *  (API 36); on a 36-device with our 37 target the enforcement
+     *  already applies, so 36 is the honest floor. Below it there is
+     *  nothing to hold, so the check reports granted. */
     fun hasLocalNetworkPermission(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA) return true
         return context.checkSelfPermission(android.Manifest.permission.ACCESS_LOCAL_NETWORK) ==

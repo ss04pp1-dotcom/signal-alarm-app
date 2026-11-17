@@ -11,14 +11,11 @@ plugins {
     alias(libs.plugins.firebase.crashlytics)
 }
 
-// v1.23.16: minify is ON — SHRINK-ONLY (see the release buildType note
-// for the full safety story). R8 removes unreachable library code but
-// never renames anything (-dontobfuscate) and never rewrites code bodies
-// (proguard-android.txt, not -optimize.txt), and every class of ours
-// survives a blanket keep in proguard-rules.pro. Because names are
-// untouched, Crashlytics stacks stay readable as-is; the mapping-upload
-// tasks stay no-ops (the onlyIf { false } belt-and-braces block at the
-// bottom of this file) and the release build stays network-free.
+// v1.23.70 (audit #28): header corrected — minify is OFF (since
+// v1.23.24, permanently; see the release buildType note below for the
+// full history). The v1.23.16 SHRINK-ONLY experiment is long retired;
+// the keep-rule contract stays in proguard-rules.pro for any future
+// owner-ordered re-flip.
 
 android {
     namespace = "com.signal.receiver"
@@ -1350,8 +1347,8 @@ android {
         //      evicted, and the trail-append RMW is serialized. Tests:
         //      +2 JVM suites (StabilityBudgetTest, PendingAudioLegacyGate
         //      Test) pinning the new budgets and the ASCII gate.
-        versionCode = 187
-        versionName = "1.23.69"
+        versionCode = 188
+        versionName = "1.23.70"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -1635,9 +1632,10 @@ dependencies {
     implementation(libs.guava)
     implementation("androidx.concurrent:concurrent-futures-ktx:1.1.0")
 
-
-    // Accompanist permissions (Compose permission UI)
-    implementation(libs.accompanist.permissions)
+    // v1.23.70 (audit #28): accompanist-permissions REMOVED — nothing in
+    // the tree imports it (the permission chain is hand-rolled in
+    // NativePermissionChain.kt), and with minify OFF it shipped as dead
+    // weight in every APK.
 
     // Debugging
     // v1.21.0: App Check debug provider — dev/local installs keep working

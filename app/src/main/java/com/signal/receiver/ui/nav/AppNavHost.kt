@@ -124,6 +124,16 @@ fun AppNavHost() {
         AccountScreen(onDone = { needsAccount = false })
         return
     }
+    // v1.23.70 (audit #26): no pre-check FLASH of the main UI. authChecked
+    // starts false, and the old code rendered the full Scaffold for the
+    // frames before LaunchedEffect finished — then swapped in the Account
+    // screen — a momentary flash of the signed-out main UI (and a wasted
+    // composition of every tab). While the async setup check is still in
+    // flight on the FULL flavor, render NOTHING (one quiet frame beats a
+    // flash); the kid flavor has no gate and never waits.
+    if (!authChecked && !AppMode.KID) {
+        return
+    }
 
     val navController: NavHostController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()

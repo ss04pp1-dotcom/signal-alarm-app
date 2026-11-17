@@ -69,6 +69,39 @@ class ReadBridgeParseTest {
         assertEquals("screenshot_upload_timeout", r.failReason)
     }
 
+    /** v1.23.70 (audit #3): the four REPORT fields the stalled-channel
+     *  rescue poll consumes — Usage / Calls / Notifications / File
+     *  Manager finally have their fast lane, and this pins the parse
+     *  (present values, absent values, and the usageReport that always
+     *  rode along) so the Worker whitelist and the app parse can never
+     *  drift apart silently. */
+    @Test
+    fun signalResultParsesTheReportFields() {
+        val doc = JSONObject()
+            .put("usageReport", "enc3:USAGE")
+            .put("callsReport", "enc3:CALLS")
+            .put("notifReport", "enc3:NOTIF")
+            .put("fileList", "enc3:LIST")
+            .put("fileDone", "enc3:DONE")
+            .put("status", "delivered")
+        val r = ReadBridgeClient.parseSignalResultDoc(doc)
+        assertNotNull(r)
+        assertEquals("enc3:USAGE", r!!.usageReport)
+        assertEquals("enc3:CALLS", r.callsReport)
+        assertEquals("enc3:NOTIF", r.notifReport)
+        assertEquals("enc3:LIST", r.fileList)
+        assertEquals("enc3:DONE", r.fileDone)
+        assertEquals("delivered", r.status)
+        // Absent report fields stay null (an empty doc yields all-null).
+        val bare = ReadBridgeClient.parseSignalResultDoc(JSONObject())
+        assertNotNull(bare)
+        assertNull(bare!!.usageReport)
+        assertNull(bare.callsReport)
+        assertNull(bare.notifReport)
+        assertNull(bare.fileList)
+        assertNull(bare.fileDone)
+    }
+
     // ---------- live chunks (the starved-poller's payload) -------------
 
     @Test

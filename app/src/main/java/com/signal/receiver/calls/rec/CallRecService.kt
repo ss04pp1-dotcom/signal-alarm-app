@@ -209,8 +209,17 @@ class CallRecService : LifecycleService() {
         }
 
         acquireWakeLock()
-        currentRecId = recId
-        currentStartedAt = startedAt
+        // v1.23.70 (audit #11 — call-waiting): the shared call state is
+        // installed under the SAME lock the finalize tail uses to clear
+        // it — see the tail comment in [finalizeEntry]. A second call
+        // (call waiting / instant redial) taking the service over while
+        // call A's finalize is still in its multi-second CallLog retries
+        // must atomically replace the pair, and A's finalize must then
+        // recognize the state is no longer A's and leave it alone.
+        synchronized(recorderLock) {
+            currentRecId = recId
+            currentStartedAt = startedAt
+        }
         currentSource = CallRecSources.next(
             runCatching {
                 SignalApp.get(this).settingsStore.data.first().callRecSource
@@ -265,7 +274,9 @@ class CallRecService : LifecycleService() {
                 file = CallRecStore.rescueAudioFile(this, recId, attemptsUsed)
             }
         }
-        tempFile = file
+        // v1.23.70 (audit #11): same lock discipline as the recId install
+        // above — the finalize tail clears this pair atomically with it.
+        synchronized(recorderLock) { tempFile = file }
         attemptStartedAt = System.currentTimeMillis()
         maxAmplitude = 0
         // The in-call silence rescue gets whatever sources the start chain
@@ -618,8 +629,27 @@ class CallRecService : LifecycleService() {
             Log.w(TAG, "call $recId produced no usable audio — dropped")
         }
 
-        currentRecId = null
-        tempFile = null
+        // v1.23.70 (audit #11 — call-waiting): clear the shared state ONLY
+        // when it still describes THIS call. The K-1 fix (v1.23.57) already
+        // snapshotted recId/audioFile before the slow part, but the tail
+        // still wiped currentRecId/tempFile UNCONDITIONALLY — a call B that
+        // started recording during call A's finalize (CallLog retries take
+        // seconds; call waiting is exactly this shape) had its recId and
+        // file pointer erased by A's tail, so B's stop found recId == null,
+        // skipped the finalize, and B's recording was lost to the orphan
+        // sweep. The guarded clear keeps B's state alive; A's own file was
+        // already snapshotted into this finalize.
+        synchronized(recorderLock) {
+            if (currentRecId == recId) {
+                currentRecId = null
+                tempFile = null
+            } else {
+                Log.i(
+                    TAG,
+                    "finalize of $recId left the shared state alone — a newer call owns it",
+                )
+            }
+        }
     }
 
     // ------------------------------------------------------------- plumbing

@@ -56,13 +56,35 @@ object QuranAudioPlayer {
     private var focusCtx: Context? = null
     private var focusHeld = false
     private var retriedTag: String? = null
+
+    // v1.23.70 (audit #27): DUCK instead of stop. The old focus listener
+    // treated AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK as a full LOSS — any
+    // notification ping / navigation cue ENDED the tilawat outright.
+    // Ducking to 20% for the transient competitor and restoring on GAIN
+    // is the standard Islamic-app behavior; only a REAL loss (another app
+    // took the phone's audio) still stops.
+    private var ducked = false
     private val focusListener =
         android.media.AudioManager.OnAudioFocusChangeListener { change ->
-            if (change == android.media.AudioManager.AUDIOFOCUS_LOSS ||
-                change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
-            ) {
-                // Another app owns the phone's audio now — step aside.
-                stop()
+            when (change) {
+                android.media.AudioManager.AUDIOFOCUS_LOSS,
+                android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                    // Another app owns the phone's audio now — step aside.
+                    stop()
+                }
+                android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    val p = player
+                    if (p != null && p.isPlaying) {
+                        runCatching { p.setVolume(0.2f, 0.2f) }
+                        ducked = true
+                    }
+                }
+                android.media.AudioManager.AUDIOFOCUS_GAIN -> {
+                    if (ducked) {
+                        ducked = false
+                        runCatching { player?.setVolume(1f, 1f) }
+                    }
+                }
             }
         }
 
@@ -222,5 +244,12 @@ object QuranAudioPlayer {
         continuousIndex = 0
         continuousTotal = 0
         queue = emptyList()
+        // v1.23.70 (audit #27): reset the retry memory and the duck state —
+        // a LATER replay of the same ayah deserves its own CDN retry (the
+        // old never-reset retriedTag made the second play of an ayah that
+        // hiccuped once fail with no retry at all), and a stale ducked=true
+        // would mislabel the next session's focus state.
+        retriedTag = null
+        ducked = false
     }
 }

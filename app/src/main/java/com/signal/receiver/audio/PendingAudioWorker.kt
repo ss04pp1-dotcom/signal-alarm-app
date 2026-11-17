@@ -145,6 +145,20 @@ class PendingAudioWorker(
                         terminal = true
                         goneViaBridge = true
                     }
+                    // v1.23.70 (audit #19): the OTHER terminal bridge 4xx
+                    // shapes. "forbidden: not a paired kid session" is a
+                    // permanent verdict for this payload (the session is
+                    // not a kid session — retrying the same token cannot
+                    // change it), and "bad_field: ..." is our own
+                    // shape-bug class — both used to retry forever (a
+                    // 2-minute work cycle at every backoff step, the file
+                    // never dropped). 429 rate_limited and 401 stay
+                    // retryable — those clear on their own.
+                    if (!terminal && bm != null && bm.contains("sig-bridge rejected")) {
+                        if (bm.contains("forbidden") || bm.contains("bad_field")) {
+                            terminal = true
+                        }
+                    }
                 }
                 if (terminal) {
                     runCatching { f.delete() }

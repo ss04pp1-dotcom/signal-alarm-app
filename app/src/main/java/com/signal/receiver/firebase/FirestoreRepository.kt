@@ -139,6 +139,16 @@ class FirestoreRepository(
                 photoSetComplete = snap.getBoolean("photoSetComplete") == true,
                 frontPhotoError = snap.getString("frontPhotoError"),
                 backPhotoError = snap.getString("backPhotoError"),
+                // v1.23.70 (audit #3): the four REPORT result fields (+
+                // usageReport was already here) — readSignalResultOnce now
+                // carries everything a starved listener could have missed,
+                // so the reports' rescue polls and the capture ladders see
+                // the same doc.
+                usageReport = snap.getString("usageReport"),
+                callsReport = snap.getString("callsReport"),
+                notifReport = snap.getString("notifReport"),
+                fileList = snap.getString("fileList"),
+                fileDone = snap.getString("fileDone"),
                 status = snap.getString(Constants.FS_FIELD_STATUS),
                 failReason = snap.getString("failReason"),
             )
@@ -150,7 +160,9 @@ class FirestoreRepository(
     /** v1.23.37: payload of [readSignalResultOnce] — the reply fields a
      *  starved owner listener may have missed: the media replies, the
      *  terminal status and its honest reason. v1.23.44 (SN-1): the photo
-     *  & audio twins of the screenshot field. */
+     *  & audio twins of the screenshot field. v1.23.70 (audit #3): the
+     *  report twins (usage / calls / notifications / file manager) — the
+     *  four owner-side features that were listener-only before. */
     data class SignalResultOnce(
         val screenshotBase64: String?,
         val frontImageBase64: String?,
@@ -159,6 +171,11 @@ class FirestoreRepository(
         val photoSetComplete: Boolean,
         val frontPhotoError: String?,
         val backPhotoError: String?,
+        val usageReport: String? = null,
+        val callsReport: String? = null,
+        val notifReport: String? = null,
+        val fileList: String? = null,
+        val fileDone: String? = null,
         val status: String?,
         val failReason: String?,
     )
@@ -1733,15 +1750,28 @@ class FirestoreRepository(
         // bare or runCatching-wrapped), and the failure propagates
         // honestly for any future caller that wants it.
         if (current != null) {
-            val wrote = runCatching {
-                fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-                    .update(
-                        Constants.FS_FIELD_STATUS, SignalStatus.delivered.name.lowercase(),
-                        "deliveredAt", Timestamp.now(),
-                    )
-                    .await()
+            // v1.23.70 (audit #7): the direct write is BOUNDED now. The
+            // pre-read above got the 8 s ceiling in v1.23.60, but the
+            // update().await() itself had none — a stalled channel parked
+            // the write forever, the bridge fallback below never ran, and
+            // the whole SignalHandler.handle chain hung on this signal.
+            // Same ladder discipline as every other bounded RPC: 8 s,
+            // then the bridge lane takes over. (Sentinel flag, not the
+            // await() value — Task<Void>.await() legitimately returns
+            // null on SUCCESS, so null cannot mean "timed out" here.)
+            var wrote = false
+            runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                    fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                        .update(
+                            Constants.FS_FIELD_STATUS, SignalStatus.delivered.name.lowercase(),
+                            "deliveredAt", Timestamp.now(),
+                        )
+                        .await()
+                    wrote = true
+                }
             }
-            if (wrote.isSuccess) return@runCatching
+            if (wrote) return@runCatching
             Log.w(
                 "FirestoreRepository",
                 "markSignalDelivered direct write stalled — trying the sig-bridge (RT-E)",
@@ -2385,9 +2415,72 @@ class FirestoreRepository(
             .await()
     }
 
+    /**
+     * v1.23.70 (audit #3 — CRITICAL): the REPORT-FIELD observer with a
+     * stalled-channel RESCUE POLL. Usage / Calls / Notifications / File
+     * Manager were listener-ONLY on the owner side: when THIS phone's
+     * Firestore channel black-holes (the same BD-carrier-NAT class every
+     * RT-C/D/E/F lane cured for captures), the kid's report sat in the
+     * doc while the owner's screen waited forever — the capture features
+     * had fast lanes, the reports had none. This wraps the unchanged
+     * [observeDoc] listener with a background poll: while NOTHING has
+     * arrived yet, every ~20 s one bounded one-shot read (direct get,
+     * then the Worker's /api/read-bridge/get — a fresh HTTPS request
+     * with no channel state) checks the field directly and feeds the
+     * SAME non-null emission the listener would have. The listener still
+     * wins on a healthy channel (the poll waits 20 s before its first
+     * read and sends at most ONE value); collectors are unchanged (same
+     * Flow<String?> shape, nulls never emitted — exactly observeDoc's
+     * contract). The poll retires early on a terminal status (failed /
+     * expired / stopped — the report is never coming) and is hard-bounded
+     * at 15 minutes; the UI's own wait ceilings still own the "gave up"
+     * messaging.
+     */
+    private fun observeReportFieldResilient(
+        signalId: String,
+        field: String,
+    ): kotlinx.coroutines.flow.Flow<String?> = kotlinx.coroutines.flow.channelFlow {
+        // The live listener — byte-identical to the old observer.
+        launch {
+            observeDoc(signalDocRef(signalId)) { it.getString(field) }
+                .collect { runCatching { send(it) } }
+        }
+        // The rescue poll.
+        launch {
+            kotlinx.coroutines.delay(20_000L) // the listener's head start
+            val deadline = System.currentTimeMillis() + 15 * 60_000L
+            var rescued = false
+            while (!rescued && System.currentTimeMillis() < deadline) {
+                val once = readSignalResultOnce(signalId, 5_000L)
+                    ?: readSignalResultOnceViaBridge(signalId)
+                val value = when (field) {
+                    "usageReport" -> once?.usageReport
+                    "callsReport" -> once?.callsReport
+                    "notifReport" -> once?.notifReport
+                    "fileList" -> once?.fileList
+                    "fileDone" -> once?.fileDone
+                    else -> null
+                }
+                if (value != null) {
+                    runCatching { send(value) }
+                    rescued = true
+                } else {
+                    val st = once?.status?.lowercase()
+                    if (st == "failed" || st == "expired" || st == "stopped") {
+                        // The command ended without a report — the status
+                        // collector owns that messaging. Stop polling.
+                        return@launch
+                    }
+                    kotlinx.coroutines.delay(20_000L)
+                }
+            }
+        }
+    }
+
     fun observeSignalUsage(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
-        // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
-        observeDoc(signalDocRef(signalId)) { it.getString("usageReport") }
+        // v1.23.70 (audit #3): the resilient variant — the listener PLUS a
+        // stalled-channel rescue poll (see [observeReportFieldResilient]).
+        observeReportFieldResilient(signalId, "usageReport")
 
     suspend fun clearSignalUsageField(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
@@ -2411,8 +2504,8 @@ class FirestoreRepository(
     }
 
     fun observeSignalCalls(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
-        // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
-        observeDoc(signalDocRef(signalId)) { it.getString("callsReport") }
+        // v1.23.70 (audit #3): resilient — see [observeReportFieldResilient].
+        observeReportFieldResilient(signalId, "callsReport")
 
     suspend fun clearSignalCallsField(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
@@ -2435,8 +2528,8 @@ class FirestoreRepository(
     }
 
     fun observeSignalNotif(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
-        // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
-        observeDoc(signalDocRef(signalId)) { it.getString("notifReport") }
+        // v1.23.70 (audit #3): resilient — see [observeReportFieldResilient].
+        observeReportFieldResilient(signalId, "notifReport")
 
     suspend fun clearSignalNotifField(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
@@ -2463,8 +2556,8 @@ class FirestoreRepository(
 
     /** Owner side: watch for the listing of a file_browse signal. */
     fun observeSignalFileList(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
-        // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
-        observeDoc(signalDocRef(signalId)) { it.getString("fileList") }
+        // v1.23.70 (audit #3): resilient — see [observeReportFieldResilient].
+        observeReportFieldResilient(signalId, "fileList")
 
     suspend fun clearSignalFileListField(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
@@ -2524,8 +2617,8 @@ class FirestoreRepository(
 
     /** Owner side: watch for the done marker of a file_download signal. */
     fun observeSignalFileDone(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
-        // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
-        observeDoc(signalDocRef(signalId)) { it.getString("fileDone") }
+        // v1.23.70 (audit #3): resilient — see [observeReportFieldResilient].
+        observeReportFieldResilient(signalId, "fileDone")
 
     suspend fun clearSignalFileDoneField(signalId: String): Result<Unit> = runCatching {
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)

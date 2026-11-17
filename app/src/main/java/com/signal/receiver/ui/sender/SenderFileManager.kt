@@ -480,17 +480,26 @@ internal class SenderFileManager(
                                 } ?: return@withTimeoutOrNull true
                             val plain = pullR2Chunk(missing)
                             if (plain != null) {
+                                var inserted = false
                                 synchronized(fileLock) {
                                     if (!chunks.containsKey(missing)) {
                                         chunks[missing] = plain
+                                        inserted = true
                                     }
                                 }
-                                updateState { it.copy(
-                                    fileDownload = readState().fileDownload.copy(
-                                        bytesReceived = readState().fileDownload.bytesReceived + plain.size,
-                                        statusText = "Streaming (media lane)…",
-                                    ),
-                                ) }
+                                // v1.23.70 (audit #25): count ONLY a real
+                                // insert — the old unconditional add double-
+                                // counted every chunk the racing notification
+                                // consumer had already stored, and the
+                                // progress bar could run past 100%.
+                                if (inserted) {
+                                    updateState { it.copy(
+                                        fileDownload = readState().fileDownload.copy(
+                                            bytesReceived = readState().fileDownload.bytesReceived + plain.size,
+                                            statusText = "Streaming (media lane)…",
+                                        ),
+                                    ) }
+                                }
                             } else {
                                 kotlinx.coroutines.delay(2_000L)
                             }
@@ -520,14 +529,16 @@ internal class SenderFileManager(
                     } else {
                         // v1.22.3 (audit H9): the old reduce { acc + b } copied
                         // the whole prefix once per chunk — a 20 MB / 40-chunk
-                        // download churned ~400 MB of allocations. Stream the
-                        // parts into ONE pre-sized buffer instead.
+                        // download churned ~400 MB of allocations.
+                        // v1.23.70 (audit #25 — OOM): the parts stream
+                        // STRAIGHT into the Downloads sink now (see
+                        // [saveDownloadedFileStreamed]) — no ByteArrayOutputStream
+                        // buffer and no toByteArray() third copy; a 64 MB
+                        // R2-lane download peaks at the chunk set itself.
                         val parts = expected.filterNotNull()
-                        val bos = java.io.ByteArrayOutputStream(parts.sumOf { it.size })
-                        for (b in parts) bos.write(b)
-                        val assembled = bos.toByteArray()
-                        if (size in 1..assembled.size.toLong() * 2) {
-                            saveDownloadedFile(name.ifBlank { "download" }, assembled)
+                        val actualBytes = parts.sumOf { it.size }
+                        if (size in 1..actualBytes.toLong() * 2) {
+                            saveDownloadedFileStreamed(name.ifBlank { "download" }, parts)
                         } else null
                     }
                 }
@@ -942,7 +953,21 @@ internal class SenderFileManager(
      *  (pure). */
 
     /** Save assembled bytes where the owner can find them (Downloads). */
-    private fun saveDownloadedFile(name: String, bytes: ByteArray): String? {
+    private fun saveDownloadedFile(name: String, bytes: ByteArray): String? =
+        saveDownloadedFileStreamed(name, listOf(bytes))
+
+    /**
+     * v1.23.70 (audit #25 — OOM): the assembled-copy eliminator. The old
+     * download path held every chunk in the `chunks` map (unavoidable
+     * without a disk-spooling consumer), then ADDED a pre-sized
+     * ByteArrayOutputStream copy of the whole file and a THIRD copy from
+     * toByteArray() — a 64 MB R2-lane download peaked at ~192 MB+ of heap
+     * and OOM-killed low-RAM owner phones. The parts now stream STRAIGHT
+     * into the MediaStore / Downloads sink, one write each, no whole-file
+     * buffer: peak stays at the chunk set itself (~1x). The single-shot
+     * [saveDownloadedFile] delegates here with one part.
+     */
+    private fun saveDownloadedFileStreamed(name: String, parts: List<ByteArray>): String? {
         return try {
             val safeName = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(120).ifBlank { "download" }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -957,7 +982,7 @@ internal class SenderFileManager(
                 try {
                     val os = resolver.openOutputStream(uri)
                         ?: error("openOutputStream returned null")
-                    os.use { it.write(bytes) }
+                    os.use { for (b in parts) it.write(b) }
                     values.clear()
                     values.put(MediaStore.Downloads.IS_PENDING, 0)
                     resolver.update(uri, values, null, null)
@@ -983,7 +1008,7 @@ internal class SenderFileManager(
                     target = if (ext.isNotBlank()) File(dir, "$base($i).$ext") else File(dir, "$base($i)")
                     i++
                 }
-                target.writeBytes(bytes)
+                target.outputStream().use { os -> for (b in parts) os.write(b) }
                 target.absolutePath
             }
         } catch (_: Exception) {
@@ -997,9 +1022,13 @@ internal class SenderFileManager(
      * v1.23.33 (audit H-21 phase 2): the ViewModel's onCleared contract —
      * drop the browse + download listeners (chunk docs left in the cloud
      * are swept by the kid's late sweep).
+     * v1.23.70 (audit #25): filePeekJob joins the cancellation — a peek
+     * left running past onCleared kept its observers attached (and its
+     * 90 s watchdog alive) for a screen the user already left.
      */
     fun cancelJobs() {
         filesJob?.cancel()
         fileDownloadJob?.cancel()
+        filePeekJob?.cancel()
     }
 }

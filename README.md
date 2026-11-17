@@ -69,9 +69,12 @@ Three reliability fixes that keep the device list honest:
   if the app is still installed on that phone, its heartbeat re-creates the
   entry within ~15 minutes.
 - **CHECK CONNECTION button.** The Sender tab shows a Connection card that
-  probes the three links a signal needs — real internet (HTTP 204), Firebase
-  (Firestore read), and the Vercel push server — and says exactly which one
-  is broken before you send.
+  probes the links a signal needs — real internet (HTTP 204), Firebase
+  (Firestore read), and BOTH push backends (the Cloudflare Worker primary
+  and the Vercel backup; either answering counts as reachable) — and says
+  exactly which one is broken before you send. (v1.23.70: the old text
+  named only the Vercel server; the probe has covered both backends since
+  v1.10.5.)
 ## Quick navigation
 
 
@@ -91,7 +94,7 @@ Three reliability fixes that keep the device list honest:
 - **Target SDK:** 37 (Android 17) — the kid flavor pins its own target per
   the notes in `app/build.gradle.kts`
 - **Dependencies:** Firebase (FCM, Firestore, Auth, Installations), DataStore,
-  kotlinx.serialization, WorkManager, Accompanist permissions
+  kotlinx.serialization, WorkManager
 - **No DI framework** — manual DI through the Application class keeps the
   APK small and the build fast
 - **No ads. No analytics. No unnecessary permissions.**

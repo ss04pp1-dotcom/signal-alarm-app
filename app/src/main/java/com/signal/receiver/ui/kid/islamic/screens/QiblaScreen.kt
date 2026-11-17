@@ -135,7 +135,14 @@ fun QiblaScreen(onBack: (() -> Unit)? = null) {
                         azimuthDeg?.let { prev ->
                             // Low-pass over the shortest arc to avoid jitter.
                             val d = QiblaUtil.angleDiff(prev.toDouble(), az.toDouble())
-                            azimuthDeg = (prev + 0.25f * d).toFloat()
+                            // v1.23.70 (audit #27): keep the accumulator
+                            // NORMALIZED to [0, 360). The old running sum
+                            // wandered without bound (e.g. 721.4 instead of
+                            // 1.4) — visually hidden because every consumer
+                            // took mod-360 of the rotation, but a Float that
+                            // grows for hours loses precision until the
+                            // smoothing itself starts to jitter.
+                            azimuthDeg = ((prev + 0.25f * d) % 360f + 360f) % 360f
                         } ?: run { azimuthDeg = az }
                     }
                 }

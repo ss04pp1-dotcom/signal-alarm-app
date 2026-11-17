@@ -116,6 +116,16 @@ object AccountLinker {
      * refuses, the old plaintext behavior is kept (a working link beats a
      * lost key).
      */
+    // v1.23.70 (audit #22): SINGLE-FLIGHT. Two threads (a registration
+    // racing the failed-apply heal) could both see no key file, both
+    // generate a FRESH keypair, and both write — the loser's public key
+    // was already published while the disk holds the winner's private
+    // half, so the next link ciphertext failed to decrypt (the failed-
+    // apply heal eventually self-corrects, but the owner's link attempt
+    // in between dies). Synchronizing the whole read-or-generate path is
+    // cheap (called only at registration) and makes keypair state
+    // single-threaded by construction.
+    @Synchronized
     fun publicKeyForRegistration(context: Context): String? {
         cachedPublicKeyB64?.let { return it }
         return runCatching {
@@ -412,8 +422,26 @@ object AccountLinker {
         }
         // 3. Success: mark this device linked (fast feedback for the owner's
         //    Manage-devices list; the next heartbeat re-confirms it anyway)
-        //    and refresh presence under the new (account) session.
+        //    under the ACCOUNT session this phone now holds.
         runCatching { repo.markDeviceLinked(creds.first) }
+        // v1.23.70 (audit #1 — CRITICAL): DELETE the credential doc FIRST,
+        //    while this phone still holds the shared ACCOUNT session.
+        //    The old order called presenceTick() before the delete — and on
+        //    a KID phone presenceTick's ensurePaired() swaps the session to
+        //    the KID custom token (signInWithCustomToken) BEFORE the delete
+        //    runs, so the delete went out under the kid token. The rules
+        //    allow a kid to delete only resource.data.did == myDid() — a
+        //    signal doc carries NO did (only targetDeviceId) — so the delete
+        //    was PERMISSION_DENIED every time the network was up, the
+        //    fallback clearSignalPayload wiped only the payload field, and
+        //    the emptied credential doc sat in Firestore for up to 26 h
+        //    (TTL). Deleting here (owner session, isOwner() short-circuit)
+        //    removes the whole doc the moment the link is consumed.
+        val deleted = repo.deleteSignal(signalId).isSuccess
+        if (!deleted) {
+            // At minimum wipe the payload field; TTL cleanup takes the doc later.
+            repo.clearSignalPayload(signalId)
+        }
         // v1.21.1 (rollout sequencing): this phone now holds the shared
         // ACCOUNT session again. If it had already paired as a kid — e.g. it
         // swapped its anonymous pre-link session before this link arrived,
@@ -434,14 +462,6 @@ object AccountLinker {
         // is allowed again, so the reattach succeeds and the backoff
         // resets to the normal 30 s cadence).
         SignalsListener.poke()
-        // 4. DELETE the credential doc — never leave the ciphertext behind.
-        //    (After the sign-in above this phone IS the owner account, so
-        //    the delete is allowed even under the locked rules.)
-        val deleted = repo.deleteSignal(signalId).isSuccess
-        if (!deleted) {
-            // At minimum wipe the payload field; TTL cleanup takes the doc later.
-            repo.clearSignalPayload(signalId)
-        }
         Log.i(TAG, "account_link $signalId applied — device now on the shared account")
         lastFailureReason = null
         return true

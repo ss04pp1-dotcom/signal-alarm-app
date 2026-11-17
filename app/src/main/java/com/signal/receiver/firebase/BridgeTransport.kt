@@ -64,6 +64,12 @@ object BridgeTransport {
     @Volatile
     private var baseClient: OkHttpClient? = null
 
+    // v1.23.70 (audit #18): SINGLE-FLIGHT init. The old `baseClient ?: build()`
+    // was unsynchronized — two threads hitting a bridge lane at the same
+    // instant could each build an OkHttpClient (transient duplicate pool,
+    // idle-timed-out later; a leak-shaped wart, not a real leak). @Synchronized
+    // makes the lazy init exactly-once; every later call is a volatile read.
+    @Synchronized
     private fun base(): OkHttpClient = baseClient ?: OkHttpClient.Builder()
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)

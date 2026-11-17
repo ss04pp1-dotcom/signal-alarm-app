@@ -289,7 +289,10 @@ class FileService : LifecycleService() {
         }
         val size = try { file.length() } catch (_: Exception) { 0L }
         if (size <= 0L) {
-            reportFailure(signalId, "file_read_failed")
+            // v1.23.70 (audit #25): an EMPTY file is not a read failure —
+            // its own honest reason (the owner's text says exactly what is
+            // wrong instead of "could not read (moved or protected)").
+            reportFailure(signalId, if (file.exists()) "file_empty" else "file_read_failed")
             return
         }
         // v1.23.62 (RT-H): the lane picks BOTH the chunk size and the file

@@ -735,49 +735,70 @@ class RealtimeEngine(
         // RejectedExecutionException straight into the collector coroutine,
         // killing the whole session as "crashed". Guarded: a late answer for
         // a dead engine is a no-op.
-        val engaged = pc != null
+        // v1.23.70 (audit #8): the VERDICT comes from INSIDE the executor
+        // now. The old `val engaged = pc != null` was read OUTSIDE, and the
+        // executor re-read `pc` inside — in the narrow stop() window between
+        // the two reads the function returned "applied" while the executor
+        // applied NOTHING; the caller's re-delivery then double-applied the
+        // same answer, onSetFailure fired, and the whole session died as
+        // "failed". A latch + sentinel flag makes the return value exactly
+        // what the executor did (bounded 2 s — the executor task is a quick
+        // async native hand-off; a pathological queue delay degrades to the
+        // old optimistic false, which the re-delivery path already owns).
+        val applied = java.util.concurrent.atomic.AtomicBoolean(false)
+        val done = java.util.concurrent.CountDownLatch(1)
         runCatching {
-        executor.execute {
-            val p = pc ?: return@execute
-            runCatching {
-                p.setRemoteDescription(
-                    object : SdpObserver {
-                        override fun onSetSuccess() {
-                            post {
-                                remoteDescriptionSet = true
-                                val cur = pc
-                                if (cur != null && pendingRemoteCandidates.isNotEmpty()) {
-                                    val snapshot = ArrayList(pendingRemoteCandidates)
-                                    pendingRemoteCandidates.clear()
-                                    for (cStr in snapshot) {
-                                        if (appliedCandidates.add(cStr)) {
-                                            stringToCandidate(cStr)?.let { cand ->
-                                                runCatching { cur.addIceCandidate(cand) }
+            executor.execute {
+                try {
+                    val p = pc ?: return@execute
+                    applied.set(true)
+                    runCatching {
+                        p.setRemoteDescription(
+                            object : SdpObserver {
+                                override fun onSetSuccess() {
+                                    post {
+                                        remoteDescriptionSet = true
+                                        val cur = pc
+                                        if (cur != null && pendingRemoteCandidates.isNotEmpty()) {
+                                            val snapshot = ArrayList(pendingRemoteCandidates)
+                                            pendingRemoteCandidates.clear()
+                                            for (cStr in snapshot) {
+                                                if (appliedCandidates.add(cStr)) {
+                                                    stringToCandidate(cStr)?.let { cand ->
+                                                        runCatching { cur.addIceCandidate(cand) }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
+                                    listener.onStateChanged("connecting")
                                 }
-                            }
-                            listener.onStateChanged("connecting")
-                        }
-                        override fun onCreateSuccess(p0: SessionDescription?) {}
-                        override fun onCreateFailure(p0: String?) {}
-                        override fun onSetFailure(p0: String?) {
-                            listener.onStateChanged("failed")
-                        }
-                    },
-                    SessionDescription(SessionDescription.Type.ANSWER, answerSdp),
-                )
-            }.onFailure {
-                Log.e(TAG, "setRemoteDescription failed", it)
-                listener.onStateChanged("failed")
+                                override fun onCreateSuccess(p0: SessionDescription?) {}
+                                override fun onCreateFailure(p0: String?) {}
+                                override fun onSetFailure(p0: String?) {
+                                    listener.onStateChanged("failed")
+                                }
+                            },
+                            SessionDescription(SessionDescription.Type.ANSWER, answerSdp),
+                        )
+                    }.onFailure {
+                        Log.e(TAG, "setRemoteDescription failed", it)
+                        listener.onStateChanged("failed")
+                    }
+                } finally {
+                    done.countDown()
+                }
             }
-        }
         }.onFailure {
             Log.w(TAG, "onRemoteAnswer rejected (engine stopped): ${it.message}")
             return false
         }
-        return engaged
+        try {
+            done.await(2, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return applied.get()
     }
 
     /** One owner ICE candidate arrived from the session doc. */

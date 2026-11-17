@@ -19,6 +19,7 @@ import com.signal.receiver.realtime.RealtimeSignaling
 import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.SignalApp
 import com.signal.receiver.firebase.SignalsListener
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import com.signal.receiver.model.Signal
@@ -1167,7 +1168,19 @@ object SignalHandler {
                     val key = msg.substring(0, idx).trim()
                     val value = msg.substring(idx + 1).trim().toLongOrNull()
                         ?: error("power_bad_value")
-                    val reason = com.signal.receiver.admin.AdminPowers.applyOne(context, key, value)
+                    // v1.23.70 (audit #12): the MERGED apply — a keyguard
+                    // family key is applied against this phone's STORED
+                    // full cfg so the replacing setKeyguardDisabledFeatures
+                    // call always writes the WHOLE policy (one-key maps
+                    // wiped the sibling blocks for ~15 min; see
+                    // AdminPowers.applyOneMerged). Non-keyguard keys are
+                    // byte-identical to the old one-key apply.
+                    val ownDid = runCatching {
+                        app.settingsStore.data.first().deviceId
+                    }.getOrDefault("")
+                    val reason = com.signal.receiver.admin.AdminPowers.applyOneMerged(
+                        app, ownDid, key, value,
+                    )
                     if (reason != null) error(reason)
                 }.onFailure {
                     Log.e(TAG, "admin_power handler failed: ${it.message}")
@@ -1273,7 +1286,17 @@ object SignalHandler {
             SignalType.mute_toggle -> {
                 val on = !signal.message.lowercase().contains("off")
                 runCatching {
-                    com.signal.receiver.audio.PhoneMuteController.apply(app, on)
+                    // v1.23.70 (audit #13): an HONEST verdict — a partial
+                    // mute (ROM refused the ring/notification volume, the
+                    // usual DND-policy SecurityException) fails the signal
+                    // with the machine reason instead of acking "delivered"
+                    // on a phone that still rings.
+                    val partial =
+                        com.signal.receiver.audio.PhoneMuteController.apply(app, on)
+                    if (partial != null) {
+                        failed = true
+                        app.firestoreRepository.markSignalFailed(signal.signalId, partial)
+                    }
                 }.onFailure {
                     Log.e(TAG, "mute_toggle handler failed: ${it.message}")
                     failed = true

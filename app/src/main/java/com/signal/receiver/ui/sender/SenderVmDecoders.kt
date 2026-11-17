@@ -402,9 +402,18 @@ internal fun fileFailureText(reason: String?): String = when (reason) {
         "That path was rejected on the other phone. Go back and reopen the folder."
     "file_read_failed" ->
         "The other phone could not read that file (moved or protected). Try again."
+    // v1.23.70 (audit #25): a genuinely EMPTY file is not a read failure —
+    // the kid now reports it honestly instead of the misleading
+    // file_read_failed.
+    "file_empty" ->
+        "That file is empty (0 bytes) — there is nothing to download."
     "file_too_large" ->
-        "That file is larger than 20 MB — the download cap. Open it from a " +
-            "smaller copy if you need it."
+        // v1.23.70 (audit #25): the honest lane-aware cap — the R2 media
+        // lane (v1.23.62) carries up to 64 MB; only an older kid app is
+        // still on the 20 MB Firestore lane.
+        "That file is larger than the download cap (64 MB on an up-to-date " +
+            "phone, 20 MB on an older app). Open it from a smaller copy if you " +
+            "need it."
     "file_upload_failed" ->
         "The other phone lost its connection while streaming the file. Try again."
     "file_browse_failed" ->

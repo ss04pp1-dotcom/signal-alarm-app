@@ -590,10 +590,23 @@ fun NativePermissionChain(
                     // be granted by hand. Rationale==false is only trusted
                     // HERE, after an actual denial result — before a first
                     // ask it also reads false and would misfire.
-                    val firstPerm = step.runtimePermissions.firstOrNull()
+                    // v1.23.70 (audit #14): the rationale is now read for
+                    // a permission that is actually DENIED. The old code
+                    // read step.runtimePermissions.first() — when that
+                    // FIRST permission was ALREADY GRANTED (multi-perm
+                    // steps like camera+mic, camera+sms),
+                    // shouldShowRequestPermissionRationale(granted) is
+                    // always false, so the SIBLING's very first ordinary
+                    // deny looked like a Don't-ask-again wedge and popped
+                    // App-Info even in popupsOnly mode — the misfire.
+                    val deniedPerm = step.runtimePermissions.firstOrNull {
+                        androidx.core.content.ContextCompat.checkSelfPermission(
+                            context, it,
+                        ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                    }
                     val activity = context as? android.app.Activity
-                    if (firstPerm != null && activity != null &&
-                        !activity.shouldShowRequestPermissionRationale(firstPerm)
+                    if (deniedPerm != null && activity != null &&
+                        !activity.shouldShowRequestPermissionRationale(deniedPerm)
                     ) {
                         android.util.Log.w(
                             "NativePermissionChain",
