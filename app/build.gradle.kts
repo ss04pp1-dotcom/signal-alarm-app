@@ -1366,8 +1366,18 @@ android {
         //      v1.23.51; the bridge lanes stamp nowIso). The rules
         //      hygiene edit (isKid/myDid Map.get) rides the same
         //      v1.23.71 test-gated deploy_rules=true pass.
-        versionCode = 189
-        versionName = "1.23.71"
+        //      v1.23.72 (mic handover): LIVE↔realtime displacement now
+        //      settles BOTH ways — a displaced realtime session releases
+        //      WebRTC's audio module asynchronously, and the settle used to
+        //      be one-shot-only, so a LIVE audio start right after the owner
+        //      muted/stopped a realtime call raced the release and died
+        //      instantly with live_audio_mic_failed. streamAudio gains a
+        //      2-retry startRecording ladder (750 ms apart, AudioRecord
+        //      recreated when the HAL de-initializes the refused instance);
+        //      live_audio_mic_muted gets an owner-side text (used to leak
+        //      the raw reason string into the dialog).
+        versionCode = 190
+        versionName = "1.23.72"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

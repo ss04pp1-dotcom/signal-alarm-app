@@ -139,6 +139,10 @@ internal fun friendlyLiveFailure(reason: String): String = when (reason) {
         "The microphone could not start on that phone."
     "live_audio_mic_failed" ->
         "The microphone produced no audio on that phone (blocked by another app or its battery manager?)."
+    "live_audio_mic_muted" ->
+        // v1.23.72: the kid's all-zero-silence guard (v1.23.52 LV-9) had no
+        // owner-side text — the raw reason string leaked into this dialog.
+        "The microphone on that phone is picking up pure silence (a mute switch, or a voice-assistant app holding it) — no sound was captured."
     "live_audio_stopped_early" ->
         "The microphone stopped mid-stream on that phone."
     "screen_capture_failed" ->

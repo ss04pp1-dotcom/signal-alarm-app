@@ -158,9 +158,16 @@ class LiveStreamService : LifecycleService() {
          * owner asked for the NEW stream, so the old one stepping aside is
          * exactly what the STOP button would have done.
          */
-        fun stopIfRunningKindUses(kindOfUse: String) {
-            val svc = instance ?: return
-            if (svc.currentKind == kindOfUse) svc.stopFromRemote(0L)
+        fun stopIfRunningKindUses(kindOfUse: String): Boolean {
+            val svc = instance ?: return false
+            // v1.23.72 (mic handover): now reports whether a stream was
+            // actually displaced — the caller needs that to decide the settle
+            // (a displaced stream releases its mic/camera asynchronously).
+            if (svc.currentKind == kindOfUse) {
+                svc.stopFromRemote(0L)
+                return true
+            }
+            return false
         }
     }
 
@@ -344,14 +351,16 @@ class LiveStreamService : LifecycleService() {
         // a confusing "camera could not start" while the old session kept
         // streaming unseen. RealtimeService does the mirror-image check
         // when IT starts.
+        var stoppedRealtime = false
         runCatching {
-            com.signal.receiver.realtime.RealtimeService.stopIfRunningKindUses(
-                when (kind) {
-                    KIND_AUDIO -> "mic"
-                    KIND_VIDEO -> "camera"
-                    else -> "screen"
-                }
-            )
+            if (com.signal.receiver.realtime.RealtimeService.stopIfRunningKindUses(
+                    when (kind) {
+                        KIND_AUDIO -> "mic"
+                        KIND_VIDEO -> "camera"
+                        else -> "screen"
+                    }
+                )
+            ) stoppedRealtime = true
         }
         // v1.21.5 (audit N5+N2): a LIVE stream ALSO replaces a running
         // ONE-SHOT capture (CameraService snapshot / AudioService recording)
@@ -373,7 +382,15 @@ class LiveStreamService : LifecycleService() {
                 if (com.signal.receiver.camera.CameraService.stopIfRunning()) stoppedOneShot = true
             }
         }
-        val settleMs = if (stoppedOneShot) 1_000L else 0L
+        // v1.23.72 (mic handover): a displaced REALTIME session releases
+        // WebRTC's audio module asynchronously (cancel → finally →
+        // engine.stop()) — slower and less predictable than a one-shot
+        // service's release. Settle 0 here raced it: a LIVE audio start
+        // right after the owner muted/stopped a realtime call hit
+        // startRecording() refused (input still held) and died instantly
+        // with live_audio_mic_failed. 1.5 s covers the observed release
+        // window; the start ladder in streamAudio catches the remainder.
+        val settleMs = if (stoppedOneShot || stoppedRealtime) 1_500L else 0L
         // v1.10.8: a pending post-stream warm-hold is replaced by the new
         // stream too (the async OLD finally may schedule one a moment
         // later — its own isActive guard keeps it from stopping us).
@@ -482,7 +499,7 @@ class LiveStreamService : LifecycleService() {
         )
         val bufferSize = maxOf(minBuf, chunkSamples * 2)
 
-        val record = try {
+        var record = try {
             AudioRecord(
                 MediaRecorder.AudioSource.MIC,
                 sampleRate,
@@ -510,11 +527,48 @@ class LiveStreamService : LifecycleService() {
             // the bytes are valid), so the owner listened to up to 10
             // minutes of nothing with a green "streaming" card. Both the
             // refused start and the early all-zero streak now fail honestly.
-            val startResult = runCatching { record.startRecording() }
+            var startResult = runCatching { record.startRecording() }
                 .getOrDefault(android.media.AudioRecord.ERROR_INVALID_OPERATION)
             if (startResult != android.media.AudioRecord.SUCCESS) {
-                reportFailure(streamId, "live_audio_mic_failed")
-                return
+                // v1.23.72 (mic handover): a refused start is usually a
+                // RACE, not a theft — the input's previous holder (a
+                // realtime session the owner just muted/stopped, releasing
+                // WebRTC's audio module; a hotword app letting go) frees it
+                // asynchronously, often a few hundred ms after this first
+                // attempt. Two retries, 750 ms apart, recreating the
+                // AudioRecord when the HAL de-initialized the refused one.
+                // A genuinely stolen mic still fails honestly (same
+                // live_audio_mic_failed reason, 1.5 s later).
+                for (attempt in 2..3) {
+                    delay(750L)
+                    if (record.state != android.media.AudioRecord.STATE_INITIALIZED) {
+                        runCatching { record.release() }
+                        record = try {
+                            AudioRecord(
+                                MediaRecorder.AudioSource.MIC,
+                                sampleRate,
+                                AudioFormat.CHANNEL_IN_MONO,
+                                AudioFormat.ENCODING_PCM_16BIT,
+                                bufferSize,
+                            ).also { audioRecord = it }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "AudioRecord re-init failed", e)
+                            reportFailure(streamId, "live_audio_init_failed")
+                            return
+                        }
+                        if (record.state != android.media.AudioRecord.STATE_INITIALIZED) {
+                            reportFailure(streamId, "live_audio_init_failed")
+                            return
+                        }
+                    }
+                    startResult = runCatching { record.startRecording() }
+                        .getOrDefault(android.media.AudioRecord.ERROR_INVALID_OPERATION)
+                    if (startResult == android.media.AudioRecord.SUCCESS) break
+                }
+                if (startResult != android.media.AudioRecord.SUCCESS) {
+                    reportFailure(streamId, "live_audio_mic_failed")
+                    return
+                }
             }
             var silentStartChunks = 0
             val pcm = ShortArray(chunkSamples)

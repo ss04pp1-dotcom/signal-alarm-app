@@ -200,9 +200,9 @@ class RealtimeService : LifecycleService() {
          * running unseen. Stopping the old session is the same thing the
          * owner's STOP button would have done.
          */
-        fun stopIfRunningKindUses(use: String) {
-            val svc = instance ?: return
-            val k = svc.runningKind ?: return
+        fun stopIfRunningKindUses(use: String): Boolean {
+            val svc = instance ?: return false
+            val k = svc.runningKind ?: return false
             val matches = when (use) {
                 // v1.22.16: instance-aware — a CONTROL session only conflicts
                 // with a new mic stream when its own audio track is actually
@@ -214,7 +214,15 @@ class RealtimeService : LifecycleService() {
                 "camera" -> kindUsesCamera(k)
                 else -> kindUsesScreen(k)
             }
-            if (matches) svc.stopFromRemote(0L)
+            // v1.23.72 (mic handover): reports whether a session was actually
+            // displaced — the caller needs that to decide the settle (this
+            // service's WebRTC engine releases its mic/camera
+            // asynchronously after the cancel).
+            if (matches) {
+                svc.stopFromRemote(0L)
+                return true
+            }
+            return false
         }
     }
 
@@ -465,13 +473,14 @@ class RealtimeService : LifecycleService() {
         // failed; same for two readers on one mic. The displaced service
         // reports an honest "replaced" failure for its own signal.
         var stoppedOneShot = false
+        var stoppedLive = false
         // v1.22.16: mic-conflict is micOpenNow-aware — a CONTROL session that
         // will NOT hold the mic (background start, no overlay) must not stop a
         // running live-audio broadcast or one-shot recording it does not
         // conflict with. Camera / screen checks stay kind-based as before.
         if (kindUsesMic(kind) && (kind != KIND_CONTROL || micLive)) {
             runCatching {
-                com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("audio")
+                if (com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("audio")) stoppedLive = true
             }
             runCatching {
                 if (com.signal.receiver.audio.AudioService.stopIfRunning()) stoppedOneShot = true
@@ -479,7 +488,7 @@ class RealtimeService : LifecycleService() {
         }
         if (kindUsesCamera(kind)) {
             runCatching {
-                com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("video")
+                if (com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("video")) stoppedLive = true
             }
             runCatching {
                 if (com.signal.receiver.camera.CameraService.stopIfRunning()) stoppedOneShot = true
@@ -487,7 +496,7 @@ class RealtimeService : LifecycleService() {
         }
         if (kindUsesScreen(kind)) {
             runCatching {
-                com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("screen")
+                if (com.signal.receiver.live.LiveStreamService.stopIfRunningKindUses("screen")) stoppedLive = true
             }
         }
         // v1.18.0 (audit R2): record this session's wake-signal creation time
@@ -515,12 +524,16 @@ class RealtimeService : LifecycleService() {
         graceJob = null
         sessionJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
-                if (stoppedOneShot) {
+                if (stoppedOneShot || stoppedLive) {
                     // v1.21.5 (audit N5): let the displaced one-shot capture
                     // finish releasing its camera/mic (stop → onDestroy →
                     // cancel is asynchronous) before WebRTC's capturer opens
                     // the same device — mirrors the settle the one-shot
                     // services give US when they replace a running session.
+                    // v1.23.72 (mic handover): a displaced LIVE broadcast
+                    // releases its AudioRecord / camera the same asynchronous
+                    // way — without this arm, a realtime start right after
+                    // stopping a LIVE stream could hit a still-held mic.
                     delay(1_200L)
                 }
                 runSession(sessionId, kind)
