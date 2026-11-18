@@ -318,6 +318,24 @@ function b64UrlToBytes(s) {
   return out;
 }
 
+/** v1.23.73 (audit BE-02/BE-03): the OWNER PROOF the read/media lanes were
+ *  missing. verifyIdToken accepts ANY valid project identity — including
+ *  ANONYMOUS ones that anyone holding the Firebase API key (baked into
+ *  every APK) can mint — and the `role` custom claim exists only on
+ *  paired-kid tokens, so "not a kid" used to slide straight into the
+ *  owner branch of /api/read-bridge/get, /api/media/get and
+ *  /api/media/delete (the exact /api/pair/token v1.21.4 audit-F4 bug
+ *  class, reborn on the lanes that shipped later). The rules' model is
+ *  the authority: owner == the ONE account whose email equals the
+ *  OWNER_EMAIL secret. A missing secret fails CLOSED (the /api/send
+ *  v1.19.11 discipline). */
+function ownerEmailOk(verdict, env) {
+  if (!env.OWNER_EMAIL) return false;
+  return verdict.role !== 'kid' &&
+    typeof verdict.email === 'string' && verdict.email !== '' &&
+    verdict.email.toLowerCase() === String(env.OWNER_EMAIL).toLowerCase();
+}
+
 // ---------------------------------------------------------------------------
 // v1.22.5 (audit) — rate limiting: cross-isolate KV counter + per-isolate map
 // ---------------------------------------------------------------------------
@@ -3531,12 +3549,15 @@ async function handleLiveBridgeWrite(request, env) {
 //
 // SECURITY (the rules re-implemented, because the service account
 // bypasses them):
-//   * caller MUST be any verified signed-in identity of THIS project
-//     (owner account OR paired kid — the lane serves both sides);
+//   * caller MUST be a verified signed-in identity of THIS project that is
+//     EITHER a paired kid (role='kid' + did claim) OR the ONE owner
+//     account (email == OWNER_EMAIL secret — v1.23.73 audit BE-02:
+//     anonymous tokens verify fine and carry neither, so "non-kid"
+//     alone is NOT owner proof; a missing OWNER_EMAIL fails closed);
 //   * per-collection ownership: a kid reads ONLY the signals that target
 //     it (targetDeviceId == did), ONLY the live chunks it wrote
 //     (doc did == its did), ONLY its own session docs (targetDid == did)
-//     and ONLY its own device doc; the owner-role session may read
+//     and ONLY its own device doc; the owner account may read
 //     anything (it is the account that owns the data — the same access
 //     the Firestore rules give it);
 //   * MISSING and FOREIGN answer the SAME 404 (no oracle — a probe
@@ -3609,6 +3630,12 @@ async function handleReadBridgeGet(request, env) {
   // v1.23.61: either role may use the lane — the per-path ownership
   // checks below are the real gate.
   const identity = isKid ? verdict.did : (verdict.email || verdict.uid || 'unknown');
+  // v1.23.73 (audit BE-02): an anonymous token verifies fine and has no
+  // role claim — "not a paired kid" must NOT read as "the owner". Only
+  // the OWNER_EMAIL account session (or a paired kid above) proceeds.
+  if (!isKid && !ownerEmailOk(verdict, env)) {
+    return json({ error: 'forbidden: only the owner account may use this lane' }, 403);
+  }
   if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
   if (!(await allowRequest(env, 'readbridge/' + identity, READ_BRIDGE_LIMIT, READ_BRIDGE_WINDOW_MS))) {
     return json({ error: 'rate_limited' }, 429);
@@ -3673,8 +3700,9 @@ async function handleReadBridgeGet(request, env) {
 //     write inside its own namespace; create-only (a head() first, 409
 //     on an existing key), so a retried upload can never clobber
 //     another phone's object;
-//   * GET/DELETE: the owner-role session anywhere; a kid ONLY inside
-//     its own namespace;
+//   * GET/DELETE: ONLY the owner account (email == OWNER_EMAIL, v1.23.73
+//     audit BE-03 — anonymous "non-kid" identities are refused); a kid
+//     ONLY inside its own namespace;
 //   * payloads are the app's ENCRYPTED envelope strings — the bucket
 //     only ever sees ciphertext; the Worker stores the base64 string
 //     verbatim (no transcode) and stamps did + createdAt custom
@@ -3762,6 +3790,12 @@ async function handleMediaGet(request, env) {
   if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
   const isKid = verdict.role === 'kid' && !!verdict.did;
   const identity = isKid ? verdict.did : (verdict.email || verdict.uid || 'unknown');
+  // v1.23.73 (audit BE-03): anonymous tokens carry no role — without this
+  // gate anyone with the public API key could GET any device's media by
+  // key.
+  if (!isKid && !ownerEmailOk(verdict, env)) {
+    return json({ error: 'forbidden: only the owner account may read media' }, 403);
+  }
   if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
   if (!(await allowRequest(env, 'mediaget/' + identity, MEDIA_GET_LIMIT, MEDIA_WINDOW_MS))) {
     return json({ error: 'rate_limited' }, 429);
@@ -3803,6 +3837,11 @@ async function handleMediaDelete(request, env) {
   if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
   const isKid = verdict.role === 'kid' && !!verdict.did;
   const identity = isKid ? verdict.did : (verdict.email || verdict.uid || 'unknown');
+  // v1.23.73 (audit BE-03): the destructive twin — an anonymous identity
+  // must never delete another phone's objects.
+  if (!isKid && !ownerEmailOk(verdict, env)) {
+    return json({ error: 'forbidden: only the owner account may delete media' }, 403);
+  }
   if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
   if (!(await allowRequest(env, 'mediadel/' + identity, MEDIA_DEL_LIMIT, MEDIA_WINDOW_MS))) {
     return json({ error: 'rate_limited' }, 429);

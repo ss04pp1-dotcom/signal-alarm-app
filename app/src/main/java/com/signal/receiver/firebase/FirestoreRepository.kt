@@ -906,7 +906,13 @@ class FirestoreRepository(
             "senderName" to (senderName ?: auth.currentUser?.displayName ?: "owner"),
             Constants.FS_FIELD_CREATED_AT to FieldValue.serverTimestamp(),
             Constants.FS_FIELD_STATUS to SignalStatus.sent.name.lowercase(),
-            "expiresAt" to Timestamp(java.util.Date(System.currentTimeMillis() + Constants.SIGNAL_TTL_MS)),
+            // v1.23.73 (audit FR-03): server-anchored clock, not the owner's
+            // wall clock — createdAt is server-stamped, so a phone 24 h
+            // behind wrote expiresAt ≈ createdAt - 24 h and the TTL cron
+            // deleted LIVING commands (the SNR-4/R-6 skew class, on the
+            // write side now). Falls back to the local clock before the
+            // first FCM anchor, unchanged for healthy clocks.
+            "expiresAt" to Timestamp(java.util.Date(com.signal.receiver.util.SignalClock.nowMs() + Constants.SIGNAL_TTL_MS)),
         )
         // v1.23.37 (signals-path stall train): the command write is now
         // deadline-bounded (8 s — see SIGNAL_RPC_BOUND_MS) and a TIMEOUT
@@ -1001,7 +1007,8 @@ class FirestoreRepository(
             "senderName" to "owner",
             Constants.FS_FIELD_CREATED_AT to FieldValue.serverTimestamp(), // v1.23.51 (SNR-4): owner-clock-free, see sendSignal
             Constants.FS_FIELD_STATUS to SignalStatus.sent.name.lowercase(),
-            "expiresAt" to Timestamp(java.util.Date(System.currentTimeMillis() + Constants.SIGNAL_TTL_MS)),
+            // v1.23.73 (audit FR-03): see sendSignal — server-anchored clock.
+            "expiresAt" to Timestamp(java.util.Date(com.signal.receiver.util.SignalClock.nowMs() + Constants.SIGNAL_TTL_MS)),
             // RSA-2048/OAEP ciphertext, base64 — ONLY the target phone's
             // private key can open this. Anyone watching the database (still
             // possible under the old open rules) sees ciphertext.
@@ -1106,25 +1113,32 @@ class FirestoreRepository(
      * linked (the next heartbeat re-writes the same flag anyway — this just
      * makes it visible to the owner's Manage-devices list immediately).
      */
-    suspend fun markDeviceLinked(accountEmail: String): Result<Unit> = runCatching {
-        val s = settingsStore.data.first()
-        fs.collection(Constants.FS_COLLECTION_DEVICES).document(s.deviceId)
-            .set(
-                mapOf(
-                    "accountLinked" to true,
-                    // v1.23.32 (audit H-04): the FULL account email used to sit
-                    // in the devices doc in plaintext — a Firestore console /
-                    // leaked-dump reader saw the owner's identity on every
-                    // linked phone. Nothing in the app ever reads this field
-                    // back (it is a diagnostic hint only), so a MASKED form
-                    // carries the same information with none of the PII.
-                    "linkedEmail" to maskEmail(accountEmail),
-                    "linkedAt" to Timestamp.now(),
-                ),
-                com.google.firebase.firestore.SetOptions.merge(),
-            )
-            .await()
-    }
+    suspend fun markDeviceLinked(accountEmail: String): Result<Unit> =
+        // v1.23.73 (audit FB-03): bounded — pairing's link write ran on the
+        // account-link path with no deadline; a stalled channel parked it
+        // forever. Offline persistence still queues the write locally, so a
+        // timeout here only abandons the WAIT (the link can still land when
+        // the channel heals) — the caller sees an honest failure instead of
+        // a hang.
+        boundedSignalWrite(20_000L) {
+            val s = settingsStore.data.first()
+            fs.collection(Constants.FS_COLLECTION_DEVICES).document(s.deviceId)
+                .set(
+                    mapOf(
+                        "accountLinked" to true,
+                        // v1.23.32 (audit H-04): the FULL account email used to sit
+                        // in the devices doc in plaintext — a Firestore console /
+                        // leaked-dump reader saw the owner's identity on every
+                        // linked phone. Nothing in the app ever reads this field
+                        // back (it is a diagnostic hint only), so a MASKED form
+                        // carries the same information with none of the PII.
+                        "linkedEmail" to maskEmail(accountEmail),
+                        "linkedAt" to Timestamp.now(),
+                    ),
+                    com.google.firebase.firestore.SetOptions.merge(),
+                )
+                .await()
+        }
 
     /** v1.23.32 (audit H-04): "owner@gmail.com" -> "o•••@•••.com" — enough
      *  to tell WHICH account, not enough to BE the account. */
@@ -1218,12 +1232,19 @@ class FirestoreRepository(
         // No isOnline guard on purpose: Firestore offline persistence queues
         // the write locally and syncs it as soon as the network returns —
         // dropping the write when offline silently lost status updates.
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update(
-                Constants.FS_FIELD_STATUS, SignalStatus.stopped.name.lowercase(),
-                "stoppedAt", Timestamp.now(),
-            )
-            .await()
+        // v1.23.73 (audit FR-01): bounded like its markSignalFailed sibling
+        // (v1.23.57 F-3) — a stall parked the dispatch coroutine and piled
+        // re-dispatches onto the catch-up gate. The timeout abandons the
+        // WAIT only; the locally-queued write still syncs when the channel
+        // heals.
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update(
+                    Constants.FS_FIELD_STATUS, SignalStatus.stopped.name.lowercase(),
+                    "stoppedAt", Timestamp.now(),
+                )
+                .await()
+        }
     }
 
     /**
@@ -2402,18 +2423,24 @@ class FirestoreRepository(
         null
     }.getOrNull()
 
-    suspend fun updateSignalUsage(signalId: String, reportJson: String): Result<Unit> = runCatching {
-        // Same privacy envelope as audio/photos: AES-GCM before the cloud —
-        // a hacked database reveals only ciphertext, and the owner's app
-        // deletes the field right after receiving it.
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update(
-                "usageReport",
-                PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8)),
-                "status", "delivered",
-            )
-            .await()
-    }
+    suspend fun updateSignalUsage(signalId: String, reportJson: String): Result<Unit> =
+        // v1.23.73 (audit FR-01/SL-01): bounded — this write runs inside
+        // SignalHandler's dispatch; an unbounded .await() on a stalled BD-NAT
+        // channel parked the coroutine forever, the 90-s dedupe re-arm fired,
+        // and every heartbeat queued one more hang until the catch-up gates
+        // leaked (the exact markSignalFailed v1.23.57 F-3 bug class).
+        boundedSignalWrite(20_000L) {
+            // Same privacy envelope as audio/photos: AES-GCM before the cloud —
+            // a hacked database reveals only ciphertext, and the owner's app
+            // deletes the field right after receiving it.
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update(
+                    "usageReport",
+                    PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8)),
+                    "status", "delivered",
+                )
+                .await()
+        }
 
     /**
      * v1.23.70 (audit #3 — CRITICAL): the REPORT-FIELD observer with a
@@ -2490,18 +2517,20 @@ class FirestoreRepository(
 
     // --- v1.9.0 CALLS + SMS report (encrypted like every media payload) ---
 
-    suspend fun updateSignalCalls(signalId: String, reportJson: String): Result<Unit> = runCatching {
-        // Same privacy envelope as audio/photos/usage: AES-GCM before the
-        // cloud — a hacked database reveals only ciphertext, and the owner's
-        // app deletes the field right after receiving it.
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update(
-                "callsReport",
-                PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8)),
-                "status", "delivered",
-            )
-            .await()
-    }
+    suspend fun updateSignalCalls(signalId: String, reportJson: String): Result<Unit> =
+        // v1.23.73 (audit FR-01/SL-01): bounded — see updateSignalUsage.
+        boundedSignalWrite(20_000L) {
+            // Same privacy envelope as audio/photos/usage: AES-GCM before the
+            // cloud — a hacked database reveals only ciphertext, and the owner's
+            // app deletes the field right after receiving it.
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update(
+                    "callsReport",
+                    PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8)),
+                    "status", "delivered",
+                )
+                .await()
+        }
 
     fun observeSignalCalls(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
         // v1.23.70 (audit #3): resilient — see [observeReportFieldResilient].
@@ -2515,17 +2544,19 @@ class FirestoreRepository(
 
     // --- v1.9.0 NOTIFICATIONS report (encrypted like every media payload) ---
 
-    suspend fun updateSignalNotif(signalId: String, reportJson: String): Result<Unit> = runCatching {
-        // Same privacy envelope: encrypted before the cloud, wiped by the
-        // owner's app right after it receives + displays the report.
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update(
-                "notifReport",
-                PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8)),
-                "status", "delivered",
-            )
-            .await()
-    }
+    suspend fun updateSignalNotif(signalId: String, reportJson: String): Result<Unit> =
+        // v1.23.73 (audit FR-01/SL-01): bounded — see updateSignalUsage.
+        boundedSignalWrite(20_000L) {
+            // Same privacy envelope: encrypted before the cloud, wiped by the
+            // owner's app right after it receives + displays the report.
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update(
+                    "notifReport",
+                    PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8)),
+                    "status", "delivered",
+                )
+                .await()
+        }
 
     fun observeSignalNotif(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
         // v1.23.70 (audit #3): resilient — see [observeReportFieldResilient].
@@ -2953,8 +2984,13 @@ class FirestoreRepository(
      * then returns without touching a single DPM call.
      */
     suspend fun readDevicePowerCfg(deviceId: String): String? = runCatching {
-        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
-            .get().await().getString("powerCfg")
+        // v1.23.73 (audit FB-03): bounded read — an unbounded .get().await()
+        // parked the caller on a stalled channel; null on timeout keeps the
+        // caller's existing "no cfg" degradation instead of a hang.
+        withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                .get().await().getString("powerCfg")
+        }
     }.getOrNull()
 
     /**

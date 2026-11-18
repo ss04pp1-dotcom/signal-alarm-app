@@ -423,7 +423,12 @@ object AccountLinker {
         // 3. Success: mark this device linked (fast feedback for the owner's
         //    Manage-devices list; the next heartbeat re-confirms it anyway)
         //    under the ACCOUNT session this phone now holds.
+        //    v1.23.73 (audit FB-02): CancellationException is RETHROWN — the
+        //    per-step runCatching used to swallow it (a ROM kill cancelling
+        //    this coroutine mid-apply left a zombie that kept "succeeding"
+        //    through the remaining steps with cancellation ignored).
         runCatching { repo.markDeviceLinked(creds.first) }
+            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
         // v1.23.70 (audit #1 — CRITICAL): DELETE the credential doc FIRST,
         //    while this phone still holds the shared ACCOUNT session.
         //    The old order called presenceTick() before the delete — and on
@@ -437,10 +442,18 @@ object AccountLinker {
         //    the emptied credential doc sat in Firestore for up to 26 h
         //    (TTL). Deleting here (owner session, isOwner() short-circuit)
         //    removes the whole doc the moment the link is consumed.
-        val deleted = repo.deleteSignal(signalId).isSuccess
-        if (!deleted) {
-            // At minimum wipe the payload field; TTL cleanup takes the doc later.
-            repo.clearSignalPayload(signalId)
+        val deleted = kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            // v1.23.73 (audit FB-02): NonCancellable — a ROM kill cancelling
+            // this coroutine between the sign-in and the delete used to
+            // abandon the credential doc unconsumed (up to 26 h TTL in
+            // Firestore). The delete (and its fallback wipe) must survive
+            // the cancellation and finish.
+            val d = repo.deleteSignal(signalId).isSuccess
+            if (!d) {
+                // At minimum wipe the payload field; TTL cleanup takes the doc later.
+                repo.clearSignalPayload(signalId)
+            }
+            d
         }
         // v1.21.1 (rollout sequencing): this phone now holds the shared
         // ACCOUNT session again. If it had already paired as a kid — e.g. it

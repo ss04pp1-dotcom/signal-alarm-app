@@ -786,6 +786,14 @@ internal class SenderRealtimeController(
         type: SignalType,
         answered: () -> Boolean,
     ) {
+        // v1.23.73 (audit SND-01): BIND the target at loop start. The old
+        // push re-read readState().targetDeviceId on EVERY retry — the owner
+        // switching the device picker while the card sat on "connecting"
+        // redirected the NEXT retry push (same session, same sessionId) to
+        // the WRONG phone, waking its camera/mic into a session it was never
+        // meant to join. LIVE fixed this shape (the liveDeviceId binding in
+        // startLiveStream); realtime now matches.
+        val target = readState().targetDeviceId
         var pushes = 1
         while (pushes < FileTransfer.WAKE_RETRY_MAX_PUSHES) {
             kotlinx.coroutines.delay(FileTransfer.WAKE_RETRY_INTERVAL_MS)
@@ -801,7 +809,7 @@ internal class SenderRealtimeController(
                     title = "Realtime session (wake retry)",
                     message = sessionId,
                     type = type,
-                    targetDeviceId = readState().targetDeviceId,
+                    targetDeviceId = target,
                 )
             }
             if (sent?.isSuccess != true) continue

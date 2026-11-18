@@ -298,5 +298,24 @@ store.set('devices/dev_mine', {
   check('missing doc -> 404 for the owner', r.status === 404, 'got ' + r.status);
 }
 
+// --- v1.23.73 (audit BE-02): ANONYMOUS identities are NOT the owner -----
+// A validly-signed project token with no email and no role claim (exactly
+// what anyone minting an anonymous sign-in with the public Firebase API
+// key gets) used to fall into the owner branch and read ANY doc. Now it
+// must 403 — and so must a signed-in session with the WRONG email.
+{
+  const anonToken = mintToken({ sub: 'anon-uid', user_id: 'anon-uid' });
+  const strangerToken = mintToken({ sub: 'stranger-uid', user_id: 'stranger-uid', email: 'stranger@example.com' });
+  const rAnon = await post('/api/read-bridge/get', anonToken, { path: 'signals/sig_own' });
+  const rStranger = await post('/api/read-bridge/get', strangerToken, { path: 'signals/sig_own' });
+  const bAnon = await rAnon.json();
+  check(
+    'anonymous + wrong-email identities -> 403, no doc body',
+    rAnon.status === 403 && rStranger.status === 403 && bAnon.error &&
+      bAnon.error.includes('owner'),
+    `${rAnon.status}/${rStranger.status} ${JSON.stringify(bAnon)}`
+  );
+}
+
 console.log(failures === 0 ? '\nALL READ-BRIDGE TESTS PASS' : `\n${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);

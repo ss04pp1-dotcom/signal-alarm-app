@@ -577,6 +577,16 @@ fun NativePermissionChain(
                 // screen's run takes it through the fallbackOpen walk.
                 popupsOnly && step.silentDenyPossible -> advancePast(step)
 
+                // v1.23.73 (audit APP-02): an OPTIONAL step's denial is a
+                // declined convenience (storage / local network / DND /
+                // EMUI autostart), never a session halt — the halt used to
+                // wedge the chain here with the critical Settings walks
+                // still ahead, permanently ("storage deny → setup stuck
+                // forever"). The completion gate already excludes optional
+                // steps (the !it.optional all-check below); the denial path
+                // now agrees with it.
+                step.optional -> advancePast(step)
+
                 // Still denied with no fallback = the human refused.
                 else -> {
                     armedStepKey = null
@@ -789,6 +799,12 @@ fun NativePermissionChain(
                         delay(400)
                         viewModel.refresh()
                         if (step.check(pm)) {
+                            advancePast(step)
+                        } else if (step.optional) {
+                            // v1.23.73 (audit APP-02): an optional walk that
+                            // came back ungranted SKIPS — see the denial
+                            // branch; never a halt, never a wedge.
+                            armedStepKey = null
                             advancePast(step)
                         } else {
                             armedStepKey = null

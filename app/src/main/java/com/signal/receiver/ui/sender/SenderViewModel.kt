@@ -238,6 +238,31 @@ init {
         _ui.value = next
     }
 
+    /** The currently selected OTHER phone (null = own phone / none).
+     *
+     *  v1.23.73 (audit UI-01): the v1.23.57 U-2 guard from PowerViewModel,
+     *  ported to THIS screen's destructive commands. PowerViewModel routed
+     *  its five power actions through selectedDevice() — but the MONITOR
+     *  tab's WIPE / LOCK / SET PIN dialogs and the camera-block toggle go
+     *  through SenderViewModel, which only checked for a BLANK target: a
+     *  fresh install defaults the picker to the owner's OWN phone, and with
+     *  two or more other devices the default STAYS the own phone — so a
+     *  typed RESET the owner believed targeted the other phone could
+     *  factory-reset the owner's own phone (device admin active on a phone
+     *  that previously ran the kid flavor). */
+    private fun guardOwnPhoneTarget(): Boolean {
+        val t = ui.value.targetDeviceId
+        val own = ui.value.ownDeviceId
+        if (t.isNotBlank() && own.isNotBlank() && t == own) {
+            _ui.update { it.copy(
+                isError = true,
+                resultText = "That command targets THIS phone — pick the other phone first.",
+            ) }
+            return true
+        }
+        return false
+    }
+
     fun refreshDevices() {
         loadDevices()
     }
@@ -1935,6 +1960,7 @@ init {
      *  was activated during that phone's setup). Instant, no trampoline. */
     fun lockNow() {
         if (ui.value.targetDeviceId.isBlank()) return
+        if (guardOwnPhoneTarget()) return
         // v1.22.13 (audit): re-entrancy guard — two taps double-locked and
         // stacked two observeLockResult watchers.
         if (ui.value.sending || ui.value.isSendingLock) return
@@ -2157,6 +2183,7 @@ init {
      *  letters/digits — the dialog validates, this re-validates). */
     fun setUnlockPin(pin: String) {
         if (ui.value.targetDeviceId.isBlank()) return
+        if (guardOwnPhoneTarget()) return
         if (ui.value.sending || ui.value.isSendingPin) return
         if (!com.signal.receiver.admin.SecurityAdmin.isValidUnlockPin(pin)) {
             _ui.update { it.copy(
@@ -2256,6 +2283,7 @@ init {
      *  follow, the app is erased with everything else). */
     fun wipeNow() {
         if (ui.value.targetDeviceId.isBlank()) return
+        if (guardOwnPhoneTarget()) return
         if (ui.value.sending || ui.value.isWiping) return
         viewModelScope.launch {
             _ui.update { it.copy(
@@ -2347,6 +2375,16 @@ init {
      *  effect when the phone is reachable) — the toggleCallRec shape. */
     fun toggleCameraBlock(deviceId: String, on: Boolean) {
         if (deviceId.isBlank() || ui.value.camBlockToggling) return
+        // v1.23.73 (audit UI-01): same own-phone guard — the MONITOR rows
+        // include THIS phone; blocking its camera here would black-screen
+        // the owner's own camera apps until toggled back.
+        if (deviceId.isNotBlank() && deviceId == ui.value.ownDeviceId) {
+            _ui.update { it.copy(
+                isError = true,
+                resultText = "That toggle targets THIS phone — pick the other phone's row.",
+            ) }
+            return
+        }
         viewModelScope.launch {
             _ui.update { it.copy(camBlockToggling = true, isError = false) }
             val fieldOk = runCatching {

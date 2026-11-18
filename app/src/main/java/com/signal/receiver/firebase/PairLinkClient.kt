@@ -145,6 +145,19 @@ object PairLinkClient {
         // the session but before the local identity landed must KEEP
         // polling so the owner's re-link heals it.
         if (!app.authGate.needsSetup()) return@withLock false
+        // v1.23.73 (audit FB-01): the backoff gate now runs BEFORE the
+        // fetch. The v1.19.4 gate sat AFTER the poll — but the poll itself
+        // SERVES the payload, and the worker's PAIR_SERVE_MAX is a hard
+        // budget: a phone in backoff kept burning one serve per 45 s loop
+        // pass on a signal whose apply was known-failed, so three loop
+        // passes killed the link for good (one network blip = permanently
+        // dead). Skipping the whole poll inside the backoff window keeps
+        // the serves for real retries.
+        if (lastFailedSignalId != null &&
+            System.currentTimeMillis() - lastFailedAt < FAILED_SERVE_BACKOFF_MS
+        ) {
+            return@withLock false
+        }
         var myDeviceId: String? = null
         val fetched = withContext(Dispatchers.IO) {
             runCatching {

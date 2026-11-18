@@ -625,6 +625,16 @@ class AlarmService : LifecycleService() {
      */
     private fun cancelScheduledSnooze() {
         snoozeArmed = false
+        // v1.23.73 (audit AUD-01): read the persisted twin's id BEFORE the
+        // clear — the v1.23.33 M-48 slot list read it AFTER
+        // clearPersistedSnooze wiped the same file, so the persisted slot's
+        // PendingIntent was NEVER cancelled: a STOP that arrived after a
+        // process death cancelled only the current/legacy slots and the
+        // snooze alarm re-fired five minutes later on a phone the owner
+        // believed stopped.
+        val persistedId = runCatching {
+            snoozePrefs(this).getString(KEY_SNOOZE_SIGNAL_ID, null)
+        }.getOrNull()?.takeIf { it.isNotBlank() }
         // v1.23.12 (audit 15): clear the persisted twin too — a STOP after
         // a process death must find (and cancel) the armed snooze.
         clearPersistedSnooze(this)
@@ -634,9 +644,7 @@ class AlarmService : LifecycleService() {
         // persisted twin's id, and the legacy empty-id slot.
         val ids = listOfNotNull(
             currentSignal?.signalId?.takeIf { it.isNotBlank() },
-            runCatching {
-                snoozePrefs(this).getString(KEY_SNOOZE_SIGNAL_ID, null)
-            }.getOrNull()?.takeIf { it.isNotBlank() },
+            persistedId,
             "",
         ).distinct()
         ids.forEach { id ->

@@ -90,14 +90,25 @@ class FcmTokenRegistrar(
         val cached = settings.fcmToken
         var token = cached
         val needsRealToken = force || token.isBlank() || token.startsWith("direct_")
-        if (needsRealToken) {
-            val isEmulator = isProbablyEmulator()
-            val playServicesAvailable = runCatching {
-                com.google.android.gms.common.GoogleApiAvailability.getInstance()
-                    .isGooglePlayServicesAvailable(context) == com.google.android.gms.common.ConnectionResult.SUCCESS
-            }.getOrDefault(false)
+        // v1.23.73 (audit STO-05): a REAL cached token is re-verified on
+        // every pass too. A rotation that happened while the process was
+        // dead (vivo/Honor swipe-kill — onNewToken cannot fire without a
+        // process) left a dead-but-valid-LOOKING cached token that this
+        // needsRealToken gate never re-fetched: every push 404'd against it
+        // and the phone stayed unreachable until a reboot or reinstall.
+        // fcm.token is Play-Services-cached (no network in the common
+        // case), the 10 s ceiling bounds the rare slow path, and a changed
+        // token flows into the tokenChanged re-publish below. Failure keeps
+        // the cached value — the next pass retries.
+        val isEmulator = isProbablyEmulator()
+        val playServicesAvailable = runCatching {
+            com.google.android.gms.common.GoogleApiAvailability.getInstance()
+                .isGooglePlayServicesAvailable(context) == com.google.android.gms.common.ConnectionResult.SUCCESS
+        }.getOrDefault(false)
+        val canFetchReal = !isEmulator && playServicesAvailable
 
-            if (!isEmulator && playServicesAvailable) {
+        if (needsRealToken || canFetchReal) {
+            if (canFetchReal) {
                 // v1.22.23 (audit): no 5228 pre-probe anymore — just TRY the
                 // real fetch with a timeout. v1.18.0 (N1) semantics keep:
                 // no permanent latch, one failure means "try again on the

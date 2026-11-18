@@ -154,7 +154,7 @@ const check = (name, ok, detail = '') => {
 // ============ the bound bucket =============================================
 
 const bucket = mockBucket();
-const env = { SERVICE_ACCOUNT: JSON.stringify(SA), MEDIA_R2: bucket };
+const env = { SERVICE_ACCOUNT: JSON.stringify(SA), MEDIA_R2: bucket, OWNER_EMAIL: 'owner@example.com' };
 
 // 2. put is KID-ONLY; the key MUST be namespaced under the caller's did
 {
@@ -239,6 +239,25 @@ const env = { SERVICE_ACCOUNT: JSON.stringify(SA), MEDIA_R2: bucket };
       !bucket.deleted.includes('dev_mine/fresh') &&
       bucket.objects.has('dev_mine/fresh'),
     'deleted=' + JSON.stringify(bucket.deleted)
+  );
+}
+
+// 8. v1.23.73 (audit BE-03): an ANONYMOUS token (valid signature, project
+//    aud, no email, no role — mintable by anyone holding the public
+//    Firebase API key) must NOT read or delete media: "non-kid" is not
+//    owner proof. A wrong-email account session is refused the same way.
+{
+  const anonToken = mintToken({ sub: 'anon-uid', user_id: 'anon-uid' });
+  const strangerToken = mintToken({ sub: 'stranger-uid', user_id: 'stranger-uid', email: 'stranger@example.com' });
+  await bucket.put('dev_mine/secret', 'enc3:SECRET', { customMetadata: { did: 'dev_mine' } });
+  const rGetAnon = await post('/api/media/get', anonToken, { key: 'dev_mine/secret' }, env);
+  const rGetStranger = await post('/api/media/get', strangerToken, { key: 'dev_mine/secret' }, env);
+  const rDelAnon = await post('/api/media/delete', anonToken, { key: 'dev_mine/secret' }, env);
+  check(
+    'anonymous + wrong-email identities: get/delete -> 403, object untouched',
+    rGetAnon.status === 403 && rGetStranger.status === 403 && rDelAnon.status === 403 &&
+      bucket.objects.has('dev_mine/secret') && !bucket.deleted.includes('dev_mine/secret'),
+    `${rGetAnon.status}/${rGetStranger.status}/${rDelAnon.status}`
   );
 }
 

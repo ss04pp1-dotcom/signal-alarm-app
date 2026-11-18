@@ -1376,8 +1376,38 @@ android {
         //      recreated when the HAL de-initializes the refused instance);
         //      live_audio_mic_muted gets an owner-side text (used to leak
         //      the raw reason string into the dialog).
-        versionCode = 190
-        versionName = "1.23.72"
+        //      v1.23.73 (field-audit round): 11 fixes from the user's audit
+        //      list, each verified against this exact tree first:
+        //      BE-01 = FALSE ALARM (the '[REDACTED:ssh_private_key]' in
+        //      worker.js pemToBinary was a display-redaction artifact of the
+        //      audit viewer — the real file greps REDACTED:0 / BEGIN:1 and
+        //      production bridges/TURN/push demonstrably work);
+        //      BE-02 + BE-03 = REAL, fixed (ownerEmailOk gate on
+        //      read-bridge/get + media/get + media/delete — anonymous
+        //      "non-kid" identities are no longer treated as the owner;
+        //      negative tests added, all 15 worker suites green);
+        //      UI-01 = REAL, fixed (guardOwnPhoneTarget on wipe/lock/PIN +
+        //      camera-block row — the PowerViewModel v1.23.57 U-2 guard
+        //      ported to the MONITOR tab);
+        //      FR-01/SL-01/FB-03 = REAL, fixed (the six unbounded .await()
+        //      functions bounded via boundedSignalWrite/withTimeout);
+        //      AUD-01 = REAL, fixed (snooze persisted-id read BEFORE the
+        //      pref clear); FR-03 = REAL, fixed (expiresAt from
+        //      SignalClock, not the owner wall clock); STO-05 = REAL, fixed
+        //      (real cached FCM token re-verified every pass — dead
+        //      rotations no longer wait for a reboot); SND-01 = REAL, fixed
+        //      (realtime wake-retry target bound at loop start, the LIVE
+        //      fix ported); FB-01 = REAL, fixed (pair-poll backoff gate
+        //      moved BEFORE the serving fetch); FB-02 = REAL, fixed
+        //      (credential-doc delete under NonCancellable +
+        //      CancellationException rethrown); APP-01 = REAL, fixed
+        //      (com.hihonor.systemmanager <queries> entry); APP-02 = REAL,
+        //      fixed (optional permission steps skip instead of halting the
+        //      chain — denial branch AND return-check branch).
+        //      P2 batch (STO-01/03, AUD-03, BE-04, SND-05, MED-01, FR-12,
+        //      UI-02) intentionally deferred to the next round.
+        versionCode = 191
+        versionName = "1.23.73"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
