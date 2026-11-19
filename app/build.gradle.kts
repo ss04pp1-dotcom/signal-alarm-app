@@ -1421,8 +1421,36 @@ android {
         //      missing-photo tails now say "internet too slow" truthfully)
         //      vs photo_upload_failed (relay refused). Pure ladder logic
         //      pinned by PhotoUploadPlannerTest.
-        versionCode = 192
-        versionName = "1.23.74"
+        //
+        // v1.23.75 (P2 fixes #2-#7, one release, separate commits):
+        //      BE-04 = REAL, fixed (liveness stamps are SERVER time —
+        //      pingDevice/registration lastSeen+updatedAt+createdAt now
+        //      FieldValue.serverTimestamp(); the worker clamps future-
+        //      dated lastSeen in the pairing rebind guard (the permanent
+        //      device_linked 409) and the silence watchdog gained a
+        //      future-clock pass that alerts "clock set ahead" kid docs);
+        //      STO-03 = REAL, fixed (AtomicWrite.writeBytesVerified —
+        //      OwnerMediaStore/OwnerCallRecStore stop trusting presence+
+        //      size, the same-size CBR false-positive that wiped the only
+        //      copy; AtomicWriteTest pins the trap);
+        //      STO-01 = REAL, fixed (fsync'd tmp write before every rename
+        //      + best-effort parent-dir sync in AtomicWrite);
+        //      SND-05 = REAL, fixed (the five plain LIVE-lane collections
+        //      are concurrent now — CopyOnWrite x3 + newKeySet +
+        //      ConcurrentHashMap; STOP LIVE can no longer CME);
+        //      AUD-03 = REAL, fixed (call-rec finalize snapshots
+        //      currentSource BEFORE the slow CallLog match — a rapid
+        //      redial can no longer write call B's source into call A's
+        //      meta or pin the wrong source);
+        //      MED-01 = REAL, fixed (MediaLaneClient.put folds the
+        //      create-only 409 already_exists into SUCCESS via the
+        //      JVM-tested parsePutAccepted; FileService's private string-
+        //      sniff retired).
+        //      FR-12 + UI-02: STILL DEFERRED — the audit line text was
+        //      lost from the session history; they need the owner to
+        //      paste the original findings before touching code.
+        versionCode = 193
+        versionName = "1.23.75"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
