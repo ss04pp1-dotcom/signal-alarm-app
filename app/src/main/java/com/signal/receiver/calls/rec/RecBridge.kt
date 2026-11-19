@@ -182,14 +182,24 @@ object RecBridge {
     /** The honest badge refresh (queue depth + ROM-mute), direct-then-
      *  bridge. Best-effort: returns the LAST transport's verdict, never
      *  throws, and a failure only means the badge updates at the next
-     *  heartbeat instead of now. */
+     *  heartbeat instead of now.
+     *  v1.23.76 (audit FR-12 follow-through): the direct call is BOUNDED
+     *  like its two siblings above — mergeCallRecState is a plain
+     *  .set().await(), so on a black-holed Firestore channel it hung
+     *  forever and the "badge merge stalled" bridge escalation below
+     *  was unreachable on exactly the channel it exists for (worst
+     *  caller: CallRecUploadWorker.doWork after the chunk loop — no
+     *  outer ceiling, the unique worker jammed until process death). */
     suspend fun mergeStateResilient(
         app: SignalApp,
         deviceId: String,
         pending: Int,
         muted: Boolean,
     ): Boolean {
-        if (app.firestoreRepository.mergeCallRecState(deviceId, pending, muted)) return true
+        val direct = withTimeoutOrNull(DIRECT_RPC_BOUND_MS) {
+            app.firestoreRepository.mergeCallRecState(deviceId, pending, muted)
+        }
+        if (direct == true) return true
         Log.w(TAG, "badge merge stalled — trying the HTTPS bridge")
         return withTimeoutOrNull(BRIDGE_RPC_BOUND_MS) {
             post(stateBody(pending, muted))

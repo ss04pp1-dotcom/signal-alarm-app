@@ -492,14 +492,19 @@ class FirestoreRepository(
      */
     suspend fun setDeviceOwnerLabel(deviceId: String, label: String): Result<Unit> = runCatching {
         val trimmed = label.trim()
-        if (trimmed.isEmpty()) {
-            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
-                .update("ownerLabel", FieldValue.delete())
-                .await()
-        } else {
-            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
-                .update("ownerLabel", trimmed.take(40))
-                .await()
+        // v1.23.76 (audit FR-12 sweep): bounded — the Rename dialog's write
+        // must fail honestly on a stalled channel, not hang the dialog's
+        // coroutine forever (the F-3 doctrine).
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            if (trimmed.isEmpty()) {
+                fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                    .update("ownerLabel", FieldValue.delete())
+                    .await()
+            } else {
+                fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                    .update("ownerLabel", trimmed.take(40))
+                    .await()
+            }
         }
     }
 
@@ -571,9 +576,13 @@ class FirestoreRepository(
      * within ~15 min; if it was uninstalled, the doc stays gone for good.
      */
     suspend fun deleteDevice(deviceId: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
-            .delete()
-            .await()
+        // v1.23.76 (audit FR-12 sweep): bounded — Manage-devices' delete
+        // must fail honestly instead of parking the dialog's coroutine.
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                .delete()
+                .await()
+        }
     }
 
     /** Cheap connectivity probe: a 1-doc read. True = Firestore reachable AND signed in.
@@ -590,12 +599,18 @@ class FirestoreRepository(
      *  probe, same as before. */
     suspend fun pingFirestore(): Boolean = runCatching {
         val did = runCatching { settingsStore.data.first().deviceId }.getOrNull().orEmpty()
-        if (did.isBlank()) {
-            fs.collection(Constants.FS_COLLECTION_DEVICES).limit(1)
-                .get(com.google.firebase.firestore.Source.SERVER).await()
-        } else {
-            fs.collection(Constants.FS_COLLECTION_DEVICES).document(did)
-                .get(com.google.firebase.firestore.Source.SERVER).await()
+        // v1.23.76 (audit FR-12 sweep): bounded — the connection card's
+        // probe used to hang forever on a black-holed channel (a SERVER
+        // read never times out on its own), leaving the CHECK CONNECTION
+        // card spinning instead of its honest red verdict.
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            if (did.isBlank()) {
+                fs.collection(Constants.FS_COLLECTION_DEVICES).limit(1)
+                    .get(com.google.firebase.firestore.Source.SERVER).await()
+            } else {
+                fs.collection(Constants.FS_COLLECTION_DEVICES).document(did)
+                    .get(com.google.firebase.firestore.Source.SERVER).await()
+            }
         }
         true
     }.getOrDefault(false)
@@ -1422,53 +1437,13 @@ class FirestoreRepository(
         // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
         observeDoc(signalDocRef(signalId)) { it.getString("audioBase64") }
 
-    
-    suspend fun updateSignalImages(signalId: String, frontBase64: String?, backBase64: String?) = runCatching {
-        // No isOnline guard — Firestore queues offline and syncs later.
-        // Photos are encrypted before upload (owner-only privacy; the field
-        // is wiped from the doc once the owner's app has saved them).
-        // v1.23.46 (audit F-01): bounded wait for a real key first.
-        PayloadCrypto.awaitRealKey()
-        val updates = mutableMapOf<String, Any>("status" to "delivered")
-        frontBase64?.let {
-            updates["frontImageBase64"] =
-                PayloadCrypto.encryptToPayload(Base64.decode(it, Base64.DEFAULT))
-        }
-        backBase64?.let {
-            updates["backImageBase64"] =
-                PayloadCrypto.encryptToPayload(Base64.decode(it, Base64.DEFAULT))
-        }
-
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update(updates)
-            .await()
-    }
-
-    /**
-     * v1.19.3: ONE photo per doc update. The kid now uploads the front and
-     * back photos as two separate writes (see CameraService): half the
-     * payload per write, and a slow/failed SECOND photo can no longer take
-     * the first one down with it — the owner's listener already treats the
-     * two fields independently.
-     */
-    suspend fun updateSignalPhoto(
-        signalId: String,
-        field: String,
-        photoBase64: String,
-    ): Result<Unit> = runCatching {
-        require(field == "frontImageBase64" || field == "backImageBase64") {
-            "updateSignalPhoto: unexpected field '$field'"
-        }
-        // v1.23.46 (audit F-01): bounded wait for a real key first.
-        PayloadCrypto.awaitRealKey()
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update(
-                field,
-                PayloadCrypto.encryptToPayload(Base64.decode(photoBase64, Base64.DEFAULT)),
-                "status", "delivered",
-            )
-            .await()
-    }
+    // v1.23.76 (audit FR-12 sweep): updateSignalImages / updateSignalPhoto /
+    // updateSignalScreenshot DELETED — zero callers since the
+    // Bounded/ViaBridge twins shipped (Camera/Screenshot services ride
+    // those), and all three were bare unbounded .await()s: dead +
+    // unbounded = delete (the v1.23.48 getSignalPayload doctrine — a
+    // future caller would silently reintroduce the exact FR-01/FR-12
+    // disease these rounds have been eradicating).
 
     /**
      * v1.23.65 (captures-faster round 2) — THE BOUNDED PHOTO WRITE, the
@@ -1635,20 +1610,9 @@ class FirestoreRepository(
             } else null
         }
 
-    /** Write the captured screen frame (base64 JPEG) onto the signal doc. */
-    suspend fun updateSignalScreenshot(signalId: String, screenshotBase64: String) = runCatching {
-        // No isOnline guard — Firestore queues offline and syncs later.
-        // Encrypted before upload (owner-only privacy, wiped after receive).
-        // v1.23.46 (audit F-01): bounded wait for a real key first.
-        PayloadCrypto.awaitRealKey()
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update(
-                "screenshotBase64",
-                PayloadCrypto.encryptToPayload(Base64.decode(screenshotBase64, Base64.DEFAULT)),
-                "status", "delivered",
-            )
-            .await()
-    }
+    // v1.23.76: updateSignalScreenshot (the unbounded screen-frame write
+    // this comment block used to head) deleted with its two siblings above
+    // — zero callers; the Bounded twin is the only write path since v1.23.61.
 
     /**
      * v1.23.61 (audit round-07, DA-1) — THE BOUNDED SCREENSHOT WRITE with
@@ -1750,71 +1714,70 @@ class FirestoreRepository(
         // flipped the doc back to "delivered", leaving the owner waiting
         // forever for photos/screenshot/audio that had already failed
         // honestly (the requestCapture-class commands share this writer).
-        // Now: if the doc already says the command ended (failed / stopped /
-        // expired — or is already delivered), the write stays away. The
-        // pre-read is bounded (the R-STALL pattern) and an UNREADABLE doc
-        // skips the write too — losing an ack marker is cheap; resurrecting
-        // a failed command is not.
-        val current = withTimeoutOrNull(8_000L) {
-            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-                .get().await().getString(Constants.FS_FIELD_STATUS)
-        }
+        //
+        // v1.23.76 (audit FR-12 follow-through): the gate is a TRANSACTION
+        // now. SS-1 turned the blind write into read-then-write, but the
+        // pair is not atomic — on a slow-but-alive channel the two bounded
+        // legs stretch the window to many seconds, and a markSignalFailed
+        // committing between them still resurrected the command. The
+        // transaction applies the SAME terminal gate server-side against
+        // the write itself, so the window is gone by construction. The
+        // 8 s ceiling and the RT-E bridge tail are unchanged: a
+        // transaction that times out, exhausts its retries or meets a dead
+        // channel falls to the Worker, which re-runs the terminal gate on
+        // ITS OWN read (the exact rule this function enforces directly).
+        val docRef = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
         val terminal = setOf(
             SignalStatus.failed.name.lowercase(),
             SignalStatus.stopped.name.lowercase(),
             SignalStatus.expired.name.lowercase(),
             SignalStatus.delivered.name.lowercase(),
         )
-        if (current != null && current.lowercase() in terminal) {
-            Log.w(
-                "FirestoreRepository",
-                "markSignalDelivered skipped — doc already terminal ('$current')",
-            )
-            return@runCatching
-        }
-        // v1.23.60 (RT-E): the write is no longer the last word. When the
-        // direct write throws (or the pre-read above stalled — current ==
-        // null no longer means "skip", it may just mean "the channel is
-        // dead while the doc is alive"), the ack moves to the Worker's
-        // /api/sig-bridge/write carrying ONLY {status: delivered,
-        // deliveredAt: true}. The Worker re-runs the SS-1 terminal gate on
-        // ITS OWN doc read (the read this phone could not do) and stamps
-        // deliveredAt from its own clock — a pure delivered ack can never
-        // resurrect a command that already ended honestly, exactly like
-        // the direct path's rule. The bridge call is best-effort: losing
-        // an ack marker is cheap (the old unreadable-doc behavior), so a
-        // bridge failure is only logged — no caller gates on this
-        // function's Result (verified: every SignalHandler call site is
-        // bare or runCatching-wrapped), and the failure propagates
-        // honestly for any future caller that wants it.
-        if (current != null) {
-            // v1.23.70 (audit #7): the direct write is BOUNDED now. The
-            // pre-read above got the 8 s ceiling in v1.23.60, but the
-            // update().await() itself had none — a stalled channel parked
-            // the write forever, the bridge fallback below never ran, and
-            // the whole SignalHandler.handle chain hung on this signal.
-            // Same ladder discipline as every other bounded RPC: 8 s,
-            // then the bridge lane takes over. (Sentinel flag, not the
-            // await() value — Task<Void>.await() legitimately returns
-            // null on SUCCESS, so null cannot mean "timed out" here.)
-            var wrote = false
-            runCatching {
-                kotlinx.coroutines.withTimeoutOrNull(8_000L) {
-                    fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-                        .update(
+        var skippedAs: String? = null
+        var wrote = false
+        runCatching {
+            kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                // The lambda returns a NON-NULL String both ways — the
+                // terminal status on a skip, "" on a write — so the only
+                // null that can leave withTimeoutOrNull is ITS OWN timeout
+                // (which must fall through to the bridge below, never read
+                // as success).
+                fs.runTransaction { txn ->
+                    val st = txn.get(docRef).getString(Constants.FS_FIELD_STATUS)?.lowercase()
+                    if (st != null && st in terminal) {
+                        // Skip — the command already ended (or is acked).
+                        // Losing an ack marker is cheap; resurrecting a
+                        // failed command is not (the SS-1 rule).
+                        st
+                    } else {
+                        txn.update(
+                            docRef,
                             Constants.FS_FIELD_STATUS, SignalStatus.delivered.name.lowercase(),
                             "deliveredAt", Timestamp.now(),
                         )
-                        .await()
-                    wrote = true
-                }
+                        ""
+                    }
+                }.await()
             }
-            if (wrote) return@runCatching
+        }.onSuccess { res ->
+            when {
+                res == null -> Unit // timeout — the bridge below owns it
+                res.isEmpty() -> wrote = true
+                else -> skippedAs = res
+            }
+        }
+        skippedAs?.let {
             Log.w(
                 "FirestoreRepository",
-                "markSignalDelivered direct write stalled — trying the sig-bridge (RT-E)",
+                "markSignalDelivered skipped — doc already terminal ('$it')",
             )
+            return@runCatching
         }
+        if (wrote) return@runCatching
+        Log.w(
+            "FirestoreRepository",
+            "markSignalDelivered direct txn stalled — trying the sig-bridge (RT-E)",
+        )
         runCatching {
             SignalBridgeClient.writeSignal(
                 SignalApp.get(), signalId,
@@ -2295,30 +2258,42 @@ class FirestoreRepository(
      *  (status, history metadata) stays intact — only the heavy payload
      *  field is removed, so nothing readable about the media ever lingers
      *  in the database. */
+    // v1.23.76 (audit FR-12 sweep): the eight clear*Field privacy wipes +
+    // the device label/delete/ping trio are BOUNDED (the F-3/markSignalFailed
+    // pattern). These are OWNER-side post-receive wipes of sensitive cloud
+    // copies — a black-holed gRPC channel used to park the collector's
+    // coroutine forever, and the encrypted report stayed in the cloud until
+    // the 24 h TTL cron instead of the intended seconds.
     suspend fun clearSignalAudioField(signalId: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update("audioBase64", FieldValue.delete())
-            .await()
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update("audioBase64", FieldValue.delete())
+                .await()
+        }
     }
 
     suspend fun clearSignalImageFields(signalId: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update(
-                "frontImageBase64", FieldValue.delete(),
-                "backImageBase64", FieldValue.delete(),
-                // v1.19.7: the photo-set marker + per-lens diagnostics go
-                // away with the payloads — the doc is fully reset.
-                "photoSetComplete", FieldValue.delete(),
-                "frontPhotoError", FieldValue.delete(),
-                "backPhotoError", FieldValue.delete(),
-            )
-            .await()
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update(
+                    "frontImageBase64", FieldValue.delete(),
+                    "backImageBase64", FieldValue.delete(),
+                    // v1.19.7: the photo-set marker + per-lens diagnostics go
+                    // away with the payloads — the doc is fully reset.
+                    "photoSetComplete", FieldValue.delete(),
+                    "frontPhotoError", FieldValue.delete(),
+                    "backPhotoError", FieldValue.delete(),
+                )
+                .await()
+        }
     }
 
     suspend fun clearSignalScreenshotField(signalId: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update("screenshotBase64", FieldValue.delete())
-            .await()
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update("screenshotBase64", FieldValue.delete())
+                .await()
+        }
     }
 
     // --- v1.7.4 APP USAGE report (encrypted like every media payload) ---
@@ -2527,9 +2502,11 @@ class FirestoreRepository(
         observeReportFieldResilient(signalId, "usageReport")
 
     suspend fun clearSignalUsageField(signalId: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update("usageReport", FieldValue.delete())
-            .await()
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update("usageReport", FieldValue.delete())
+                .await()
+        }
     }
 
     // --- v1.9.0 CALLS + SMS report (encrypted like every media payload) ---
@@ -2554,9 +2531,11 @@ class FirestoreRepository(
         observeReportFieldResilient(signalId, "callsReport")
 
     suspend fun clearSignalCallsField(signalId: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update("callsReport", FieldValue.delete())
-            .await()
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update("callsReport", FieldValue.delete())
+                .await()
+        }
     }
 
     // --- v1.9.0 NOTIFICATIONS report (encrypted like every media payload) ---
@@ -2580,9 +2559,11 @@ class FirestoreRepository(
         observeReportFieldResilient(signalId, "notifReport")
 
     suspend fun clearSignalNotifField(signalId: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update("notifReport", FieldValue.delete())
-            .await()
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update("notifReport", FieldValue.delete())
+                .await()
+        }
     }
 
     // --- v1.12.0 FILE MANAGER (real-time browse + chunked download) ---
@@ -2592,14 +2573,56 @@ class FirestoreRepository(
     // kid phone's filesystem at request time.
 
     /** Kid side: publish ONE directory listing (encrypted JSON). */
-    suspend fun updateSignalFileList(signalId: String, listJson: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update(
-                "fileList",
-                PayloadCrypto.encryptToPayload(listJson.toByteArray(Charsets.UTF_8)),
-                "status", "delivered",
-            )
-            .await()
+    suspend fun updateSignalFileList(signalId: String, listJson: String): Result<Unit> =
+        // v1.23.76 (audit FR-12): bounded — the LAST unbounded report write
+        // on the kid dispatch lane. FR-01 (v1.23.73) bounded
+        // usage/calls/notif but the file listing rode a bare .await(): on
+        // the BD-NAT silent stall the browse coroutine parked forever —
+        // no listing, no honest failure (the doc sat 'sent' for its 24 h
+        // TTL), and FileService's finally (warm-hold + FGS teardown)
+        // never ran because runBrowse hung INSIDE workJob. Same 20 s
+        // discipline as every sibling report write.
+        boundedSignalWrite(20_000L) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update(
+                    "fileList",
+                    PayloadCrypto.encryptToPayload(listJson.toByteArray(Charsets.UTF_8)),
+                    "status", "delivered",
+                )
+                .await()
+        }
+
+    /**
+     * v1.23.76 (audit FR-12): the listing over the bridge — same
+     * encrypted payload + delivered status, the RT-E shape every other
+     * report write got. A listing that survives a dead direct channel
+     * (the exact case the fileDone marker already handles) instead of
+     * answering file_browse_failed to an owner whose kid actually
+     * listed the folder fine.
+     */
+    suspend fun updateSignalFileListViaBridge(signalId: String, listJson: String): Result<Unit> {
+        val payload = PayloadCrypto.encryptToPayload(listJson.toByteArray(Charsets.UTF_8))
+        return SignalBridgeClient.writeSignal(
+            SignalApp.get(), signalId,
+            mapOf("fileList" to payload, "status" to "delivered"),
+        )
+    }
+
+    /**
+     * v1.23.76 (audit FR-12): direct-then-bridge, the
+     * updateSignalFileDoneResilient shape. Direct first (bounded 20 s;
+     * the healthy path pays nothing), then one bridge call.
+     */
+    suspend fun updateSignalFileListResilient(signalId: String, listJson: String): Result<Unit> {
+        val direct = withTimeoutOrNull(20_000L) {
+            updateSignalFileList(signalId, listJson)
+        }
+        if (direct?.isSuccess == true) return Result.success(Unit)
+        Log.w(
+            "FirestoreRepository",
+            "fileList direct write stalled for $signalId — trying the HTTPS bridge (FR-12)",
+        )
+        return updateSignalFileListViaBridge(signalId, listJson)
     }
 
     /** Owner side: watch for the listing of a file_browse signal. */
@@ -2608,9 +2631,11 @@ class FirestoreRepository(
         observeReportFieldResilient(signalId, "fileList")
 
     suspend fun clearSignalFileListField(signalId: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update("fileList", FieldValue.delete())
-            .await()
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update("fileList", FieldValue.delete())
+                .await()
+        }
     }
 
     /**
@@ -2669,9 +2694,11 @@ class FirestoreRepository(
         observeReportFieldResilient(signalId, "fileDone")
 
     suspend fun clearSignalFileDoneField(signalId: String): Result<Unit> = runCatching {
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update("fileDone", FieldValue.delete())
-            .await()
+        withTimeout(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update("fileDone", FieldValue.delete())
+                .await()
+        }
     }
 
     /** Read the most recent N signals targeted at this device. */

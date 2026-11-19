@@ -274,9 +274,18 @@ export default async function handler(req, res) {
         // push's send time — the Worker has stamped it this way for a
         // while (a wake retry minutes later used to rewrite the ts so the
         // kid's ordering/dedup saw a "newer" signal than the doc's own
-        // clock). Falls back to now only for legacy docs that predate
-        // createdAt stamping.
-        ts: String(docCreatedAtMs(data) || Date.now()),
+        // clock).
+        // v1.23.76: a doc whose createdAt is MISSING or unparseable gets
+        // ts=0 — the Worker's v1.23.71 verdict, ported. The old
+        // `|| Date.now()` fabricated freshness for exactly the docs the
+        // app's own catch-up lane refuses (v1.23.47: age-unknown =
+        // expired), so the SAME doc could be dropped on the Firestore
+        // read path yet DISPATCHED off the Vercel push — two backends,
+        // opposite verdicts. ts=0 makes the FCM lane's expiry gate
+        // (sentTime - 0 > TTL) drop it on both. Legit docs never reach
+        // this arm (serverTimestamp since v1.23.51; the bridge lanes
+        // stamp nowIso).
+        ts: String(docCreatedAtMs(data) || 0),
       },
     };
 

@@ -171,7 +171,12 @@ jobs:
           set -e
           # v1.23.61: + read-bridge (RT-F), media-lane (idea 5 R2),
           # appcheck-stats (idea 7 telemetry).
-          for t in mint-smoke ttl-cron watchdog-cron pair-report pair-rebind media-key-race rt-bridge rec-bridge sig-bridge live-bridge read-bridge media-lane appcheck-stats; do
+          # v1.23.76: + push-ts-lane — the v1.23.71 ts=0 push contract
+          # SUITE existed but never ran in this gate, so a regression of
+          # exactly that contract would deploy green (the audit round's
+          # own finding). Every test/*.mjs except the LIVE smoke template
+          # is listed; new suites must be added here or they are theater.
+          for t in mint-smoke ttl-cron watchdog-cron pair-report pair-rebind media-key-race rt-bridge rec-bridge sig-bridge live-bridge read-bridge media-lane appcheck-stats push-ts-lane; do
             echo "== test/$t.mjs =="
             node "test/$t.mjs"
           done
@@ -210,7 +215,22 @@ jobs:
             echo "RATE_LIMIT_KV namespace bound: $NS_ID"
           else
             echo "::warning::Could not list/create the rate-limit KV namespace (token lacks Workers KV permission?). Deploying WITHOUT the global rate limiter — per-isolate limits stay active (pre-v1.23.7 behavior)."
-            sed -i '/^\[\[kv_namespaces\]\]$/,$d' wrangler.toml
+            # v1.23.76: strip ONLY the [[kv_namespaces]] block. The old
+            # `sed '/^\[\[kv_namespaces\]\]$/,$d'` deleted TO EOF and took
+            # the [[r2_buckets]] block (and anything after) with it — a
+            # token with KV-but-not-R2 permission (or a KV API hiccup)
+            # silently stripped the MEDIA lane and every /api/media/*
+            # route answered 503 in production while the deploy stayed
+            # green. The awk skips lines from the kv header until the
+            # next block header or its leading comment (a comment INSIDE
+            # the kv block would stop the skip and leave dangling keys —
+            # wrangler then fails the deploy LOUDLY, which is the correct
+            # failure mode for a malformed strip, never a silent one).
+            awk '
+              /^\[\[kv_namespaces\]\]$/ { skip = 1; next }
+              skip && (/^\[\[/ || /^#/) { skip = 0 }
+              !skip { print }
+            ' wrangler.toml > wrangler.toml.stripped && mv wrangler.toml.stripped wrangler.toml
           fi
           # Belt and braces: a placeholder id that survived would fail the
           # deploy with a confusing namespace-not-found error later.

@@ -785,8 +785,18 @@ init {
         // F-10 field clear below was instantly refilled by the still-live
         // getDeviceLocation(oldTarget) collector, so the map showed the OLD
         // phone's live GPS presented as the NEWLY picked phone's position.
+        // v1.23.76 (audit UI-02): the same discipline for the capture,
+        // reports and file-manager lanes — their still-attached observers
+        // used to refill the cleared slices below with the OLD phone's
+        // photos/reports/listings (presented under the NEW selection), and
+        // their wake/nudge loops kept pushing to whatever phone was picked
+        // NOW. Retire them all on a real switch; the owner re-taps what
+        // they want from the new target.
         if (_ui.value.targetDeviceId != v) {
             tracking.handleTargetSwitch(v)
+            capture.handleTargetSwitch()
+            reports.handleTargetSwitch()
+            fileManager.handleTargetSwitch()
         }
         _ui.update { cur ->
             if (cur.targetDeviceId == v) {
@@ -801,10 +811,23 @@ init {
                 // phone. Clear them all on a real switch; the owner re-taps
                 // what they want from the new target. (The call-recording
                 // card already filters by targetDeviceId on its own.)
+                // v1.23.76 (audit UI-02): the requesting/busy flags ride
+                // along — the controllers' gates above were just cancelled,
+                // so leaving them true kept the buttons disabled on
+                // "REQUESTING…"/"TAKING PHOTOS…" for up to the 10-minute
+                // give-up that would never fire (its timer died with the
+                // gate) — a stuck-looking UI on the NEW phone.
                 cur.copy(
                     targetDeviceId = v,
                     resultText = "",
                     isError = false,
+                    sending = false,
+                    isTakingSnapshot = false,
+                    isTakingScreenshot = false,
+                    isRecordingAudio = false,
+                    isRequestingUsage = false,
+                    isRequestingCalls = false,
+                    isRequestingNotif = false,
                     frontImageBase64 = null,
                     backImageBase64 = null,
                     screenshotBase64 = null,
@@ -2647,6 +2670,15 @@ init {
             // something honest either way.
             launch {
                 delay(10 * 60_000L)
+                // v1.23.76 (audit UI-02): a superseded observer's give-up must
+                // not speak for the bar either — observedSignalId moved on
+                // with a newer command (the S-8 waiting-text guard alone
+                // still let an OLD command's 10-minute verdict overwrite a
+                // NEWER command that was itself still waiting).
+                if (observedSignalId != signalId) {
+                    gate.cancel()
+                    return@launch
+                }
                 val last = runCatching {
                     // v1.23.70 (audit #26): the bridge tail — the same
                     // readSignalResultOnceViaBridge the capture ladders ride;
@@ -2702,8 +2734,18 @@ init {
             // feeds both values, so status + reason can never desync.
             app.firestoreRepository.observeSignalStatusWithReason(signalId)
                 .collect { (status, failReason) ->
-                observedStatus = status
-                val current = _ui.value
+                // v1.23.76 (audit UI-02): only the signal that OWNS the bar
+                // writes it. observeStatus stacks one gated observer per
+                // command and nothing retired the previous one, so an older
+                // command's late terminal event — a frozen phone's alarm
+                // finally delivering minutes later, or the much-later
+                // "Expired…" — overwrote whatever newer command the bar was
+                // showing. observedSignalId is reassigned by every new
+                // observeStatus call; a superseded observer now stays silent
+                // (its doc's truth remains in History) while still retiring
+                // its own listener on ITS terminal status below.
+                val ownsBar = observedSignalId == signalId
+                if (ownsBar) observedStatus = status
                 val newText = when(status) {
                     com.signal.receiver.model.SignalStatus.sent -> "Sent — waiting for the other phone…"
                     com.signal.receiver.model.SignalStatus.delivered -> {
@@ -2768,11 +2810,13 @@ init {
                 }
                 // v1.10.0: "expired" is a FAILURE for the owner (nothing
                 // happened) — it used to render in the success-green card.
-                _ui.update { it.copy(
-                    resultText = newText,
-                    isError = status == com.signal.receiver.model.SignalStatus.failed ||
-                        status == com.signal.receiver.model.SignalStatus.expired,
-                ) }
+                if (ownsBar) {
+                    _ui.update { it.copy(
+                        resultText = newText,
+                        isError = status == com.signal.receiver.model.SignalStatus.failed ||
+                            status == com.signal.receiver.model.SignalStatus.expired,
+                    ) }
+                }
                 // v1.22.14: "delivered" is terminal for the types that
                 // actually flow through observeStatus (alarm / stop /
                 // message / location_*): nothing ever writes that signal

@@ -65,11 +65,24 @@ function mockBucket() {
       return { text: async () => o.data, customMetadata: o.customMetadata };
     },
     async put(key, data, opts = {}) {
+      // v1.23.76: the conditional-write surface the worker now rides —
+      // onlyIf (Headers | R2Conditional) with If-None-Match '*' is
+      // CREATE-ONLY: an existing key refuses the write (returns null,
+      // nothing stored), the production R2 contract.
+      const cond = opts.onlyIf;
+      if (cond) {
+        const inm = typeof cond.get === 'function' ? cond.get('If-None-Match') : null;
+        const etagDont = cond && typeof cond === 'object' ? cond.etagDoesNotMatch : null;
+        if ((inm === '*' || etagDont === '*') && objects.has(key)) {
+          return null; // precondition failed — nothing stored
+        }
+      }
       objects.set(key, {
         data,
         customMetadata: opts.customMetadata || {},
         uploaded: new Date().toISOString(),
       });
+      return { key, customMetadata: opts.customMetadata || {} };
     },
     async delete(key) {
       deleted.push(key);
@@ -258,6 +271,64 @@ const env = { SERVICE_ACCOUNT: JSON.stringify(SA), MEDIA_R2: bucket, OWNER_EMAIL
     rGetAnon.status === 403 && rGetStranger.status === 403 && rDelAnon.status === 403 &&
       bucket.objects.has('dev_mine/secret') && !bucket.deleted.includes('dev_mine/secret'),
     `${rGetAnon.status}/${rGetStranger.status}/${rDelAnon.status}`
+  );
+}
+
+// 9. v1.23.76 (P1-2 residual): create-only is ATOMIC now. A key that
+//    appears BETWEEN the handler's head() and its put() (the old race
+//    window — head said absent, put clobbered) must still answer 409 and
+//    leave the winner's bytes untouched.
+{
+  const realHead = bucket.head.bind(bucket);
+  let lieOnce = true;
+  bucket.head = async (key) => {
+    if (lieOnce) {
+      lieOnce = false;
+      return null; // the object "appears" right after the head passes
+    }
+    return realHead(key);
+  };
+  const before = bucket.objects.get('dev_mine/secret').data;
+  const res = await post(
+    '/api/media/put',
+    kidToken('dev_mine'),
+    { key: 'dev_mine/secret', data: 'enc3:RACE_LOSER' },
+    env
+  );
+  bucket.head = realHead; // restore before asserting
+  check(
+    'race: key appears between head and put -> 409, winner bytes intact',
+    res.status === 409 && bucket.objects.get('dev_mine/secret').data === before,
+    'got ' + res.status
+  );
+}
+
+// 10. belt and braces: a runtime that refuses a create-only write over an
+//     ABSENT key (put returns null, nothing stored — the refusal disease)
+//     must NOT read as a 409-the-client-folds-into-success: the answer is
+//     an honest 500 and the log line names it.
+{
+  const stubborn = mockBucket();
+  const realPut = stubborn.put.bind(stubborn);
+  stubborn.put = async (key, data, opts = {}) => {
+    if (opts && opts.onlyIf) return null; // refuses EVERY conditional write
+    return realPut(key, data, opts);
+  };
+  const env2 = {
+    SERVICE_ACCOUNT: JSON.stringify(SA),
+    MEDIA_R2: stubborn,
+    OWNER_EMAIL: 'owner@example.com',
+  };
+  const res = await post(
+    '/api/media/put',
+    kidToken('dev_mine'),
+    { key: 'dev_mine/never_stored', data: 'enc3:X' },
+    env2
+  );
+  check(
+    'refused-over-absent-key -> honest 500 (never a silent capture loss)',
+    res.status === 500 && !stubborn.objects.has('dev_mine/never_stored'),
+    'got ' + res.status
   );
 }
 

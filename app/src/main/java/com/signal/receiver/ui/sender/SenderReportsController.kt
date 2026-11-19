@@ -94,16 +94,26 @@ internal class SenderReportsController(
                     return@launch
                 }
             }
+            // v1.23.76 (audit UI-02): freeze the request's target — the
+            // send window is up to 10 s, and a picker switch in it must not
+            // attach this phone's report observer under the NEW selection
+            // (the report stays in its signal doc; the recovery pass picks
+            // it up the next time the owner taps the button on THIS phone).
+            val requestTarget = readState().targetDeviceId
             val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "App Usage",
                     message = "Report the last 24 h of app usage",
                     type = SignalType.usage_report,
-                    targetDeviceId = readState().targetDeviceId,
+                    targetDeviceId = requestTarget,
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
             result.onSuccess { signalId ->
+                if (readState().targetDeviceId != requestTarget) {
+                    updateState { it.copy(sending = false, isRequestingUsage = false) }
+                    return@launch
+                }
                 updateState { it.copy(
                     sending = false,
                     resultText = "Signal sent. Waiting for the usage report...",
@@ -118,9 +128,38 @@ internal class SenderReportsController(
         }
     }
 
+    /** v1.23.76 (audit UI-02): the stored observer gates — a REAL picker
+     *  switch (and a re-request) must retire the still-attached report
+     *  observers of the OLD phone. The gates used to be LOCAL to each
+     *  observe*Result call, so nothing could ever stop them: a late report
+     *  refilled the F-10-cleared slices (the old phone's app list under
+     *  the NEWLY picked phone's selection) and its "report received"
+     *  verdict clobbered the bar whatever command owned it. One live
+     *  observer per feature is the contract the UI already assumes. */
+    private var usageGate: Job? = null
+    private var callsGate: Job? = null
+    private var notifGate: Job? = null
+
+    /**
+     * v1.23.76 (audit UI-02): the S-1 tracking discipline for the reports
+     * lane — cancels every still-attached report observer (and their
+     * 60 s hint / 10 min give-up timers, which ride the same gates) so a
+     * picker switch starts every feature slice clean.
+     */
+    fun handleTargetSwitch() {
+        usageGate?.cancel()
+        usageGate = null
+        callsGate?.cancel()
+        callsGate = null
+        notifGate?.cancel()
+        notifGate = null
+    }
+
     private fun observeUsageResult(signalId: String) {
         // GATE FIX pattern: both collectors die together (see observeSnapshotResult).
         val gate = newGate()
+        usageGate?.cancel() // v1.23.76 (UI-02): one live usage observer
+        usageGate = gate
         scope.launch(gate) {
             app.firestoreRepository.observeSignalUsage(signalId).collect { payload ->
                 if (payload != null) {
@@ -128,18 +167,31 @@ internal class SenderReportsController(
                         decodeUsageReport(payload)
                     }
                     if (entries != null) {
-                        updateState { it.copy(
+                        // v1.23.76 (audit UI-02): the lists ALWAYS display + the
+                        // cloud copy ALWAYS wipes, but the shared BAR only
+                        // speaks while this feature still owns it (the same
+                        // discipline the failure branch below already had) —
+                        // a report landing after the owner moved on to
+                        // another command no longer overwrites that
+                        // command's verdict.
+                        val ownsBar = readState().isRequestingUsage
+                        updateState { cur -> cur.copy(
                             isRequestingUsage = false,
                             usageApps = entries,
-                            resultText = "Usage report received (cloud copy deleted).",
+                            resultText = if (ownsBar)
+                                "Usage report received (cloud copy deleted)."
+                            else cur.resultText,
                         ) }
                         wipeCloudPayload {
                             app.firestoreRepository.clearSignalUsageField(signalId)
                         }
                     } else {
-                        updateState { it.copy(
-                            isRequestingUsage = false, isError = true,
-                            resultText = "Usage report received but could not be decoded.",
+                        val ownsBar = readState().isRequestingUsage
+                        updateState { cur -> cur.copy(
+                            isRequestingUsage = false, isError = ownsBar || cur.isError,
+                            resultText = if (ownsBar)
+                                "Usage report received but could not be decoded."
+                            else cur.resultText,
                         ) }
                     }
                     gate.cancel()
@@ -238,16 +290,22 @@ internal class SenderReportsController(
                     return@launch
                 }
             }
+            // v1.23.76 (audit UI-02): frozen request target — see the usage twin.
+            val requestTarget = readState().targetDeviceId
             val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Calls + SMS",
                     message = "Report the last calls and SMS messages",
                     type = SignalType.callsms_report,
-                    targetDeviceId = readState().targetDeviceId,
+                    targetDeviceId = requestTarget,
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
             result.onSuccess { signalId ->
+                if (readState().targetDeviceId != requestTarget) {
+                    updateState { it.copy(sending = false, isRequestingCalls = false) }
+                    return@launch
+                }
                 updateState { it.copy(
                     sending = false,
                     resultText = "Signal sent. Waiting for the calls + SMS report...",
@@ -265,6 +323,8 @@ internal class SenderReportsController(
     private fun observeCallsSmsResult(signalId: String) {
         // GATE FIX pattern: both collectors die together (see observeSnapshotResult).
         val gate = newGate()
+        callsGate?.cancel() // v1.23.76 (UI-02): one live calls observer
+        callsGate = gate
         scope.launch(gate) {
             app.firestoreRepository.observeSignalCalls(signalId).collect { payload ->
                 if (payload != null) {
@@ -272,19 +332,27 @@ internal class SenderReportsController(
                         decodeCallsSmsReport(payload)
                     }
                     if (decoded != null) {
-                        updateState { it.copy(
+                        // v1.23.76 (audit UI-02): bar speaks only while the
+                        // feature owns it — see the usage twin.
+                        val ownsBar = readState().isRequestingCalls
+                        updateState { cur -> cur.copy(
                             isRequestingCalls = false,
                             callEntries = decoded.first,
                             smsEntries = decoded.second,
-                            resultText = "Calls + SMS report received (cloud copy deleted).",
+                            resultText = if (ownsBar)
+                                "Calls + SMS report received (cloud copy deleted)."
+                            else cur.resultText,
                         ) }
                         wipeCloudPayload {
                             app.firestoreRepository.clearSignalCallsField(signalId)
                         }
                     } else {
-                        updateState { it.copy(
-                            isRequestingCalls = false, isError = true,
-                            resultText = "Calls + SMS report received but could not be decoded.",
+                        val ownsBar = readState().isRequestingCalls
+                        updateState { cur -> cur.copy(
+                            isRequestingCalls = false, isError = ownsBar || cur.isError,
+                            resultText = if (ownsBar)
+                                "Calls + SMS report received but could not be decoded."
+                            else cur.resultText,
                         ) }
                     }
                     gate.cancel()
@@ -381,16 +449,22 @@ internal class SenderReportsController(
                     return@launch
                 }
             }
+            // v1.23.76 (audit UI-02): frozen request target — see the usage twin.
+            val requestTarget = readState().targetDeviceId
             val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Notifications",
                     message = "Report the last 48 h of notifications",
                     type = SignalType.notif_report,
-                    targetDeviceId = readState().targetDeviceId,
+                    targetDeviceId = requestTarget,
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
             result.onSuccess { signalId ->
+                if (readState().targetDeviceId != requestTarget) {
+                    updateState { it.copy(sending = false, isRequestingNotif = false) }
+                    return@launch
+                }
                 updateState { it.copy(
                     sending = false,
                     resultText = "Signal sent. Waiting for the notification report...",
@@ -408,6 +482,8 @@ internal class SenderReportsController(
     private fun observeNotifResult(signalId: String) {
         // GATE FIX pattern: both collectors die together (see observeSnapshotResult).
         val gate = newGate()
+        notifGate?.cancel() // v1.23.76 (UI-02): one live notif observer
+        notifGate = gate
         scope.launch(gate) {
             app.firestoreRepository.observeSignalNotif(signalId).collect { payload ->
                 if (payload != null) {
@@ -415,18 +491,26 @@ internal class SenderReportsController(
                         decodeNotifReport(payload)
                     }
                     if (entries != null) {
-                        updateState { it.copy(
+                        // v1.23.76 (audit UI-02): bar speaks only while the
+                        // feature owns it — see the usage twin.
+                        val ownsBar = readState().isRequestingNotif
+                        updateState { cur -> cur.copy(
                             isRequestingNotif = false,
                             notifEntries = entries,
-                            resultText = "Notification report received (cloud copy deleted).",
+                            resultText = if (ownsBar)
+                                "Notification report received (cloud copy deleted)."
+                            else cur.resultText,
                         ) }
                         wipeCloudPayload {
                             app.firestoreRepository.clearSignalNotifField(signalId)
                         }
                     } else {
-                        updateState { it.copy(
-                            isRequestingNotif = false, isError = true,
-                            resultText = "Notification report received but could not be decoded.",
+                        val ownsBar = readState().isRequestingNotif
+                        updateState { cur -> cur.copy(
+                            isRequestingNotif = false, isError = ownsBar || cur.isError,
+                            resultText = if (ownsBar)
+                                "Notification report received but could not be decoded."
+                            else cur.resultText,
                         ) }
                     }
                     gate.cancel()

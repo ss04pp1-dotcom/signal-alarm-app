@@ -3849,14 +3849,40 @@ async function handleMediaPut(request, env) {
     return json({ error: 'bad_field: data' }, 400);
   }
   try {
-    // CREATE-ONLY (the B-1 discipline): an existing key is a 409, never
-    // an overwrite — a retried upload of the same key is the caller's
-    // idempotency signal.
+    // Fast path: an existing key answers the honest 409 with ONE R2 op
+    // (the common retried-upload case — the client folds it into
+    // SUCCESS, MED-01 v1.23.75).
     const existing = await bucket.head(key);
     if (existing) return json({ error: 'already_exists' }, 409);
-    await bucket.put(key, data, {
+    // v1.23.76: head-then-put is NOT atomic — two writers of the same key
+    // could both pass the head and the LAST put silently clobbered the
+    // winner's bytes (the create-only contract was a comment, not a
+    // property). The put itself is now a CONDITIONAL WRITE
+    // (If-None-Match: '*', the R2 conditional-write contract — create
+    // only when the key is absent, evaluated atomically server-side):
+    // the race's loser gets null instead of a clobber.
+    const stored = await bucket.put(key, data, {
+      onlyIf: new Headers({ 'If-None-Match': '*' }),
       customMetadata: { did: verdict.did, createdAt: new Date().toISOString() },
     });
+    if (!stored) {
+      // null = the precondition failed. Normally the object appeared
+      // between the head and the put (the race) — same honest 409 as the
+      // fast path, and the client folds it the same way. Belt and
+      // braces: a runtime that refused a create-only write over an
+      // ABSENT key (nothing stored at all) would read as a silent
+      // capture loss THROUGH that fold — one disambiguating head()
+      // before answering, and a loud 500 if nothing actually landed.
+      const verify = await bucket.head(key);
+      if (!verify) {
+        console.error(
+          'media/put: conditional write refused over an ABSENT key — nothing stored',
+          key
+        );
+        return json({ error: 'internal_error' }, 500);
+      }
+      return json({ error: 'already_exists' }, 409);
+    }
     return json({ ok: true }, 200);
   } catch (error) {
     console.error('media/put error:', error && error.message);
@@ -4087,9 +4113,14 @@ async function handleHealth(request, env) {
     await getAccessToken(sa);
     return json({ ok: true, project: sa.project_id }, 200);
   } catch (e) {
-    const reason = ((e && e.message) || 'unknown').slice(0, 120);
+    // v1.23.76 (L-76 doctrine): the honest reason goes to the LOG; the
+    // anonymous prober gets a CLASS, not the upstream OAuth error text
+    // (google's messages carry grant details, request shapes and
+    // sometimes the SA client_email — free recon for anyone who can
+    // reach /api/health, which is unauthenticated by design).
+    const reason = ((e && e.message) || 'unknown').slice(0, 300);
     console.error('health: SA token mint failed —', reason);
-    return json({ ok: false, error: reason }, 500);
+    return json({ ok: false, error: 'sa_token_mint_failed' }, 500);
   }
 }
 

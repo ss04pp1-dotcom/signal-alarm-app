@@ -31,6 +31,7 @@ const HEALTH_LIMIT = 10;
 const HEALTH_WINDOW_MS = 5 * 60 * 1000;
 
 let initError = null;
+let initErrorClass = null; // v1.23.76: the client-visible CLASS of the failure
 let projectId = null;
 if (!admin.apps.length) {
   const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
@@ -40,11 +41,18 @@ if (!admin.apps.length) {
       projectId = parsed.project_id || null;
       admin.initializeApp({ credential: admin.credential.cert(parsed) });
     } catch (e) {
+      // v1.23.76 (L-76, the Worker's pair/register doctrine): the honest
+      // reason — including any JSON.parse snippet — goes to the LOG; the
+      // anonymous prober gets a class, not parse positions or upstream
+      // text.
       initError = 'FIREBASE_SERVICE_ACCOUNT is set but could not be parsed: ' + e.message;
+      initErrorClass = 'sa_config_unparseable';
+      console.error('health:', initError);
     }
   } else {
     initError =
       'FIREBASE_SERVICE_ACCOUNT env var is not set (Vercel dashboard -> Settings -> Environment Variables)';
+    initErrorClass = 'sa_config_missing';
   }
 }
 
@@ -57,7 +65,7 @@ export default async function handler(req, res) {
     return res.status(429).json({ error: 'rate_limited' });
   }
   if (initError || !admin.apps.length) {
-    return res.status(500).json({ ok: false, error: initError || 'not initialized' });
+    return res.status(500).json({ ok: false, error: initErrorClass || 'not_initialized' });
   }
   if (!process.env.OWNER_EMAIL) {
     // v1.19.11: the send path fails CLOSED without this — a deploy missing
@@ -74,8 +82,12 @@ export default async function handler(req, res) {
     }
     return res.status(200).json({ ok: true, project: projectId });
   } catch (e) {
-    const reason = String((e && e.message) || 'unknown').slice(0, 120);
+    // v1.23.76 (L-76, the Worker twin's doctrine): the honest reason goes
+    // to the LOG; the anonymous prober gets a CLASS, not google's OAuth
+    // error text (grant details, request shapes, sometimes the SA
+    // client_email — free recon on an unauthenticated route).
+    const reason = String((e && e.message) || 'unknown').slice(0, 300);
     console.error('health: SA token mint failed —', reason);
-    return res.status(500).json({ ok: false, error: reason });
+    return res.status(500).json({ ok: false, error: 'sa_token_mint_failed' });
   }
 }

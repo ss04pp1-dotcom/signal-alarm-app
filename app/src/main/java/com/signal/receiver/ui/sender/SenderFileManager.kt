@@ -59,6 +59,29 @@ internal class SenderFileManager(
      *  to start a normal download of the ORIGINAL file afterwards. */
     private var lastPeekedEntry: FileEntry? = null
 
+    /**
+     * v1.23.76 (audit UI-02): a REAL picker switch retires the file
+     * manager's in-flight requests — the S-1 tracking discipline, brought
+     * to this lane. Before this, the F-10 field clear reset the visible
+     * browser/peek/download slices but the OLD phone's wake loops kept
+     * running (their break checks read only the cleared state), so a
+     * browse/peek mid-wake sent its REMAINING pushes — carrying the OLD
+     * phone's folder path — to the NEWLY picked phone, while the old
+     * phone never got woken. Cancelling the gates stops the loops at
+     * their very next isActive check; the kid-side action (if already
+     * dispatched) finishes harmlessly and its result doc is never
+     * collected.
+     */
+    fun handleTargetSwitch() {
+        filesJob?.cancel()
+        filesJob = null
+        fileDownloadJob?.cancel()
+        fileDownloadJob = null
+        filePeekJob?.cancel()
+        filePeekJob = null
+        lastPeekedEntry = null
+    }
+
     /** Open the kid phone's storage root (first screen of the file manager). */
     fun open() {
         // Privacy sweep: a listing that landed while nobody was watching

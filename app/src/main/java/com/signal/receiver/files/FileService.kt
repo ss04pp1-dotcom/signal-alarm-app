@@ -247,7 +247,15 @@ class FileService : LifecycleService() {
             return
         }
         val ok = runCatching {
-            app.firestoreRepository.updateSignalFileList(signalId, listing.json)
+            // v1.23.76 (audit FR-12): direct-then-bridge — the bare
+            // updateSignalFileList call parked forever on a stalled
+            // Firestore channel (no listing AND no honest failure, and
+            // this workJob's finally never ran). The resilient twin
+            // bounds the direct write (20 s) and falls back to the
+            // HTTPS bridge exactly like the fileDone marker already
+            // does; reportFailure now only fires when BOTH lanes
+            // refused.
+            app.firestoreRepository.updateSignalFileListResilient(signalId, listing.json)
         }.isSuccess
         if (!ok) reportFailure(signalId, "file_browse_failed")
         Log.i(TAG, "Browse ${listing.path}: ${listing.total} entries " +

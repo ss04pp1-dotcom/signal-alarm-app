@@ -1449,8 +1449,49 @@ android {
         //      FR-12 + UI-02: STILL DEFERRED — the audit line text was
         //      lost from the session history; they need the owner to
         //      paste the original findings before touching code.
-        versionCode = 193
-        versionName = "1.23.75"
+        //
+        // v1.23.76 (the reconstruction round — the report's remaining
+        //      REAL items, verified against the tree before fixing):
+        //      FR-12 RECONSTRUCTED = the LAST unbounded kid-dispatch
+        //      report write (updateSignalFileList: bare .await(), no
+        //      bridge twin — a BD-NAT stall parked the browse forever:
+        //      no listing, no honest failure, FileService's finally
+        //      never ran). Now boundedSignalWrite(20 s) +
+        //      updateSignalFileListViaBridge + the Resilient wrapper
+        //      (the fileDone RT-E shape); RecBridge.mergeStateResilient
+        //      bounds its direct leg (the badge-merge bridge escalation
+        //      was unreachable on the exact channel it exists for);
+        //      markSignalDelivered's SS-1 gate is a TRANSACTION now
+        //      (read-then-write was not atomic; the Worker bridge twin
+        //      always was); the eight clear*Field privacy wipes +
+        //      setDeviceOwnerLabel/deleteDevice/pingFirestore are
+        //      bounded (F-3); the dead unbounded
+        //      updateSignalImages/Photo/Screenshot trio deleted.
+        //      UI-02 RECONSTRUCTED = the unfinished picker-switch class:
+        //      handleTargetSwitch on capture/reports/fileManager (S-1
+        //      had it for tracking only) + the requesting flags in the
+        //      F-10 clear + frozen request targets in the report send
+        //      windows + stored report gates (one live observer per
+        //      feature) + observeStatus's ownsBar arbitration (a
+        //      superseded observer can no longer overwrite the bar) +
+        //      the reports success branches speak only while their
+        //      feature owns the bar.
+        //      BACKEND: Vercel send.js ts=0 parity with the Worker
+        //      (missing createdAt no longer fabricates Date.now()
+        //      freshness — the two backends agree on exactly the docs
+        //      the app's own catch-up lane refuses); media/put is a
+        //      CONDITIONAL R2 write (If-None-Match '*' — the head-then-
+        //      put race's loser gets an honest 409 instead of clobbering
+        //      the winner's bytes, with a disambiguating head so a
+        //      refused-over-absent write is a loud 500, never a silent
+        //      capture loss); /api/health (Worker + Vercel) returns a
+        //      generic class to anonymous probers (the honest OAuth
+        //      reason stays in the log — L-76); CI: push-ts-lane.mjs in
+        //      the deploy unit-test gate + the KV fail-open strip
+        //      deletes ONLY the kv_namespaces block (the old sed-to-EOF
+        //      took the R2 binding with it -> silent media 503s).
+        versionCode = 194
+        versionName = "1.23.76"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

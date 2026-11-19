@@ -135,6 +135,31 @@ internal class SenderCaptureController(
     private var activeAudioSignalId: String? = null
     private var audioGate: Job? = null
 
+    /**
+     * v1.23.76 (audit UI-02): a REAL picker switch retires the still-
+     * attached capture observers of the OLD phone — the S-1 tracking
+     * discipline, brought to the capture lane. Before this, the F-10
+     * field clear reset the visible snapshot/screenshot/audio slices but
+     * the OLD phone's observers (and its 90 s/45 s ceiling ladders with
+     * their wake-nudge rounds) kept running: a late photo set or
+     * screenshot refilled the cleared state and was presented under the
+     * NEWLY picked phone's selection, and the nudge rounds' remaining
+     * pushes went to whatever phone was picked NOW. Cancelling the gates
+     * + nulling the owner ids retires the whole ladder at once (the
+     * stale() checks belt-and-brace the exit).
+     */
+    fun handleTargetSwitch() {
+        activeSnapshotSignalId = null
+        snapshotGate?.cancel()
+        snapshotGate = null
+        activeScreenshotSignalId = null
+        screenshotGate?.cancel()
+        screenshotGate = null
+        activeAudioSignalId = null
+        audioGate?.cancel()
+        audioGate = null
+    }
+
     /** v1.23.51 (SNR-3): devices whose pending capture payloads this
      *  ViewModel instance already recovered — the target collect can
      *  re-fire for the same device; the recovery pass runs once per
