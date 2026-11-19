@@ -5,6 +5,10 @@
 // query: devices.lastSeen). In THIS mock no device is stale, so the
 // watchdog stops right after its probe — the TTL expectations below gain
 // exactly that one query and nothing else.
+// v1.23.75 (BE-04): the watchdog gained its FUTURE-CLOCK probe (devices
+// with lastSeen GREATER_THAN now + 1 h — device-clock-written stamps).
+// The mock answers [] for it (no future-stamped docs here), so the
+// expectation gains exactly that one query: 5 total.
 import worker from '../src/worker.js';
 
 const SA = {
@@ -130,7 +134,7 @@ const report = {
 const ok =
   !waitUntilError &&
   tokens.length === 1 &&
-  queries.length === 4 &&
+  queries.length === 5 &&
   deletes.length === 3 &&
   deletes.some((d) => d.url.includes('/signals/signals-1')) &&
   deletes.some((d) => d.url.includes('/rt_sessions/rt_sessions-1')) &&
@@ -143,9 +147,10 @@ if (waitUntilError) console.error('waitUntil error: ' + (waitUntilError && waitU
 
 if (!ok) {
   console.error(
-    'FAIL: expected 1 token call, 4 queries (signals + rt_sessions on ' +
-      'createdAt + the v1.23.11 watchdog devices/lastSeen probe + the ' +
-      'v1.23.61 DA-6 zombie devices/lastSeen sweep), 3 deletes ' +
+    'FAIL: expected 1 token call, 5 queries (signals + rt_sessions on ' +
+      'createdAt + the v1.23.11 watchdog devices/lastSeen stale probe + ' +
+      'the v1.23.75 BE-04 watchdog devices/lastSeen FUTURE-clock probe + ' +
+      'the v1.23.61 DA-6 zombie devices/lastSeen sweep), 3 deletes ' +
       '(signals/signals-1 + rt_sessions/rt_sessions-1 + the 30-day ' +
       'kid zombie — but NOT the tokened kid and NOT the full-flavor owner doc)'
   );

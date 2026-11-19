@@ -54,6 +54,23 @@ globalThis.fetch = async (url, init = {}) => {
         }));
       return mkJson(rows);
     }
+    // v1.23.75 (BE-04): the watchdog's FUTURE-CLOCK probe — devices whose
+    // device-written lastSeen sits AHEAD of the server clock beyond the
+    // 1 h tolerance (broken phone clock, app <= v1.23.74).
+    if (collection === 'devices' && field === 'lastSeen' && op === 'GREATER_THAN') {
+      const cutoff = Date.parse(q.where.fieldFilter.value.timestampValue);
+      const rows = state.devices
+        .filter((d) => d.fields.lastSeen)
+        .filter((d) => Date.parse(d.fields.lastSeen.timestampValue) > cutoff)
+        .map((d) => ({
+          document: {
+            name:
+              'projects/mock-project/databases/(default)/documents/devices/' + d.id,
+            fields: d.fields,
+          },
+        }));
+      return mkJson(rows);
+    }
     if (collection === 'devices' && field === 'appType' && op === 'EQUAL') {
       const want = q.where.fieldFilter.value.stringValue;
       const rows = state.devices
@@ -126,6 +143,10 @@ const kidDoc = (id, lastSeenAgoH, silentAlertAtAgoH, extra = {}) => {
   }
   return { id, fields: { ...f, ...extra } };
 };
+// v1.23.75 (BE-04): a kid doc whose lastSeen was written by a DEVICE clock
+// set AHEAD (negative ago = in the future).
+const futureKidDoc = (id, lastSeenAheadH, silentAlertAtAgoH, extra = {}) =>
+  kidDoc(id, -lastSeenAheadH, silentAlertAtAgoH, extra);
 const ownerDoc = (id, token, lastSeenAgoH = 0) => ({
   id,
   fields: {
@@ -218,6 +239,85 @@ state = {
 await worker.scheduled({ cron: '*/30 * * * *' }, mkEnv(), { waitUntil });
 await settle();
 expect('no push for a fresh phone', fcmSends().length === 0);
+
+// --- E) v1.23.75 (BE-04): future-clock kid -----------------------------------
+// A kid whose lastSeen is stamped 2 h AHEAD (device clock wrong, app
+// <= v1.23.74): never matches the stale query, but the future-clock
+// probe must catch it and push the honest clock alert + stamp.
+console.error('E) kid clock 2 h ahead, never alerted');
+calls.length = 0;
+state = {
+  devices: [
+    futureKidDoc('kid-fut', 2, null),
+    ownerDoc('owner-1', 'tok-owner'),
+  ],
+};
+await worker.scheduled({ cron: '*/30 * * * *' }, mkEnv(), { waitUntil });
+await settle();
+sends = fcmSends();
+pts = patches();
+expect('one clock alert per owner phone', sends.length === 1);
+if (sends.length === 1) {
+  const msg = JSON.parse(sends[0].body).message;
+  expect('clock alert title', msg.data.title === 'Kid phone clock wrong');
+  expect('clock alert says AHEAD + the gap',
+    msg.data.message.includes('AHEAD') && msg.data.message.includes('2 h'));
+  expect('clock alert names the phone', msg.data.message.includes('Kid phone'));
+  expect('clock alert signalId is watchdog-unique', msg.data.signalId.startsWith('wd-kid-fut-'));
+}
+expect('silentAlertAt stamped on the future kid doc',
+  pts.length === 1 && pts[0].url.includes('devices/kid-fut') &&
+    JSON.parse(pts[0].body).fields.silentAlertAt != null);
+
+// --- F) same future kid, alerted 1 h ago -> daily budget suppresses -----------
+console.error('F) same future kid, clock-alerted 1 h ago');
+calls.length = 0;
+state = {
+  devices: [
+    futureKidDoc('kid-fut', 2, 1), // clock alert sent 1 h ago
+    ownerDoc('owner-1', 'tok-owner'),
+  ],
+};
+await worker.scheduled({ cron: '*/30 * * * *' }, mkEnv(), { waitUntil });
+await settle();
+expect('no second clock alert within the daily budget', fcmSends().length === 0);
+expect('no re-stamp', patches().length === 0);
+
+// --- G) a small skew (20 min ahead) is NOT clock-broken -----------------------
+// Normal NTP-level skew must stay under the 1 h tolerance — no alert.
+console.error('G) kid clock 20 min ahead (normal skew)');
+calls.length = 0;
+state = {
+  devices: [
+    futureKidDoc('kid-skew', 20 / 60, null),
+    ownerDoc('owner-1', 'tok-owner'),
+  ],
+};
+await worker.scheduled({ cron: '*/30 * * * *' }, mkEnv(), { waitUntil });
+await settle();
+expect('no alert for a 20-min skew', fcmSends().length === 0);
+
+// --- H) future kid AND stale kid together -> BOTH honest alerts --------------
+console.error('H) one clock-broken kid + one 5 h-silent kid');
+calls.length = 0;
+state = {
+  devices: [
+    futureKidDoc('kid-fut', 3, null),
+    kidDoc('kid-silent', 5, null),
+    ownerDoc('owner-1', 'tok-owner'),
+  ],
+};
+await worker.scheduled({ cron: '*/30 * * * *' }, mkEnv(), { waitUntil });
+await settle();
+sends = fcmSends();
+pts = patches();
+expect('one silent alert + one clock alert to the owner', sends.length === 2);
+const titles = sends.map((s) => JSON.parse(s.body).message.data.title).sort();
+expect('both honest titles present',
+  JSON.stringify(titles) === JSON.stringify(['Kid phone clock wrong', 'Kid phone silent']));
+expect('both docs stamped', pts.length === 2 &&
+  pts.some((p) => p.url.includes('devices/kid-fut')) &&
+  pts.some((p) => p.url.includes('devices/kid-silent')));
 
 globalThis.fetch = realFetch;
 if (failures) {
