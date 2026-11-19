@@ -327,12 +327,22 @@ internal class SenderCaptureController(
             if (!haveFront) {
                 sb.append("\n⚠ Front camera photo did not arrive")
                 frontError?.let { sb.append(" (").append(it).append(")") }
-                sb.append(" — the receiver phone's front camera failed, is blocked by its ROM, or it has none.")
+                // v1.23.74: an upload-timeout lens gets the honest slow-link
+                // tail — the camera worked, the uplink did not.
+                sb.append(
+                    if (frontError != null && frontError.endsWith("_upload_timeout"))
+                        " — the receiver phone's internet was too slow to upload it."
+                    else " — the receiver phone's front camera failed, is blocked by its ROM, or it has none."
+                )
             }
             if (!haveBack) {
                 sb.append("\n⚠ Back camera photo did not arrive")
                 backError?.let { sb.append(" (").append(it).append(")") }
-                sb.append(".")
+                sb.append(
+                    if (backError != null && backError.endsWith("_upload_timeout"))
+                        " — the receiver phone's internet was too slow to upload it."
+                    else "."
+                )
             }
             return sb.toString()
         }

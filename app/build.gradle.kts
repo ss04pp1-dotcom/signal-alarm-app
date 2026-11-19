@@ -1406,8 +1406,23 @@ android {
         //      chain — denial branch AND return-check branch).
         //      P2 batch (STO-01/03, AUD-03, BE-04, SND-05, MED-01, FR-12,
         //      UI-02) intentionally deferred to the next round.
-        versionCode = 191
-        versionName = "1.23.73"
+        //
+        // v1.23.74 (fix #1 of the P2 round — the "network full but photos
+        //      won't upload" field fix, 2026-11-19 06:24 screenshot):
+        //      the photo bridge tail is a real ladder now — attempt 1 at a
+        //      RAISED 60 s whole-call ceiling (a ~440 KB enc3 envelope on a
+        //      congested BD 4G uplink legitimately needs 35-60 s of pure
+        //      transfer; the old 40 s ceiling killed the write mid-transfer
+        //      while "full bars" said nothing about uplink THROUGHPUT),
+        //      then on TIMEOUT a shrunk (~150 KB raw) retry at 45 s, on
+        //      FAST REJECT a same-bytes retry after a 3 s settle. Honest
+        //      reasons end to end: photo_upload_timeout (kid marker +
+        //      per-lens front/back_upload_timeout + the owner's banner and
+        //      missing-photo tails now say "internet too slow" truthfully)
+        //      vs photo_upload_failed (relay refused). Pure ladder logic
+        //      pinned by PhotoUploadPlannerTest.
+        versionCode = 192
+        versionName = "1.23.74"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

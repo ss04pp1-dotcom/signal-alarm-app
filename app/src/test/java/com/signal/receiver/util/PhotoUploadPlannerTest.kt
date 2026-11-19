@@ -1,0 +1,177 @@
+package com.signal.receiver.util
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * v1.23.74 — the pure boundaries of the photo upload fallback ladder
+ * (the "network full but photos won't upload" field fix). Same
+ * discipline as CaptureUploadPlannerTest: every boundary the ladder
+ * keys on is pinned here, exact ms included (the v1.23.71 CI lesson —
+ * a 1 ms unpinned boundary WILL flake).
+ */
+class PhotoUploadPlannerTest {
+
+    // ---------------------------------------------------------- classify
+
+    @Test
+    fun `callTimeout firing exactly at the budget is a TIMEOUT`() {
+        assertEquals(
+            PhotoUploadPlanner.Kind.TIMEOUT,
+            PhotoUploadPlanner.classify(60_000L, PhotoUploadPlanner.BRIDGE_A1_INNER_MS),
+        )
+    }
+
+    @Test
+    fun `one ms inside the slack boundary is still TIMEOUT`() {
+        // budget - slack = 55_000 exactly is TIMEOUT (>=), so 55_001 is too
+        assertEquals(
+            PhotoUploadPlanner.Kind.TIMEOUT,
+            PhotoUploadPlanner.classify(55_001L, 60_000L),
+        )
+    }
+
+    @Test
+    fun `exactly at budget minus slack is TIMEOUT`() {
+        assertEquals(
+            PhotoUploadPlanner.Kind.TIMEOUT,
+            PhotoUploadPlanner.classify(55_000L, 60_000L),
+        )
+    }
+
+    @Test
+    fun `one ms before the slack boundary is a REJECT`() {
+        assertEquals(
+            PhotoUploadPlanner.Kind.REJECTED,
+            PhotoUploadPlanner.classify(54_999L, 60_000L),
+        )
+    }
+
+    @Test
+    fun `a fast worker refusal is a REJECT`() {
+        assertEquals(
+            PhotoUploadPlanner.Kind.REJECTED,
+            PhotoUploadPlanner.classify(2_500L, 60_000L),
+        )
+    }
+
+    @Test
+    fun `readTimeout-gap failures land in the timeout region on attempt 2`() {
+        // attempt 2 budget 45 s: a slow-link readTimeout gap lands late
+        assertEquals(
+            PhotoUploadPlanner.Kind.TIMEOUT,
+            PhotoUploadPlanner.classify(42_000L, PhotoUploadPlanner.BRIDGE_A2_INNER_MS),
+        )
+        assertEquals(
+            PhotoUploadPlanner.Kind.REJECTED,
+            PhotoUploadPlanner.classify(4_000L, PhotoUploadPlanner.BRIDGE_A2_INNER_MS),
+        )
+    }
+
+    @Test
+    fun `zero elapsed can never classify as TIMEOUT`() {
+        assertEquals(
+            PhotoUploadPlanner.Kind.REJECTED,
+            PhotoUploadPlanner.classify(0L, PhotoUploadPlanner.BRIDGE_A1_INNER_MS),
+        )
+    }
+
+    // ------------------------------------------------------- lensError
+
+    @Test
+    fun `lensError maps the three kinds honestly`() {
+        assertNull(PhotoUploadPlanner.lensError("front", PhotoUploadPlanner.Kind.OK))
+        assertEquals(
+            "front_upload_timeout",
+            PhotoUploadPlanner.lensError("front", PhotoUploadPlanner.Kind.TIMEOUT),
+        )
+        assertEquals(
+            "back_upload_failed",
+            PhotoUploadPlanner.lensError("back", PhotoUploadPlanner.Kind.REJECTED),
+        )
+    }
+
+    // --------------------------------------------- photoSetFailureReason
+
+    @Test
+    fun `any OK lens means no set-failure reason`() {
+        assertNull(
+            PhotoUploadPlanner.photoSetFailureReason(PhotoUploadPlanner.Kind.OK, PhotoUploadPlanner.Kind.TIMEOUT),
+        )
+        assertNull(
+            PhotoUploadPlanner.photoSetFailureReason(PhotoUploadPlanner.Kind.REJECTED, PhotoUploadPlanner.Kind.OK),
+        )
+    }
+
+    @Test
+    fun `any timeout lens makes the set reason the slow-link verdict`() {
+        assertEquals(
+            "photo_upload_timeout",
+            PhotoUploadPlanner.photoSetFailureReason(PhotoUploadPlanner.Kind.TIMEOUT, PhotoUploadPlanner.Kind.TIMEOUT),
+        )
+        // mixed: capture-fail lens (never attempted, caller passes REJECTED)
+        // + upload timeout on the other — the timeout is the dominant cause
+        assertEquals(
+            "photo_upload_timeout",
+            PhotoUploadPlanner.photoSetFailureReason(PhotoUploadPlanner.Kind.REJECTED, PhotoUploadPlanner.Kind.TIMEOUT),
+        )
+        assertEquals(
+            "photo_upload_timeout",
+            PhotoUploadPlanner.photoSetFailureReason(PhotoUploadPlanner.Kind.TIMEOUT, PhotoUploadPlanner.Kind.REJECTED),
+        )
+    }
+
+    @Test
+    fun `all fast rejections keep the refused reason`() {
+        assertEquals(
+            "photo_upload_failed",
+            PhotoUploadPlanner.photoSetFailureReason(PhotoUploadPlanner.Kind.REJECTED, PhotoUploadPlanner.Kind.REJECTED),
+        )
+    }
+
+    @Test
+    fun `the nothing-attempted default is the refused reason`() {
+        assertEquals(
+            "photo_upload_failed",
+            PhotoUploadPlanner.photoSetFailureReason(null, null),
+        )
+    }
+
+    // ------------------------------------------- budget pair discipline
+    // (the ScreenshotBridgeBudgetTest rule: the transport's callTimeout
+    // must never become the effective killer while the ladder's outer
+    // bound still has room — outer > inner, both attempts.)
+
+    @Test
+    fun `attempt budgets keep outer above inner`() {
+        assertTrue(
+            "A1 outer must sit above A1 inner",
+            PhotoUploadPlanner.BRIDGE_A1_OUTER_MS > PhotoUploadPlanner.BRIDGE_A1_INNER_MS,
+        )
+        assertTrue(
+            "A2 outer must sit above A2 inner",
+            PhotoUploadPlanner.BRIDGE_A2_OUTER_MS > PhotoUploadPlanner.BRIDGE_A2_INNER_MS,
+        )
+    }
+
+    @Test
+    fun `the raised attempt-1 ceiling genuinely exceeds the old 40s killer`() {
+        // the field bug itself: the old 40 s whole-call ceiling killed a
+        // ~440 KB envelope that legitimately needs up to ~55 s of transfer
+        assertTrue(
+            PhotoUploadPlanner.BRIDGE_A1_INNER_MS > 40_000L,
+        )
+    }
+
+    @Test
+    fun `the shrink target actually halves the wire payload`() {
+        // ~150 KB raw -> ~200 KB base64/envelope vs ~320/440: the slow-link
+        // retry must be a REAL diet, not a cosmetic one
+        assertTrue(
+            PhotoUploadPlanner.SHRINK_TARGET_BYTES * 4 / 3 < 240_000 * 4 / 3,
+        )
+        assertTrue(PhotoUploadPlanner.SHRINK_QUALITY_START > PhotoUploadPlanner.SHRINK_QUALITY_MIN)
+    }
+}

@@ -26,8 +26,22 @@ internal fun photoFailureText(reason: String?): String = when (reason) {
         "Photos failed — the camera did not deliver a frame on the receiver " +
             "phone. Try again."
     "photo_upload_failed" ->
+        // v1.23.74: this reason now means the relay/connection REFUSED the
+        // upload quickly (a kid on v1.23.73- or older still writes it for
+        // timeouts too, so the text keeps covering slow links as well).
         "Photos were taken on the receiver phone but could not be uploaded — " +
-            "its internet connection was too slow or dropped. Try again."
+            "its internet connection was too slow or the relay refused the " +
+            "upload. Try again."
+    "photo_upload_timeout" ->
+        // v1.23.74 (the 2026-11-19 field fix): the honest slow-link verdict
+        // — photos existed, the upload burned its RAISED 60 s budget AND the
+        // smaller-size retry on a congested mobile-data uplink (the smaller
+        // screenshot still landing is exactly this signature — "full bars"
+        // says nothing about uplink throughput).
+        "The photos were taken on the receiver phone but its internet was " +
+            "too slow to upload them in time — they were also retried at a " +
+            "smaller size without success. Try again in a while, or when that " +
+            "phone is on Wi-Fi."
     "camera_service_start_failed" ->
         "Photos failed — the receiver phone could not start its camera " +
             "service. Try again."

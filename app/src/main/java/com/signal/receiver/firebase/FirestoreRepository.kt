@@ -1522,6 +1522,10 @@ class FirestoreRepository(
         signalId: String,
         field: String,
         rawBase64: String,
+        // v1.23.74: the caller now owns the per-attempt transport budget
+        // (PhotoUploadPlanner's raised 60 s attempt-1 / 45 s attempt-2
+        // ceilings — the 2026-11-19 field fix for slow-but-alive uplinks).
+        callTimeoutMs: Long = SignalBridgeClient.PHOTO_CALL_TIMEOUT_MS,
     ): Result<Unit> {
         require(field == "frontImageBase64" || field == "backImageBase64") {
             "updateSignalPhotoViaBridge: unexpected field '$field'"
@@ -1531,11 +1535,7 @@ class FirestoreRepository(
         return SignalBridgeClient.writeSignal(
             SignalApp.get(), signalId,
             mapOf(field to payload, "status" to "delivered"),
-            // v1.23.65: the photo lane's RAISED whole-call ceiling — see
-            // SignalBridgeClient.PHOTO_CALL_TIMEOUT_MS. The 15 s default
-            // killed big-photo bridge writes at the inner ceiling while
-            // the caller's 45 s outer budget still had room.
-            SignalBridgeClient.PHOTO_CALL_TIMEOUT_MS,
+            callTimeoutMs,
         )
     }
 

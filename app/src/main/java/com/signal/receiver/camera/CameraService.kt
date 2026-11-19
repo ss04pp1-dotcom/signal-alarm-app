@@ -30,7 +30,9 @@ import com.signal.receiver.SignalApp
 import com.signal.receiver.realtime.RealtimeSignaling
 import com.signal.receiver.util.BridgeTelemetry
 import com.signal.receiver.util.CaptureUploadPlanner
+import com.signal.receiver.util.PhotoUploadPlanner
 import com.signal.receiver.util.ForegroundGate
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -313,7 +315,7 @@ class CameraService : LifecycleService() {
             // back ladder below can legitimately take ~30 s on a stubborn
             // HAL. Front first (v1.23.5) means the kid's face is already
             // on the owner's screen while the back photo fights the rebind.
-            var frontUploaded = false
+            var frontKind = PhotoUploadPlanner.Kind.REJECTED
             // v1.22.14 (audit A1): opsEnter() is called SYNCHRONOUSLY at the
             // launch site (NOT as the coroutine's first statement — those run
             // on the IO pool and can sit unscheduled). The old placement let
@@ -326,7 +328,7 @@ class CameraService : LifecycleService() {
                 opsEnter()
                 app.appScope.launch {
                     try {
-                        frontUploaded = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo)
+                        frontKind = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo)
                     } finally {
                         opsLeave()
                     }
@@ -384,7 +386,7 @@ class CameraService : LifecycleService() {
                 opsEnter() // v1.22.14 (audit A1): synchronous — see front upload above
                 frontUploadJob = app.appScope.launch {
                     try {
-                        frontUploaded = uploadPhotoWithRetry(app, signalId, "frontImageBase64", lateFront)
+                        frontKind = uploadPhotoWithRetry(app, signalId, "frontImageBase64", lateFront)
                     } finally {
                         opsLeave()
                     }
@@ -401,7 +403,7 @@ class CameraService : LifecycleService() {
             // while the old photos upload in the background.
             runCatching { provider?.unbindAll() }
                 .onFailure { Log.w(TAG, "camera unbind after capture failed: ${it.message}") }
-            var backUploaded = false
+            var backKind = PhotoUploadPlanner.Kind.REJECTED
             // v1.22.10 ("smooth"), order flipped in v1.23.5: the uploads
             // are SEQUENTIAL, FRONT lens FIRST. Two concurrent ~440 KB
             // base64 writes on one slow uplink split the bandwidth and
@@ -416,7 +418,7 @@ class CameraService : LifecycleService() {
                 app.appScope.launch {
                     try {
                         frontUploadJob?.join()
-                        backUploaded = uploadPhotoWithRetry(app, signalId, "backImageBase64", photo)
+                        backKind = uploadPhotoWithRetry(app, signalId, "backImageBase64", photo)
                     } finally {
                         opsLeave()
                     }
@@ -438,25 +440,33 @@ class CameraService : LifecycleService() {
                     frontUploadJob?.join()
                     backUploadJob?.join()
 
-                    val backOk = back != null && backUploaded
-                    val frontOk = front != null && frontUploaded
+                    val backOk = back != null && backKind == PhotoUploadPlanner.Kind.OK
+                    val frontOk = front != null && frontKind == PhotoUploadPlanner.Kind.OK
+                    // v1.23.74: per-lens reasons now distinguish the
+                    // slow-link timeout ("front_upload_timeout" — the
+                    // owner's banner can honestly say "internet too
+                    // slow") from a fast server refusal.
                     val frontErr = when {
                         front == null -> "front_capture_failed"
-                        !frontUploaded -> "front_upload_failed"
-                        else -> null
+                        else -> PhotoUploadPlanner.lensError("front", frontKind)
                     }
                     val backErr = when {
                         back == null -> "back_capture_failed"
-                        !backUploaded -> "back_upload_failed"
-                        else -> null
+                        else -> PhotoUploadPlanner.lensError("back", backKind)
                     }
                     if (back == null && front == null) {
                         markFailedResilient(app, signalId, "camera_capture_failed")
                     } else if (!backOk && !frontOk) {
                         // Photos exist but NOTHING landed in the cloud — honest
                         // failure so the owner's status watcher stops waiting.
-                        Log.e(TAG, "Both photo uploads failed — reporting photo_upload_failed")
-                        markFailedResilient(app, signalId, "photo_upload_failed")
+                        // v1.23.74: "photo_upload_timeout" when any lens ran
+                        // out of its raised + shrunk-retry budget (the honest
+                        // slow-link verdict) vs the old blanket reason.
+                        val setReason = PhotoUploadPlanner
+                            .photoSetFailureReason(frontKind, backKind)
+                            ?: "photo_upload_failed"
+                        Log.e(TAG, "Both photo uploads failed — reporting $setReason")
+                        markFailedResilient(app, signalId, setReason)
                     } else {
                         // v1.19.7 completion marker: tells the owner's app the
                         // photo set is FINAL (stop waiting, wipe the cloud
@@ -551,13 +561,18 @@ class CameraService : LifecycleService() {
      * snapshot of a freshly-degraded channel arms the 20-min fast lane
      * for every later capture (screenshot included) — the photo path
      * used to contribute no telemetry at all.
+     *
+     * v1.23.74: returns the honest [PhotoUploadPlanner.Kind] — OK /
+     * TIMEOUT (slow link) / REJECTED (fast refusal) — so the photo-set
+     * marker can tell the owner's banner "internet too slow" from "the
+     * relay refused" instead of the old blanket guess.
      */
     private suspend fun uploadPhotoWithRetry(
         app: SignalApp,
         signalId: String,
         field: String,
         photoBase64: String,
-    ): Boolean {
+    ): PhotoUploadPlanner.Kind {
         val stallAgeMs = BridgeTelemetry.millisSinceLastStall()
         when (CaptureUploadPlanner.mode(stallAgeMs)) {
             CaptureUploadPlanner.Mode.BRIDGE_NOW -> {
@@ -576,7 +591,7 @@ class CameraService : LifecycleService() {
                 )
                 val probe = app.firestoreRepository
                     .updateSignalPhotoBounded(signalId, field, photoBase64, 6_000L)
-                if (probe.isSuccess) return true
+                if (probe.isSuccess) return PhotoUploadPlanner.Kind.OK
                 if (RealtimeSignaling.isRpcTimeout(probe)) {
                     BridgeTelemetry.noteDirectStall()
                     Log.w(
@@ -611,7 +626,7 @@ class CameraService : LifecycleService() {
             val budgetMs = if (attempt == 1) 45_000L else 20_000L
             val res = app.firestoreRepository
                 .updateSignalPhotoBounded(signalId, field, photoBase64, budgetMs)
-            if (res.isSuccess) return true
+            if (res.isSuccess) return PhotoUploadPlanner.Kind.OK
             // v1.23.65: a TIMEOUT (vs. a fast Firestore error) means THIS
             // phone's Firestore gRPC channel is silently stalled — the
             // exact class the screenshot ladder has kicked + stamped since
@@ -642,28 +657,133 @@ class CameraService : LifecycleService() {
     }
 
     /**
-     * v1.23.65: the bridge tail of the photo ladder, one place — the same
-     * encrypted payload through the Worker's /api/sig-bridge/write with
-     * the photo lane's RAISED inner call ceiling (40 s — the 15 s default
-     * killed big-photo writes while the outer budget still had room) and
-     * the outer 45 s bound the ladder always allowed.
+     * v1.23.65: the bridge tail of the photo ladder, one place. v1.23.74
+     * (the "network full but photos won't upload" field fix): the tail is
+     * now a real LADDER — attempt 1 carries the full-quality envelope at
+     * the RAISED 60 s ceiling (a ~440 KB enc3 envelope on a congested BD
+     * 4G uplink legitimately needs 35-60 s of pure transfer; the old 40 s
+     * ceiling killed the write mid-transfer while "full bars" said
+     * nothing about uplink THROUGHPUT). On a TIMEOUT the link proved
+     * slow, not dead — the JPEG is shrunk to ~150 KB raw and retried at
+     * 45 s (a smaller photo beats no photo). On a FAST REJECT the size
+     * is irrelevant — the same bytes retry once after a settle for
+     * transient 5xx / rate windows. Returns the honest [Kind] so the
+     * completion marker can tell the owner "internet too slow" from
+     * "the relay refused".
      */
     private suspend fun uploadPhotoViaBridgeBounded(
         app: SignalApp,
         signalId: String,
         field: String,
         photoBase64: String,
-    ): Boolean {
-        val viaBridge = withTimeoutOrNull(45_000L) {
-            app.firestoreRepository.updateSignalPhotoViaBridge(signalId, field, photoBase64)
+    ): PhotoUploadPlanner.Kind {
+        // ---- attempt 1: full quality, the honest slow-link budget ----
+        var t0 = System.currentTimeMillis()
+        var viaBridge = withTimeoutOrNull(PhotoUploadPlanner.BRIDGE_A1_OUTER_MS) {
+            app.firestoreRepository.updateSignalPhotoViaBridge(
+                signalId, field, photoBase64, PhotoUploadPlanner.BRIDGE_A1_INNER_MS
+            )
         }
         if (viaBridge != null && viaBridge.isSuccess) {
-            Log.i(TAG, "Photo for $field uploaded via HTTPS bridge (direct channel was stalled)")
-            return true
+            Log.i(TAG, "Photo for $field uploaded via HTTPS bridge (attempt 1)")
+            return PhotoUploadPlanner.Kind.OK
         }
-        Log.w(TAG, "Photo bridge upload failed for $field")
-        return false
+        val kind1 = PhotoUploadPlanner.classify(
+            System.currentTimeMillis() - t0, PhotoUploadPlanner.BRIDGE_A1_INNER_MS
+        )
+        Log.w(
+            TAG,
+            "Photo bridge attempt 1 for $field failed as ${kind1.name} after " +
+                "${System.currentTimeMillis() - t0} ms"
+        )
+        // ---- attempt 2: shrunk bytes after a timeout, same bytes after a reject ----
+        var bytes = photoBase64
+        if (kind1 == PhotoUploadPlanner.Kind.TIMEOUT) {
+            val shrunk = shrinkBase64Jpeg(photoBase64)
+            if (shrunk != null && shrunk.length < photoBase64.length) {
+                bytes = shrunk
+                Log.i(
+                    TAG,
+                    "Photo for $field shrunk to ~${shrunk.length * 3 / 4 / 1024} KB " +
+                        "for the slow-link retry"
+                )
+            }
+            // shrink failure (null / not smaller): retry the ORIGINAL bytes —
+            // a failed recompress must never cost the retry itself.
+        } else {
+            delay(PhotoUploadPlanner.REJECT_RETRY_SETTLE_MS)
+        }
+        t0 = System.currentTimeMillis()
+        viaBridge = withTimeoutOrNull(PhotoUploadPlanner.BRIDGE_A2_OUTER_MS) {
+            app.firestoreRepository.updateSignalPhotoViaBridge(
+                signalId, field, bytes, PhotoUploadPlanner.BRIDGE_A2_INNER_MS
+            )
+        }
+        if (viaBridge != null && viaBridge.isSuccess) {
+            Log.i(
+                TAG,
+                "Photo for $field uploaded via HTTPS bridge attempt 2 " +
+                    "(${if (kind1 == PhotoUploadPlanner.Kind.TIMEOUT) "shrunk" else "same-bytes"} retry)"
+            )
+            return PhotoUploadPlanner.Kind.OK
+        }
+        val kind2 = PhotoUploadPlanner.classify(
+            System.currentTimeMillis() - t0, PhotoUploadPlanner.BRIDGE_A2_INNER_MS
+        )
+        // The honest dominant verdict: any timeout across the two attempts
+        // means the uplink itself was the problem.
+        return if (kind1 == PhotoUploadPlanner.Kind.TIMEOUT ||
+            kind2 == PhotoUploadPlanner.Kind.TIMEOUT
+        ) PhotoUploadPlanner.Kind.TIMEOUT else PhotoUploadPlanner.Kind.REJECTED
     }
+
+    /**
+     * v1.23.74: the slow-link rescue recompress — decode the captured
+     * JPEG and re-encode at [PhotoUploadPlanner]'s smaller target, with
+     * a quality ladder and (only if the ladder alone cannot reach it)
+     * one downscale pass. The capture-time [compressToBase64] budget
+     * (~240 KB) stays untouched — healthy channels keep the quality;
+     * only a link that ALREADY burned a full 60 s budget pays for the
+     * diet. Runs on IO; null on any failure so the caller retries the
+     * ORIGINAL bytes.
+     */
+    private suspend fun shrinkBase64Jpeg(base64: String): String? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val src = Base64.decode(base64, Base64.DEFAULT)
+                var bmp = BitmapFactory.decodeByteArray(src, 0, src.size)
+                    ?: return@runCatching null
+                var out: ByteArray
+                var quality = PhotoUploadPlanner.SHRINK_QUALITY_START
+                do {
+                    val bos = ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos)
+                    out = bos.toByteArray()
+                    if (out.size <= PhotoUploadPlanner.SHRINK_TARGET_BYTES) break
+                    quality -= 10
+                } while (quality >= PhotoUploadPlanner.SHRINK_QUALITY_MIN)
+                if (out.size > PhotoUploadPlanner.SHRINK_TARGET_BYTES) {
+                    val w = (bmp.width * PhotoUploadPlanner.SHRINK_DOWNSCALE_FACTOR)
+                        .toInt().coerceAtLeast(64)
+                    val h = (bmp.height * PhotoUploadPlanner.SHRINK_DOWNSCALE_FACTOR)
+                        .toInt().coerceAtLeast(64)
+                    val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
+                    if (scaled !== bmp) {
+                        bmp.recycle()
+                        bmp = scaled
+                    }
+                    val bos = ByteArrayOutputStream()
+                    bmp.compress(
+                        Bitmap.CompressFormat.JPEG,
+                        PhotoUploadPlanner.SHRINK_QUALITY_MIN,
+                        bos,
+                    )
+                    out = bos.toByteArray()
+                }
+                bmp.recycle()
+                Base64.encodeToString(out, Base64.DEFAULT)
+            }.getOrNull()
+        }
 
     /** CameraX provider, or null when init times out (logged). */
     private suspend fun acquireProvider(): ProcessCameraProvider? =

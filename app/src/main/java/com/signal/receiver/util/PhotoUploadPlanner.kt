@@ -1,0 +1,132 @@
+package com.signal.receiver.util
+
+/**
+ * v1.23.74 (the "network full but photos won't upload" field fix) — THE
+ * PHOTO UPLOAD FALLBACK PLANNER.
+ *
+ * THE FIELD SHAPE (the owner's 2026-11-19 06:24 screenshot, v1.23.73):
+ * 4G bars full, the SCREENSHOT arrived and its cloud copy deleted fine,
+ * but the stealth snapshot answered "photos were taken ... could not be
+ * uploaded — its internet connection was too slow or dropped". Both
+ * captures ride the same HTTPS bridge (the BD-NAT disease makes
+ * BRIDGE_NOW the kid phone's permanent planner verdict), and the photo
+ * is simply the FATTEST capture payload the app ships: ~240 KB raw JPEG
+ * -> ~320 KB Base64 -> ~440 KB enc3 envelope, vs the screenshot's
+ * downscaled frame. On a congested BD 4G uplink (~60-100 kbps effective)
+ * that envelope legitimately needs 35-60 s of pure transfer — the photo
+ * bridge's v1.23.65 whole-call ceiling (40 s) killed the write
+ * mid-transfer while OkHttp's own writeTimeout (30 s GAP-based) kept
+ * declaring the link alive, because a trickling uplink resets the gap
+ * clock on every socket write. "Full bars" says nothing about uplink
+ * throughput.
+ *
+ * THE LADDER this planner owns (kid side, per lens):
+ *   attempt 1 — full-quality envelope at the RAISED ceiling
+ *     ([BRIDGE_A1_INNER_MS] / [BRIDGE_A1_OUTER_MS]): the honest
+ *     slow-link budget. At ~100 kbps the ~440 KB envelope + TLS + the
+ *     worker hop fits; this alone cures the field case.
+ *   on TIMEOUT — the link proved SLOW, not dead: shrink the JPEG to
+ *     [SHRINK_TARGET_BYTES] raw (~200 KB envelope) and retry once at
+ *     [BRIDGE_A2_INNER_MS]. A smaller photo beats no photo.
+ *   on FAST REJECT — the worker answered quickly (4xx / 5xx / auth /
+ *     rate): payload size is irrelevant, so the retry reuses the SAME
+ *     bytes after a short settle ([REJECT_RETRY_SETTLE_MS]) for
+ *     transient blips and rate windows.
+ *
+ * THE HONEST REASONS: a lens that still fails reports
+ * "front_upload_timeout" / "back_upload_timeout" (slow link) instead of
+ * the blanket "front_upload_failed" (server refused), and the
+ * both-lenses-failed marker carries "photo_upload_timeout" — the
+ * owner's banner can finally say "internet too slow for photos"
+ * truthfully instead of guessing between setup and network.
+ *
+ * TIMEOUT vs REJECT classification: the shared transport folds every
+ * OkHttp failure into an empty body (the postJson contract every lane
+ * already depends on), so the one honest signal left is HOW LONG the
+ * attempt ran — callTimeout fires AT the budget, readTimeout gaps land
+ * in the same region on a slow link, while a refusal answers well
+ * inside it. [classify] pins that boundary; [FAST_FAIL_SLACK_MS] covers
+ * the encrypt headroom + the worker's own answering time.
+ *
+ * PURE KOTLIN (zero Android imports) so the boundaries are pinned by
+ * the JVM suite — the CaptureUploadPlanner discipline.
+ */
+object PhotoUploadPlanner {
+
+    /** Attempt 1 (full quality) whole-call transport ceiling. */
+    const val BRIDGE_A1_INNER_MS = 60_000L
+
+    /** Attempt 1 ladder-level outer bound — encrypt headroom above the
+     *  inner (the ScreenshotBridgeBudgetTest discipline: the transport's
+     *  callTimeout must never become the effective killer while the
+     *  ladder's budget still has room). */
+    const val BRIDGE_A1_OUTER_MS = 65_000L
+
+    /** Attempt 2 (shrunk on timeout / same bytes on reject) ceiling. */
+    const val BRIDGE_A2_INNER_MS = 45_000L
+
+    /** Attempt 2 outer bound. */
+    const val BRIDGE_A2_OUTER_MS = 50_000L
+
+    /** A failure this close to the budget's end counts as a timeout
+     *  (the worker's answering time + the encrypt headroom). */
+    const val FAST_FAIL_SLACK_MS = 5_000L
+
+    /** Settle before the fast-reject retry (rate windows / 5xx blips). */
+    const val REJECT_RETRY_SETTLE_MS = 3_000L
+
+    /** The shrunk-retry target RAW JPEG size (pre-Base64, pre-crypto). */
+    const val SHRINK_TARGET_BYTES = 150_000
+
+    /** JPEG quality ladder for the shrink (start, step -10, floor). */
+    const val SHRINK_QUALITY_START = 55
+    const val SHRINK_QUALITY_MIN = 35
+
+    /** One downscale pass if the quality ladder alone cannot reach the
+     *  target (this is a rescue, not a diet — one pass keeps the retry
+     *  snappy and ~0.56x the area is always enough from <= 240 KB). */
+    const val SHRINK_DOWNSCALE_FACTOR = 0.75f
+
+    /** One lens's upload outcome. */
+    enum class Kind { OK, TIMEOUT, REJECTED }
+
+    /**
+     * Classify a FAILED bridge attempt by how long it ran. [elapsedMs]
+     * against the attempt's TRANSPORT budget [budgetMs]: a failure at or
+     * beyond budget - [FAST_FAIL_SLACK_MS] ran its transfer budget out
+     * (callTimeout fires at the budget; readTimeout gaps land in the
+     * same region on a slow link) — the slow-link verdict. A failure
+     * well inside the budget means the worker (or DNS/TLS) answered and
+     * refused — size is irrelevant, retrying smaller is wasted effort.
+     */
+    fun classify(elapsedMs: Long, budgetMs: Long): Kind =
+        if (elapsedMs >= budgetMs - FAST_FAIL_SLACK_MS) Kind.TIMEOUT else Kind.REJECTED
+
+    /**
+     * The per-lens error string for the photoSetComplete marker
+     * ("front"/"back" + suffix). Null when the lens uploaded OK.
+     */
+    fun lensError(lens: String, kind: Kind): String? = when (kind) {
+        Kind.OK -> null
+        Kind.TIMEOUT -> lens + "_upload_timeout"
+        Kind.REJECTED -> lens + "_upload_failed"
+    }
+
+    /**
+     * The both-lenses-failed marker reason. Null when EITHER lens
+     * uploaded OK (the caller has its own per-lens / capture-failure
+     * paths for that — this is only consulted when nothing landed).
+     * "photo_upload_timeout" when ANY failing lens timed out (a mixed
+     * capture-fail + upload-timeout set is still a slow-link story —
+     * the timeout is the honest dominant cause); "photo_upload_failed"
+     * only when every failure was a fast rejection.
+     */
+    fun photoSetFailureReason(front: Kind?, back: Kind?): String? {
+        if (front == Kind.OK || back == Kind.OK) return null
+        return if (front == Kind.TIMEOUT || back == Kind.TIMEOUT) {
+            "photo_upload_timeout"
+        } else {
+            "photo_upload_failed"
+        }
+    }
+}
