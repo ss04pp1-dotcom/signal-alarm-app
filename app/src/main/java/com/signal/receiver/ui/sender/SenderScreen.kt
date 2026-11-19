@@ -1571,8 +1571,12 @@ private fun LiveViewTab(
                 if (state.rt.checking) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
+                        // v1.23.79: the honest bound — the wake budget grew
+                        // with RT_CHECK_TIMEOUT_MS (45 s -> 60 s) so slow
+                        // wake-ups get their full chance; the text must
+                        // never promise less than the code waits.
                         "Waking the other phone and testing a direct link " +
-                            "(up to 45 s)…",
+                            "(up to 60 s)…",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

@@ -121,6 +121,23 @@ object PhotoUploadPlanner {
         workerError.contains("app_check") -> "app_check"
         workerError.contains("unauthorized") -> "auth"
         workerError.contains("forbidden") -> "auth"
+        // v1.23.79 (the "full network tarporo eita bole" round 2): the
+        // 2026-11-20 04:02 field pair — a photo refusal AND a screenshot
+        // upload failure 11 s apart on a perfect network — both landed on
+        // banner texts that GUESSED, because the Worker's remaining error
+        // strings were unmapped. A refusal whose token is null folds into
+        // the OLD combined "too slow or the relay refused" line, which
+        // sent the owner chasing a network problem that was not there.
+        // The three stragglers the Worker has answered with since v1.23.59
+        // and nothing ever mapped: internal_error (the Worker's OWN
+        // Firestore write failed — its storage hiccuped; a relay-side
+        // problem, not the kid's network, and usually transient),
+        // nothing_to_write (a schema-empty write — a client bug,
+        // deterministic) and "Invalid JSON body" (a transport-corrupted
+        // body — deterministic from this side's view).
+        workerError.contains("internal_error") -> "worker_error"
+        workerError.contains("nothing_to_write") -> "empty"
+        workerError.contains("Invalid JSON") -> "bad_payload"
         else -> null
     }
 
@@ -134,9 +151,17 @@ object PhotoUploadPlanner {
      * (app_check / auth / internal errors / unmapped) stays retryable —
      * one settle retry is cheap and genuinely catches transient
      * windows.
+     * v1.23.79: empty joins the deterministic set (a schema-empty write
+     * is a client bug — the same empty write cannot succeed). bad_payload
+     * STAYS retryable: the Worker answered 400 on this exact body, but a
+     * transport-torn body is a one-off from this side's view and one
+     * same-bytes retry after the settle catches the torn write; the
+     * retry's failure is what proves the corruption deterministic.
      */
-    fun retryAfterRefusal(token: String?): Boolean =
-        token != "rate_limited" && token != "gone" && token != "too_large"
+    fun retryAfterRefusal(token: String?): Boolean = when (token) {
+        "rate_limited", "gone", "too_large", "empty" -> false
+        else -> true
+    }
 
     /**
      * Classify a FAILED bridge attempt by how long it ran. [elapsedMs]

@@ -188,23 +188,37 @@ class PhotoUploadPlannerTest {
         assertEquals("app_check", PhotoUploadPlanner.refusalToken("app_check_failed"))
         assertEquals("auth", PhotoUploadPlanner.refusalToken("unauthorized: token expired"))
         assertEquals("auth", PhotoUploadPlanner.refusalToken("forbidden: not a paired kid session"))
+        // v1.23.79 (round 2): the three stragglers the 2026-11-20 04:02
+        // field pair proved were missing — an unmapped refusal folds into
+        // the OLD combined "too slow or the relay refused" banner.
+        assertEquals(
+            "worker_error",
+            PhotoUploadPlanner.refusalToken("internal_error")
+        )
+        assertEquals("empty", PhotoUploadPlanner.refusalToken("nothing_to_write"))
+        assertEquals(
+            "bad_payload",
+            PhotoUploadPlanner.refusalToken("Invalid JSON body")
+        )
     }
 
     @Test
     fun `unknown and absent worker errors map to no token`() {
         assertNull(PhotoUploadPlanner.refusalToken(null))
-        assertNull(PhotoUploadPlanner.refusalToken("internal_error"))
         assertNull(PhotoUploadPlanner.refusalToken("weird new error"))
+        assertNull(PhotoUploadPlanner.refusalToken("SERVICE_ACCOUNT secret not configured"))
     }
 
     @Test
     fun `deterministic refusals are not retried`() {
         // rate window (5 min), doc gone, oversize field: a 3 s settle
         // retry cannot change the answer — it just burns a budget slot
-        // and an owner-side wait
+        // and an owner-side wait. v1.23.79: empty joins (a schema-empty
+        // write is a client bug — the same empty write cannot succeed).
         assertFalse(PhotoUploadPlanner.retryAfterRefusal("rate_limited"))
         assertFalse(PhotoUploadPlanner.retryAfterRefusal("gone"))
         assertFalse(PhotoUploadPlanner.retryAfterRefusal("too_large"))
+        assertFalse(PhotoUploadPlanner.retryAfterRefusal("empty"))
     }
 
     @Test
@@ -212,6 +226,10 @@ class PhotoUploadPlannerTest {
         assertTrue(PhotoUploadPlanner.retryAfterRefusal("app_check"))
         assertTrue(PhotoUploadPlanner.retryAfterRefusal("auth"))
         assertTrue(PhotoUploadPlanner.retryAfterRefusal(null))
+        // v1.23.79: the Worker's own storage hiccup is transient; a
+        // transport-torn body is a one-off from this side's view.
+        assertTrue(PhotoUploadPlanner.retryAfterRefusal("worker_error"))
+        assertTrue(PhotoUploadPlanner.retryAfterRefusal("bad_payload"))
     }
 
     @Test

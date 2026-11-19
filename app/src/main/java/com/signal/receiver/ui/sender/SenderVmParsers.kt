@@ -56,6 +56,24 @@ internal fun photoFailureText(reason: String?): String = when (reason) {
         "Photos were taken on the receiver phone but its session with the " +
             "relay was refused (expired or not paired at that moment). Open " +
             "the app once on that phone and try again."
+    // v1.23.79 (the "full network tarporo eita bole" round 2): the three
+    // Worker error strings that had no token — a refusal with an unmapped
+    // error used to fold into the OLD combined "too slow or the relay
+    // refused" line above (the exact 2026-11-20 04:02 field banner), which
+    // guessed between a network problem and a relay problem and named
+    // neither. Now each says what actually happened.
+    "photo_upload_failed_worker_error" ->
+        "Photos were taken on the receiver phone but the relay hit a " +
+            "problem on its own side (its storage write failed). This is " +
+            "usually brief — wait a few minutes and try again."
+    "photo_upload_failed_empty" ->
+        "Photos were taken on the receiver phone but the relay refused " +
+            "the upload — the app on that phone sent an empty write (an " +
+            "app bug this update fixes). Update it and try again."
+    "photo_upload_failed_bad_payload" ->
+        "Photos were taken on the receiver phone but the relay rejected " +
+            "the upload as malformed (the connection corrupted it in " +
+            "transit). Try again."
     "photo_upload_timeout" ->
         // v1.23.74 (the 2026-11-19 field fix): the honest slow-link verdict
         // — photos existed, the upload burned its RAISED 60 s budget AND the
@@ -111,6 +129,43 @@ internal fun screenshotFailureText(reason: String?): String = when (reason) {
     "screenshot_failed_code_3" ->
         "The receiver is capturing too fast (Android rate limit). " +
             "Wait a few seconds and try again."
+    // v1.23.79 (the screenshot field round): the bridge ladder now reports
+    // the Worker's honest refusal token (the photo lane's v1.23.78
+    // discipline, one lane over) — the old single "upload timeout" verdict
+    // guessed "internet too slow" for EVERY bridge failure, including
+    // refusals the Worker answered in milliseconds on a perfect network
+    // (the exact 2026-11-20 04:02 field report).
+    "screenshot_upload_refused_rate_limited" ->
+        "The receiver captured the frame but the relay's rate limit refused " +
+            "the upload — that phone had sent too many uploads or polls " +
+            "within a few minutes. Wait 2–3 minutes and try again."
+    "screenshot_upload_refused_gone" ->
+        "The receiver captured the frame, but the command's cloud copy was " +
+            "already cleaned up before it finished arriving (the upload ran " +
+            "too long, or a newer capture replaced it). Try again."
+    "screenshot_upload_refused_too_large" ->
+        "The receiver captured the frame but it was too large for the relay " +
+            "to accept after encryption. Update the app on that phone and " +
+            "try again."
+    "screenshot_upload_refused_app_check" ->
+        "The receiver captured the frame but the relay refused it — that " +
+            "phone's app-integrity check failed. Open the app once on that " +
+            "phone (or update it) and try again."
+    "screenshot_upload_refused_auth" ->
+        "The receiver captured the frame but its session with the relay was " +
+            "refused (expired or not paired at that moment). Open the app " +
+            "once on that phone and try again."
+    "screenshot_upload_refused_worker_error" ->
+        "The receiver captured the frame but the relay hit a problem on its " +
+            "own side (its storage write failed). This is usually brief — " +
+            "wait a few minutes and try again."
+    "screenshot_upload_refused_empty" ->
+        "The receiver captured the frame but the relay refused the upload — " +
+            "the app on that phone sent an empty write (an app bug this " +
+            "update fixes). Update it and try again."
+    "screenshot_upload_refused_bad_payload" ->
+        "The receiver captured the frame but the relay rejected the upload " +
+            "as malformed (the connection corrupted it in transit). Try again."
     "screenshot_upload_timeout" ->
         "The receiver captured the frame but could not upload it — check the " +
             "receiver phone's internet connection."

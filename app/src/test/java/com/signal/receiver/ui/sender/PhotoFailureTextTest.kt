@@ -70,6 +70,32 @@ class PhotoFailureTextTest {
         assertTrue(t.contains("session"))
     }
 
+    // v1.23.79 (round 2): the three Worker error strings that had no
+    // token — an unmapped refusal used to fold into the OLD combined
+    // "too slow or the relay refused" line, which guessed between a
+    // network problem and a relay problem and named neither.
+
+    @Test
+    fun `the worker-error refusal names the relay's own problem`() {
+        val t = photoFailureText("photo_upload_failed_worker_error")
+        assertTrue(t.contains("its own side"))
+        assertTrue(t.contains("storage write failed"))
+    }
+
+    @Test
+    fun `the empty refusal names the app bug`() {
+        val t = photoFailureText("photo_upload_failed_empty")
+        assertTrue(t.contains("empty write"))
+        assertTrue(t.contains("Update"))
+    }
+
+    @Test
+    fun `the bad-payload refusal names the corrupted body`() {
+        val t = photoFailureText("photo_upload_failed_bad_payload")
+        assertTrue(t.contains("malformed"))
+        assertTrue(t.contains("corrupted"))
+    }
+
     @Test
     fun `per-lens refusal reasons fall back to the set text shape`() {
         // per-lens reasons (front_upload_failed_rate_limited etc.) are

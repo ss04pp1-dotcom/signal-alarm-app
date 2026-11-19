@@ -1738,19 +1738,25 @@ class FirestoreRepository(
      * reading the doc well past its 45 s ceiling, so the slower
      * last-resort lane still delivers.
      */
-    suspend fun updateSignalScreenshotViaBridge(signalId: String, rawBase64: String): Result<Unit> {
+    suspend fun updateSignalScreenshotViaBridge(
+        signalId: String,
+        rawBase64: String,
+        // v1.23.79 (the screenshot field round): the caller now owns the
+        // per-attempt transport budget, exactly like the photo variant
+        // (updateSignalPhotoViaBridge has taken one since v1.23.74). The
+        // ScreenshotService ladder's new attempt-1/attempt-2 ceilings
+        // (PhotoUploadPlanner's 60 s / 45 s class — the same ~440 KB
+        // envelope size) pass their own values; the default keeps the
+        // legacy single-shot call sites (and the pinned
+        // ScreenshotBridgeBudgetTest) unchanged.
+        callTimeoutMs: Long = SignalBridgeClient.SCREENSHOT_CALL_TIMEOUT_MS,
+    ): Result<Unit> {
         PayloadCrypto.awaitRealKey()
         val payload = PayloadCrypto.encryptToPayload(Base64.decode(rawBase64, Base64.DEFAULT))
         return SignalBridgeClient.writeSignal(
             SignalApp.get(), signalId,
             mapOf("screenshotBase64" to payload, "status" to "delivered"),
-            // v1.23.67 (deep-review parity): the screenshot lane's RAISED
-            // whole-call ceiling — the same ~440 KB envelope class the photo
-            // lane raised PHOTO_CALL_TIMEOUT_MS for in v1.23.65. The 15 s
-            // default killed slow-but-alive-uplink writes at the inner
-            // ceiling; ScreenshotService's outer bound moves to 30 s with
-            // this ceiling just above it.
-            SignalBridgeClient.SCREENSHOT_CALL_TIMEOUT_MS,
+            callTimeoutMs,
         )
     }
 

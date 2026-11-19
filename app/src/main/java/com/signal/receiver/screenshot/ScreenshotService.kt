@@ -10,6 +10,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Point
 import android.graphics.Rect
 import android.os.Build
@@ -30,17 +31,20 @@ import com.signal.receiver.SignalApp
 import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.realtime.ControlProtocol
 import com.signal.receiver.realtime.RealtimeSignaling
+import com.signal.receiver.firebase.SignalBridgeClient
 import com.signal.receiver.unlock.PatternRecorder
 import com.signal.receiver.unlock.UnlockRecorder
 import com.signal.receiver.ui.control.UnlockGesture
 import com.signal.receiver.ui.control.UnlockGestureStore
 import com.signal.receiver.util.AppMode
 import com.signal.receiver.util.LiveStream
+import com.signal.receiver.util.PhotoUploadPlanner
 import com.signal.receiver.util.Realtime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
@@ -884,26 +888,176 @@ class ScreenshotService : AccessibilityService() {
                                     // the nudge ladder one-shot-reads the
                                     // doc for ~5 more minutes, so a write
                                     // landing at 30-58 s still delivers.
-                                    // Ladder totals: BRIDGE_NOW capture+30 s
-                                    // ≈ 35 s; probe 6+30 = 36 s; healthy
-                                    // 20+8+30 = 58 s worst case.
-                                    val viaBridge = withTimeoutOrNull(
-                                        com.signal.receiver.firebase.SignalBridgeClient
-                                            .SCREENSHOT_BRIDGE_OUTER_MS
+                                    //
+                                    // v1.23.79 (the screenshot field round):
+                                    // the 2026-11-20 04:02 field pair — a
+                                    // photo refusal and a screenshot
+                                    // "upload timeout" 11 s apart on a
+                                    // PERFECT network — exposed this lane as
+                                    // the last honest-reporting holdout: ANY
+                                    // bridge failure (the Worker refusing
+                                    // with 429 / 500 / auth, or the
+                                    // transport folding) collapsed into the
+                                    // one blanket "could not upload it —
+                                    // check the receiver phone's internet"
+                                    // verdict, which on a full network is a
+                                    // lie. The bridge is now the photo
+                                    // lane's v1.23.74/v1.23.78 LADDER, one
+                                    // size down: attempt 1 full quality at
+                                    // the photo class's raised ceilings
+                                    // (60 s inner / 65 s outer — the same
+                                    // ~440 KB envelope); on a TIMEOUT the
+                                    // JPEG shrinks to ~150 KB raw and
+                                    // retries at 45 s; on a REFUSAL the same
+                                    // bytes retry once after a 3 s settle —
+                                    // unless deterministic (rate_limited /
+                                    // gone / too_large / empty), which skips
+                                    // the doomed retry and reports the
+                                    // honest "screenshot_upload_refused_*"
+                                    // reason instead. Every failure path
+                                    // reports WHAT HAPPENED; only a genuine
+                                    // link timeout keeps the old
+                                    // "screenshot_upload_timeout" verdict.
+                                    var t0 = System.currentTimeMillis()
+                                    var viaBridge = withTimeoutOrNull(
+                                        PhotoUploadPlanner.BRIDGE_A1_OUTER_MS
                                     ) {
                                         app.firestoreRepository
-                                            .updateSignalScreenshotViaBridge(signalId, base64)
+                                            .updateSignalScreenshotViaBridge(
+                                                signalId, base64,
+                                                PhotoUploadPlanner.BRIDGE_A1_INNER_MS,
+                                            )
                                     }
                                     if (viaBridge != null && viaBridge.isSuccess) {
                                         uploaded = true
                                         Log.i(
                                             TAG,
-                                            "Screenshot uploaded via HTTPS bridge for $signalId " +
+                                            "Screenshot uploaded via HTTPS bridge " +
+                                                "(attempt 1) for $signalId " +
                                                 "(direct channel was stalled)"
                                         )
+                                    } else {
+                                        var kind1 = PhotoUploadPlanner.Kind.REJECTED
+                                        var token1: String? = null
+                                        val refusal1 =
+                                            (viaBridge?.exceptionOrNull()
+                                                as? SignalBridgeClient.BridgeRefusalException)?.error
+                                        if (refusal1 != null) {
+                                            token1 = PhotoUploadPlanner.refusalToken(refusal1)
+                                        } else {
+                                            // No HTTP answer — a LINK verdict,
+                                            // however fast it died (DNS / TLS /
+                                            // connect / the write gap / the
+                                            // whole-call timeout): the photo
+                                            // lane's v1.23.78 fold.
+                                            kind1 = PhotoUploadPlanner.classify(
+                                                System.currentTimeMillis() - t0,
+                                                PhotoUploadPlanner.BRIDGE_A1_INNER_MS,
+                                            )
+                                            if (kind1 == PhotoUploadPlanner.Kind.REJECTED) {
+                                                kind1 = PhotoUploadPlanner.Kind.TIMEOUT
+                                            }
+                                        }
+                                        Log.w(
+                                            TAG,
+                                            "Screenshot bridge attempt 1 failed as " +
+                                                kind1.name +
+                                                (token1?.let { " ($it)" } ?: "") +
+                                                " after ${System.currentTimeMillis() - t0} ms"
+                                        )
+                                        if (kind1 == PhotoUploadPlanner.Kind.REJECTED &&
+                                            !PhotoUploadPlanner.retryAfterRefusal(token1)
+                                        ) {
+                                            reportFailure(
+                                                appContext, signalId,
+                                                "screenshot_upload_refused_" +
+                                                    (token1 ?: "unknown")
+                                            )
+                                            return@launch
+                                        }
+                                        // ---- attempt 2: shrunk after a
+                                        // timeout, same bytes after a reject.
+                                        var bytes = base64
+                                        if (kind1 == PhotoUploadPlanner.Kind.TIMEOUT) {
+                                            val shrunk = shrinkBase64Jpeg(base64)
+                                            if (shrunk != null && shrunk.length < base64.length) {
+                                                bytes = shrunk
+                                                Log.i(
+                                                    TAG,
+                                                    "Screenshot shrunk to ~" +
+                                                        (shrunk.length * 3 / 4 / 1024) +
+                                                        " KB for the slow-link retry"
+                                                )
+                                            }
+                                            // shrink failure (null / not
+                                            // smaller): retry the ORIGINAL
+                                            // bytes — a failed recompress
+                                            // must never cost the retry.
+                                        } else {
+                                            delay(PhotoUploadPlanner.REJECT_RETRY_SETTLE_MS)
+                                        }
+                                        t0 = System.currentTimeMillis()
+                                        viaBridge = withTimeoutOrNull(
+                                            PhotoUploadPlanner.BRIDGE_A2_OUTER_MS
+                                        ) {
+                                            app.firestoreRepository
+                                                .updateSignalScreenshotViaBridge(
+                                                    signalId, bytes,
+                                                    PhotoUploadPlanner.BRIDGE_A2_INNER_MS,
+                                                )
+                                        }
+                                        if (viaBridge != null && viaBridge.isSuccess) {
+                                            uploaded = true
+                                            Log.i(
+                                                TAG,
+                                                "Screenshot uploaded via HTTPS bridge " +
+                                                    "(attempt 2) for $signalId"
+                                            )
+                                        } else {
+                                            val refusal2 =
+                                                (viaBridge?.exceptionOrNull()
+                                                    as? SignalBridgeClient.BridgeRefusalException)?.error
+                                            val token2 =
+                                                refusal2?.let { PhotoUploadPlanner.refusalToken(it) }
+                                            var kind2 = if (refusal2 != null) {
+                                                PhotoUploadPlanner.Kind.REJECTED
+                                            } else {
+                                                val k2 = PhotoUploadPlanner.classify(
+                                                    System.currentTimeMillis() - t0,
+                                                    PhotoUploadPlanner.BRIDGE_A2_INNER_MS,
+                                                )
+                                                if (k2 == PhotoUploadPlanner.Kind.REJECTED) {
+                                                    PhotoUploadPlanner.Kind.TIMEOUT
+                                                } else k2
+                                            }
+                                            Log.w(
+                                                TAG,
+                                                "Screenshot bridge attempt 2 failed as " +
+                                                    kind2.name +
+                                                    (token2?.let { " ($it)" } ?: "") +
+                                                    " after ${System.currentTimeMillis() - t0} ms"
+                                            )
+                                            if (kind2 == PhotoUploadPlanner.Kind.REJECTED) {
+                                                reportFailure(
+                                                    appContext, signalId,
+                                                    "screenshot_upload_refused_" +
+                                                        (token2 ?: "unknown")
+                                                )
+                                            } else {
+                                                reportFailure(
+                                                    appContext, signalId,
+                                                    "screenshot_upload_timeout"
+                                                )
+                                            }
+                                            return@launch
+                                        }
                                     }
                                 }
                                 if (!uploaded) {
+                                    // Belt: every failure path above reports
+                                    // honestly and returns, so !uploaded here
+                                    // is unreachable in practice — kept so an
+                                    // unforeseen shape can never end SILENTLY.
                                     reportFailure(appContext, signalId, "screenshot_upload_timeout")
                                 } else {
                                     Log.i(TAG, "Screenshot uploaded for signal $signalId")
@@ -1154,6 +1308,54 @@ class ScreenshotService : AccessibilityService() {
         Log.e(TAG, "Screenshot compression failed", t)
         null
     }
+
+    /**
+     * v1.23.79 (the screenshot field round): the slow-link shrink for the
+     * bridge ladder's attempt 2 — the exact twin of CameraService's
+     * shrinkBase64Jpeg (the photo lane's v1.23.74 discipline): decode the
+     * Base64 JPEG, walk the quality ladder (55 -> 35) down to
+     * PhotoUploadPlanner's ~150 KB raw target, one 0.75x downscale pass if
+     * the quality ladder alone cannot reach it, re-encode. Null on any
+     * decode/re-encode failure — the caller then retries the ORIGINAL
+     * bytes (a failed recompress must never cost the retry itself).
+     */
+    private suspend fun shrinkBase64Jpeg(base64: String): String? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val src = Base64.decode(base64, Base64.DEFAULT)
+                var bmp = BitmapFactory.decodeByteArray(src, 0, src.size)
+                    ?: return@runCatching null
+                var out: ByteArray
+                var quality = PhotoUploadPlanner.SHRINK_QUALITY_START
+                do {
+                    val bos = ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos)
+                    out = bos.toByteArray()
+                    if (out.size <= PhotoUploadPlanner.SHRINK_TARGET_BYTES) break
+                    quality -= 10
+                } while (quality >= PhotoUploadPlanner.SHRINK_QUALITY_MIN)
+                if (out.size > PhotoUploadPlanner.SHRINK_TARGET_BYTES) {
+                    val w = (bmp.width * PhotoUploadPlanner.SHRINK_DOWNSCALE_FACTOR)
+                        .toInt().coerceAtLeast(64)
+                    val h = (bmp.height * PhotoUploadPlanner.SHRINK_DOWNSCALE_FACTOR)
+                        .toInt().coerceAtLeast(64)
+                    val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
+                    if (scaled !== bmp) {
+                        bmp.recycle()
+                        bmp = scaled
+                    }
+                    val bos = ByteArrayOutputStream()
+                    bmp.compress(
+                        Bitmap.CompressFormat.JPEG,
+                        PhotoUploadPlanner.SHRINK_QUALITY_MIN,
+                        bos,
+                    )
+                    out = bos.toByteArray()
+                }
+                bmp.recycle()
+                Base64.encodeToString(out, Base64.DEFAULT)
+            }.getOrNull()
+        }
 
     /**
      * LIVE SCREEN frame capture (v1.6.0): capture ONE frame, compress it to
@@ -1677,8 +1879,19 @@ class ScreenshotService : AccessibilityService() {
          *  owner-visible ceiling is unaffected (the owner gives up at
          *  45 s but the CLOUD copy still lands, which is what the nudge
          *  ladder's one-shot read picks up). Visible for the
-         *  v1.23.69 budget test (StabilityBudgetTest). */
-        internal const val UPLOAD_WAKE_CAP_MS = 65_000L
+         *  v1.23.69 budget test (StabilityBudgetTest).
+         *  v1.23.79 (the screenshot field round): 65 s -> 150 s. The
+         *  bridge tail grew from ONE 30 s attempt into the photo class's
+         *  full LADDER (attempt 1 at 65 s outer + attempt 2 at 50 s outer
+         *  — see the bridge block in doTakeScreenshot), so the ladder's
+         *  worst case is now healthy 20+8+65+50 = 143 s; a 65 s cap would
+         *  cut the LAST attempt mid-flight on a dozing phone — the exact
+         *  condition this lock exists for — and turn a deliverable
+         *  screenshot into a fake "upload timeout". 150 s covers 143 s +
+         *  key-await (2.5 s) + the shrink pass + margin. The owner-visible
+         *  ceiling is unaffected (the nudge ladder one-shot-reads for
+         *  ~5 more minutes). */
+        internal const val UPLOAD_WAKE_CAP_MS = 150_000L
 
         /** v1.22.1: injected tap duration (ms) — fast, but with a little
          *  more down-time than the original 48 ms so slower apps still

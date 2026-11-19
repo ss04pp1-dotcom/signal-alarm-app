@@ -57,8 +57,16 @@ object Realtime {
      *  streams). Covers FCM delivery, app cold start and ICE setup.
      *  v1.7.3: 25 s -> 45 s — vivo/Honor ROMs often deliver high-priority
      *  FCM 10-60 s late when the app is backgrounded (not force-stopped);
-     *  25 s gave up on wake-ups that were merely slow, not dead. */
-    const val RT_CHECK_TIMEOUT_MS = 45_000L
+     *  25 s gave up on wake-ups that were merely slow, not dead.
+     *  v1.23.79 (the realtime field round): 45 s -> 60 s. The 2026-11-19
+     *  22:01 field check ("CHECK REALTIME" failed with "the network blocks
+     *  the connection" while BOTH sides held relay candidates — kid
+     *  host=4 srflx=3 relay=18, owner host=2 srflx=2 relay=6) died inside
+     *  this window while the kid's offer chain was still mid-flight; the
+     *  honest verdict landed on a session that had not yet finished
+     *  TRYING. The extra 15 s costs nothing on the happy path (any offer
+     *  cancels the wait) and only buys slow-wake cases more room. */
+    const val RT_CHECK_TIMEOUT_MS = 60_000L
     /**
      * v1.14.0: owner-side not-CONNECTED watchdog. Armed when an offer is
      * answered, re-armed by the kid's relay-only retry offer and by every
@@ -76,8 +84,18 @@ object Realtime {
      * "network is blocking" verdict landed on a session that was about to
      * connect. The cost is only a later failure MESSAGE, never a longer
      * successful connect (CONNECTED cancels the deadline instantly).
+     * v1.23.79 (the realtime field round): 35 s -> 50 s. The 2026-11-19
+     * 22:01 field check is the exact shape the R-EXT extensions were
+     * built for, with the kid's relay-retry chain layered on top: a late
+     * answer apply on a BD-NAT stalled read, watchdog E at answer+15 s,
+     * the relay-only rebuild, the owner re-answering the retry offer and
+     * relay-pair ICE on a congested uplink — the whole chain legitimately
+     * spans 35-60 s, and the old 35 s shot sessions whose rescue was
+     * still in flight ("full relay candidates on BOTH sides, yet the
+     * verdict said network blocked"). Still only a LATER honest verdict,
+     * never a longer successful connect.
      */
-    const val RT_CONNECT_TIMEOUT_MS = 35_000L
+    const val RT_CONNECT_TIMEOUT_MS = 50_000L
     /**
      * v1.23.13 (realtime re-audit): owner-side MID-STREAM link-loss grace.
      * Every other owner watchdog is a START-of-stream check (no-frames and

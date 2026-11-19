@@ -14,13 +14,21 @@ import org.junit.Test
  *  1. THE UPLOAD WAKE CAP vs THE CAPTURE LADDER (the v1.23.69 fix):
  *     the post-capture CPU wake lock is the only guaranteed-awake mechanism
  *     on a screen-off dozing phone (the ScreenshotHoldService escort is
- *     best-effort by contract). The ladder it must cover is
+ *     best-effort by contract). The ladder it must cover was
  *     20 s (direct attempt 1) + 8 s (direct attempt 2) +
  *     SCREENSHOT_BRIDGE_OUTER_MS (30 s bridge tail) + ~2.5 s key-await +
  *     ~0.4 s channel kick ~= 61 s worst case — the old 45 s cap released
  *     the CPU MID-BRIDGE-POST and turned deliverable screenshots into
  *     screenshot_upload_timeout on exactly the degraded channels the
  *     bridge lane exists for.
+ *     v1.23.79 (the screenshot field round): the bridge tail grew from
+ *     ONE 30 s attempt into the photo class's full LADDER — attempt 1 at
+ *     PhotoUploadPlanner.BRIDGE_A1_OUTER_MS (65 s) + attempt 2 at
+ *     BRIDGE_A2_OUTER_MS (50 s) — so the worst case the cap must cover is
+ *     now 20 + 8 + 65 + 50 + slacks ~= 146 s, and the cap moved 65 s ->
+ *     150 s with it. A cap below the ladder would again release the CPU
+ *     mid-POST on a dozing phone and fake a timeout on a deliverable
+ *     screenshot — the exact class this guard was written for.
  *  2. THE PULL PACING PAIR: a paced unlock-records pull must still finish
  *     fast (the beat overhead over a big trail stays well under a second)
  *     while keeping the SCTP buffer shallow.
@@ -39,8 +47,11 @@ class StabilityBudgetTest {
 
     @Test
     fun uploadWakeCapCoversTheWholeCaptureLadder() {
+        // v1.23.79: the bridge tail is now the full photo-class ladder
+        // (attempt 1 + attempt 2), not the single 30 s shot.
         val ladderWorstCase = directAttempt1Ms + directAttempt2Ms +
-            com.signal.receiver.firebase.SignalBridgeClient.SCREENSHOT_BRIDGE_OUTER_MS +
+            PhotoUploadPlanner.BRIDGE_A1_OUTER_MS +
+            PhotoUploadPlanner.BRIDGE_A2_OUTER_MS +
             keyAwaitSlackMs + channelKickSlackMs
         assertTrue(
             "UPLOAD_WAKE_CAP_MS (${com.signal.receiver.screenshot.ScreenshotService.UPLOAD_WAKE_CAP_MS} ms) " +
@@ -53,8 +64,10 @@ class StabilityBudgetTest {
     @Test
     fun uploadWakeCapStaysPinned() {
         // The exact pin — an intentional change must update this test, an
-        // accidental one must fail it.
-        assertEquals(65_000L, com.signal.receiver.screenshot.ScreenshotService.UPLOAD_WAKE_CAP_MS)
+        // accidental one must fail it. v1.23.79: 65 s -> 150 s (the bridge
+        // ladder grew to 20+8+65+50 ~= 143 s + slacks; see the guarded
+        // history above).
+        assertEquals(150_000L, com.signal.receiver.screenshot.ScreenshotService.UPLOAD_WAKE_CAP_MS)
     }
 
     @Test

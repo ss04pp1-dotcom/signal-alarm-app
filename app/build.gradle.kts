@@ -1604,8 +1604,45 @@ android {
         //      "relay refused the upload on a full network" shape);
         //      discriminating worker tests added (27/28/29), 15/15
         //      suites green.
-        versionCode = 196
-        versionName = "1.23.78"
+        //
+        // v1.23.79 (the "Realtime, screenshot, Snapshot — ei 3 tar ei
+        //      problem gula valo vabe thik koro" round): the three field
+        //      reports of 2026-11-19/20 (22:01 CHECK REALTIME "network
+        //      blocks the connection" with relay candidates on BOTH
+        //      sides; 04:02 a photo refusal and a screenshot upload
+        //      failure 11 s apart on a perfect network), each fixed at
+        //      its root:
+        //      REALTIME: the owner's connect deadline 35 s -> 50 s and
+        //      the check's wake budget 45 s -> 60 s (RealtimeConstants) —
+        //      the kid's whole relay-retry chain (late answer apply on a
+        //      stalled read, watchdog E at +15 s, the relay-only rebuild,
+        //      the owner re-answering) legitimately spans 35-60 s and the
+        //      old 35 s shot sessions whose rescue was still in flight.
+        //      The R-EXT extension budget 3 -> 5 (RealtimeClient) — the
+        //      early marks (answer diag + first flushes) burned the whole
+        //      budget before the retry's diag lines arrived. The verdict
+        //      gains a 4th honest branch: kidDiag carrying "attempt 2"
+        //      means the relay-only path WAS tried and this network
+        //      refused it on every path — the banner now says the one
+        //      field-proven fix (one phone on mobile data) instead of
+        //      blaming the same-WiFi router.
+        //      SCREENSHOT: the bridge tail is now the photo lane's full
+        //      LADDER (attempt 1 at 60/65 s, on timeout a ~150 KB shrink
+        //      retry at 45/50 s, on refusal a settle retry — honest
+        //      "screenshot_upload_refused_<token>" reasons, deterministic
+        //      tokens skip the doomed retry); UPLOAD_WAKE_CAP_MS 65 s ->
+        //      150 s so the CPU lock covers the grown ladder (pinned by
+        //      StabilityBudgetTest's new math).
+        //      PHOTO (round 2): the Worker's three unmapped error strings
+        //      now map to tokens — internal_error -> worker_error (the
+        //      relay's OWN storage write failed; transient, retried),
+        //      nothing_to_write -> empty, "Invalid JSON body" ->
+        //      bad_payload — an unmapped refusal used to fold into the
+        //      OLD combined "too slow or the relay refused" banner, which
+        //      guessed between a network problem and a relay problem and
+        //      named neither.
+        versionCode = 197
+        versionName = "1.23.79"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

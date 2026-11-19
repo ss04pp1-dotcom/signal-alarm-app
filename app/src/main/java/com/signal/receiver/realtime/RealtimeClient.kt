@@ -419,8 +419,18 @@ class RealtimeClient(private val context: Context) {
 
     /** v1.23.41: the extension budget — 3 extra × 35 s on top of the armed
      *  deadline (≈ 140 s of total "connecting" tolerance for a kid that is
-     *  demonstrably alive and grinding through its ladders). */
-    private val deadlineMaxExtensions = 3
+     *  demonstrably alive and grinding through its ladders).
+     *  v1.23.79 (the realtime field round): 3 -> 5. The 2026-11-19 22:01
+     *  field check (relay candidates on BOTH sides, kid answered, verdict
+     *  still "network blocked") burned the whole extension budget on the
+     *  EARLY marks — the answer diag and the first candidate flushes land
+     *  within seconds of each other, so by the time the kid's watchdog-E
+     *  relay retry wrote ITS diag lines the budget was gone and the last
+     *  armed 35 s window expired mid-rescue. Each mark still only ever
+     *  re-arms ONE window; 5 keeps the "kid alive = keep waiting" promise
+     *  for the full retry chain (answer → flushes → watchdog E → attempt
+     *  2 started → attempt-2 flushes) with ≈ 300 s of hard ceiling. */
+    private val deadlineMaxExtensions = 5
 
     /** v1.23.13 (realtime re-audit): the pc reached CONNECTED at least once
      *  — the mid-stream link-loss watchdog below only applies from then on
@@ -2235,6 +2245,18 @@ class RealtimeClient(private val context: Context) {
             // carries the marker.
             val kidDiag = lastSession?.kidDiag.orEmpty()
             val kidOfferPublishFailed = kidDiag.contains("offer publish FAILED")
+            // v1.23.79 (the realtime field round): the 4th, honest branch.
+            // When the kid's diag shows the relay-only retry ALREADY ran
+            // ("attempt 2 started: relay-only engine" / "attempt 2
+            // (relay-only) dead" are written verbatim by RealtimeService at
+            // every retry step), the old generic text lied twice: it blamed
+            // the SAME-WiFi router block while the kid had PROVEN relay
+            // allocation worked (relay=18 candidates), and it never told the
+            // owner the strongest lever that exists — the relay path itself
+            // was tried and this network refused it on every path. That is
+            // a network-level refusal, and the honest advice is the one that
+            // fixes it in the field: move ONE phone to mobile data.
+            val relayRetryTried = kidDiag.contains("attempt 2")
             val verdict = when {
                 !kidSawAnswerEver && kidDiag.isNotBlank() ->
                     "The other phone is awake and its app is working, but it " +
@@ -2249,6 +2271,14 @@ class RealtimeClient(private val context: Context) {
                         "(its cloud writes were refused). Tap the button " +
                         "again; if it keeps happening, check the other " +
                         "phone's network."
+                relayRetryTried ->
+                    "The relay path was tried too (the other phone rebuilt " +
+                        "the connection as relay-only) and this network " +
+                        "refused it on every path — the relay itself was " +
+                        "available on both phones, so this is the network " +
+                        "blocking the traffic, not a phone problem. The one " +
+                        "fix that works in the field: put ONE phone on " +
+                        "mobile data, then tap again."
                 else ->
                     "The network is blocking the connection. This happens when BOTH " +
                         "phones are on the SAME WiFi (the router blocks phone-to-phone " +
