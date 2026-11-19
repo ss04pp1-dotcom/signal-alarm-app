@@ -3130,7 +3130,23 @@ async function handleRecBridgeWrite(request, env) {
 //   • App Check + per-did rate limits on every route.
 // ---------------------------------------------------------------------------
 
-const SIG_BRIDGE_LIMIT = 60; // per 5 min per did (writes + pending polls)
+// v1.23.78 (the "full network but the relay refused the photo upload"
+// field round): writes and pending polls used to SHARE one 60/5-min
+// per-did bucket. A bridge-resident kid (the BD-NAT disease — every
+// capture, ack and result rides the Worker because the Firestore gRPC
+// channel is permanently stalled) burns ~20 polls / 5 min in the
+// degraded fast poll alone; its own photo-ladder result writes then
+// hit 429 mid-capture and the owner saw "the relay refused the upload"
+// on a perfect network — the poll cadence starved the RESULT lane.
+// Separate buckets now (the DA-2 double-metering cure, one lane over):
+// polls can never consume the write budget again, and neither lane's
+// ceiling loosens for an attacker. The write lane gets 90 (a full
+// photo session legitimately spends up to 5 write calls — 2 lens
+// attempts x2 + the completion marker — plus delivered acks, status
+// writes and every other command result a bridge-resident phone
+// relays; 60 was tight even without the polls).
+const SIG_BRIDGE_WRITE_LIMIT = 90; // per 5 min per did (result writes)
+const SIG_BRIDGE_PENDING_LIMIT = 60; // per 5 min per did (pending polls)
 const SIG_BRIDGE_WINDOW_MS = 5 * 60 * 1000;
 const DEV_BRIDGE_LIMIT = 30; // per 5 min per did (heartbeat every ~15 min + wakes)
 const DEV_BRIDGE_WINDOW_MS = 5 * 60 * 1000;
@@ -3170,7 +3186,7 @@ async function handleSigBridgeWrite(request, env) {
     return json({ error: 'forbidden: not a paired kid session' }, 403);
   }
   if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
-  if (!(await allowRequest(env, 'sigbridge/' + verdict.did, SIG_BRIDGE_LIMIT, SIG_BRIDGE_WINDOW_MS))) {
+  if (!(await allowRequest(env, 'sigbridge-w/' + verdict.did, SIG_BRIDGE_WRITE_LIMIT, SIG_BRIDGE_WINDOW_MS))) {
     return json({ error: 'rate_limited' }, 429);
   }
   let body;
@@ -3272,7 +3288,7 @@ async function handleSigBridgePending(request, env) {
     return json({ error: 'forbidden: not a paired kid session' }, 403);
   }
   if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
-  if (!(await allowRequest(env, 'sigbridge/' + verdict.did, SIG_BRIDGE_LIMIT, SIG_BRIDGE_WINDOW_MS))) {
+  if (!(await allowRequest(env, 'sigbridge-p/' + verdict.did, SIG_BRIDGE_PENDING_LIMIT, SIG_BRIDGE_WINDOW_MS))) {
     return json({ error: 'rate_limited' }, 429);
   }
   let body;

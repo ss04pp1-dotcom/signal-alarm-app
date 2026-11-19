@@ -1,6 +1,7 @@
 package com.signal.receiver.util
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -173,5 +174,114 @@ class PhotoUploadPlannerTest {
             PhotoUploadPlanner.SHRINK_TARGET_BYTES * 4 / 3 < 240_000 * 4 / 3,
         )
         assertTrue(PhotoUploadPlanner.SHRINK_QUALITY_START > PhotoUploadPlanner.SHRINK_QUALITY_MIN)
+    }
+
+    // --------------------------------------------- v1.23.78 refusal tokens
+    // (the "full network but the relay refused the photo upload" field
+    // round: the worker's honest error string -> the banner's token)
+
+    @Test
+    fun `worker refusal errors map to their tokens`() {
+        assertEquals("rate_limited", PhotoUploadPlanner.refusalToken("rate_limited"))
+        assertEquals("gone", PhotoUploadPlanner.refusalToken("not_found"))
+        assertEquals("too_large", PhotoUploadPlanner.refusalToken("bad_field: frontImageBase64"))
+        assertEquals("app_check", PhotoUploadPlanner.refusalToken("app_check_failed"))
+        assertEquals("auth", PhotoUploadPlanner.refusalToken("unauthorized: token expired"))
+        assertEquals("auth", PhotoUploadPlanner.refusalToken("forbidden: not a paired kid session"))
+    }
+
+    @Test
+    fun `unknown and absent worker errors map to no token`() {
+        assertNull(PhotoUploadPlanner.refusalToken(null))
+        assertNull(PhotoUploadPlanner.refusalToken("internal_error"))
+        assertNull(PhotoUploadPlanner.refusalToken("weird new error"))
+    }
+
+    @Test
+    fun `deterministic refusals are not retried`() {
+        // rate window (5 min), doc gone, oversize field: a 3 s settle
+        // retry cannot change the answer — it just burns a budget slot
+        // and an owner-side wait
+        assertFalse(PhotoUploadPlanner.retryAfterRefusal("rate_limited"))
+        assertFalse(PhotoUploadPlanner.retryAfterRefusal("gone"))
+        assertFalse(PhotoUploadPlanner.retryAfterRefusal("too_large"))
+    }
+
+    @Test
+    fun `transient and unmapped refusals stay retryable`() {
+        assertTrue(PhotoUploadPlanner.retryAfterRefusal("app_check"))
+        assertTrue(PhotoUploadPlanner.retryAfterRefusal("auth"))
+        assertTrue(PhotoUploadPlanner.retryAfterRefusal(null))
+    }
+
+    @Test
+    fun `lensError carries the refusal token on a REJECTED`() {
+        assertEquals(
+            "front_upload_failed_rate_limited",
+            PhotoUploadPlanner.lensError("front", PhotoUploadPlanner.Kind.REJECTED, "rate_limited"),
+        )
+        assertEquals(
+            "back_upload_failed_gone",
+            PhotoUploadPlanner.lensError("back", PhotoUploadPlanner.Kind.REJECTED, "gone"),
+        )
+        // no token -> the plain refusal reason (old kids / unmapped error)
+        assertEquals(
+            "front_upload_failed",
+            PhotoUploadPlanner.lensError("front", PhotoUploadPlanner.Kind.REJECTED, null),
+        )
+        // a TIMEOUT is a link verdict — never carries a token
+        assertEquals(
+            "front_upload_timeout",
+            PhotoUploadPlanner.lensError("front", PhotoUploadPlanner.Kind.TIMEOUT, "rate_limited"),
+        )
+    }
+
+    @Test
+    fun `composed lens reasons fit the worker's 64-char field cap`() {
+        // frontPhotoError / backPhotoError are capped at 64 chars by the
+        // sig-bridge schema — every token composition must fit
+        for (t in listOf("rate_limited", "gone", "too_large", "app_check", "auth")) {
+            assertTrue(
+                "lens reason for token $t exceeds 64 chars",
+                PhotoUploadPlanner.lensError("front", PhotoUploadPlanner.Kind.REJECTED, t)!!.length < 64,
+            )
+        }
+        assertTrue(
+            PhotoUploadPlanner.photoSetFailureReason(
+                PhotoUploadPlanner.Kind.REJECTED, PhotoUploadPlanner.Kind.REJECTED, "rate_limited"
+            )!!.length < 64,
+        )
+    }
+
+    @Test
+    fun `photoSetFailureReason carries the token only on the refused path`() {
+        assertEquals(
+            "photo_upload_failed_rate_limited",
+            PhotoUploadPlanner.photoSetFailureReason(
+                PhotoUploadPlanner.Kind.REJECTED, PhotoUploadPlanner.Kind.REJECTED, "rate_limited"
+            ),
+        )
+        // any timeout lens still dominates with the slow-link verdict
+        assertEquals(
+            "photo_upload_timeout",
+            PhotoUploadPlanner.photoSetFailureReason(
+                PhotoUploadPlanner.Kind.TIMEOUT, PhotoUploadPlanner.Kind.REJECTED, "rate_limited"
+            ),
+        )
+        // an OK lens means no set reason at all, token or not
+        assertNull(
+            PhotoUploadPlanner.photoSetFailureReason(
+                PhotoUploadPlanner.Kind.OK, PhotoUploadPlanner.Kind.REJECTED, "rate_limited"
+            ),
+        )
+    }
+
+    @Test
+    fun `Outcome companions cover the ladder's returns`() {
+        assertEquals(PhotoUploadPlanner.Kind.OK, PhotoUploadPlanner.Outcome.OK.kind)
+        assertNull(PhotoUploadPlanner.Outcome.OK.refusalToken)
+        assertEquals(PhotoUploadPlanner.Kind.TIMEOUT, PhotoUploadPlanner.Outcome.TIMEOUT.kind)
+        assertEquals("rate_limited", PhotoUploadPlanner.Outcome.rejected("rate_limited").refusalToken)
+        assertNull(PhotoUploadPlanner.Outcome.rejected().refusalToken)
     }
 }

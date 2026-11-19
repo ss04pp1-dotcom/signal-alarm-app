@@ -108,7 +108,9 @@ object SignalsListener {
      * ask) then lands within ~15 s even when the direct listener is dead
      * and FCM is ROM-throttled — the exact "captures still arrive
      * (slower)" class the owner's screenshot showed. ~20 polls / 5 min
-     * stays well inside the Worker's 60/5-min sigbridge bucket.
+     * stays well inside the Worker's 60/5-min sig-bridge PENDING bucket
+     * (v1.23.78: polls and result writes have SEPARATE buckets — the
+     * poll cadence can never starve a capture's upload writes again).
      */
     private const val DEGRADED_POLL_CADENCE_MS = 15_000L
 
@@ -353,7 +355,9 @@ object SignalsListener {
      * receives results, not commands.
      *
      * HONESTY + SAFETY (the same rules every delivery path honors):
-     *  - the poll is rate-gated by the Worker's own 60/5-min sigbridge
+     *  - the poll is rate-gated by the Worker's own 60/5-min sig-bridge
+     * pending bucket (v1.23.78: dedicated to polls — result writes
+     * have their own 90/5-min bucket and can no longer be starved)
      *    bucket (idle ~6-7/5 min, degraded ~20/5 min, writes included)
      *    and self-arms on the kid ONLY from build flavor — an owner's
      *    healthy channel never pays a single poll;

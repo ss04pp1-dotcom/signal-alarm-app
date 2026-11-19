@@ -32,4 +32,51 @@ class PhotoFailureTextTest {
         val t = photoFailureText(null)
         assertTrue(t.contains("Snapshot failed"))
     }
+
+    // v1.23.78 (the "full network but the relay refused the photo
+    // upload" field round): the relay's refusal tokens now reach the
+    // banner — each mapped token gets its own truthful, actionable text
+    // instead of the blanket slow-or-refused guess.
+
+    @Test
+    fun `the rate-limit refusal says which window to wait out`() {
+        val t = photoFailureText("photo_upload_failed_rate_limited")
+        assertTrue(t.contains("rate limit"))
+        assertTrue(t.contains("2–3 minutes"))
+    }
+
+    @Test
+    fun `the gone refusal says the cloud copy was cleaned up`() {
+        val t = photoFailureText("photo_upload_failed_gone")
+        assertTrue(t.contains("cleaned up"))
+    }
+
+    @Test
+    fun `the too-large refusal points at the app update`() {
+        val t = photoFailureText("photo_upload_failed_too_large")
+        assertTrue(t.contains("too large"))
+        assertTrue(t.contains("update"))
+    }
+
+    @Test
+    fun `the app-check refusal says the integrity check failed`() {
+        val t = photoFailureText("photo_upload_failed_app_check")
+        assertTrue(t.contains("integrity check"))
+    }
+
+    @Test
+    fun `the auth refusal points at the session`() {
+        val t = photoFailureText("photo_upload_failed_auth")
+        assertTrue(t.contains("session"))
+    }
+
+    @Test
+    fun `per-lens refusal reasons fall back to the set text shape`() {
+        // per-lens reasons (front_upload_failed_rate_limited etc.) are
+        // not keys of the SET table — they render through the lens
+        // notes, never through photoFailureText; an unknown string must
+        // still land on the generic snapshot-failure line, never crash
+        val t = photoFailureText("front_upload_failed_rate_limited")
+        assertTrue(t.contains("Snapshot failed"))
+    }
 }

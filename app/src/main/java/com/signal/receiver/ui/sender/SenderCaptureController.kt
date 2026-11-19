@@ -374,6 +374,37 @@ internal class SenderCaptureController(
             gate.cancel()
         }
 
+        /**
+         * v1.23.78 (the "full network but the relay refused the photo
+         * upload" field round): the honest tail for ONE missing lens.
+         * v1.23.74 covered only the slow-link timeout; the relay's
+         * refusal tokens (kid v1.23.78+ appends them to the per-lens
+         * reasons) now each get their truthful, actionable line instead
+         * of the old camera-failure guess.
+         */
+        fun lensMissTail(err: String?, isFront: Boolean): String = when {
+            err == null ->
+                if (isFront) {
+                    " — the receiver phone's front camera failed, is blocked by its ROM, or it has none."
+                } else "."
+            err.endsWith("_upload_timeout") ->
+                " — the receiver phone's internet was too slow to upload it."
+            err.endsWith("_rate_limited") ->
+                " — the relay's rate limit refused it; wait 2–3 minutes and try again."
+            err.endsWith("_gone") ->
+                " — the command's cloud copy was cleaned up before it arrived."
+            err.endsWith("_too_large") ->
+                " — the photo was too large for the relay; update the app on that phone."
+            err.endsWith("_app_check") ->
+                " — the relay's integrity check refused it; open the app once on that phone."
+            err.endsWith("_auth") ->
+                " — that phone's session with the relay was refused; open the app once on it."
+            else ->
+                if (isFront) {
+                    " — the receiver phone's front camera failed, is blocked by its ROM, or it has none."
+                } else "."
+        }
+
         /** Honest summary incl. the kid's per-lens diagnostic (v1.19.7). */
         fun missingPhotoNote(frontError: String?, backError: String?): String {
             val haveFront = readState().frontImageBase64 != null
@@ -385,22 +416,12 @@ internal class SenderCaptureController(
             if (!haveFront) {
                 sb.append("\n⚠ Front camera photo did not arrive")
                 frontError?.let { sb.append(" (").append(it).append(")") }
-                // v1.23.74: an upload-timeout lens gets the honest slow-link
-                // tail — the camera worked, the uplink did not.
-                sb.append(
-                    if (frontError != null && frontError.endsWith("_upload_timeout"))
-                        " — the receiver phone's internet was too slow to upload it."
-                    else " — the receiver phone's front camera failed, is blocked by its ROM, or it has none."
-                )
+                sb.append(lensMissTail(frontError, isFront = true))
             }
             if (!haveBack) {
                 sb.append("\n⚠ Back camera photo did not arrive")
                 backError?.let { sb.append(" (").append(it).append(")") }
-                sb.append(
-                    if (backError != null && backError.endsWith("_upload_timeout"))
-                        " — the receiver phone's internet was too slow to upload it."
-                    else "."
-                )
+                sb.append(lensMissTail(backError, isFront = false))
             }
             return sb.toString()
         }

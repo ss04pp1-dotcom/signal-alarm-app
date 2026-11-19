@@ -32,6 +32,30 @@ internal fun photoFailureText(reason: String?): String = when (reason) {
         "Photos were taken on the receiver phone but could not be uploaded — " +
             "its internet connection was too slow or the relay refused the " +
             "upload. Try again."
+    // v1.23.78 (the "full network but the relay refused the photo upload"
+    // field round): the kid now appends the relay's HONEST refusal token
+    // to the set reason — the banner finally says WHICH refusal it was
+    // instead of guessing between setup and network.
+    "photo_upload_failed_rate_limited" ->
+        "Photos were taken on the receiver phone but the relay's rate limit " +
+            "refused the upload — that phone had sent too many uploads or " +
+            "polls within a few minutes. Wait 2–3 minutes and try again."
+    "photo_upload_failed_gone" ->
+        "Photos were taken on the receiver phone, but the command's cloud " +
+            "copy was already cleaned up before they finished arriving (the " +
+            "upload ran too long, or a newer capture replaced it). Try again."
+    "photo_upload_failed_too_large" ->
+        "Photos were taken on the receiver phone but were too large for the " +
+            "relay to accept after encryption. Install the latest app update " +
+            "on that phone and try again."
+    "photo_upload_failed_app_check" ->
+        "Photos were taken on the receiver phone but the relay refused them — " +
+            "that phone's app-integrity check failed. Open the app once on " +
+            "that phone (or update it) and try again."
+    "photo_upload_failed_auth" ->
+        "Photos were taken on the receiver phone but its session with the " +
+            "relay was refused (expired or not paired at that moment). Open " +
+            "the app once on that phone and try again."
     "photo_upload_timeout" ->
         // v1.23.74 (the 2026-11-19 field fix): the honest slow-link verdict
         // — photos existed, the upload burned its RAISED 60 s budget AND the

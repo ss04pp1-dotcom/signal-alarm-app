@@ -47,6 +47,23 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object SignalBridgeClient {
     private const val TAG = "SignalBridgeClient"
+
+    /**
+     * v1.23.78 (the "full network but the relay refused the photo upload"
+     * field round): the worker ANSWERED and said no — an HTTP response
+     * whose JSON body carries a non-blank error field (rate_limited /
+     * not_found / bad_field / app_check_failed / unauthorized / internal
+     * error). Callers that need the honest refusal CLASS (the photo
+     * ladder's timeout-vs-refused verdict, the owner's banner text)
+     * downcast [Result.exceptionOrNull] to this type; everything else
+     * keeps treating it as a plain IOException. A transport death (no
+     * HTTP answer at all: DNS, TLS, connect timeout, the 30 s write-gap,
+     * the whole-call timeout) is NOT this — the relay never refused
+     * anything there, the LINK simply could not carry the call.
+     */
+    class BridgeRefusalException(val error: String) :
+        IOException("sig-bridge refused: $error")
+
     /** v1.23.61 (DA-3): the audio bridge's RAISED whole-call ceiling — a
      *  ~900 KB recording envelope on a slow-but-alive uplink legitimately
      *  takes tens of seconds, and the old read-timeout-per-gap semantics
@@ -121,7 +138,8 @@ object SignalBridgeClient {
      * v1.23.64: [fetchPending]'s force=true (the degraded-channel fast
      * poll) is EXEMPT from this gate — a stalled phone polls every
      * ~15 s (~20 calls / 5 min, well inside the Worker's 60/5-min
-     * sigbridge bucket) and a 60 s gate would defeat the whole point.
+     * sigbridge-pending bucket, v1.23.78's dedicated POLL bucket) and a
+     * 60 s gate would defeat the whole point.
      */
     private val lastPendingPollAt = AtomicLong(0L)
     private const val PENDING_POLL_MIN_GAP_MS = 60_000L
@@ -194,7 +212,18 @@ object SignalBridgeClient {
             }
             val resp = BridgeTransport.postJson(Constants.SIG_BRIDGE_WRITE_URL, token, body, callTimeoutMs)
             if (!resp.optBoolean("ok", false)) {
-                throw IOException("sig-bridge rejected: " + resp.optString("error", "?"))
+                // v1.23.78: split the two failure classes the old single
+                // IOException blurred together. A non-blank error field
+                // means the WORKER answered and refused — carry the reason
+                // out so the ladders can classify honestly and the owner's
+                // banner can say WHICH refusal it was. An absent error on a
+                // failed call is the transport fold (BridgeTransport returns
+                // {} when the link died before any HTTP answer): the relay
+                // never said anything, so this is a LINK failure, however
+                // fast it died.
+                val err = resp.optString("error", "")
+                if (err.isNotBlank()) throw BridgeRefusalException(err)
+                throw IOException("sig-bridge transport failed (no HTTP answer)")
             }
         }.onFailure {
             Log.w(TAG, "sig-bridge write failed for $signalId: ${it.message}")

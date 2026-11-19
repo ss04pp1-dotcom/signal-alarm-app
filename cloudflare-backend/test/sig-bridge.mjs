@@ -631,5 +631,84 @@ store.set('devices/dev_other', {
   );
 }
 
+
+// ============ v1.23.78: the write/poll bucket split ==========================
+// (the "full network but the relay refused the photo upload" field round:
+// writes and pending polls used to SHARE one 60/5-min bucket — a
+// bridge-resident kid's ~20 polls / 5 min starved its own photo-ladder
+// result writes into 429 and the owner saw "the relay refused the
+// upload" on a perfect network)
+
+// fixtures: a third kid device whose sig-bridge buckets start clean.
+store.set('devices/dev_split', {
+  deviceId: { stringValue: 'dev_split' },
+  deviceName: { stringValue: 'Split Test Phone' },
+  fcmToken: { stringValue: 'split-token' },
+  pairAnonUid: { stringValue: 'uid-dev_split' },
+  accountLinked: { booleanValue: true },
+  lastSeen: { timestampValue: '2026-11-13T03:00:00.000Z' },
+});
+store.set('signals/sig_split', {
+  targetDeviceId: { stringValue: 'dev_split' },
+  type: { stringValue: 'screenshot' },
+  title: { stringValue: 'Screenshot' },
+  message: { stringValue: '' },
+  senderName: { stringValue: 'Owner' },
+  createdAt: { timestampValue: '2026-11-13T04:00:00.000Z' },
+  status: { stringValue: 'pushed' },
+});
+
+// 27. THE DISCRIMINATING PAIR: with the PENDING bucket filled to its cap,
+//     (a) one more poll 429s, while (b) a result WRITE for the SAME did
+//     still succeeds — under the old shared bucket the polls would have
+//     starved the write lane (the exact field shape).
+{
+  let pollBlocked = false;
+  let polls = 0;
+  for (let i = 0; i < 70 && !pollBlocked; i++) {
+    const r = await post('/api/sig-bridge/pending', kidToken('dev_split'), { deviceId: 'dev_split' });
+    polls++;
+    if (r.status === 429) pollBlocked = true;
+  }
+  const rWrite = await post('/api/sig-bridge/write', kidToken('dev_split'), {
+    signalId: 'sig_split',
+    status: 'delivered',
+  });
+  check(
+    'pending bucket full -> poll 429 but result write still 200 (v1.23.78 split)',
+    pollBlocked && rWrite.status === 200,
+    `pollBlocked=${pollBlocked} polls=${polls} write=${rWrite.status}`
+  );
+}
+
+// 28. the WRITE lane has its OWN cap: fill it, then a write 429s (the
+//     lane still meters abuse — the split doubled headroom, not openness).
+{
+  let writeBlocked = false;
+  for (let i = 0; i < 100 && !writeBlocked; i++) {
+    const r = await post('/api/sig-bridge/write', kidToken('dev_split'), {
+      signalId: 'sig_split',
+      status: 'delivered',
+    });
+    if (r.status === 429) writeBlocked = true;
+  }
+  check(
+    'write lane fills to its own 90/5-min cap',
+    writeBlocked,
+    'write lane never blocked in 100 calls'
+  );
+}
+
+// 29. route isolation sanity: with both sig-bridge lanes for dev_split
+//     full, the device heartbeat lane (dev-bridge) still answers.
+{
+  const rHeart = await post('/api/dev-bridge/write', kidToken('dev_split'), { batt: 88 });
+  check(
+    'dev-bridge lane unaffected by full sig-bridge lanes',
+    rHeart.status === 200,
+    `heart=${rHeart.status}`
+  );
+}
+
 console.log(failures === 0 ? '\nALL SIG-BRIDGE TESTS PASS' : `\n${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);

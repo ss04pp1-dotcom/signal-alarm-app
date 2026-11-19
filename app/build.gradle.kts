@@ -1572,8 +1572,40 @@ android {
         //      verdict; screenshot postDelayed dead-service re-check;
         //      rtStop clears the frame; the old-kid detector is
         //      session-bound.
-        versionCode = 195
-        versionName = "1.23.77"
+        //
+        // v1.23.78 (the "full network tarporo eita bole" field round —
+        //      the photo upload refused on a perfect network):
+        //      HONEST CLASSIFICATION: SignalBridgeClient now splits the
+        //      two failure classes the old single IOException blurred —
+        //      a BridgeRefusalException (the worker ANSWERED with an
+        //      error body: rate_limited / not_found / bad_field /
+        //      app_check_failed / unauthorized) vs a transport death (no
+        //      HTTP answer: connect fail, the 30 s write gap, the
+        //      callTimeout). The photo ladder's old elapsed-time
+        //      classify() read a 30 s write-gap death — a LINK failure —
+        //      as "the relay REFUSED the upload": the exact lie the
+        //      owner field-reported with full bars. A no-answer failure
+        //      now lands on the honest slow/broken-link verdict
+        //      whatever its elapsed time.
+        //      HONEST REASONS: the relay's refusal token rides the
+        //      per-lens and set reasons (front_upload_failed_rate_limited
+        //      … photo_upload_failed_gone — all under the 64-char wire
+        //      cap) and the owner's banner maps each to its truthful,
+        //      actionable text (wait out the rate window / cloud copy
+        //      was cleaned / update the app / reopen the app).
+        //      REASON-AWARE RETRY: rate_limited / gone / too_large are
+        //      deterministic — the ladder skips the pointless 3 s
+        //      settle retry, saving a rate bucket slot and an owner-side
+        //      wait; transient classes keep the settle retry.
+        //      WORKER: sig-bridge writes and pending polls get SEPARATE
+        //      rate buckets (90/5-min writes, 60/5-min polls) — a
+        //      bridge-resident kid's ~20 polls / 5 min no longer starve
+        //      its own photo-ladder result writes into 429 (the
+        //      "relay refused the upload on a full network" shape);
+        //      discriminating worker tests added (27/28/29), 15/15
+        //      suites green.
+        versionCode = 196
+        versionName = "1.23.78"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

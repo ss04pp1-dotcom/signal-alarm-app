@@ -91,6 +91,54 @@ object PhotoUploadPlanner {
     enum class Kind { OK, TIMEOUT, REJECTED }
 
     /**
+     * v1.23.78 (the "full network but the relay refused the photo
+     * upload" field round): one lens's upload outcome PLUS the relay's
+     * honest refusal token when it refused ([Kind.REJECTED] only — a
+     * TIMEOUT is a link verdict and carries no token). Null token on a
+     * REJECTED = an unmapped/unknown refusal (the owner text stays on
+     * the generic "the relay refused" line, which is still true).
+     */
+    data class Outcome(val kind: Kind, val refusalToken: String? = null) {
+        companion object {
+            val OK = Outcome(Kind.OK)
+            val TIMEOUT = Outcome(Kind.TIMEOUT)
+            fun rejected(token: String? = null) = Outcome(Kind.REJECTED, token)
+        }
+    }
+
+    /**
+     * v1.23.78: map the Worker's sig-bridge error string to a compact
+     * token the kid can append to its per-lens / set reasons (64-char
+     * cap on frontPhotoError/backPhotoError/failReason — every composed
+     * token below fits with room to spare). Null = unmapped: keep the
+     * plain "*_upload_failed" reason.
+     */
+    fun refusalToken(workerError: String?): String? = when {
+        workerError == null -> null
+        workerError.contains("rate_limited") -> "rate_limited"
+        workerError.contains("not_found") -> "gone"
+        workerError.contains("bad_field") -> "too_large"
+        workerError.contains("app_check") -> "app_check"
+        workerError.contains("unauthorized") -> "auth"
+        workerError.contains("forbidden") -> "auth"
+        else -> null
+    }
+
+    /**
+     * v1.23.78: may the ladder RETRY the same lens after the relay
+     * refused with this token? rate_limited is deterministic inside the
+     * 5-min window — a 3 s settle retry just burns another budget slot
+     * and another owner-side wait; gone means the command doc no longer
+     * exists (nothing left to write to); too_large is a deterministic
+     * field-cap refusal (the same bytes can never fit). Everything else
+     * (app_check / auth / internal errors / unmapped) stays retryable —
+     * one settle retry is cheap and genuinely catches transient
+     * windows.
+     */
+    fun retryAfterRefusal(token: String?): Boolean =
+        token != "rate_limited" && token != "gone" && token != "too_large"
+
+    /**
      * Classify a FAILED bridge attempt by how long it ran. [elapsedMs]
      * against the attempt's TRANSPORT budget [budgetMs]: a failure at or
      * beyond budget - [FAST_FAIL_SLACK_MS] ran its transfer budget out
@@ -105,11 +153,15 @@ object PhotoUploadPlanner {
     /**
      * The per-lens error string for the photoSetComplete marker
      * ("front"/"back" + suffix). Null when the lens uploaded OK.
+     * v1.23.78: a REJECTED lens appends the relay's refusal token when
+     * known ("front_upload_failed_rate_limited" …) so the owner's
+     * banner can say WHICH refusal it was instead of guessing.
      */
-    fun lensError(lens: String, kind: Kind): String? = when (kind) {
+    fun lensError(lens: String, kind: Kind, refusalToken: String? = null): String? = when (kind) {
         Kind.OK -> null
         Kind.TIMEOUT -> lens + "_upload_timeout"
-        Kind.REJECTED -> lens + "_upload_failed"
+        Kind.REJECTED -> lens + "_upload_failed" +
+            (if (refusalToken != null) "_" + refusalToken else "")
     }
 
     /**
@@ -121,12 +173,13 @@ object PhotoUploadPlanner {
      * the timeout is the honest dominant cause); "photo_upload_failed"
      * only when every failure was a fast rejection.
      */
-    fun photoSetFailureReason(front: Kind?, back: Kind?): String? {
+    fun photoSetFailureReason(front: Kind?, back: Kind?, refusalToken: String? = null): String? {
         if (front == Kind.OK || back == Kind.OK) return null
         return if (front == Kind.TIMEOUT || back == Kind.TIMEOUT) {
             "photo_upload_timeout"
         } else {
-            "photo_upload_failed"
+            "photo_upload_failed" +
+                (if (refusalToken != null) "_" + refusalToken else "")
         }
     }
 }

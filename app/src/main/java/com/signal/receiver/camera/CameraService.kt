@@ -27,6 +27,7 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.R
 import com.signal.receiver.SignalApp
+import com.signal.receiver.firebase.SignalBridgeClient
 import com.signal.receiver.realtime.RealtimeSignaling
 import com.signal.receiver.util.BridgeTelemetry
 import com.signal.receiver.util.CaptureUploadPlanner
@@ -346,7 +347,7 @@ class CameraService : LifecycleService() {
             // back ladder below can legitimately take ~30 s on a stubborn
             // HAL. Front first (v1.23.5) means the kid's face is already
             // on the owner's screen while the back photo fights the rebind.
-            var frontKind = PhotoUploadPlanner.Kind.REJECTED
+            var frontOut = PhotoUploadPlanner.Outcome.rejected()
             // v1.22.14 (audit A1): opsEnter() is called SYNCHRONOUSLY at the
             // launch site (NOT as the coroutine's first statement — those run
             // on the IO pool and can sit unscheduled). The old placement let
@@ -360,7 +361,7 @@ class CameraService : LifecycleService() {
                 photosInFlight.incrementAndGet() // v1.23.77 (deep-audit D-14)
                 app.appScope.launch {
                     try {
-                        frontKind = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo)
+                        frontOut = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo)
                     } finally {
                         photosInFlight.decrementAndGet() // v1.23.77 (deep-audit D-14)
                         opsLeave()
@@ -420,7 +421,7 @@ class CameraService : LifecycleService() {
                 photosInFlight.incrementAndGet() // v1.23.77 (deep-audit D-14)
                 frontUploadJob = app.appScope.launch {
                     try {
-                        frontKind = uploadPhotoWithRetry(app, signalId, "frontImageBase64", lateFront)
+                        frontOut = uploadPhotoWithRetry(app, signalId, "frontImageBase64", lateFront)
                     } finally {
                         photosInFlight.decrementAndGet() // v1.23.77 (deep-audit D-14)
                         opsLeave()
@@ -438,7 +439,7 @@ class CameraService : LifecycleService() {
             // while the old photos upload in the background.
             runCatching { provider?.unbindAll() }
                 .onFailure { Log.w(TAG, "camera unbind after capture failed: ${it.message}") }
-            var backKind = PhotoUploadPlanner.Kind.REJECTED
+            var backOut = PhotoUploadPlanner.Outcome.rejected()
             // v1.22.10 ("smooth"), order flipped in v1.23.5: the uploads
             // are SEQUENTIAL, FRONT lens FIRST. Two concurrent ~440 KB
             // base64 writes on one slow uplink split the bandwidth and
@@ -454,7 +455,7 @@ class CameraService : LifecycleService() {
                 app.appScope.launch {
                     try {
                         frontUploadJob?.join()
-                        backKind = uploadPhotoWithRetry(app, signalId, "backImageBase64", photo)
+                        backOut = uploadPhotoWithRetry(app, signalId, "backImageBase64", photo)
                     } finally {
                         photosInFlight.decrementAndGet() // v1.23.77 (deep-audit D-14)
                         opsLeave()
@@ -477,19 +478,23 @@ class CameraService : LifecycleService() {
                     frontUploadJob?.join()
                     backUploadJob?.join()
 
-                    val backOk = back != null && backKind == PhotoUploadPlanner.Kind.OK
-                    val frontOk = front != null && frontKind == PhotoUploadPlanner.Kind.OK
+                    val backOk = back != null && backOut.kind == PhotoUploadPlanner.Kind.OK
+                    val frontOk = front != null && frontOut.kind == PhotoUploadPlanner.Kind.OK
                     // v1.23.74: per-lens reasons now distinguish the
                     // slow-link timeout ("front_upload_timeout" — the
                     // owner's banner can honestly say "internet too
                     // slow") from a fast server refusal.
+                    // v1.23.78: a REFUSED lens carries the relay's honest
+                    // token ("front_upload_failed_rate_limited" …) so the
+                    // banner can say WHICH refusal it was — the exact
+                    // "full network but the relay refused" field report.
                     val frontErr = when {
                         front == null -> "front_capture_failed"
-                        else -> PhotoUploadPlanner.lensError("front", frontKind)
+                        else -> PhotoUploadPlanner.lensError("front", frontOut.kind, frontOut.refusalToken)
                     }
                     val backErr = when {
                         back == null -> "back_capture_failed"
-                        else -> PhotoUploadPlanner.lensError("back", backKind)
+                        else -> PhotoUploadPlanner.lensError("back", backOut.kind, backOut.refusalToken)
                     }
                     if (back == null && front == null) {
                         markFailedResilient(app, signalId, "camera_capture_failed")
@@ -499,8 +504,12 @@ class CameraService : LifecycleService() {
                         // v1.23.74: "photo_upload_timeout" when any lens ran
                         // out of its raised + shrunk-retry budget (the honest
                         // slow-link verdict) vs the old blanket reason.
+                        // v1.23.78: a refused set carries the relay's token.
                         val setReason = PhotoUploadPlanner
-                            .photoSetFailureReason(frontKind, backKind)
+                            .photoSetFailureReason(
+                                frontOut.kind, backOut.kind,
+                                backOut.refusalToken ?: frontOut.refusalToken
+                            )
                             ?: "photo_upload_failed"
                         Log.e(TAG, "Both photo uploads failed — reporting $setReason")
                         markFailedResilient(app, signalId, setReason)
@@ -603,13 +612,17 @@ class CameraService : LifecycleService() {
      * TIMEOUT (slow link) / REJECTED (fast refusal) — so the photo-set
      * marker can tell the owner's banner "internet too slow" from "the
      * relay refused" instead of the old blanket guess.
+     * v1.23.78: returns the full [PhotoUploadPlanner.Outcome] — a
+     * REJECTED now carries the relay's refusal token (rate_limited /
+     * gone / too_large / app_check / auth) so the banner can say WHICH
+     * refusal it was.
      */
     private suspend fun uploadPhotoWithRetry(
         app: SignalApp,
         signalId: String,
         field: String,
         photoBase64: String,
-    ): PhotoUploadPlanner.Kind {
+    ): PhotoUploadPlanner.Outcome {
         val stallAgeMs = BridgeTelemetry.millisSinceLastStall()
         when (CaptureUploadPlanner.mode(stallAgeMs)) {
             CaptureUploadPlanner.Mode.BRIDGE_NOW -> {
@@ -628,7 +641,7 @@ class CameraService : LifecycleService() {
                 )
                 val probe = app.firestoreRepository
                     .updateSignalPhotoBounded(signalId, field, photoBase64, 6_000L)
-                if (probe.isSuccess) return PhotoUploadPlanner.Kind.OK
+                if (probe.isSuccess) return PhotoUploadPlanner.Outcome.OK
                 if (RealtimeSignaling.isRpcTimeout(probe)) {
                     BridgeTelemetry.noteDirectStall()
                     Log.w(
@@ -663,7 +676,7 @@ class CameraService : LifecycleService() {
             val budgetMs = if (attempt == 1) 45_000L else 20_000L
             val res = app.firestoreRepository
                 .updateSignalPhotoBounded(signalId, field, photoBase64, budgetMs)
-            if (res.isSuccess) return PhotoUploadPlanner.Kind.OK
+            if (res.isSuccess) return PhotoUploadPlanner.Outcome.OK
             // v1.23.65: a TIMEOUT (vs. a fast Firestore error) means THIS
             // phone's Firestore gRPC channel is silently stalled — the
             // exact class the screenshot ladder has kicked + stamped since
@@ -713,7 +726,7 @@ class CameraService : LifecycleService() {
         signalId: String,
         field: String,
         photoBase64: String,
-    ): PhotoUploadPlanner.Kind {
+    ): PhotoUploadPlanner.Outcome {
         // ---- attempt 1: full quality, the honest slow-link budget ----
         var t0 = System.currentTimeMillis()
         var viaBridge = withTimeoutOrNull(PhotoUploadPlanner.BRIDGE_A1_OUTER_MS) {
@@ -723,16 +736,56 @@ class CameraService : LifecycleService() {
         }
         if (viaBridge != null && viaBridge.isSuccess) {
             Log.i(TAG, "Photo for $field uploaded via HTTPS bridge (attempt 1)")
-            return PhotoUploadPlanner.Kind.OK
+            return PhotoUploadPlanner.Outcome.OK
         }
-        val kind1 = PhotoUploadPlanner.classify(
-            System.currentTimeMillis() - t0, PhotoUploadPlanner.BRIDGE_A1_INNER_MS
-        )
+        var kind1 = PhotoUploadPlanner.Kind.REJECTED
+        var token1: String? = null
+        // v1.23.78: the honest failure class. A BridgeRefusalException
+        // (the worker ANSWERED with an error body) is a genuine REJECTED
+        // carrying the refusal token. ANYTHING else — the transport fold
+        // (no HTTP answer: connect fail, the 30 s write gap, the 60 s
+        // callTimeout) or the outer withTimeoutOrNull firing — is a LINK
+        // verdict: the relay never refused anything, however fast the
+        // call died. The old elapsed-time classify() read a 30 s
+        // write-gap death as "the relay refused" — the exact "full
+        // network tarporo eita bole" lie the owner field-reported; it
+        // stays ONLY as the fallback for shapes that carry neither
+        // signal (never in practice, belt and braces).
+        val refusal1 = (viaBridge?.exceptionOrNull() as? SignalBridgeClient.BridgeRefusalException)?.error
+        if (refusal1 != null) {
+            kind1 = PhotoUploadPlanner.Kind.REJECTED
+            token1 = PhotoUploadPlanner.refusalToken(refusal1)
+        } else {
+            kind1 = PhotoUploadPlanner.classify(
+                System.currentTimeMillis() - t0, PhotoUploadPlanner.BRIDGE_A1_INNER_MS
+            )
+            if (kind1 == PhotoUploadPlanner.Kind.REJECTED) {
+                // no HTTP answer and a fast death — still a LINK failure
+                // (DNS / TLS / connect refused / an early write gap), not
+                // a refusal; the owner's honest text is the link one.
+                kind1 = PhotoUploadPlanner.Kind.TIMEOUT
+                token1 = null
+            }
+        }
         Log.w(
             TAG,
-            "Photo bridge attempt 1 for $field failed as ${kind1.name} after " +
-                "${System.currentTimeMillis() - t0} ms"
+            "Photo bridge attempt 1 for $field failed as ${kind1.name}" +
+                (token1?.let { " ($it)" } ?: "") + " after ${System.currentTimeMillis() - t0} ms"
         )
+        // v1.23.78: a DETERMINISTIC refusal (rate window / doc gone /
+        // oversize field) cannot change its answer on a 3 s settle —
+        // skip the doomed retry, save a budget slot and an owner-side
+        // wait, and let the honest token reach the banner.
+        if (kind1 == PhotoUploadPlanner.Kind.REJECTED &&
+            !PhotoUploadPlanner.retryAfterRefusal(token1)
+        ) {
+            Log.w(
+                TAG,
+                "Photo for $field refused deterministically ($token1) — " +
+                    "skipping the pointless retry"
+            )
+            return PhotoUploadPlanner.Outcome.rejected(token1)
+        }
         // ---- attempt 2: shrunk bytes after a timeout, same bytes after a reject ----
         var bytes = photoBase64
         if (kind1 == PhotoUploadPlanner.Kind.TIMEOUT) {
@@ -762,16 +815,30 @@ class CameraService : LifecycleService() {
                 "Photo for $field uploaded via HTTPS bridge attempt 2 " +
                     "(${if (kind1 == PhotoUploadPlanner.Kind.TIMEOUT) "shrunk" else "same-bytes"} retry)"
             )
-            return PhotoUploadPlanner.Kind.OK
+            return PhotoUploadPlanner.Outcome.OK
         }
-        val kind2 = PhotoUploadPlanner.classify(
-            System.currentTimeMillis() - t0, PhotoUploadPlanner.BRIDGE_A2_INNER_MS
-        )
+        var kind2 = PhotoUploadPlanner.Kind.REJECTED
+        var token2: String? = null
+        val refusal2 = (viaBridge?.exceptionOrNull() as? SignalBridgeClient.BridgeRefusalException)?.error
+        if (refusal2 != null) {
+            kind2 = PhotoUploadPlanner.Kind.REJECTED
+            token2 = PhotoUploadPlanner.refusalToken(refusal2)
+        } else {
+            kind2 = PhotoUploadPlanner.classify(
+                System.currentTimeMillis() - t0, PhotoUploadPlanner.BRIDGE_A2_INNER_MS
+            )
+            if (kind2 == PhotoUploadPlanner.Kind.REJECTED) {
+                kind2 = PhotoUploadPlanner.Kind.TIMEOUT
+                token2 = null
+            }
+        }
         // The honest dominant verdict: any timeout across the two attempts
-        // means the uplink itself was the problem.
+        // means the uplink itself was the problem; otherwise the relay
+        // refused, and the LAST refusal token wins (the freshest answer).
         return if (kind1 == PhotoUploadPlanner.Kind.TIMEOUT ||
             kind2 == PhotoUploadPlanner.Kind.TIMEOUT
-        ) PhotoUploadPlanner.Kind.TIMEOUT else PhotoUploadPlanner.Kind.REJECTED
+        ) PhotoUploadPlanner.Outcome.TIMEOUT
+        else PhotoUploadPlanner.Outcome.rejected(token2 ?: token1)
     }
 
     /**
