@@ -106,6 +106,16 @@ class FirestoreRepository(
                     "signals write timed out (Firestore channel stalled?)"
                 )
             )
+    } catch (ce: kotlinx.coroutines.CancellationException) {
+        // v1.23.77 (deep-audit R-4 regression): withTimeoutOrNull folds its
+        // OWN deadline into the null -> TimeoutException path above, so the
+        // only CancellationException that can land here is an EXTERNAL one
+        // (the dispatch scope being torn down mid-write). The generic catch
+        // below used to fold it into Result.failure and the cancelled
+        // coroutine kept running its tail — exactly the swallow the R-4
+        // rule (see updateSignalPhotoBounded's rethrow ~40 lines down)
+        // forbids. Rethrow so cancellation propagates honestly.
+        throw ce
     } catch (t: Throwable) {
         Result.failure(t)
     }
@@ -371,8 +381,14 @@ class FirestoreRepository(
     suspend fun getDevices(): Result<List<DeviceInfo>> = runCatching {
         // v1.23.47 (audit F-13): bounded (the collection get used to hang a
         // device-list refresh forever on a stalled channel).
+        // v1.23.77 (deep-audit): .limit(200) — a growth guard, not a
+        // correctness change: family fleets are tiny (a handful of kid
+        // phones), but this unbounded whole-collection get silently grew
+        // with the collection. 200 devices is far past any real fleet;
+        // if one ever crosses it, pagination belongs HERE.
         val snapshot = withTimeout(SIGNAL_RPC_BOUND_MS) {
             fs.collection(Constants.FS_COLLECTION_DEVICES)
+                .limit(200)
                 .get()
                 .await()
         }
@@ -886,11 +902,25 @@ class FirestoreRepository(
             )
             pin
         }
+        // v1.23.77 (deep-audit plaintext-PIN exposure): ONLY the legacy
+        // branch above still puts the raw PIN into `message`, and that doc
+        // used to sit readable for the full SIGNAL_TTL_MS window (24 h, the
+        // Worker TTL cron sweeps at ~26 h). The rsa1 branch is ciphertext —
+        // it keeps the normal TTL. A 15-minute expiresAt bounds the
+        // plaintext to a realistic command-delivery window instead: the
+        // kid is woken by FCM within seconds, and the Worker's sweep
+        // (expiresAt < now) wipes the doc 15 min after send. Tradeoff: a
+        // target offline > 15 min misses the PIN and the owner re-sends —
+        // the plaintext secret no longer sits for 26 h. The rules pin NO
+        // minimum expiresAt on /signals owner creates (verified: the owner
+        // branch checks id/target/type/status shapes only), so 15 min is
+        // rules-legal as-is.
         sendSignal(
             title = "Set new unlock PIN",
             message = message,
             type = SignalType.set_password,
             targetDeviceId = targetDeviceId,
+            ttlMs = if (pub != null) Constants.SIGNAL_TTL_MS else 15 * 60_000L,
         ).getOrThrow() // failure propagates as this command's failure
     }
 
@@ -901,6 +931,11 @@ class FirestoreRepository(
         type: SignalType,
         targetDeviceId: String,
         senderName: String? = null,
+        // v1.23.77 (deep-audit plaintext-PIN exposure): per-send doc TTL.
+        // Every existing caller keeps the 24 h default; only
+        // sendSetPinSignal's legacy plaintext branch overrides it (15 min)
+        // to bound how long a readable secret sits in the doc.
+        ttlMs: Long = Constants.SIGNAL_TTL_MS,
     ): Result<String> = runCatching {
         val uid = auth.currentUser?.uid
             ?: error("Cannot send signal: not signed in")
@@ -943,8 +978,9 @@ class FirestoreRepository(
             // behind wrote expiresAt ≈ createdAt - 24 h and the TTL cron
             // deleted LIVING commands (the SNR-4/R-6 skew class, on the
             // write side now). Falls back to the local clock before the
-            // first FCM anchor, unchanged for healthy clocks.
-            "expiresAt" to Timestamp(java.util.Date(com.signal.receiver.util.SignalClock.nowMs() + Constants.SIGNAL_TTL_MS)),
+            // first FCM anchor, unchanged for healthy clocks. The ttlMs
+            // override (v1.23.77) keeps the same Timestamp-of-Date shape.
+            "expiresAt" to Timestamp(java.util.Date(com.signal.receiver.util.SignalClock.nowMs() + ttlMs)),
         )
         // v1.23.37 (signals-path stall train): the command write is now
         // deadline-bounded (8 s — see SIGNAL_RPC_BOUND_MS) and a TIMEOUT
@@ -1277,6 +1313,18 @@ class FirestoreRepository(
                 )
                 .await()
         }
+    }.onFailure { t ->
+        // v1.23.77 (deep-audit R-4 regression, same class as
+        // boundedSignalWrite's): runCatching swallows EVERY Throwable —
+        // including the CancellationException an externally-cancelled
+        // dispatch delivers mid-write, which left the cancelled coroutine
+        // running its tail (the R-4 rule updateSignalPhotoBounded enforces
+        // a few hundred lines down). Rethrow it — but NOT withTimeout's
+        // own TimeoutCancellationException: that one IS the v1.23.73
+        // FR-01 deadline, and its intended shape stays Result.failure.
+        if (t is kotlinx.coroutines.CancellationException &&
+            t !is kotlinx.coroutines.TimeoutCancellationException
+        ) throw t
     }
 
     /**
@@ -1435,7 +1483,14 @@ class FirestoreRepository(
 
     fun observeSignalAudio(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
         // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
+        // v1.23.77 (deep-audit, SNR-1's sibling fix): value-dedup — the kid's
+        // markSignalDelivered/status writes re-run this transform and
+        // re-emitted the SAME audioBase64 the collector already decoded,
+        // and every supervised re-attach re-delivered (and re-decoded) the
+        // same ~900 KB payload. Mirrors observeSignalImages'
+        // distinctUntilChanged (v1.23.51 SNR-1) exactly.
         observeDoc(signalDocRef(signalId)) { it.getString("audioBase64") }
+            .distinctUntilChanged()
 
     // v1.23.76 (audit FR-12 sweep): updateSignalImages / updateSignalPhoto /
     // updateSignalScreenshot DELETED — zero callers since the
@@ -1702,7 +1757,13 @@ class FirestoreRepository(
     /** Sender-side live listener for a screenshot result. */
     fun observeSignalScreenshot(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
         // v1.22.5 (audit dedup): shared [observeDoc] skeleton.
+        // v1.23.77 (deep-audit, SNR-1's sibling fix): value-dedup — status/
+        // delivered marker writes re-emitted the SAME screenshotBase64 the
+        // collector already decoded, and every supervised re-attach
+        // re-delivered (and re-decoded) the same 440 KB+ payload. Mirrors
+        // observeSignalImages' distinctUntilChanged (v1.23.51 SNR-1).
         observeDoc(signalDocRef(signalId)) { it.getString("screenshotBase64") }
+            .distinctUntilChanged()
 
     suspend fun markSignalDelivered(signalId: String) = runCatching {
         // No isOnline guard — Firestore queues offline and syncs later.
@@ -1963,6 +2024,28 @@ class FirestoreRepository(
         val nextSeq: Int
             get() = synchronized(delivered) { maxSeq + 1 }
 
+        /** v1.23.77 (deep-audit middle-gap): the watermark alone can never
+         *  re-request a PERMANENTLY lost MIDDLE chunk — a stream where seq
+         *  N never landed (kid died mid-write) but N+1..M did admitted
+         *  those later seqs, pushed maxSeq past the hole, and nextSeq
+         *  (maxSeq + 1) skipped the hole forever: the starved-poller kept
+         *  fetching only the tail, so the LIVE card froze with a hole no
+         *  rescue path would fill. This returns the admitted-set's gaps
+         *  below [max] (lowest first, at most 3 — the poller's per-cycle
+         *  bridge budget) so the poller can re-fetch exactly the holes.
+         *  Int (not Long) to match the gate's seq structures. */
+        fun missingSeqs(max: Int): List<Int> = synchronized(delivered) {
+            if (maxSeq < 0) return emptyList()
+            val ceiling = minOf(max, maxSeq + 1)
+            val out = ArrayList<Int>(3)
+            var seq = 0
+            while (seq < ceiling && out.size < 3) {
+                if (seq !in delivered) out.add(seq)
+                seq++
+            }
+            out
+        }
+
         /** Feed-through ONLY unseen seqs; updates the watermark. */
         fun admit(seq: Int): Boolean = synchronized(delivered) {
             if (!delivered.add(seq)) return false
@@ -2037,6 +2120,32 @@ class FirestoreRepository(
                 if (now - lastChunkAt.get() < 3_000L) {
                     misses = 0
                     continue
+                }
+                // v1.23.77 (deep-audit middle-gap): before chasing the
+                // watermark's next seq, fill the HOLES — a permanently lost
+                // MIDDLE chunk (N missing, N+1..M admitted) is invisible to
+                // nextSeq (maxSeq + 1) and used to stay a hole in the LIVE
+                // card forever, even on this rescue path. One bridge call
+                // per missing seq (the same fetch shape as the nextSeq pull
+                // below), bounded to the gate's first 3 gaps per cycle; a
+                // permanently dead hole costs one 7 s miss per poll and the
+                // stream's honesty timer keeps the final verdict. Delivery
+                // stays seq-tagged, so a consumer holding N+1..M reorders
+                // the late N exactly like the listener's lexicographic
+                // ("c10" < "c2") arrival quirk already forces it to.
+                for (hole in chunkGate.missingSeqs(chunkGate.nextSeq)) {
+                    val refetch = runCatching {
+                        withTimeoutOrNull(7_000L) {
+                            readLiveChunkOnceViaBridge(streamSignalId, hole)
+                        }
+                    }.getOrNull()
+                    if (refetch != null) {
+                        misses = 0
+                        lastChunkAt.set(System.currentTimeMillis())
+                        if (chunkGate.admit(hole)) {
+                            onChunk(hole, refetch.first, refetch.second)
+                        }
+                    }
                 }
                 val next = chunkGate.nextSeq
                 val fetched = runCatching {
@@ -2159,10 +2268,20 @@ class FirestoreRepository(
             // indexes automatically — no composite index needed.
             // v1.23.50 (snapshot audit SN-N3): BOUNDED like
             // clearPreviousImages above — same stall class, same recovery.
+            // v1.23.77 (deep-audit, PARTIAL by design): .limit(30) — the
+            // sweep still downloads full payload docs (~900 KB audio
+            // envelopes) just to delete them, but the download is now
+            // bounded to the 30 most recent docs instead of every doc the
+            // target ever accumulated. The REAL fix needs deterministic
+            // doc-ids (owner-side tracking of sent signalIds → direct
+            // doc deletes, no query, no payload download) — a larger
+            // refactor deliberately NOT done in this round. The 26 h TTL
+            // cron still cleans whatever the limit skips.
             val snapshot = withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) {
                 fs.collection(Constants.FS_COLLECTION_SIGNALS)
                     .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
                     .whereEqualTo(Constants.FS_FIELD_TYPE, SignalType.record_audio.wire)
+                    .limit(30)
                     .get()
                     .await()
             } ?: return@runCatching
@@ -2226,10 +2345,17 @@ class FirestoreRepository(
                 // though the kid worked. Timeout = the sweep quietly skips
                 // this round (best-effort privacy cleanup — the 26 h TTL
                 // sweep and the NEXT capture's sweep still clean up).
+                // v1.23.77 (deep-audit, PARTIAL by design): .limit(30) —
+                // same rationale as clearPreviousAudio's limit (bounded
+                // payload-doc downloads; the real fix is deterministic
+                // doc-ids via owner-side sent-signalId tracking, a larger
+                // refactor deliberately not done in this round). The TTL
+                // cron still cleans whatever the limit skips.
                 val snapshot = withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) {
                     fs.collection(Constants.FS_COLLECTION_SIGNALS)
                         .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, targetDeviceId)
                         .whereEqualTo(Constants.FS_FIELD_TYPE, t.wire)
+                        .limit(30)
                         .get()
                         .await()
                 } ?: return@forEach
@@ -2833,18 +2959,35 @@ class FirestoreRepository(
      * by the did each meta carries.
      */
     suspend fun listCallRecMetas(did: String? = null): Result<List<CallRecMeta>> = runCatching {
-        val q = if (did.isNullOrBlank()) {
-            fs.collection(CallRec.FS_COLLECTION_CALL_RECS)
-        } else {
-            fs.collection(CallRec.FS_COLLECTION_CALL_RECS).whereEqualTo("did", did)
-        }
+        // v1.23.77 (deep-audit data-bill): the old whole-collection get()
+        // downloaded EVERY doc in /call_recordings — including the ~900 KB
+        // chunk bodies — and dropped chunks client-side AFTER paying for
+        // them. Metas have carried `callAt` since the collection was born
+        // (v1.23.65 — the same commit introduced createCallRecMeta, the
+        // Worker's rec-bridge meta op AND this lister; no chunk writer —
+        // app writeCallRecChunk or the Worker's chunk op — ever sets it),
+        // so a range on callAt >= 0 keeps every chunk doc OUT of the
+        // server-side result set (docs missing the field are excluded
+        // from the index). The Android Firestore SDK has no field-mask
+        // get(), so this is the only zero-chunk-download path. The did
+        // filter deliberately moved CLIENT-side: `did == X AND callAt >= 0`
+        // would need a (did, callAt) composite index that is NOT deployed
+        // (firestore.indexes.json has no call_recordings entries) and
+        // would fail the query outright, while metas are < 1 KB each —
+        // listing every device's metas and filtering locally is the cheap
+        // part of this collection. The owner-side rules pin no query shape
+        // (allow get, list: if isOwner()), so this query is rules-legal.
+        val q = fs.collection(CallRec.FS_COLLECTION_CALL_RECS)
+            .whereGreaterThanOrEqualTo("callAt", 0L)
         // v1.23.57 (full audit F-3): bounded — the MONITOR call-recording
         // card's meta load must fail honestly on a stalled channel.
         val metas = withTimeout(SIGNAL_RPC_BOUND_MS) {
             q.get().await().documents.mapNotNull { doc ->
             val recId = doc.getString("recId") ?: doc.id
-            // Chunk docs also live in this collection — skip them (no callAt).
+            // Belt-and-suspenders chunk skip (the server-side callAt range
+            // above should already exclude them) + the per-device did filter.
             if (doc.getString("status") == null && doc.get("callAt") == null) return@mapNotNull null
+            if (!did.isNullOrBlank() && doc.getString("did") != did) return@mapNotNull null
             CallRecMeta(
                 recId = recId,
                 did = doc.getString("did") ?: "",

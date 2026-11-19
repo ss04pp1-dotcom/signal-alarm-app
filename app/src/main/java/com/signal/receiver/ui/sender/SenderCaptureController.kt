@@ -210,17 +210,29 @@ internal class SenderCaptureController(
             // derived data — safe to drop here.
             runCatching { java.io.File(app.cacheDir, "temp_playback.3gp").delete() }
 
+            // v1.23.77 (deep-audit D-11): freeze the request's target — the
+            // send window is up to 10 s, and a picker switch inside it must
+            // not attach the OLD phone's observers (or sweep its cloud docs)
+            // under the NEW selection. The reports lane's requestTarget
+            // pattern (SenderReportsController), ported: the switch already
+            // cleared the state via handleTargetSwitch; a mismatched target
+            // here only clears the busy flags and stops.
+            val requestTarget = readState().targetDeviceId
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Record Audio",
                     // The duration is parsed by the receiver (SignalHandler).
                     message = "Recording ${duration}s of ambient audio",
                     type = SignalType.record_audio,
-                    targetDeviceId = readState().targetDeviceId,
+                    targetDeviceId = requestTarget,
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
             result.onSuccess { signalId ->
+                if (readState().targetDeviceId != requestTarget) {
+                    updateState { it.copy(sending = false, isRecordingAudio = false) }
+                    return@launch
+                }
                 updateState { it.copy(sending = false, resultText = "Signal sent. Waiting ${duration}s for audio to be recorded..." + unlinkedTargetNote()) }
                 // v1.23.32 (audit H-08): the old-doc cloud sweep moved here —
                 // the send succeeded, the new doc exists and is excluded, so
@@ -233,11 +245,18 @@ internal class SenderCaptureController(
                 scope.launch {
                     runCatching {
                         app.firestoreRepository.clearPreviousAudio(
-                            readState().targetDeviceId, excludeSignalId = signalId
+                            requestTarget, excludeSignalId = signalId
                         )
                     }
                 }
             }.onFailure { t ->
+                if (readState().targetDeviceId != requestTarget) {
+                    // v1.23.77 (deep-audit D-11): the picker moved mid-send —
+                    // the switch already cleared the flags; no stale failure
+                    // text under the NEW selection.
+                    updateState { it.copy(sending = false, isRecordingAudio = false) }
+                    return@launch
+                }
                 updateState { it.copy(sending = false, isError = true, isRecordingAudio = false, resultText = "Failed to send signal: ${t.message}") }
             }
         }
@@ -258,16 +277,23 @@ internal class SenderCaptureController(
             // photos actually arrive) and the cloud sweep moved to the
             // send-success path — a failed send no longer destroys the only
             // copy of the last snapshot.
+            // v1.23.77 (deep-audit D-11): frozen request target — see the
+            // audio twin above (the reports lane's requestTarget pattern).
+            val requestTarget = readState().targetDeviceId
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Take Snapshot",
                     message = "Taking stealth photos",
                     type = SignalType.snapshot,
-                    targetDeviceId = readState().targetDeviceId,
+                    targetDeviceId = requestTarget,
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             
             result.onSuccess { signalId ->
+                if (readState().targetDeviceId != requestTarget) {
+                    updateState { it.copy(sending = false, isTakingSnapshot = false) }
+                    return@launch
+                }
                 updateState { it.copy(
                     sending = false,
                     resultText = "Signal sent. Waiting for photos..." + unlinkedTargetNote(),
@@ -286,11 +312,18 @@ internal class SenderCaptureController(
                 scope.launch {
                     runCatching {
                         app.firestoreRepository.clearPreviousImages(
-                            readState().targetDeviceId, excludeSignalId = signalId
+                            requestTarget, excludeSignalId = signalId
                         )
                     }
                 }
             }.onFailure { t ->
+                if (readState().targetDeviceId != requestTarget) {
+                    // v1.23.77 (deep-audit D-11): picker moved mid-send — the
+                    // switch already cleared the flags; skip the stale failure
+                    // text under the NEW selection.
+                    updateState { it.copy(sending = false, isTakingSnapshot = false) }
+                    return@launch
+                }
                 updateState { it.copy(sending = false, isError = true, isTakingSnapshot = false, resultText = "Failed to send signal: ${t.message}") }
             }
         }
@@ -601,6 +634,13 @@ internal class SenderCaptureController(
         // (fully-stalled channel), (c) wake_nudge rounds; the observers
         // above stay attached, so the photos appear the moment it wakes.
         scope.launch(gate) {
+            // v1.23.77 (deep-audit D-11): bind this ladder's target ONCE —
+            // the nudge rounds used to re-read readState().targetDeviceId at
+            // fire time, so a picker switch that raced a round (gate cancel
+            // lands at the next suspension point, the send runs before it)
+            // pushed the OLD capture's wake nudge at the NEWLY picked phone.
+            // Every push of this ladder now uses the captured value.
+            val ladderTarget = readState().targetDeviceId
             kotlinx.coroutines.delay(PHOTO_WAIT_TIMEOUT_MS)
             if (finished.get() || stale()) return@launch
             var once = runCatching {
@@ -655,7 +695,7 @@ internal class SenderCaptureController(
                             title = "Wake nudge",
                             message = "nudge",
                             type = SignalType.wake_nudge,
-                            targetDeviceId = readState().targetDeviceId,
+                            targetDeviceId = ladderTarget,
                         )
                     }
                 }
@@ -733,16 +773,23 @@ internal class SenderCaptureController(
             // v1.23.32 (audit H-08): same relocation as the snapshot flow —
             // saveScreenshot atomically replaces the local file on arrival;
             // the old-doc cloud sweep runs after the send succeeds.
+            // v1.23.77 (deep-audit D-11): frozen request target — see the
+            // audio twin above (the reports lane's requestTarget pattern).
+            val requestTarget = readState().targetDeviceId
             val result = kotlinx.coroutines.withTimeoutOrNull(10000L) {
                 app.firestoreRepository.sendSignal(
                     title = "Take Screenshot",
                     message = "Capturing the screen",
                     type = SignalType.screenshot,
-                    targetDeviceId = readState().targetDeviceId,
+                    targetDeviceId = requestTarget,
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
             result.onSuccess { signalId ->
+                if (readState().targetDeviceId != requestTarget) {
+                    updateState { it.copy(sending = false, isTakingScreenshot = false) }
+                    return@launch
+                }
                 updateState { it.copy(
                     sending = false,
                     resultText = "Signal sent. Waiting for screenshot..." + unlinkedTargetNote(),
@@ -754,11 +801,18 @@ internal class SenderCaptureController(
                 scope.launch {
                     runCatching {
                         app.firestoreRepository.clearPreviousImages(
-                            readState().targetDeviceId, excludeSignalId = signalId
+                            requestTarget, excludeSignalId = signalId
                         )
                     }
                 }
             }.onFailure { t ->
+                if (readState().targetDeviceId != requestTarget) {
+                    // v1.23.77 (deep-audit D-11): picker moved mid-send — the
+                    // switch already cleared the flags; skip the stale failure
+                    // text under the NEW selection.
+                    updateState { it.copy(sending = false, isTakingScreenshot = false) }
+                    return@launch
+                }
                 updateState { it.copy(sending = false, isError = true, isTakingScreenshot = false, resultText = "Failed to send signal: ${t.message}") }
             }
         }
@@ -883,6 +937,9 @@ internal class SenderCaptureController(
         // naming a kid-side failure reason when the doc carries one (a
         // starved listener missed that too).
         scope.launch(gate) {
+            // v1.23.77 (deep-audit D-11): bind this ladder's target ONCE —
+            // see the photo ceiling's twin above.
+            val ladderTarget = readState().targetDeviceId
             kotlinx.coroutines.delay(SCREENSHOT_WAIT_TIMEOUT_MS)
             if (finished.get() || stale()) return@launch
             var once = runCatching {
@@ -943,7 +1000,7 @@ internal class SenderCaptureController(
                             title = "Wake nudge",
                             message = "nudge",
                             type = SignalType.wake_nudge,
-                            targetDeviceId = readState().targetDeviceId,
+                            targetDeviceId = ladderTarget,
                         )
                     }
                 }
@@ -1081,6 +1138,9 @@ internal class SenderCaptureController(
         // capture observer still without it (see the photo block above
         // for the full field-shape story).
         scope.launch(gate) {
+            // v1.23.77 (deep-audit D-11): bind this ladder's target ONCE —
+            // see the photo ceiling's twin above.
+            val ladderTarget = readState().targetDeviceId
             kotlinx.coroutines.delay(durationSec * 1000L + 60_000L)
             if (finished.get() || stale()) return@launch
             var once = runCatching {
@@ -1120,7 +1180,7 @@ internal class SenderCaptureController(
                             title = "Wake nudge",
                             message = "nudge",
                             type = SignalType.wake_nudge,
-                            targetDeviceId = readState().targetDeviceId,
+                            targetDeviceId = ladderTarget,
                         )
                     }
                 }

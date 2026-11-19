@@ -250,10 +250,21 @@ class NotificationHelper(
         // v1.23.57 (full audit K-5): the old 0x6000 modulus was WRONG —
         // 0x1000 + 0xFFE + 0x5FFF = 0x7FFD walks right over
         // NID_ALARM_FOREGROUND (0x7001) / NID_TEST_NOTIFICATION (0x7002) /
-        // NID_PERMISSION_ALERT (0x7003). 0x2000 keeps the ceiling at
-        // 0x3FFD, safely below every fixed range (8,192 ids per hash slot
-        // still cycle — the same practical uniqueness as before).
-        return Constants.NID_MESSAGE_BASE + (positive % 0x0FFF) + (counter.getAndIncrement() % 0x2000)
+        // NID_PERMISSION_ALERT (0x7003). The ceiling must stay below 0x7001.
+        // v1.23.77 (deep-audit D-12): the K-5 fix used ADDITIVE spacing
+        // (hash + counter), which collides across DISTINCT signals — any
+        // (h1 + c1 == h2 + c2) pair, e.g. hash-slot 100/counter 50 vs
+        // 120/30 — overwriting one live message with another. Multiplicative
+        // spacing gives every (hash slot, counter slot) PAIR its own id:
+        // a collision now requires the same hash slot AND the same counter
+        // slot. The literal 0x2000 multiplier cannot fit under 0x7001
+        // (0x0FFF * 0x2000 ≈ 33.5 M, straight through the fixed ranges), so
+        // the counter slot count is the space that remains: 0x0FFF hash
+        // slots x 6 counter slots = 0x5FF6 ids, ceiling
+        // 0x1000 + 0xFFE*6 + 5 = 0x6FF9 < 0x7001 — the K-5 guarantee holds.
+        return Constants.NID_MESSAGE_BASE +
+            (positive % 0x0FFF) * 6 +
+            (counter.getAndIncrement() % 6)
     }
 
     /** Quickly check the high-level intent permission (used by UI). */

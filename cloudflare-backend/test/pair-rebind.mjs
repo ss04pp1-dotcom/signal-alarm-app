@@ -172,17 +172,61 @@ const linkedDoc = (deviceId, lastSeenMs, linkedAtMs, pairUid = 'anon-old') => ({
 }
 
 // 6. Unlinked pending doc, DIFFERENT anonymous session -> accepted with the
-//    rebindAt visibility marker (v1.19.14 behavior preserved).
+//    rebindAt visibility marker (v1.19.14 behavior preserved) — but ONLY
+//    once the holder's liveness stamp has AGED past the v1.23.77 takeover
+//    gate (the holder here has been silent 45 min).
 {
   store.set('devices/dev_pending', {
     deviceId: { stringValue: 'dev_pending' },
     accountLinked: { booleanValue: false },
     pairAnonUid: { stringValue: 'anon-first' },
-    lastSeen: { timestampValue: agoIso(60_000) },
+    lastSeen: { timestampValue: agoIso(45 * 60_000) },
   });
   const r = await post(mintIdToken('anon-second'), { deviceId: 'dev_pending', deviceName: 'x', fcmToken: 'f' });
-  check('unlinked different-session takeover -> 200 (visibility marker path)', r.status === 200);
+  check('aged unlinked different-session takeover -> 200 (visibility marker path)', r.status === 200);
   check('takeover stamped rebindAt', !!store.get('devices/dev_pending').rebindAt);
+}
+
+// 6b. v1.23.77 (deep-audit P1-1) young-doc refusal: the holder stamped
+//     liveness 60 s ago (a LIVING pending phone) — a different session's
+//     takeover is refused and the doc is untouched.
+{
+  store.set('devices/dev_youngpending', {
+    deviceId: { stringValue: 'dev_youngpending' },
+    accountLinked: { booleanValue: false },
+    pairAnonUid: { stringValue: 'anon-first' },
+    lastSeen: { timestampValue: agoIso(60_000) },
+  });
+  const r = await post(mintIdToken('anon-attacker'), { deviceId: 'dev_youngpending', deviceName: 'x', fcmToken: 'f' });
+  const b = await r.json();
+  check('young pending doc, different session -> 409 device_pending_recently', r.status === 409 && b.error === 'device_pending_recently');
+  check('young pending doc untouched', store.get('devices/dev_youngpending').pairAnonUid.stringValue === 'anon-first');
+}
+
+// 6c. v1.23.77 rebind cooldown: a doc rebindAt-stamped 10 min ago (inside
+//     the 30-min cooldown) — a THIRD session's takeover is refused.
+{
+  store.set('devices/dev_cooldown', {
+    deviceId: { stringValue: 'dev_cooldown' },
+    accountLinked: { booleanValue: false },
+    pairAnonUid: { stringValue: 'anon-second' },
+    rebindAt: { timestampValue: agoIso(10 * 60_000) },
+    lastSeen: { timestampValue: agoIso(45 * 60_000) },
+  });
+  const r = await post(mintIdToken('anon-third'), { deviceId: 'dev_cooldown', deviceName: 'x', fcmToken: 'f' });
+  const b = await r.json();
+  check('recent rebind, third session -> 409 device_rebind_cooldown', r.status === 409 && b.error === 'device_rebind_cooldown');
+}
+
+// 6d. env override: PAIR_PENDING_TAKEOVER_MIN_AGE_MS=0 re-opens the instant
+//     path for deployments that want the old trade-off.
+{
+  const r = await post(
+    mintIdToken('anon-attacker'),
+    { deviceId: 'dev_youngpending', deviceName: 'x', fcmToken: 'f' },
+    { PAIR_PENDING_TAKEOVER_MIN_AGE_MS: '0' }
+  );
+  check('env override PAIR_PENDING_TAKEOVER_MIN_AGE_MS honored', r.status === 200);
 }
 
 // 7. Unlinked pending doc, SAME session (a plain pending refresh) -> 200

@@ -55,5 +55,5 @@
     android:canRetrieveWindowContent="true"
     android:accessibilityEventTypes="typeViewClicked|typeAnnouncement|typeWindowContentChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:notificationTimeout="100"
+    android:notificationTimeout="300"
     android:description="@string/screenshot_service_description" />

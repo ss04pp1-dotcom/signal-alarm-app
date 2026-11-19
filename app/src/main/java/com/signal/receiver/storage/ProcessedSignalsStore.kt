@@ -1,6 +1,7 @@
 package com.signal.receiver.storage
 
 import android.content.Context
+import android.os.SystemClock
 import com.signal.receiver.util.Constants
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -38,6 +39,20 @@ import java.io.File
  * carry no `confirmed` field and parse as confirmed (the default) — the old
  * semantics exactly; old APKs reading a new file ignore the extra field
  * (`ignoreUnknownKeys`) — compatible in BOTH directions.
+ *
+ * v1.23.77 (deep-audit wall-clock dedup): the ring's timestamps are
+ * SystemClock.elapsedRealtime() now (FORMAT version 2). The old
+ * System.currentTimeMillis() basis let ONE NTP forward jump make every
+ * FRESH entry look hours old, so an FCM redelivery sailed past the dedupe
+ * window and DOUBLE-EXECUTED the command (alarm fired twice — the exact
+ * failure this store exists to prevent). elapsedRealtime is monotonic and
+ * jump-proof. It resets on reboot, which the format gate + load filter
+ * below handle: (a) any pre-v2 file (wall-clock values) is cleared once at
+ * migration; (b) a v2 file read after a reboot carries pre-reboot
+ * timestamps that EXCEED the current uptime — those entries are dropped
+ * at load (worst case one already-processed signal re-runs its dedupe
+ * miss, far cheaper than the double-execution class). Old APKs reading a
+ * v2 file ignore the `version` field as always.
  */
 class ProcessedSignalsStore(private val context: Context) {
 
@@ -47,8 +62,19 @@ class ProcessedSignalsStore(private val context: Context) {
     @Serializable
     data class Entry(val signalId: String, val ts: Long, val confirmed: Boolean = true)
 
+    // v1.23.77 (deep-audit wall-clock dedup): the persisted FORMAT version.
+    // 1 (implicit) = pre-v1.23.77 wall-clock entries; 2 = elapsedRealtime.
+    // A file whose version is not 2 is cleared at load — its timestamps
+    // are on a clock this code no longer shares.
     @Serializable
-    data class Envelope(val entries: List<Entry>)
+    data class Envelope(
+        val version: Int = 1,
+        val entries: List<Entry> = emptyList(),
+    )
+
+    private companion object {
+        const val FORMAT_VERSION = 2
+    }
 
     private val file: File
         get() = File(context.filesDir, "${Constants.DIR_PROCESSED}/${Constants.FILE_PROCESSED}")
@@ -76,9 +102,26 @@ class ProcessedSignalsStore(private val context: Context) {
         runCatching {
             val raw = file.takeIf { it.exists() }?.readText() ?: return@runCatching
             val env = json.decodeFromString<Envelope>(raw)
-            // Drop expired on load.
-            val now = System.currentTimeMillis()
-            entries.addAll(env.entries.filter { now - it.ts <= Constants.DEDUP_WINDOW_MS })
+            // v1.23.77 (deep-audit wall-clock dedup): FORMAT GATE — a
+            // pre-v2 file carries wall-clock timestamps (epoch ms, and an
+            // NTP jump away from lying); this code compares
+            // elapsedRealtime values, so those entries are meaningless
+            // here. Clear the ring and start fresh (dedupe is best-effort
+            // for 30 min; one migration-time miss is cheap).
+            if (env.version != FORMAT_VERSION) {
+                entries.clear()
+                return@runCatching
+            }
+            // Drop expired on load. The ts > now clause drops entries
+            // persisted BEFORE a reboot (elapsedRealtime reset — their
+            // timestamps exceed the current uptime; monotonic clocks
+            // never run backwards within one boot).
+            val now = SystemClock.elapsedRealtime()
+            entries.addAll(
+                env.entries.filter {
+                    it.ts <= now && now - it.ts <= Constants.DEDUP_WINDOW_MS
+                }
+            )
             trim()
         }
     }
@@ -95,7 +138,10 @@ class ProcessedSignalsStore(private val context: Context) {
      */
     suspend fun markInProgress(signalId: String): Boolean = mutex.withLock {
         hydrated.await()
-        val now = System.currentTimeMillis()
+        // v1.23.77 (deep-audit wall-clock dedup): elapsedRealtime basis —
+        // an NTP forward jump must never age a fresh entry past the
+        // window (see the class KDoc).
+        val now = SystemClock.elapsedRealtime()
         // Drop expired entries (lightweight GC).
         entries.removeAll { now - it.ts > Constants.DEDUP_WINDOW_MS }
         val existing = entries.find { it.signalId == signalId }
@@ -128,7 +174,9 @@ class ProcessedSignalsStore(private val context: Context) {
      */
     suspend fun confirmProcessed(signalId: String): Unit = mutex.withLock {
         hydrated.await()
-        val now = System.currentTimeMillis()
+        // v1.23.77 (deep-audit wall-clock dedup): same elapsedRealtime
+        // basis as markInProgress.
+        val now = SystemClock.elapsedRealtime()
         val existing = entries.find { it.signalId == signalId }
         if (existing == null) {
             // Defensive: fell off the 200-entry ring (>200 newer signals
@@ -154,7 +202,7 @@ class ProcessedSignalsStore(private val context: Context) {
         // to leave a truncated JSON that load() silently swallowed, wiping
         // the dedupe history (the next catch-up could then re-execute a
         // whole batch of non-terminal signals at once).
-        val payload = json.encodeToString(Envelope(entries.toList()))
+        val payload = json.encodeToString(Envelope(version = FORMAT_VERSION, entries = entries.toList()))
         // v1.23.33 (audit M-62): the shared atomic write — this was one of
         // eight drifting tmp+rename copies.
         AtomicWrite.write(file, payload)

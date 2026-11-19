@@ -170,6 +170,19 @@ class CameraService : LifecycleService() {
      *  its wait ceiling. */
     @Volatile private var activeSignalId: String? = null
 
+    /**
+     *  v1.23.77 (deep-audit D-14): PHOTO UPLOADS of the active capture that
+     *  are still in flight (front / late-front / back launch sites below
+     *  increment synchronously, each upload's finally decrements — the same
+     *  balanced-counter discipline as [pendingOps], but photo-specific:
+     *  pendingOps also counts the lens phase and the marker op, so it can
+     *  never answer "are photos on the wire right now?"). A counter, not
+     *  the suggested boolean: a cancel that lands BEFORE the marker op is
+     *  queued leaves a boolean latched true forever, and every later
+     *  replacement would silently skip its honest failure write.
+     */
+    private val photosInFlight = java.util.concurrent.atomic.AtomicInteger(0)
+
     /** v1.21.5: the owner asked for a NEWER camera command — this capture
      *  steps aside (the same semantics the owner's STOP button would have
      *  produced for the OLD signal). Photos already uploaded stay (the
@@ -177,7 +190,24 @@ class CameraService : LifecycleService() {
      *  marker is replaced by an honest failure write. */
     private fun stopForReplacement() {
         val sid = activeSignalId
-        if (sid != null) reportFailure(sid, "camera_replaced_by_newer_command")
+        // v1.23.77 (deep-audit D-14): only write the replacement failure
+        // when NO photo upload is on the wire. The old unconditional write
+        // raced the uploads' own terminal writes — the marker op (or the
+        // owner's grace ladder) could still land a photoSetComplete/
+        // delivered verdict on top of a "failed" status for the SAME
+        // signal: two terminal writes, winner undefined. When photos ARE in
+        // flight their own completion/failure writes decide the outcome (and
+        // the owner's old-kid grace ladder finalizes with whatever arrived);
+        // skipping the failure write here is the honest choice.
+        if (sid != null && photosInFlight.get() == 0) {
+            reportFailure(sid, "camera_replaced_by_newer_command")
+        } else if (sid != null) {
+            Log.i(
+                TAG,
+                "stopForReplacement: photo upload in flight — leaving the " +
+                    "verdict to the upload path for $sid"
+            )
+        }
         // v1.23.12 (audit 7): cancel the LENS LADDER only, and let pendingOps
         // own the stop. The old direct stopSelfClean() bypassed the drain:
         // a front/back upload still in flight lost its foreground service +
@@ -327,10 +357,12 @@ class CameraService : LifecycleService() {
             // dozed mid-upload and photos arrived late or never.
             var frontUploadJob = front?.let { photo ->
                 opsEnter()
+                photosInFlight.incrementAndGet() // v1.23.77 (deep-audit D-14)
                 app.appScope.launch {
                     try {
                         frontKind = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo)
                     } finally {
+                        photosInFlight.decrementAndGet() // v1.23.77 (deep-audit D-14)
                         opsLeave()
                     }
                 }
@@ -385,10 +417,12 @@ class CameraService : LifecycleService() {
             val lateFront = front
             if (lateFront != null && frontUploadJob == null) {
                 opsEnter() // v1.22.14 (audit A1): synchronous — see front upload above
+                photosInFlight.incrementAndGet() // v1.23.77 (deep-audit D-14)
                 frontUploadJob = app.appScope.launch {
                     try {
                         frontKind = uploadPhotoWithRetry(app, signalId, "frontImageBase64", lateFront)
                     } finally {
+                        photosInFlight.decrementAndGet() // v1.23.77 (deep-audit D-14)
                         opsLeave()
                     }
                 }
@@ -416,11 +450,13 @@ class CameraService : LifecycleService() {
             // total wall time is unchanged.
             val backUploadJob = back?.let { photo ->
                 opsEnter() // v1.22.14 (audit A1): synchronous — see front upload above
+                photosInFlight.incrementAndGet() // v1.23.77 (deep-audit D-14)
                 app.appScope.launch {
                     try {
                         frontUploadJob?.join()
                         backKind = uploadPhotoWithRetry(app, signalId, "backImageBase64", photo)
                     } finally {
+                        photosInFlight.decrementAndGet() // v1.23.77 (deep-audit D-14)
                         opsLeave()
                     }
                 }
@@ -902,6 +938,23 @@ class CameraService : LifecycleService() {
                             return
                         }
                         SignalApp.get(this@CameraService).appScope.launch {
+                            // v1.23.77 (deep-audit D-14): the shot can land
+                            // AFTER the capture was abandoned (a replacement
+                            // command / teardown cancelled the job this
+                            // continuation belongs to). The resume guards below
+                            // already no-op on a dead cont, but the full-sensor
+                            // decode/rotate/JPEG-encode pipeline would still
+                            // run on the app scope for nothing. Skip it the
+                            // same way the siblings check cont.isActive (the
+                            // ImageProxy itself is already closed above, so
+                            // there is no bitmap left to release here).
+                            if (!cont.isActive) {
+                                Log.i(
+                                    TAG,
+                                    "Shot arrived after the capture was abandoned — skipping the compress"
+                                )
+                                return@launch
+                            }
                             val b64 = runCatching { compressToBase64(bytes, rotation) }
                                 .onFailure { Log.e(TAG, "Frame decode failed", it) }
                                 .getOrNull()

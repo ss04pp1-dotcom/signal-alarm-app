@@ -70,15 +70,23 @@ class DimWakeActivity : ComponentActivity() {
 
         /** v1.21.6: true while an instance is actually on screen — lets
          *  callers avoid stacking a second activity on a live one (the
-         *  live-screen frame cadence re-enters the wake path ~1x/second). */
-        @Volatile
-        var isUp = false
-            private set
+         *  live-screen frame cadence re-enters the wake path ~1x/second).
+         *  v1.23.77 (deep-audit D-13): a plain static boolean corrupted when
+         *  multiple standard-launchMode instances stacked — the FIRST
+         * instance's onDestroy cleared it while another was still up, and
+         * callers stacked yet another dim activity on a live one. A refcount
+         * keeps it honest: isUp is true while ANY instance lives. (Launch
+         *  mode deliberately unchanged — CameraService's flow depends on
+         *  the current stacking behavior.) */
+        private val instanceCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val isUp: Boolean
+            get() = instanceCount.get() > 0
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        isUp = true
+        instanceCount.incrementAndGet()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -203,7 +211,7 @@ class DimWakeActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        isUp = false
+        instanceCount.decrementAndGet()
         super.onDestroy()
     }
 }

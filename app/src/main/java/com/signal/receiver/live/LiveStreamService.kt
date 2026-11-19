@@ -163,7 +163,17 @@ class LiveStreamService : LifecycleService() {
             // v1.23.72 (mic handover): now reports whether a stream was
             // actually displaced — the caller needs that to decide the settle
             // (a displaced stream releases its mic/camera asynchronously).
-            if (svc.currentKind == kindOfUse) {
+            // v1.23.77 (deep-audit B-1a): liveness too. currentKind used to
+            // stay set through the whole 4-minute warm-hold after the stream
+            // died (it was only ever overwritten by the NEXT start), so a
+            // realtime session starting in that window was told "displaced"
+            // for a corpse and stopFromRemote(0L) fired a run-time-latched
+            // stop that could kill a just-started successor stream. The
+            // kind is now cleared in the stream's own finally (below, in
+            // runStream), and this check also demands a LIVE streamJob —
+            // the belt for the tiny window between the coroutine completing
+            // and its finally's clear landing.
+            if (svc.currentKind == kindOfUse && svc.streamJob?.isActive == true) {
                 svc.stopFromRemote(0L)
                 return true
             }
@@ -475,6 +485,14 @@ class LiveStreamService : LifecycleService() {
             // on this flag can go dark again. Generation-guarded so an OLD
             // stream's finally never darkens a NEWER stream's window.
             if (generation.get() == myGen) captureActive.value = false
+            // v1.23.77 (deep-audit B-1a): the stream that owned
+            // [currentKind] is over — clear it so the companion's
+            // stopIfRunningKindUses stops reporting the 4-minute warm-hold
+            // corpse as a displaceable stream (and stops firing the
+            // stopFromRemote that could kill a just-started successor).
+            // Same generation guard as its siblings: a REPLACED stream's
+            // finally must never clobber the successor's kind.
+            if (generation.get() == myGen) currentKind = null
             // v1.10.8: end-of-stream hygiene (late chunk sweep +
             // warm-hold) instead of a hard immediate stopSelfClean().
             scheduleEndOfStream(signalId, myGen)
@@ -1135,6 +1153,24 @@ class LiveStreamService : LifecycleService() {
     // ---------------------------------------------------------------- misc
 
     fun stopFromRemote(stopCreatedAtMs: Long = 0L) {
+        // v1.23.77 (deep-audit B-1b): capture the TARGET generation at
+        // CALL time. The old body latched
+        // stopRequestedGen.set(generation.get()) at RUN time inside
+        // Dispatchers.Default — a body delayed past a newer
+        // onStartCommand read the SUCCESSOR's generation, recorded it, and
+        // then cancelled the just-started stream: a stop aimed at the old
+        // stream killing its replacement.
+        //
+        // LV-1 (v1.23.52) assignment-window case PRESERVED both ways: a
+        // stop whose call reads the generation AFTER a start's increment
+        // latches that NEW generation, so the start's post-assignment
+        // re-check (stopRequestedGen.get() >= myGen) still kills the
+        // zombie the stop meant to stop; and a start landing inside THIS
+        // stop's call->run window bumps the generation past targetGen, so
+        // that start's re-check sees stopRequestedGen == targetGen (old)
+        // < its own generation and proceeds safely while this body skips
+        // below.
+        val targetGen = generation.get()
         lifecycleScope.launch(Dispatchers.Default) {
             // v1.10.8 stale-stop guard: a STOP whose signal was created
             // BEFORE this stream's signal was created belongs to an OLDER
@@ -1153,7 +1189,15 @@ class LiveStreamService : LifecycleService() {
             // cancelling — a start command concurrently inside its
             // assignment window must see this on its post-assignment
             // re-check or the just-launched stream becomes a zombie.
-            stopRequestedGen.set(generation.get())
+            // v1.23.77 (B-1b): the latch records the CALL-time
+            // generation, never whatever is current at run time.
+            stopRequestedGen.set(targetGen)
+            // v1.23.77 (deep-audit B-1b): a successor stream that already
+            // started (the generation moved past targetGen) must NOT be
+            // cancelled by a stop that targeted the old stream — the
+            // successor's own start already replaced whatever this stop
+            // was aimed at.
+            if (generation.get() != targetGen) return@launch
             stopStreamInternally()
         }
     }

@@ -267,6 +267,23 @@ class RealtimeService : LifecycleService() {
     @Volatile private var controlDimWakeLock: PowerManager.WakeLock? = null
 
     /**
+     * v1.23.77 (deep-audit B-7): the control display lock's monitor.
+     * [takeControlDisplayLock]'s release-null-create-acquire sequence and
+     * every controlDimWakeLock release (the control session's teardown,
+     * onDestroy) used to run unsynchronized across three threads — the
+     * session IO coroutine, the D2 power renewer and the a11y main thread
+     * (brightenControlDisplay). The leak interleave: the taker releases
+     * the old lock and is preempted before assigning the freshly-acquired
+     * one while a releaser passes through and nulls the field — the taker
+     * then assigns its NEW, HELD SCREEN_BRIGHT wake lock into the field
+     * of an already-ended session, and nobody ever releases it (the
+     * display glows on for up to RT_LOCK_WINDOW_MS = 5 min). The whole
+     * release→create→acquire→assign sequence and every release now hold
+     * this one monitor, so a release can never land mid-take.
+     */
+    private val controlLockGuard = Any()
+
+    /**
      * v1.23.53 (RT-B) / v1.23.64: which display level the control session's
      * lock is currently holding — TRUE is the session default since
      * v1.23.64 (the owner's rule: the kid sees an ordinary phone), FALSE is
@@ -555,6 +572,19 @@ class RealtimeService : LifecycleService() {
                     engine = null
                     engineScope?.cancel()
                     engineScope = null
+                    // v1.23.77 (deep-audit B-1c, the LiveStreamService
+                    // currentKind twin): runningKind used to survive until
+                    // stopSelfClean/onDestroy — i.e. through the whole
+                    // 4-minute warm-hold — so LiveStreamService's
+                    // stopIfRunningKindUses kept reporting this dead
+                    // session as a displaceable one (and fired a
+                    // stopFromRemote at a successor). Clear it the moment
+                    // THIS session's engine is retired; the generation
+                    // guard keeps a REPLACED session's finally from
+                    // clobbering the successor's kind. stopSelfClean /
+                    // onDestroy keep their clears as the belt-and-braces
+                    // they always were.
+                    runningKind = null
                     releaseWakeLock()
                     scheduleWarmHold()
                 } else {
@@ -583,6 +613,18 @@ class RealtimeService : LifecycleService() {
         // coroutine is recorded (SURVIVED) instead of killing the kid's
         // process mid-monitoring.
         val eScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CrashGuard.handler)
+        // v1.23.77 (deep-audit B-9): a REPLACED session leaks its engine
+        // scope. The takeover path works like this: the old sessionJob's
+        // finally skips its engineScope?.cancel() (generation mismatch —
+        // the new session already bumped it), so the field still points
+        // at the OLD scope when THIS runSession assigns over it — and
+        // nothing ever cancelled it (diag writes and listener hops kept
+        // running for a session that was gone). Cancel whatever the field
+        // holds before taking it over. On a NORMAL start the field is
+        // null (the previous session's finally cleaned it) and this is a
+        // no-op — the cancel only ever fires at the takeover point it
+        // belongs to.
+        engineScope?.cancel()
         engineScope = eScope
         val applied = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
@@ -2058,10 +2100,31 @@ class RealtimeService : LifecycleService() {
                 // v1.20.3: clear applied candidates + re-feed already-seen
                 // owner candidates so the proactive relay-only engine gets them.
                 applied.clear()
-                val eng2 = buildEngine(true, servers).also { it.start() }
-                currentEngine.set(eng2)
-                ownerCandidatesSeen.forEach { c ->
-                    if (applied.add(c)) eng2.onRemoteCandidate(c)
+                // v1.23.77 (deep-audit B-8): this proactive-retry build is
+                // the FAILED-callback twin's unguarded sibling — the twin
+                // (the "failed" relay-retry branch above) got its
+                // runCatching in v1.23.69 because buildEngine constructs a
+                // WHOLE RealtimeEngine (EglBase.create() throws exactly
+                // when the dying attempt-1 engine's own EGL release is
+                // still in flight). Here any throw escaped into the
+                // session coroutine as an unexplained crash that also
+                // skipped the honest "attempt 2 could not build" verdict.
+                // Same guard + same honest diag shape the twin has.
+                runCatching {
+                    val eng2 = buildEngine(true, servers).also { it.start() }
+                    currentEngine.set(eng2)
+                    ownerCandidatesSeen.forEach { c ->
+                        if (applied.add(c)) eng2.onRemoteCandidate(c)
+                    }
+                }.onFailure {
+                    Log.e(TAG, "proactive relay-only retry build failed", it)
+                    diag(
+                        "attempt 2 (relay-only) could not build: " +
+                            (it.message ?: it.javaClass.simpleName)
+                    )
+                    eScope.launch {
+                        runCatching { RealtimeSignaling.setStatusResilient(sessionId, "failed") }
+                    }
                 }
             }
 
@@ -2212,8 +2275,13 @@ class RealtimeService : LifecycleService() {
                 val newOwnerIsControl = runningKind == KIND_CONTROL
                 if (currentSessionId == sessionId || !newOwnerIsControl) {
                     controlDimAwake.value = false
-                    runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
-                    controlDimWakeLock = null
+                    // v1.23.77 (deep-audit B-7): the release rides the same
+                    // monitor as the taker — it can no longer interleave
+                    // mid-take and orphan a freshly-acquired lock.
+                    synchronized(controlLockGuard) {
+                        runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
+                        controlDimWakeLock = null
+                    }
                     // v1.23.64: the dim CHOICE resets with the session —
                     // the next session starts at the owner-ruled normal
                     // brightness, never inheriting this one's DIM.
@@ -2464,8 +2532,13 @@ class RealtimeService : LifecycleService() {
         // clearing an already-false flag are harmless no-ops, and the
         // rare overlap with a superseding session is bounded by that
         // session's 10.5-minute DimWake cap either way.
-        runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
-        controlDimWakeLock = null
+        // v1.23.77 (deep-audit B-7): this safety-net release holds the
+        // control lock's monitor too — a release must never interleave
+        // mid-take (see [controlLockGuard]).
+        synchronized(controlLockGuard) {
+            runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
+            controlDimWakeLock = null
+        }
         controlDimAwake.value = false
         releaseWakeLock()
         super.onDestroy()
@@ -2605,24 +2678,32 @@ class RealtimeService : LifecycleService() {
     @Suppress("DEPRECATION") // SCREEN_BRIGHT / SCREEN_DIM: still the one
     // service-side way to hold the display at a chosen level.
     private fun takeControlDisplayLock() {
-        val pm = getSystemService<PowerManager>() ?: return
-        runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
-        controlDimWakeLock = null
-        controlDimWakeLock = (
-            if (controlDisplayBright) {
-                pm.newWakeLock(
-                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
-                        PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                    "SignalReceiver::RtControlBright",
-                )
-            } else {
-                pm.newWakeLock(
-                    PowerManager.SCREEN_DIM_WAKE_LOCK or
-                        PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                    "SignalReceiver::RtControlDim",
-                )
-            }
-            ).also { it.acquire(Realtime.RT_LOCK_WINDOW_MS) }
+        // v1.23.77 (deep-audit B-7): the whole body is atomic on
+        // [controlLockGuard] — the release-null-create-acquire sequence
+        // must never interleave with the session teardown's or onDestroy's
+        // release (see the field's own comment for the leaked-lock shape).
+        // synchronized is inline, so the early `return` below still leaves
+        // this function cleanly.
+        synchronized(controlLockGuard) {
+            val pm = getSystemService<PowerManager>() ?: return
+            runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
+            controlDimWakeLock = null
+            controlDimWakeLock = (
+                if (controlDisplayBright) {
+                    pm.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                            PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                        "SignalReceiver::RtControlBright",
+                    )
+                } else {
+                    pm.newWakeLock(
+                        PowerManager.SCREEN_DIM_WAKE_LOCK or
+                            PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                        "SignalReceiver::RtControlDim",
+                    )
+                }
+                ).also { it.acquire(Realtime.RT_LOCK_WINDOW_MS) }
+        }
     }
 
     /** LOW_LATENCY on Android 10+; the deprecated HIGH_PERF below. */

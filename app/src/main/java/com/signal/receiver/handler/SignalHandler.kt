@@ -151,9 +151,31 @@ object SignalHandler {
      * Owner-chosen ambient-audio duration, encoded by the sender in the
      * message ("Recording 45s of ambient audio") and parsed here. Falls back
      * to the 10 s default for anything unparseable — old senders keep working.
+     *
+     * v1.23.77 (deep-audit duration prose): STRUCTURED-FIRST. There is no
+     * durationSec field on the signal doc end-to-end (the sender's
+     * sendSignal payload carries only title/message/type/target — the
+     * duration lives solely in this prose), so the closest thing to a
+     * structured field is the sender's CANONICAL phrase, matched exactly
+     * first. The old loose `(\d{1,3})\s*s` scanned ANY prose — a custom
+     * note like "wait 300s?" read 300 s out of mid-sentence. The fallback
+     * regex now requires the number-s to be a WHOLE TRAILING segment of
+     * the message, so mid-prose digits no longer parse; anything the
+     * canonical phrase misses (old/odd senders) lands on the 10 s default,
+     * which the sender UI already treats as the safe answer.
      */
     private fun parseAudioDurationSec(message: String): Int? {
-        val m = Regex("(\\d{1,3})\\s*s").find(message) ?: return null
+        // The sender writes exactly "Recording <N>s of ambient audio"
+        // (SenderCaptureController) — match the canonical shape first.
+        val canonical = Regex(
+            "Recording\\s+(\\d{1,3})\\s*s\\s+of\\s+ambient\\s+audio",
+            RegexOption.IGNORE_CASE,
+        ).find(message)
+        if (canonical != null) {
+            return canonical.groupValues[1].toIntOrNull()?.takeIf { it in 1..999 }
+        }
+        // Legacy/custom messages: only a trailing "<N>s" segment counts.
+        val m = Regex("(\\d{1,3})\\s*s\\s*$").find(message.trim()) ?: return null
         return m.groupValues[1].toIntOrNull()?.takeIf { it in 1..999 }
     }
 
@@ -280,9 +302,39 @@ object SignalHandler {
                 //   "live"  -> live-only  (Stop live broadcast)
                 //   neither -> stop everything (old behavior; also what an
                 //              old owner app's untagged stop still means)
-                val scopeText = (signal.title + " " + signal.message).lowercase()
-                val alarmOnly = scopeText.contains("alarm")
-                val liveOnly = !alarmOnly && scopeText.contains("live")
+                // v1.23.77 (deep-audit STOP scope): STRUCTURED-FIRST. The
+                // keyword scan below used to read title+message as ONE
+                // prose blob, so any custom note merely MENTIONING "alarm"
+                // silently scoped the stop alarm-only (LIVE kept running).
+                // The sender writes exactly two canonical titles — "Stop"
+                // (the STOP ALARM button + the identify-ring auto-stop, both
+                // alarm-scope by construction) and "Stop live" (live-scope)
+                // — so a canonical title now decides its scope outright and
+                // the contains() heuristic survives ONLY for custom/legacy
+                // titles. Tradeoff, documented: a legacy "Stop"-titled doc
+                // with NO scope keyword used to mean stop-everything; it now
+                // resolves alarm-only — correct for the alarm-stop button
+                // every known sender of that title is, and untagged CUSTOM
+                // titles keep the old stop-everything default.
+                val titleLower = signal.title.trim().lowercase()
+                val alarmOnly: Boolean
+                val liveOnly: Boolean
+                when (titleLower) {
+                    "stop" -> {
+                        alarmOnly = true
+                        liveOnly = false
+                    }
+                    "stop live" -> {
+                        alarmOnly = false
+                        liveOnly = true
+                    }
+                    else -> {
+                        // Custom/legacy titles: the v1.22.27 keyword heuristic.
+                        val scopeText = (signal.title + " " + signal.message).lowercase()
+                        alarmOnly = scopeText.contains("alarm")
+                        liveOnly = !alarmOnly && scopeText.contains("live")
+                    }
+                }
                 if (!liveOnly) {
                     // v1.7.5: on Android 12+ a direct background foreground-
                     // service start throws

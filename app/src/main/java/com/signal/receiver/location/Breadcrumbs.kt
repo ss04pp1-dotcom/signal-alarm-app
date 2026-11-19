@@ -49,6 +49,11 @@ object Breadcrumbs {
 
     private const val TAG = "Breadcrumbs"
 
+    // v1.23.77 (deep-audit): the RMW deadline used below — the same 8 s
+    // convention as FirestoreRepository.SIGNAL_RPC_BOUND_MS (that constant
+    // is private, so a local twin lives here; keep the values in sync).
+    private const val CRUMB_RPC_BOUND_MS = 8_000L
+
     // v1.23.69 (stability round): the trail append is a read-modify-write
     // on the shared device doc, and presenceTick has multiple concurrent
     // drivers (exact heartbeat alarm, FCM delivery, MainActivity.onResume,
@@ -67,11 +72,24 @@ object Breadcrumbs {
                 if (!hasLocationPermission(context)) return@runCatching
 
             val now = System.currentTimeMillis()
-            val doc: DocumentSnapshot = fs
-                .collection(Constants.FS_COLLECTION_DEVICES)
-                .document(deviceId)
-                .get()
-                .await()
+            // v1.23.77 (deep-audit): both RMW RPCs below run under
+            // appendMutex (the v1.23.69 serializer) and had NO deadline — a
+            // silently-stalled Firestore channel parked the get() forever,
+            // pinned the mutex, and every later presence tick starved
+            // behind it (the 55 s presence budget burned on one hung crumb
+            // read). Bounded now; on a timeout this tick degrades to the
+            // existing early-out skip — the next heartbeat retries on a
+            // (possibly kicked) fresh channel.
+            val doc: DocumentSnapshot = withTimeoutOrNull(CRUMB_RPC_BOUND_MS) {
+                fs
+                    .collection(Constants.FS_COLLECTION_DEVICES)
+                    .document(deviceId)
+                    .get()
+                    .await()
+            } ?: run {
+                Log.w(TAG, "crumb read timed out after ${CRUMB_RPC_BOUND_MS}ms — skipping this tick (stalled channel?)")
+                return@runCatching
+            }
             // v1.23.33 (audit L-59): parse ONCE — the old code parsed the
             // same raw field twice and the second parse fed a full-field
             // RMW that could clobber a concurrent writer's crumb.
@@ -113,10 +131,27 @@ object Breadcrumbs {
                 Log.w(TAG, "crumb skipped — no media key (audit F-06)")
                 return@runCatching
             }
-            fs.collection(Constants.FS_COLLECTION_DEVICES)
-                .document(deviceId)
-                .update("crumbsEnc", sealed)
-                .await()
+            // v1.23.77 (deep-audit): same deadline on the write half — the
+            // update() also holds appendMutex, so a black-holed channel
+            // must not park the next tick either. Timeout = skip this tick
+            // (the crumb is NOT lost history that must be written at any
+            // cost; the next heartbeat re-appends a fresh point). The
+            // block returns an explicit `true` — Task<Void>.await()
+            // evaluates to null ON SUCCESS, so the raw await() result
+            // could not be told apart from a timeout (the same
+            // non-null-marker discipline markSignalDelivered's
+            // withTimeoutOrNull uses).
+            val wrote = withTimeoutOrNull(CRUMB_RPC_BOUND_MS) {
+                fs.collection(Constants.FS_COLLECTION_DEVICES)
+                    .document(deviceId)
+                    .update("crumbsEnc", sealed)
+                    .await()
+                true
+            }
+            if (wrote != true) {
+                Log.w(TAG, "crumb write timed out after ${CRUMB_RPC_BOUND_MS}ms — skipping this tick (stalled channel?)")
+                return@runCatching
+            }
         }.onFailure {
             // Offline / permission hiccup / transient Firestore issue — the
             // next heartbeat simply tries again.

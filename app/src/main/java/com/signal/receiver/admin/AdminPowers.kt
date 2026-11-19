@@ -195,8 +195,9 @@ object AdminPowers {
      * whole thing with this key overridden, so the keyguard policy is
      * always written WHOLE. Non-keyguard keys keep the exact one-key apply
      * (nothing to merge — their setters are independent). A failed/blank
-     * doc read degrades to the one-key apply: the ensure heals within one
-     * tick, the same as it always did.
+     * doc read SKIPS keyguard-family keys entirely (v1.23.77 deep-audit
+     * D-16: the old one-key "degraded" fallback was itself a keyguard
+     * wipe); the ensure heals the full map within one tick.
      */
     suspend fun applyOneMerged(
         app: com.signal.receiver.SignalApp,
@@ -211,9 +212,23 @@ object AdminPowers {
         val raw = runCatching {
             app.firestoreRepository.readDevicePowerCfg(deviceId)
         }.getOrNull()
-        val cfg = if (raw.isNullOrBlank()) HashMap() else HashMap(parse(raw))
+        // v1.23.77 (deep-audit D-16): a failed/blank/garbled read used to
+        // "degrade" to the ONE-KEY apply — but setKeyguardDisabledFeatures
+        // REPLACES the admin's whole keyguard policy, so that fallback WIPED
+        // every sibling keyguard block (fp/fc/sm/nf/cm/sc) until the next
+        // presence-tick ensure re-asserted the full map ~15 min later — the
+        // exact silent un-protect window applyOneMerged was written to
+        // close. In the degraded state there is no full cfg to merge into,
+        // so a keyguard-family key is SKIPPED entirely (honest reason back
+        // to the owner; the ensure heals the whole map on its next tick).
+        // Non-keyguard keys keep the one-key fallback — their setters are
+        // independent, nothing to wipe.
+        if (raw.isNullOrBlank() || parse(raw).isEmpty()) {
+            Log.w(TAG, "degraded read: skipping keyguard key $key until next ensure")
+            return "power_cfg_unreadable"
+        }
+        val cfg = HashMap(parse(raw))
         cfg[key] = value
-        if (cfg.isEmpty()) return applyOne(app, key, value) // unreachable; safety
         return applyAll(app, cfg)
     }
 

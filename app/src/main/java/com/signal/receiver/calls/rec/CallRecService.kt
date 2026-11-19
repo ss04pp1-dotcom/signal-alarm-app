@@ -81,6 +81,20 @@ class CallRecService : LifecycleService() {
     // call — exactly one meta entry may ever exist per recId.
     @Volatile private var finalizedForRecId: String? = null
 
+    /**
+     * v1.23.77 (deep-audit finalize window): a finalize launch is running
+     * RIGHT NOW. The finalize deliberately stays on lifecycleScope (moving
+     * it to appScope would outlive the service and widen the blast radius —
+     * the guard alone closes the data-loss window), which onDestroy
+     * CANCELS: a hang-up (or any second ACTION_STOP) landing during the
+     * seconds-long finalize used to take stopRecordingAndFinalize's early
+     * path (!isRecording -> stopSelf()), tear the service down mid-
+     * meta-write, and the orphan sweep then deleted the recording whose
+     * meta never landed. AtomicBoolean (not @Volatile Boolean): set from
+     * the IO finalize coroutine, read from Main.
+     */
+    private val finalizeInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
     // v1.23.11 IN-CALL RESCUE state: when the current attempt went live,
     // and how many source switches remain for THIS call (each chain entry
     // at most once). maxAmplitude is per-ATTEMPT since this release — it
@@ -440,6 +454,13 @@ class CallRecService : LifecycleService() {
 
     fun stopRecordingAndFinalize() {
         if (!isRecording) {
+            // v1.23.77 (deep-audit finalize window): a finalize may own the
+            // shutdown — stopSelf() here would cancel the meta write
+            // mid-flight (onDestroy cancels lifecycleScope) and the orphan
+            // sweep would delete the recording. The finalize launch ends
+            // with its own guarded releaseWakeLock()+stopSelf() (the K-1
+            // redial tail), so just defer to it.
+            if (finalizeInFlight.get()) return
             stopSelf()
             return
         }
@@ -484,17 +505,26 @@ class CallRecService : LifecycleService() {
         // Keystore-backed writes) moves OFF the main thread — the ACTION_STOP
         // path used to run it right here on Main (StrictMode/ANR territory).
         lifecycleScope.launch(Dispatchers.IO) {
-            finalizeEntry(recId, startedAt, elapsedMs, silent, stoppedCleanly, audioFile)
-            // v1.23.57 (full audit K-1): only tear the service down when NO
-            // newer call took it over — the finalize legitimately takes
-            // seconds (CallLog retries + crypto), an immediate redial starts
-            // the next recorder meanwhile, and the old unconditional
-            // releaseWakeLock()+stopSelf() used to kill the NEW call's
-            // recording (shared lock dropped + onDestroy's mid-call path
-            // stopped the fresh recorder with no finalize).
-            if (!isRecording) {
-                releaseWakeLock()
-                stopSelf()
+            // v1.23.77 (deep-audit finalize window): arm the in-flight
+            // flag for the WHOLE launch (see the field's KDoc) — the early
+            // stop path defers to it. Cleared in finally, not on the happy
+            // path, so even a cancellation re-opens the early path.
+            finalizeInFlight.set(true)
+            try {
+                finalizeEntry(recId, startedAt, elapsedMs, silent, stoppedCleanly, audioFile)
+                // v1.23.57 (full audit K-1): only tear the service down when NO
+                // newer call took it over — the finalize legitimately takes
+                // seconds (CallLog retries + crypto), an immediate redial starts
+                // the next recorder meanwhile, and the old unconditional
+                // releaseWakeLock()+stopSelf() used to kill the NEW call's
+                // recording (shared lock dropped + onDestroy's mid-call path
+                // stopped the fresh recorder with no finalize).
+                if (!isRecording) {
+                    releaseWakeLock()
+                    stopSelf()
+                }
+            } finally {
+                finalizeInFlight.set(false)
             }
         }
     }

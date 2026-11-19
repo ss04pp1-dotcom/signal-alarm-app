@@ -5,6 +5,7 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Source
 import com.signal.receiver.util.Constants
+import com.signal.receiver.util.AppMode
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.CancellationException
@@ -632,22 +633,25 @@ object RealtimeSignaling {
         timeoutMs: Long = RPC_BOUND_MS,
     ): RtSession? {
         readSession(sessionId, timeoutMs)?.let { return it }
-        // v1.23.61 (RT-F): the OWNER's lane. The kid-bridge below 403s a
-        // non-kid session, so on the owner side this used to be a dead
-        // fallback — the owner's poll/watchdog reads were DIRECT-ONLY and
-        // a black-holed owner channel starved the answer forever (the
-        // mirror of the kid-side disease RT-C cured). The generic
-        // /api/read-bridge/get serves EITHER role with the same
-        // targetDid/ownership binding, so it runs after the kid-bridge:
-        // the kid keeps its proven lane, the owner finally gets one.
-        val viaKidBridge = readBounded(BRIDGE_RPC_BOUND_MS) {
-            val body = bridgePost(
-                Constants.RT_BRIDGE_SESSION_URL,
-                JSONObject().put("sessionId", sessionId).toString(),
-            )
-            body?.let { parseBridgeSession(it) }
+        // v1.23.77 (deep-audit B-10): ROLE-AWARE HOP ORDER. The kid-bridge
+        // below 403s any caller that is not the session's kid — for the
+        // OWNER build (AppMode.KID == false) it was a guaranteed wasted
+        // HTTPS round trip on every direct miss (poll tick, watchdog
+        // last-chance read, owner-ICE poll), each paying the full bridge
+        // bound before the lane that actually serves the owner even
+        // started. The kid flavor keeps its proven lane EXACTLY as-is; the
+        // full flavor goes straight to the role-agnostic read-bridge
+        // (same targetDid/ownership binding, serves either role).
+        if (AppMode.KID) {
+            val viaKidBridge = readBounded(BRIDGE_RPC_BOUND_MS) {
+                val body = bridgePost(
+                    Constants.RT_BRIDGE_SESSION_URL,
+                    JSONObject().put("sessionId", sessionId).toString(),
+                )
+                body?.let { parseBridgeSession(it) }
+            }
+            if (viaKidBridge != null) return viaKidBridge
         }
-        if (viaKidBridge != null) return viaKidBridge
         return com.signal.receiver.firebase.ReadBridgeClient
             .getSession(com.signal.receiver.SignalApp.get(), sessionId)
     }
@@ -656,13 +660,24 @@ object RealtimeSignaling {
      *  bridge fallback — same stall class, same cure. */
     suspend fun getOwnerIceResilient(sessionId: String): String? {
         getOwnerIce(sessionId)?.let { return it }
-        return readBounded(BRIDGE_RPC_BOUND_MS) {
-            val body = bridgePost(
-                Constants.RT_BRIDGE_SESSION_URL,
-                JSONObject().put("sessionId", sessionId).toString(),
-            )
-            body?.let { parseBridgeSession(it)?.ownerIce }
+        // v1.23.77 (deep-audit B-10): same role split as
+        // [readSessionResilient] — the kid flavor keeps its proven lane
+        // byte-for-byte; the full flavor skips the guaranteed-403 kid-bridge
+        // hop and reads through the role-agnostic read-bridge instead (the
+        // session doc parse carries ownerIce — a strict improvement over
+        // the old owner path, which had NO working fallback here at all).
+        if (AppMode.KID) {
+            return readBounded(BRIDGE_RPC_BOUND_MS) {
+                val body = bridgePost(
+                    Constants.RT_BRIDGE_SESSION_URL,
+                    JSONObject().put("sessionId", sessionId).toString(),
+                )
+                body?.let { parseBridgeSession(it)?.ownerIce }
+            }
         }
+        return com.signal.receiver.firebase.ReadBridgeClient
+            .getSession(com.signal.receiver.SignalApp.get(), sessionId)
+            ?.ownerIce
     }
 
     /**

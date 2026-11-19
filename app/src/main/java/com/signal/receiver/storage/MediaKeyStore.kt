@@ -47,8 +47,11 @@ import javax.crypto.spec.GCMParameterSpec
  *
  * Cache-at-rest: the whole key map is one file wrapped with an
  * AndroidKeyStore AES-GCM key (never leaves the hardware-backed store).
- * If the Keystore is broken on some device, it degrades to the app-private
- * noBackupFilesDir file — the file is never backed up either way.
+ * v1.23.77: if the Keystore is broken on some device, NOTHING is
+ * persisted — keys stay in memory for that launch and the next launch
+ * re-fetches from /api/key. (The old behavior degraded to a plaintext
+ * noBackupFilesDir file; on the owner phone that file held EVERY
+ * device's key.)
  */
 class MediaKeyStore(
     private val context: Context,
@@ -241,6 +244,24 @@ class MediaKeyStore(
     private val persistMutex = Any()
 
     private fun persistToCache(keys: Map<String, DevKey>) {
+        // v1.23.77 (deep-audit plaintext ring): a latched Keystore failure
+        // must not persist the key map AT ALL. The old fallback wrote the
+        // WHOLE ring as WRAP_PLAIN plaintext into noBackupFilesDir — on the
+        // OWNER phone that file held EVERY device's media key, defeating
+        // the per-device enc3 design for one broken-Keystore phone. Keys
+        // stay in-memory for this launch; the server /api/key re-fetch on
+        // the next launch repopulates them (a missing cache is the everyday
+        // first-launch path — the Worker is the source of truth and
+        // get-or-creates keys, so it is fully recoverable). A cold
+        // re-fetch beats an all-keys plaintext file.
+        if (keystoreFailed) {
+            Log.w(
+                TAG,
+                "Keystore broken — key-cache persist SKIPPED (in-memory only; " +
+                    "will re-fetch from /api/key on next launch)"
+            )
+            return
+        }
         // v1.22.14 (audit): serialized + atomic (tmp + rename). ensureOwnKey
         // and ensureAllKeys can persist from different threads (startup
         // chain vs owner refresh), and a crash mid-write used to leave a
@@ -277,7 +298,17 @@ class MediaKeyStore(
                     val iv = c.iv
                     byteArrayOf(WRAP_KEYSTORE.toByte()) + iv + c.doFinal(plain)
                 } else {
-                    byteArrayOf(WRAP_PLAIN.toByte()) + plain
+                    // v1.23.77 (deep-audit plaintext ring, race backstop):
+                    // obtainWrapKey() just failed for the FIRST time (the
+                    // latch was still false when the guard above passed) —
+                    // same rule as the guard: write NOTHING rather than the
+                    // whole key map in plaintext.
+                    Log.w(
+                        TAG,
+                        "Keystore unavailable mid-persist — key cache NOT written " +
+                            "(in-memory only; /api/key re-fetches on next launch)"
+                    )
+                    return@synchronized
                 }
                 cacheFile.parentFile?.mkdirs()
                 // v1.23.33 (audit M-62): the shared atomic write owns the

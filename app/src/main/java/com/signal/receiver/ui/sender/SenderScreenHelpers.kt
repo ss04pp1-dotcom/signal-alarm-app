@@ -335,9 +335,36 @@ internal fun decodeBase64Bitmap(base64: String?): android.graphics.Bitmap? {
     if (base64 == null) return null
     return runCatching {
         val bytes = Base64.decode(base64, Base64.DEFAULT)
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        // v1.23.77 (deep-audit D-5): bounds-first decode + inSampleSize.
+        // The old single-pass decodeByteArray materialised the FULL-sensor
+        // bitmap (2048x1536 ≈ 12.6 MB of ARGB per photo; the snapshot card
+        // shows up to four of them ≈ 50 MB of heap) just to render it into
+        // a card a few hundred px wide. Decode the bounds only, pick a
+        // power-of-two sample so the larger dimension lands ≤ 1280 (the
+        // same target the kid-side compressToBase64 uses), then decode
+        // once at that sample — ~4x less heap per photo, no visible loss
+        // at card size. Null-return contract unchanged (a failed bounds
+        // decode falls through to the plain decode, which still returns
+        // null on garbage).
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        // Local named `sample` (not `inSampleSize`) — inside the apply below,
+        // a bare `inSampleSize` would resolve to the Options receiver's own
+        // property, not this local.
+        var sample = 1
+        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+        while (maxDim / sample > STILL_DECODE_MAX_DIM) sample *= 2
+        BitmapFactory.decodeByteArray(
+            bytes, 0, bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )
     }.getOrNull()
 }
+
+/** v1.23.77 (deep-audit D-5): the still-image decode ceiling — decode
+ *  bounds first, then decode at a power-of-two inSampleSize that brings
+ *  the larger dimension down to ≤ this (see [decodeBase64Bitmap]). */
+private const val STILL_DECODE_MAX_DIM = 1280
 
 /** "134 min" -> "2 h 14 min" for the APP USAGE total. */
 internal fun formatMinutes(totalMinutes: Long): String =
@@ -345,11 +372,16 @@ internal fun formatMinutes(totalMinutes: Long): String =
     else "$totalMinutes min"
 
 
-/** v1.12.0 FILE MANAGER: human-readable byte size. */
+/** v1.12.0 FILE MANAGER: human-readable byte size.
+ *  v1.23.77 (deep-audit D-6): decimal THRESHOLDS for the decimal divisors
+ *  — the old binary thresholds (1L shl 30 / 1 shl 20 / 1 shl 10) with
+ *  1e9/1e6/1e3 division made exactly 1 GB print "1000.0 MB" (1 GiB is
+ *  1_073_741_824 bytes ≥ 1 shl 30, but a true decimal gigabyte
+ *  1_000_000_000 is NOT). Output format otherwise identical. */
 internal fun formatFileSize(bytes: Long): String = when {
-    bytes >= 1L shl 30 -> String.format(java.util.Locale.US, "%.1f GB", bytes / 1e9)
-    bytes >= 1L shl 20 -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1e6)
-    bytes >= 1L shl 10 -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1e3)
+    bytes >= 1_000_000_000L -> String.format(java.util.Locale.US, "%.1f GB", bytes / 1e9)
+    bytes >= 1_000_000L -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1e6)
+    bytes >= 1_000L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1e3)
     bytes >= 1 -> "$bytes B"
     else -> "—"
 }
@@ -396,11 +428,20 @@ internal fun LastCommandBar(
     val waitingWords = listOf(
         "waiting", "requesting", "streaming", "waking", "asking",
         "starting", "connecting", "on its way", "delivered...",
+        // v1.23.77 (deep-audit D-3): the in-flight MUTE texts are
+        // waiting-class too — "Muting that phone…" / "Unmuting that
+        // phone…" used to fall through to the resolved-green style the
+        // moment `sending` cleared, showing a ✅ while the phone had not
+        // confirmed anything yet.
+        "muting", "unmuting",
     )
     val isWaiting = !state.isError && (
         state.sending || state.isRecordingAudio || state.isTakingSnapshot ||
             state.isTakingScreenshot || state.isRequestingUsage ||
             state.isRequestingCalls || state.isRequestingNotif || state.isSendingLock ||
+            // v1.23.77 (deep-audit D-3): the mute flag rides along with its
+            // sibling send flags (isSendingLock / isSendingPin).
+            state.isSendingMute ||
             waitingWords.any { t.contains(it, ignoreCase = true) }
     )
 

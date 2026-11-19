@@ -51,9 +51,16 @@ internal class SenderCallRecController(
      *  in a bounded loop, so the owner does not have to hammer SYNC NOW. */
     fun syncCallRecordings(manual: Boolean = false) {
         if (readState().callRecSyncing) return
+        // v1.23.77 (deep-audit D-10): this guard never GUARDED — the body
+        // below was a comment-only block, so the on-open auto pass re-ran the
+        // full receive+save+wipe sweep even when local recordings already
+        // existed. Make it the intended early return (all call sites today
+        // pass manual=true, so this only ever fires on the init auto pass —
+        // dead-safe).
         if (!manual && readState().callRecs.isNotEmpty()) {
             // Something local already — one auto pass per app session is
             // plenty (manual SYNC always re-runs).
+            return
         }
         scope.launch {
             updateState { it.copy(callRecSyncing = true) }

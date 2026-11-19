@@ -76,6 +76,21 @@ class AudioService : LifecycleService() {
     @Volatile private var tempFile: File? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
+    /**
+     * v1.23.77 (deep-audit 3GP stop-throw): whether the LAST owner of the
+     * recorder got a clean stop(). A 3GP/AMR file whose stop() threw carries
+     * NO container headers (stop() is what writes them) — it is playable
+     * garbage no matter its size — so onDestroy's salvage refuses to upload
+     * a file whose stop() threw, mirroring stopAndUpload's local
+     * [stoppedCleanly] gate. Published PESSIMISTICALLY under [recorderLock]
+     * at take-time (false before the stop runs, true only after a clean
+     * return): the take-once pattern means exactly one caller ever stops a
+     * given instance, and the lock write makes the racing salvage see
+     * "unclean" rather than a stale "clean" — the rare race costs one
+     * salvageable partial, never a garbage upload.
+     */
+    @Volatile private var recorderStoppedCleanly = true
+
     companion object {
         const val NOTIF_ID = 2002
 
@@ -320,7 +335,15 @@ class AudioService : LifecycleService() {
             releaseWakeLock()
             return
         }
-        val hasUsableAudio = file.exists() && (stoppedCleanly || file.length() > 2048)
+        // v1.23.77 (deep-audit 3GP stop-throw): stoppedCleanly is now
+        // REQUIRED for upload. The old `(stoppedCleanly || file.length() >
+        // 2048)` heuristic tried to salvage a big-enough file when stop()
+        // threw — but a 3GP file without a clean stop() has no headers
+        // (stop() writes the moov/sizes), so a > 2048-byte file was just
+        // raw AMR frames the owner's player could never open: headerless
+        // garbage uploaded as "the recording". stop() throwing means the
+        // recorder itself failed — upload nothing and report honestly.
+        val hasUsableAudio = file.exists() && stoppedCleanly && file.length() > 0
 
         if (hasUsableAudio) {
             try {
@@ -373,7 +396,14 @@ class AudioService : LifecycleService() {
                 }
             }
         } else {
-            reportFailure(signalId, "audio_recording_failed")
+            reportFailure(
+                signalId,
+                // v1.23.77 (deep-audit 3GP stop-throw): distinguish the
+                // stop-throw class (the recorder failed mid-recording) from
+                // the never-produced-a-file class, so the owner's failure
+                // text says WHICH end broke.
+                if (!stoppedCleanly) "audio_recorder_failed" else "audio_recording_failed"
+            )
         }
         file.delete()
         // v1.23.47 (audit F-28): the release that used to sit above the
@@ -434,11 +464,17 @@ class AudioService : LifecycleService() {
         // the take-once pattern makes both impossible.
         val r = synchronized(recorderLock) {
             val cur = recorder ?: return
+            // v1.23.77 (deep-audit 3GP stop-throw): publish the take
+            // PESSIMISTICALLY under the same lock (see the field's KDoc) —
+            // the salvage reading this after losing the take sees
+            // "unclean" until the winner's stop() returns clean.
+            recorderStoppedCleanly = false
             recorder = null
             cur
         }
         try {
             r.stop()
+            recorderStoppedCleanly = true
         } catch (_: Exception) {
         }
         try {
@@ -454,8 +490,16 @@ class AudioService : LifecycleService() {
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::AudioService",
         ).apply {
-            // recording window + upload margin, scaled to the chosen duration
-            acquire((durationSec * 1000L + 60_000L).coerceAtMost(6 * 60_000L))
+            // recording window + upload margin, scaled to the chosen duration.
+            // v1.23.77 (deep-audit wake margin): the tail the lock must cover
+            // grew to 60 s direct + 60 s bridge (v1.23.59's RT-D lane) +
+            // read/encode/queue — the old 60 s margin starved a screen-off
+            // phone's upload mid-flight on every recording. 150 s covers the
+            // whole ladder; the overall cap rises to 8 min because a 300 s
+            // (AUDIO_DURATION_MAX_SEC) recording + 150 s = 450 s already
+            // exceeded the old 6 min cap, which silently re-clipped the
+            // margin to 60 s for exactly the longest recordings.
+            acquire((durationSec * 1000L + 150_000L).coerceAtMost(8 * 60_000L))
         }
     }
 
@@ -485,7 +529,13 @@ class AudioService : LifecycleService() {
             releaseRecorderSafely()
             val sid = currentSignalId
             val f = tempFile
-            val usable = sid != null && f != null && f.exists() && f.length() > 2048
+            // v1.23.77 (deep-audit 3GP stop-throw): the same stoppedCleanly
+            // gate as the main path (see [recorderStoppedCleanly]) — a
+            // salvage whose stop() threw is headerless garbage regardless
+            // of size; the old > 2048 gate uploaded it and the owner's
+            // player could never open it.
+            val usable = sid != null && f != null && f.exists() &&
+                recorderStoppedCleanly && f.length() > 0
             if (sid != null) {
                 val reason =
                     if (replacedByNewerCommand) "audio_replaced_by_newer_command"
@@ -518,6 +568,10 @@ class AudioService : LifecycleService() {
                         }
                     }
                 } else {
+                    // v1.23.77 (deep-audit 3GP stop-throw): delete the temp
+                    // file instead of leaving it (and NEVER queue it) — it
+                    // is either headerless garbage (stop() threw) or empty.
+                    runCatching { f?.takeIf { it.exists() }?.delete() }
                     reportFailure(sid, reason)
                 }
             }

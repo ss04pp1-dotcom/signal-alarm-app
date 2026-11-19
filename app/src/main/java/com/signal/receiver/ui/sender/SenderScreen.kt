@@ -92,6 +92,7 @@ import com.signal.receiver.ui.theme.Error
 import com.signal.receiver.ui.theme.Success
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
+import com.signal.receiver.util.AmbientAudio
 import com.signal.receiver.util.safeStartActivity
 
 // =============================================================================
@@ -604,7 +605,16 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 passwordVisible = linkPasswordVisible,
                 onPasswordChange = { linkPassword = it },
                 state = state,
-                onSend = { viewModel.linkAccount(device, linkPassword) },
+                onSend = {
+                    // v1.23.77 (deep-audit D-7): capture-then-clear, the
+                    // SetPinDialog discipline — the account password must not
+                    // sit filled in the field for the whole multi-minute link
+                    // watch (the dialog stays open on purpose: it is the
+                    // surface that shows the watch's linkMessage updates).
+                    val pwToSend = linkPassword
+                    linkPassword = ""
+                    viewModel.linkAccount(device, pwToSend)
+                },
                 onDismiss = {
                     linkTarget = null
                     linkPassword = ""
@@ -1128,10 +1138,22 @@ private fun LiveViewTab(
                 value = customDurationText,
                 onValueChange = { raw ->
                     val digits = raw.filter { it.isDigit() }.take(3)
+                    val parsed = digits.toIntOrNull()
                     onCustomDurationText(digits)
                     // The ViewModel clamps to 5..300 — the record button
                     // label always shows what will actually be recorded.
-                    digits.toIntOrNull()?.let { viewModel.setAudioDurationSec(it) }
+                    parsed?.let { viewModel.setAudioDurationSec(it) }
+                    // v1.23.77 (deep-audit D-8): take(3) still admits "999",
+                    // but the ViewModel clamps at
+                    // AmbientAudio.AUDIO_DURATION_MAX_SEC (300) — the field
+                    // kept showing 999 while the button recorded 300. Rewrite
+                    // the field to the clamped ceiling so display and
+                    // recording agree (presets untouched).
+                    if (parsed != null && parsed > AmbientAudio.AUDIO_DURATION_MAX_SEC) {
+                        onCustomDurationText(
+                            AmbientAudio.AUDIO_DURATION_MAX_SEC.toString()
+                        )
+                    }
                 },
                 label = { Text("Custom seconds (5-300)") },
                 placeholder = { Text("e.g. 45") },

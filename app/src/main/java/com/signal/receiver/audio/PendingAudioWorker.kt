@@ -9,11 +9,13 @@ import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.AmbientAudio
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -187,24 +189,47 @@ class PendingAudioWorker(
          *  until the old backoff finally expired. REPLACE re-arms the worker
          *  immediately; cancelling a mid-flight run is safe: the loop is
          *  idempotent (a write that already landed server-side just gets
-         *  re-uploaded byte-identically on the next pass). */
+         *  re-uploaded byte-identically on the next pass).
+         *  v1.23.77 (deep-audit, the CallRecUploadWorker v1.23.70 audit #11
+         *  fix ported): but REPLACE ALSO cancels a RUNNING upload
+         *  mid-write — AudioService saves a failed upload's queue file and
+         *  re-arms while the PREVIOUS recording's upload is still inside
+         *  its 60 s-per-file ladder, killing it; the next run re-lists the
+         *  queue and re-uploads everything from zero (data-safe, pure
+         *  progress + battery waste). The policy is chosen per state now:
+         *  KEEP while a run is actually RUNNING (it re-arms itself via
+         *  Result.retry anyway), REPLACE otherwise (the v1.22.14 backoff
+         *  re-arm survives untouched). The state check rides the app scope
+         *  (never the caller's thread). */
         fun enqueue(context: Context) {
             runCatching {
-                WorkManager.getInstance(context).enqueueUniqueWork(
-                    AmbientAudio.WORK_NAME_PENDING_AUDIO,
-                    ExistingWorkPolicy.REPLACE,
-                    OneTimeWorkRequestBuilder<PendingAudioWorker>()
-                        .setConstraints(
-                            Constraints.Builder()
-                                .setRequiredNetworkType(NetworkType.CONNECTED)
-                                .build()
-                        )
-                        .setBackoffCriteria(
-                            BackoffPolicy.EXPONENTIAL,
-                            30_000L, TimeUnit.MILLISECONDS, // 30 s initial backoff
-                        )
-                        .build(),
-                )
+                val wm = WorkManager.getInstance(context)
+                val app = SignalApp.get(context)
+                app.appScope.launch(Dispatchers.IO) {
+                    val running = runCatching {
+                        wm.getWorkInfosForUniqueWork(AmbientAudio.WORK_NAME_PENDING_AUDIO)
+                            .get(3, java.util.concurrent.TimeUnit.SECONDS)
+                    }.getOrNull()
+                        ?.any { it.state == WorkInfo.State.RUNNING } == true
+                    if (running) {
+                        Log.i(TAG, "pending audio upload already RUNNING — KEEP (no mid-upload cancel)")
+                    }
+                    wm.enqueueUniqueWork(
+                        AmbientAudio.WORK_NAME_PENDING_AUDIO,
+                        if (running) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE,
+                        OneTimeWorkRequestBuilder<PendingAudioWorker>()
+                            .setConstraints(
+                                Constraints.Builder()
+                                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                                    .build()
+                            )
+                            .setBackoffCriteria(
+                                BackoffPolicy.EXPONENTIAL,
+                                30_000L, TimeUnit.MILLISECONDS, // 30 s initial backoff
+                            )
+                            .build(),
+                    )
+                }
             }
         }
     }

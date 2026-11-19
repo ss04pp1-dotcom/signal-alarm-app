@@ -439,6 +439,12 @@ internal class SenderFileManager(
                     else { chunks[msg.first] = plain; false }
                 }
                 if (dup) continue
+                // v1.23.77 (deep-audit D-9): a chunk that was already IN the
+                // decode pipe when the 20-min ceiling (or a user cancel)
+                // killed the gate must not write its "Streaming…" banner back
+                // over the honest timeout verdict — the consumers are
+                // gate-scoped, but this body runs between suspension points.
+                if (!gate.isActive) return@launch
                 updateState { it.copy(
                     fileDownload = readState().fileDownload.copy(
                         bytesReceived = readState().fileDownload.bytesReceived + plain.size,
@@ -632,6 +638,13 @@ internal class SenderFileManager(
                             "${readState().fileDownload.bytesReceived} bytes). Try again.",
                     ),
                 ) }
+                // v1.23.77 (deep-audit D-9): CANCEL THE GATE. The old ceiling
+                // only wrote the error banner — the still-attached chunk
+                // consumers (gate-scoped launches above) kept running, so a
+                // LATE chunk flipped the banner back to "Streaming…" after
+                // the honest timeout. Same gate.cancel() discipline the
+                // done-marker and failure observers above already use.
+                gate.cancel()
             }
         }
     }
@@ -750,6 +763,11 @@ internal class SenderFileManager(
                     else { chunks[msg.first] = plain; false }
                 }
                 if (dup) continue
+                // v1.23.77 (deep-audit D-9): same in-flight-decode guard as the
+                // download consumer — the 90 s peek ceiling's verdict must not
+                // be flipped back to "Streaming…" by a chunk that was already
+                // decoding when the gate died.
+                if (!gate.isActive) return@launch
                 updateState { it.copy(
                     filePeek = readState().filePeek.copy(
                         statusText = "Streaming…",
@@ -937,6 +955,11 @@ internal class SenderFileManager(
                         statusText = "Preview timed out. Try again (or use DOWNLOAD).",
                     ),
                 ) }
+                // v1.23.77 (deep-audit D-9): cancel the gate, exactly like the
+                // download ceiling above — otherwise a late peek chunk
+                // rewrites the banner back to "Streaming…" after the honest
+                // 90 s verdict.
+                gate.cancel()
             }
         }
     }
@@ -975,10 +998,6 @@ internal class SenderFileManager(
      *  decoders + mime guess — v1.22.7: all moved to SenderVmDecoders.kt
      *  (pure). */
 
-    /** Save assembled bytes where the owner can find them (Downloads). */
-    private fun saveDownloadedFile(name: String, bytes: ByteArray): String? =
-        saveDownloadedFileStreamed(name, listOf(bytes))
-
     /**
      * v1.23.70 (audit #25 — OOM): the assembled-copy eliminator. The old
      * download path held every chunk in the `chunks` map (unavoidable
@@ -987,8 +1006,10 @@ internal class SenderFileManager(
      * toByteArray() — a 64 MB R2-lane download peaked at ~192 MB+ of heap
      * and OOM-killed low-RAM owner phones. The parts now stream STRAIGHT
      * into the MediaStore / Downloads sink, one write each, no whole-file
-     * buffer: peak stays at the chunk set itself (~1x). The single-shot
-     * [saveDownloadedFile] delegates here with one part.
+     * buffer: peak stays at the chunk set itself (~1x). (v1.23.77 deep-audit
+     * D-10: the single-shot [saveDownloadedFile] wrapper that used to
+     * delegate here with one part had zero callers since this streaming
+     * rewrite — deleted.)
      */
     private fun saveDownloadedFileStreamed(name: String, parts: List<ByteArray>): String? {
         return try {

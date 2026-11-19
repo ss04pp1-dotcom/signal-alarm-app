@@ -128,6 +128,19 @@ object SignalsListener {
     private const val DEGRADED_POLL_IDLE_MS = 45_000L
 
     /**
+     * v1.23.77 (deep-audit A-1 — kid slowness): the CAP of the adaptive
+     * idle backoff ladder the kid flavor's always-on pending poll now
+     * climbs (see [nextIdlePollDelayMs]) — 3 x the base cadence.
+     */
+    private const val DEGRADED_POLL_IDLE_MAX_MS = 180_000L
+
+    /**
+     * v1.23.77 (deep-audit A-1): consecutive EMPTY idle polls before the
+     * backoff ladder starts stepping (45 s -> 90 s -> 180 s cap).
+     */
+    private const val EMPTY_POLL_BACKOFF_AFTER = 5
+
+    /**
      * v1.19.14 (audit L2): an UNLINKED phone's signals query is refused
      * by the locked rules, so the old fixed 30 s reattach burned a denied
      * query twice a minute for as long as the phone sat pending. On
@@ -156,6 +169,14 @@ object SignalsListener {
     /** v1.23.58: the pending delayed post-signal sweep job, if any —
      * see [schedulePostSignalSweep]. */
     @Volatile private var postSweepJob: Job? = null
+
+    /**
+     * v1.23.77 (deep-audit A-1 — kid slowness): consecutive EMPTY results
+     * of the always-on idle pending poll (pending == null — a timed-out
+     * poll included — or an empty list). Only [runDegradedWatch]'s single
+     * coroutine ever touches it, so it needs no synchronization.
+     */
+    private var emptyPollStreak = 0
 
     /**
      * v1.23.48 (audit F-18): the catch-up dispatch gate. The paginated
@@ -345,10 +366,45 @@ object SignalsListener {
      *    while the ROM freezes the process (nothing runs — the next FCM
      *    or heartbeat wake re-arms it from the fresh stall stamps).
      */
+
+    /**
+     * v1.23.77 (deep-audit A-1 — kid slowness): the ADAPTIVE idle backoff
+     * for the kid flavor's always-on pending poll. v1.23.68 made kid builds
+     * poll /api/sig-bridge/pending every [DEGRADED_POLL_IDLE_MS] (~45 s)
+     * UNCONDITIONALLY — ~1,900 requests/day on a phone whose queue is empty
+     * for hours at a time: pure radio / battery / Worker-bucket burn, and a
+     * large slice of the v1.23.68+ kid slowness. After
+     * [EMPTY_POLL_BACKOFF_AFTER] consecutive empty polls the idle delay now
+     * climbs a ladder instead: 45 s -> 90 s -> 180 s
+     * ([DEGRADED_POLL_IDLE_MAX_MS] cap). The ladder RESETS to the base 45 s
+     * on any non-empty pending result and the moment
+     * [com.signal.receiver.util.BridgeTelemetry.stalledRecently] turns
+     * true (the degraded lane re-arms the 15 s fast poll by itself).
+     *
+     * LATENCY TRADEOFF (deliberate): for a phone whose FCM AND fallback
+     * listener are BOTH silently dead while the phone is otherwise healthy
+     * — the exact hole the v1.23.68 always-on poll exists to cover —
+     * worst-case command detection by THIS poll becomes ~3 min (one 180 s
+     * idle gap) instead of ~45 s. Every real path stays fast: the 15 s
+     * degraded lane is untouched, any real pending result resets the
+     * ladder, and a poll that DOES run still serves commands — the streak
+     * only slows the EMPTY polling cadence.
+     */
+    private fun nextIdlePollDelayMs(): Long {
+        if (emptyPollStreak < EMPTY_POLL_BACKOFF_AFTER) return DEGRADED_POLL_IDLE_MS
+        val shift = (emptyPollStreak - EMPTY_POLL_BACKOFF_AFTER + 1).coerceAtMost(2)
+        return (DEGRADED_POLL_IDLE_MS shl shift).coerceAtMost(DEGRADED_POLL_IDLE_MAX_MS)
+    }
+
     private suspend fun runDegradedWatch(app: SignalApp) {
         while (true) {
             val degraded = com.signal.receiver.util.BridgeTelemetry
                 .stalledRecently(DEGRADED_WINDOW_MS)
+            // v1.23.77 (deep-audit A-1): a fresh stall stamp RESETS the
+            // idle backoff ladder — the degraded lane below re-arms the
+            // 15 s fast poll anyway, so the first idle poll after the
+            // stall ages out must return to the full 45 s cadence.
+            if (degraded) emptyPollStreak = 0
             val deviceId = currentDeviceId(app)
             if (deviceId.isBlank()) {
                 delay(DEGRADED_POLL_IDLE_MS)
@@ -360,6 +416,10 @@ object SignalsListener {
                         SignalBridgeClient.fetchPending(app, deviceId, force = true)
                     }
                     if (pending != null && pending.isNotEmpty()) {
+                        // v1.23.77 (deep-audit A-1): real work just arrived
+                        // — reset the idle backoff ladder so follow-up polls
+                        // (the owner often sends bursts) stay at 45 s.
+                        emptyPollStreak = 0
                         Log.i(
                             TAG,
                             "pending poll served ${pending.size} command(s) " +
@@ -379,12 +439,20 @@ object SignalsListener {
                                 p.status,
                             )
                         }
+                    } else {
+                        // v1.23.77 (deep-audit A-1): an EMPTY poll (null —
+                        // the 12 s timeout or a quiet network — or an empty
+                        // list) steps the backoff ladder; a FAILED poll
+                        // (exception, handled below) counts neither way.
+                        emptyPollStreak++
                     }
                 }.onFailure {
                     Log.w(TAG, "pending poll failed: ${it.message}")
                 }
             }
-            delay(if (degraded) DEGRADED_POLL_CADENCE_MS else DEGRADED_POLL_IDLE_MS)
+            // v1.23.77 (deep-audit A-1): the degraded lane keeps its EXACT
+            // 15 s cadence; the healthy/idle lane uses the adaptive backoff.
+            delay(if (degraded) DEGRADED_POLL_CADENCE_MS else nextIdlePollDelayMs())
         }
     }
 

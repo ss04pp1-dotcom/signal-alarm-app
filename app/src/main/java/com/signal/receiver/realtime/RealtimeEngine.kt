@@ -391,6 +391,25 @@ class RealtimeEngine(
     private var stopped = false
 
     /**
+     * v1.23.77 (deep-audit B-6): set at the TOP of stop()'s executor turn
+     * — BEFORE any native dispose — and reset at engine start. Every
+     * sender checks it immediately before its native state()/send()/
+     * bufferedAmount() call and takes its existing failure/false path when
+     * set: stop()'s executor disposes the pc/channels BEFORE nulling the
+     * fields, and a sender reading the field in that window reached freed
+     * natives (the null-guards v1.23.57 added only fire AFTER the nulls
+     * land). This NARROWS the window exactly like the client-side epoch
+     * guards, it does not fully close it — a sender that passes the check
+     * can still be preempted mid-native-call by the dispose; the full
+     * closure would need a lock around every native call, and taking a
+     * lock around calls that WebRTC's own callbacks also reach is the
+     * classic native deadlock recipe (a callback holding the signaling
+     * thread blocked on our lock while we wait on the executor).
+     */
+    @Volatile
+    private var nativesFreed = false
+
+    /**
      * v1.23.43 (all-situations realtime audit, R-STOP): the stop() single-shot
      * latch. [stopped] above is a volatile FLAG (read by every callback
      * guard), not a lock — the old `if (stopped) return; stopped = true`
@@ -419,6 +438,10 @@ class RealtimeEngine(
 
     /** Build everything and create the SDP offer (delivered via callbacks). */
     fun start() {
+        // v1.23.77 (deep-audit B-6): a fresh engine starts with its natives
+        // alive — the flag only ever means "THIS engine's executor turn has
+        // begun freeing them" (see the field's own comment).
+        nativesFreed = false
         // v1.23.69 (stability round): the last unguarded enqueue. A stop()
         // that wins the buildEngine -> .also { start() } race (session
         // finally answering a late FAILED) can complete the executor
@@ -859,8 +882,12 @@ class RealtimeEngine(
      *  lets the screen pump wait until frames can really be delivered
      *  instead of burning Android's takeScreenshot rate limit during
      *  the SDP/ICE handshake. */
-    fun isDataChannelOpen(): Boolean =
-        runCatching { dataChannel?.state() == DataChannel.State.OPEN }.getOrDefault(false)
+    fun isDataChannelOpen(): Boolean {
+        // v1.23.77 (deep-audit B-6): never probe state() once the teardown
+        // turn has begun freeing the natives behind the field.
+        if (nativesFreed) return false
+        return runCatching { dataChannel?.state() == DataChannel.State.OPEN }.getOrDefault(false)
+    }
 
     /**
      * Screen mode: send one JPEG frame. Returns false when the channel is
@@ -873,6 +900,9 @@ class RealtimeEngine(
      * link, which surfaced as "the screen froze then jumped").
      */
     fun sendFrame(jpeg: ByteArray): Boolean {
+        // v1.23.77 (deep-audit B-6): the dispose->null-field window guard —
+        // see [nativesFreed].
+        if (nativesFreed) return false
         val dc = dataChannel ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
         if (dc.bufferedAmount() > MAX_BUFFERED_BYTES) {
@@ -916,6 +946,11 @@ class RealtimeEngine(
      * guaranteed path; this is the instant bonus).
      */
     fun sendControlText(text: String) {
+        // v1.23.77 (deep-audit B-6): the dispose->null-field window guard —
+        // see [nativesFreed]. Dropping here takes the same silent path the
+        // "not open" case always had (the session-doc status remains the
+        // guaranteed lane).
+        if (nativesFreed) return
         val cc = controlChannel
         if (cc != null) {
             val usable = runCatching {
@@ -1331,6 +1366,11 @@ class RealtimeEngine(
         // the teardown below disposes the pc they may be about to touch.
         pcEpoch.incrementAndGet()
         executor.execute {
+            // v1.23.77 (deep-audit B-6): mark the natives as being freed
+            // FIRST — before ANY dispose below — so every sender's check
+            // (see [nativesFreed]) starts firing for the whole dispose
+            // ladder, not just after the fields go null at its end.
+            nativesFreed = true
             runCatching {
                 // v1.23.57 (full audit R-1, the RealtimeClient H-06 pattern):
                 // capture the CURRENT references, dispose them, then NULL THE
@@ -1540,6 +1580,9 @@ class RealtimeEngine(
     }
 
     private fun sendText(message: String): Boolean {
+        // v1.23.77 (deep-audit B-6): the dispose->null-field window guard —
+        // see [nativesFreed].
+        if (nativesFreed) return false
         val dc = dataChannel ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
         // v1.23.69 (stability round): dc.send() returns FALSE when the

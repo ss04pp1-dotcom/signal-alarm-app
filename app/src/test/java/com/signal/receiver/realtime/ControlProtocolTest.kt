@@ -437,4 +437,88 @@ class ControlProtocolTest {
         val c0p = ControlProtocol.parseUgrec(ControlProtocol.encodeUgrec(gp, 0))!!
         assertTrue(c0p.proven)
     }
+
+    /**
+     * v1.23.77 (deep-audit B-3): PER-CHUNK adaptive sizing. The old
+     * encoder sized the WHOLE trail from a trial of chunk 0 alone — a
+     * trail that OPENS with small tap steps (chunk 0 fits at the full 16)
+     * but LATER carries 64-point path strokes chunked everything at 16,
+     * and the fat later chunks came out ~3x over UGREC_WIRE_TARGET (old
+     * owners silently drop them at their 12 KB parse cap). Every chunk
+     * must now fit the target on its own, whatever mix of step sizes
+     * precedes it, and the varying per-chunk sizes must still reassemble
+     * through the receiver's (gid, idx) slot logic.
+     */
+    @Test
+    fun mixedTrailSizesEveryChunkIndependently() {
+        val taps = (1..16).map {
+            com.signal.receiver.ui.control.RecordedStep(
+                kind = "tap", nx = 0.3, ny = 0.7, dtMs = 200, digit = "4")
+        }
+        val fatPaths = (1..16).map { i ->
+            com.signal.receiver.ui.control.RecordedStep(
+                kind = "path",
+                points = (0 until 64).map { p ->
+                    String.format("%.17f", (p + i) / 128.0).toDouble() to
+                        String.format("%.17f", (64 - p) / 128.0).toDouble()
+                },
+                durMs = 700, dtMs = 200)
+        }
+        val g = com.signal.receiver.ui.control.UnlockGesture(
+            id = "mix1", name = "mixed trail", createdAtMs = 1L,
+            targetDeviceId = "", steps = taps + fatPaths)
+        val n = ControlProtocol.chunkCount(g)
+        // 16 taps (one small chunk) + 16 fat paths (several shrunken ones).
+        assertTrue("mixed trail needs several chunks", n > 1)
+        val asm = com.signal.receiver.ui.control.UnlockGestureStore.WireAssembler()
+        var assembled: com.signal.receiver.ui.control.UnlockGesture? = null
+        for (idx in 0 until n) {
+            val line = ControlProtocol.encodeUgrec(g, idx)
+            assertTrue(
+                "chunk $idx must fit the wire target (${line.length})",
+                line.length <= ControlProtocol.UGREC_WIRE_TARGET)
+            val chunk = ControlProtocol.parseUgrec(line)!!
+            assertEquals("chunk $idx carries the plan's total", n, chunk.total)
+            assertEquals(idx, chunk.idx)
+            val out = asm.feed(line)
+            if (out != null) assembled = out
+        }
+        assertNotNull("all chunks land -> gesture assembles", assembled)
+        assertEquals(g.steps, assembled!!.steps)
+    }
+
+    /**
+     * v1.23.77 (deep-audit B-4): a missing "d" on swipe/path is MALFORMED
+     * — it used to be silently coerced to the 40 ms floor (a stroke the
+     * sender never specified replayed as a near-instant flick). No test
+     * pinned the old coercion, and every sender this app ever shipped
+     * writes "d" unconditionally (swipeJson / pathJson / stepToJson), so
+     * the reject is safe: parseCommand returns null and the kid acks the
+     * same bad_message every other malformed shape gets.
+     */
+    @Test
+    fun rejectsSwipeAndPathWithoutDuration() {
+        assertNull(
+            ControlProtocol.parseCommand(
+                """{"t":"swipe","n":2,"x1":0.1,"y1":0.9,"x2":0.9,"y2":0.1}"""
+            )
+        )
+        assertNull(
+            ControlProtocol.parseCommand(
+                """{"t":"path","n":3,"p":[[0.28,0.82],[0.5,0.86],[0.72,0.82]]}"""
+            )
+        )
+        // A present-but-zero "d" is just as missing.
+        assertNull(
+            ControlProtocol.parseCommand(
+                """{"t":"swipe","n":2,"x1":0.1,"y1":0.9,"x2":0.9,"y2":0.1,"d":0}"""
+            )
+        )
+        // A present, positive "d" still parses — and still clamps.
+        val ok = ControlProtocol.parseCommand(
+            """{"t":"swipe","n":2,"x1":0.1,"y1":0.9,"x2":0.9,"y2":0.1,"d":5}"""
+        )
+        assertTrue(ok is ControlProtocol.Command.Swipe)
+        assertEquals(ControlProtocol.MIN_DURATION_MS, (ok as ControlProtocol.Command.Swipe).durationMs)
+    }
 }

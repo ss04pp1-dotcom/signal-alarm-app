@@ -191,6 +191,18 @@ class RealtimeClient(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CrashGuard.handler)
     private val appliedCandidates = ConcurrentHashMap.newKeySet<String>()
 
+    /**
+     * v1.23.77 (deep-audit B-5b): the applied-candidates monitor. The
+     * collector thread's `appliedCandidates.add(c)` could land AFTER the
+     * relay-rebuild's `clear()` (executor) while its queued executor task
+     * then dropped the candidate on the pc identity mismatch — a
+     * candidate permanently consumed but never applied, exactly when the
+     * retry needs every pair. Every read/write/clear of the set now holds
+     * this lock, and the identity-mismatch path REMOVES the candidate
+     * under it so the next snapshot re-delivers it to the new pc.
+     */
+    private val appliedCandidatesLock = Any()
+
     /** v1.23.27: re-assembles the kid's ugrec: chunks into complete trails. */
     private val ugrecAssembler = com.signal.receiver.ui.control.UnlockGestureStore.WireAssembler()
 
@@ -441,6 +453,26 @@ class RealtimeClient(private val context: Context) {
      *  disposes the old pc, its late CLOSED/FAILED events must stay silent
      *  — the old shared observer treated them as real session events. */
     private val pcEpoch = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /**
+     * v1.23.77 (deep-audit B-5a): the DC observers' registration epochs —
+     * the pc observers have been epoch-guarded since v1.14.0
+     * ([pcEpoch], captured per generation in newPcObserver), but the two
+     * SHARED DataChannel observer objects were not: their onStateChange
+     * read the dataChannel/controlChannel FIELD, and teardown's executor
+     * turn disposes the pc (freeing the channels' natives) BEFORE nulling
+     * those fields — a state-change callback landing in that window was a
+     * native use-after-free, the SIGSEGV class no runCatching can catch.
+     * Each registration now stamps the CURRENT pcEpoch (onDataChannel runs
+     * under the observer's own epoch check, so the stamp is always the
+     * live generation); onStateChange goes silent the moment the epoch
+     * moves. No new bump sites needed: teardown (before the executor's
+     * dispose), the relay rebuild and the dead-pc drop ALREADY bump
+     * pcEpoch before their close/dispose — reusing the same counter
+     * inherits all three guards.
+     */
+    @Volatile private var dcObserverEpoch = -1
+    @Volatile private var controlDcObserverEpoch = -1
 
     /** v1.10.7: dynamic TURN relay servers fetched from the Worker's
      *  /api/turn before the PeerConnection is built — the fix for the
@@ -843,7 +875,16 @@ class RealtimeClient(private val context: Context) {
                 // next snapshot re-deliver it to the new pc.
                 session.kidCandidates.forEach { c ->
                     val p = pc
-                    if (p != null && remoteDescriptionSet && appliedCandidates.add(c)) {
+                    // v1.23.77 (deep-audit B-5b): the consume decision + the
+                    // set add are one atomic step under the shared lock — a
+                    // bare add could land after the relay rebuild's clear()
+                    // and stay consumed while its task drops the candidate.
+                    val addedNow = if (p != null && remoteDescriptionSet) {
+                        synchronized(appliedCandidatesLock) { appliedCandidates.add(c) }
+                    } else {
+                        false
+                    }
+                    if (addedNow) {
                         submitToExecutor {
                             // v1.21.11 (connection audit): re-validate INSIDE
                             // the task. `p` was captured on the collector
@@ -863,6 +904,19 @@ class RealtimeClient(private val context: Context) {
                                 runCatching {
                                     RealtimeEngine.stringToCandidate(c)
                                         ?.let { cur.addIceCandidate(it) }
+                                }
+                            } else {
+                                // v1.23.77 (deep-audit B-5b): the pc this
+                                // candidate was consumed for is gone (rebuild
+                                // / teardown disposed it after our add).
+                                // Un-consume it under the lock so the next
+                                // snapshot re-delivers it to the new pc — the
+                                // old shape could land the add AFTER the
+                                // rebuild's clear() while this task dropped
+                                // it on the mismatch, permanently eating a
+                                // candidate the retry never received.
+                                synchronized(appliedCandidatesLock) {
+                                    appliedCandidates.remove(c)
                                 }
                             }
                         }
@@ -888,7 +942,12 @@ class RealtimeClient(private val context: Context) {
                         submitToExecutor {
                             val cur = pc ?: return@submitToExecutor
                             if (remoteDescriptionSet) {
-                                if (appliedCandidates.add(c)) {
+                                // v1.23.77 (deep-audit B-5b): locked add —
+                                // see [appliedCandidatesLock].
+                                val took = synchronized(appliedCandidatesLock) {
+                                    appliedCandidates.add(c)
+                                }
+                                if (took) {
                                     RealtimeEngine.stringToCandidate(c)?.let { cand ->
                                         runCatching { cur.addIceCandidate(cand) }
                                     }
@@ -970,6 +1029,16 @@ class RealtimeClient(private val context: Context) {
             while (!stopped) {
                 RealtimeSignaling.observe(sessionId).collect { session ->
                     if (session == null) return@collect
+                    // v1.23.77 (deep-audit B-5c): a healthy snapshot delivery
+                    // stands the re-attach backoff DOWN. observerLosses used
+                    // to count every flow close since START and was never
+                    // reset, so a listener that flapped once early and then
+                    // re-attached healthy waited 30 s between further
+                    // re-attach attempts FOREVER — long enough for the poll
+                    // net's tri-state belt below to miss whole terminal
+                    // snapshots. Only consecutive attach failures with no
+                    // delivered snapshot in between may accumulate now.
+                    observerLosses = 0
                     consumeSnapshot(session)
                 }
                 // Flow closed on its own — hard listener failure (see header).
@@ -1079,7 +1148,12 @@ class RealtimeClient(private val context: Context) {
                 // applied — exactly the pairs the retry needs. Old attempt-1
                 // candidates re-applied to a relay-only pc simply cannot
                 // pair (harmless).
-                appliedCandidates.clear()
+                // v1.23.77 (deep-audit B-5b): the rebuild's clear holds the
+                // shared lock — a collector add racing this line either
+                // lands BEFORE it (and is wiped, correctly re-deliverable) or
+                // AFTER it against the new pc's empty set (its task then
+                // un-consumes on the identity mismatch).
+                synchronized(appliedCandidatesLock) { appliedCandidates.clear() }
                 pendingRemoteCandidates.clear()
                 remoteDescriptionSet = false
                 // v1.20.3: reset screen-frame watchdog flags on rebuild so a
@@ -1197,7 +1271,12 @@ class RealtimeClient(private val context: Context) {
                                     val snapshot = ArrayList(pendingRemoteCandidates)
                                     pendingRemoteCandidates.clear()
                                     for (cStr in snapshot) {
-                                        if (appliedCandidates.add(cStr)) {
+                                        // v1.23.77 (deep-audit B-5b): locked
+                                        // add — see [appliedCandidatesLock].
+                                        val took = synchronized(appliedCandidatesLock) {
+                                            appliedCandidates.add(cStr)
+                                        }
+                                        if (took) {
                                             RealtimeEngine.stringToCandidate(cStr)?.let { cand ->
                                                 runCatching { cur.addIceCandidate(cand) }
                                             }
@@ -1502,10 +1581,16 @@ class RealtimeClient(private val context: Context) {
                     // acks and session errors arrive here, safe from the
                     // frame lane's drop-if-stale behavior.
                     controlChannel = channel
+                    // v1.23.77 (deep-audit B-5a): stamp the registration's
+                    // epoch BEFORE registerObserver, so any callback can only
+                    // ever observe a stamp that is already set.
+                    controlDcObserverEpoch = epoch
                     channel.registerObserver(controlDcObserver)
                 } else {
                     // Kid (offerer) created the "rt" lane — frames / pings.
                     dataChannel = channel
+                    // v1.23.77 (deep-audit B-5a): same epoch stamp.
+                    dcObserverEpoch = epoch
                     channel.registerObserver(dcObserver)
                 }
             }
@@ -1563,6 +1648,12 @@ class RealtimeClient(private val context: Context) {
     private val dcObserver = object : DataChannel.Observer {
         override fun onBufferedAmountChange(previousAmount: Long) {}
         override fun onStateChange() {
+            // v1.23.77 (deep-audit B-5a): epoch guard BEFORE touching the
+            // channel field — a callback from a channel whose pc generation
+            // was disposed (teardown disposes the pc before nulling the
+            // field) must go silent instead of calling state() on freed
+            // natives. See [dcObserverEpoch].
+            if (pcEpoch.get() != dcObserverEpoch) return
             if (dataChannel?.state() == DataChannel.State.OPEN) {
                 // v1.21.4 (audit M10): record the open + retire the
                 // CHECK-mode watchdog that guards against a channel that
@@ -1840,6 +1931,10 @@ class RealtimeClient(private val context: Context) {
     private val controlDcObserver = object : DataChannel.Observer {
         override fun onBufferedAmountChange(previousAmount: Long) {}
         override fun onStateChange() {
+            // v1.23.77 (deep-audit B-5a): epoch guard — the reliable lane's
+            // observer gets the same dispose-window protection as the frame
+            // lane's (see [controlDcObserverEpoch]).
+            if (pcEpoch.get() != controlDcObserverEpoch) return
             Log.i(TAG, "owner control channel: ${controlChannel?.state()}")
         }
 

@@ -3,6 +3,7 @@ package com.signal.receiver.firebase
 import android.util.Log
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import com.signal.receiver.PresenceTickGate
 import com.signal.receiver.SignalApp
 import com.signal.receiver.handler.SignalHandler
 import com.signal.receiver.model.Signal
@@ -113,8 +114,19 @@ class FcmService : FirebaseMessagingService() {
         // Any FCM delivery proves this device is online RIGHT NOW → refresh
         // presence. Separate coroutine so it never delays signal dispatch.
         scope.launch {
-            runCatching { app.presenceTick() }
-                .onFailure { Log.w(tag, "Post-FCM presence tick failed: ${it.message}") }
+            // v1.23.77 (deep-audit A-2 — kid slowness): every FCM message
+            // used to run a FULL presence tick (8-10 network round trips);
+            // with the alarm / worker often inside the same 15-min window
+            // that was 2+ full ticks per window. ONLY the presence tick is
+            // gated here — the signal dispatch coroutine below ALWAYS runs:
+            // the command itself must never wait on this de-dup.
+            if (PresenceTickGate.shouldRunFullTick(this@FcmService)) {
+                PresenceTickGate.markFullTick(this@FcmService)
+                runCatching { app.presenceTick() }
+                    .onFailure { Log.w(tag, "Post-FCM presence tick failed: ${it.message}") }
+            } else {
+                Log.i(tag, "full presence tick skipped — a driver ran one <10 min ago")
+            }
         }
         // Do NOT block the main thread here. runBlocking caused ANRs when
         // DataStore reads or Firestore writes were slow. Launch async — the

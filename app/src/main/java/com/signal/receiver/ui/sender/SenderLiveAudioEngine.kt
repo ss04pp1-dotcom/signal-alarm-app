@@ -56,6 +56,18 @@ internal class LiveAudioEngine(
     @Volatile private var pump: Job? = null
     @Volatile private var sampleRate = 8000
     @Volatile private var track: android.media.AudioTrack? = null
+
+    /**
+     * v1.23.77 (deep-audit B-2b): bumped every time [offerWav] swaps the
+     * sample rate and releases the old track. The pump captures the epoch
+     * its track was built for; a write that fails (or a loop pass that
+     * notices the epoch moved) means the track it holds was released
+     * mid-write — the old pump just died there and nothing relaunched it
+     * until the NEXT offerWav (~2 s of queued PCM stalled). The dying pump
+     * now hands the baton to a fresh one, which creates the new-rate
+     * track and drains the queue.
+     */
+    @Volatile private var trackEpoch = 0L
     /** v1.14.0: route applied once per LIVE audio session (see pumpPlayback). */
     private var routeApplied = false
 
@@ -102,6 +114,10 @@ internal class LiveAudioEngine(
         // recreates it at the new rate and the queued PCM rides along.
         val t = track
         if (t != null && t.sampleRate != sampleRate) {
+            // v1.23.77 (deep-audit B-2b): bump the epoch BEFORE the release
+            // so the pump's write failure / loop check already sees the swap
+            // and relaunches instead of dying silently on the released track.
+            trackEpoch++
             runCatching { t.pause() }
             runCatching { t.release() }
             track = null
@@ -208,7 +224,31 @@ internal class LiveAudioEngine(
             // this coroutine was queued — never start a dead session's pump.
             if (!isSessionActive()) return@launch
             if (stopped) return@launch
+            val myJob = coroutineContext[Job]
+            // v1.23.77 (deep-audit B-2b): the epoch this pump's track is
+            // built for — see [trackEpoch].
+            val myEpoch = trackEpoch
             val t = track ?: createTrack()?.also { track = it } ?: return@launch
+            // v1.23.77 (deep-audit B-2a): stop() cancels the pump Job, but a
+            // pump that already passed the guards above does not notice —
+            // this body has NO suspension points after them (write() is a
+            // blocking native call, not one). A stop that landed while this
+            // coroutine was still queued on Dispatchers.IO found the pump
+            // racing past the latch: it created a RESURRECTED AudioTrack
+            // after stop()'s release and re-applied RtAudioRoute +
+            // liveSessionActive=true after stop()'s restore (owner stuck in
+            // MODE_IN_COMMUNICATION). Re-check the latch after every step
+            // that can race stop(); when it has tripped, release the track
+            // WE created (stop()'s own release already ran without it) the
+            // same way stop() does — and never touch the route: stop() owns
+            // the restore side of that.
+            if (stopped) {
+                if (track === t) track = null
+                runCatching { t.pause() }
+                runCatching { t.flush() }
+                runCatching { t.release() }
+                return@launch
+            }
             // v1.14.0: route the output BEFORE the first byte plays — the
             // WebRTC/LIVE sound was earpiece-only because nothing ever chose
             // a route; now the loud speaker is the default (toggle in the UI).
@@ -222,19 +262,53 @@ internal class LiveAudioEngine(
                 // mirror of our realtimeOwnsRoute() check in stop()).
                 RtAudioRoute.liveSessionActive = true
             }
+            // v1.23.77 (deep-audit B-2a): second latch re-check — stop() may
+            // have run (and restored the route) between the block above and
+            // this line; same release-and-exit, route untouched.
+            if (stopped) {
+                if (track === t) track = null
+                runCatching { t.pause() }
+                runCatching { t.flush() }
+                runCatching { t.release() }
+                return@launch
+            }
             runCatching { t.play() }
             try {
                 while (true) {
+                    // v1.23.77 (deep-audit B-2b): the rate was swapped while
+                    // we were draining — hand the queue to a fresh pump (it
+                    // creates the new-rate track) instead of feeding the old
+                    // one or dying silently until the next offerWav.
+                    if (!stopped && trackEpoch != myEpoch) {
+                        relaunchPumpAfterRateChange(myJob)
+                        return@launch
+                    }
                     val next = queue.poll() ?: break
                     var off = 0
                     while (off < next.size) {
+                        // v1.23.77 (deep-audit B-2a): a stop takes effect
+                        // within ONE write block — the blocking write() call
+                        // itself cannot be interrupted, but the moment it
+                        // returns we bail instead of queueing the next one
+                        // (stop() has already released the track itself).
+                        if (stopped) return@launch
                         // write() blocks when the track buffer is full (natural
                         // backpressure) and can throw once the track is released
                         // by stop() — both are normal, never crash.
                         val written = runCatching {
                             t.write(next, off, next.size - off)
                         }.getOrDefault(-1)
-                        if (written <= 0) return@launch
+                        if (written <= 0) {
+                            // v1.23.77 (deep-audit B-2b): a failed write under
+                            // a MOVED epoch is offerWav's release landing
+                            // mid-write — relaunch so the new-rate pump drains
+                            // what is already queued (stop()'s release is
+                            // filtered out by the latch).
+                            if (!stopped && trackEpoch != myEpoch) {
+                                relaunchPumpAfterRateChange(myJob)
+                            }
+                            return@launch
+                        }
                         off += written
                     }
                     // v1.23.32 (audit H-17): the per-chunk counter rides its
@@ -245,9 +319,33 @@ internal class LiveAudioEngine(
                 }
             } catch (_: Exception) {
                 // Track released mid-write (STOP LIVE) — quiet exit.
+                // v1.23.77 (deep-audit B-2b): the release may equally have
+                // been offerWav's rate swap — same relaunch as the failed
+                // write above (a stop()-released track is filtered by the
+                // latch).
+                if (!stopped && trackEpoch != myEpoch) {
+                    relaunchPumpAfterRateChange(myJob)
+                }
             }
             }
         }
+    }
+
+    /**
+     * v1.23.77 (deep-audit B-2b): hand the pump baton over after a
+     * sample-rate swap. Runs from the DYING pump (its track was just
+     * released by offerWav): clears our own registration first —
+     * pumpPlayback's `pump?.isActive` guard would otherwise see THIS
+     * still-active job and silently drop the relaunch — then starts the
+     * successor, which creates the new-rate track and drains the queue.
+     * The identity check keeps a concurrent stop() or an already-assigned
+     * successor from being wiped by a stale hand-off.
+     */
+    private fun relaunchPumpAfterRateChange(myJob: Job?) {
+        synchronized(lock) {
+            if (pump === myJob) pump = null
+        }
+        pumpPlayback()
     }
 
     /** Stop live-audio playback and release the track (stream end / VM clear). */

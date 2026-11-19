@@ -212,30 +212,37 @@ init {
     private fun applyDevices(devs: List<DeviceInfo>) {
         val now = System.currentTimeMillis()
         val sorted = devs.sortedByDescending { it.lastSeen }
-        val next = _ui.value.copy(
-            devices = sorted,
-            activeDevices = sorted.filter { now - it.lastSeen < Presence.DEVICE_STALE_MS },
-            staleDevices = sorted.filter { now - it.lastSeen >= Presence.DEVICE_STALE_MS },
-            loadingDevices = false,
-        )
-        // v1.19.14 (audit M2): fresh installs defaulted the picker to the
-        // owner's OWN phone (the historic self-test default), so an owner
-        // who tapped ALARM without noticing rang their own phone instead
-        // of the kid's. When exactly ONE other device exists, that is
-        // obviously the intended target — select it automatically. Fires
-        // only while the target is still the untouched default (never
-        // after any manual pick), and with two or more other devices the
-        // choice is ambiguous, so the default stays and the v1.19.12
-        // "This phone" badge keeps it visible.
-        val own = next.ownDeviceId
-        if (!userPickedTarget && own.isNotBlank() && next.targetDeviceId == own) {
-            val others = sorted.filter { it.deviceId != own }
-            if (others.size == 1) {
-                _ui.value = next.copy(targetDeviceId = others.first().deviceId)
-                return
+        // v1.23.77 (deep-audit D-1 atomicity): this used to be a plain
+        // read-modify-write (`val next = _ui.value.copy(...)` … `_ui.value =
+        // next`) — but live-chunk / file-chunk consumers also _ui.update this
+        // state from IO threads, so a write landing in the copy→assign window
+        // was silently reverted. The atomic _ui.update { cur -> … } form every
+        // other writer in this file already uses closes the window.
+        _ui.update { cur ->
+            val next = cur.copy(
+                devices = sorted,
+                activeDevices = sorted.filter { now - it.lastSeen < Presence.DEVICE_STALE_MS },
+                staleDevices = sorted.filter { now - it.lastSeen >= Presence.DEVICE_STALE_MS },
+                loadingDevices = false,
+            )
+            // v1.19.14 (audit M2): fresh installs defaulted the picker to the
+            // owner's OWN phone (the historic self-test default), so an owner
+            // who tapped ALARM without noticing rang their own phone instead
+            // of the kid's. When exactly ONE other device exists, that is
+            // obviously the intended target — select it automatically. Fires
+            // only while the target is still the untouched default (never
+            // after any manual pick), and with two or more other devices the
+            // choice is ambiguous, so the default stays and the v1.19.12
+            // "This phone" badge keeps it visible.
+            val own = next.ownDeviceId
+            if (!userPickedTarget && own.isNotBlank() && next.targetDeviceId == own) {
+                val others = sorted.filter { it.deviceId != own }
+                if (others.size == 1) {
+                    return@update next.copy(targetDeviceId = others.first().deviceId)
+                }
             }
+            next
         }
-        _ui.value = next
     }
 
     /** The currently selected OTHER phone (null = own phone / none).
@@ -476,20 +483,26 @@ init {
             // 3. Send the RSA-encrypted credentials to the target device.
             val result = app.firestoreRepository
                 .sendAccountLinkSignal(device.deviceId, publicKey, email, password)
-            _ui.value = if (result.isSuccess) {
-                _ui.value.copy(
-                    linkBusy = true, // stays busy until the watcher below resolves
-                    linkMessage = "Account sent to '${device.deviceName}'. Waiting for " +
-                        "that phone to pick it up…",
-                    linkError = false,
-                )
-            } else {
-                _ui.value.copy(
-                    linkBusy = false,
-                    linkMessage = "Could not send: " +
-                        (result.exceptionOrNull()?.message ?: "network error"),
-                    linkError = true,
-                )
+            // v1.23.77 (deep-audit D-1 atomicity): plain `_ui.value =
+            // _ui.value.copy(...)` read-modify-write — a concurrent _ui.update
+            // (IO-thread consumers) in the copy→assign window was silently
+            // reverted. Atomic form, like every other writer in this file.
+            _ui.update { cur ->
+                if (result.isSuccess) {
+                    cur.copy(
+                        linkBusy = true, // stays busy until the watcher below resolves
+                        linkMessage = "Account sent to '${device.deviceName}'. Waiting for " +
+                            "that phone to pick it up…",
+                        linkError = false,
+                    )
+                } else {
+                    cur.copy(
+                        linkBusy = false,
+                        linkMessage = "Could not send: " +
+                            (result.exceptionOrNull()?.message ?: "network error"),
+                        linkError = true,
+                    )
+                }
             }
             loadDevices(quiet = true)
             // 4. v1.19.4 — WATCH the link's fate and tell the owner the
@@ -532,14 +545,18 @@ init {
                 }
             }
             val oc = outcome
-            _ui.value = when (oc) {
-                "linked", "consumed" -> _ui.value.copy(
+            // v1.23.77 (deep-audit D-1 atomicity): same read-modify-write
+            // hazard as linkAccount above — this verdict lands minutes after
+            // the send, so it must merge onto whatever state is CURRENT
+            // (atomic _ui.update), not onto a stale pre-poll snapshot.
+            _ui.update { cur -> when (oc) {
+                "linked", "consumed" -> cur.copy(
                     linkBusy = false,
                     linkMessage = "Linked — '${device.deviceName}' signed in and is " +
                         "now on the account.",
                     linkError = false,
                 )
-                null -> _ui.value.copy(
+                null -> cur.copy(
                     linkBusy = false,
                     linkMessage = "No response from '${device.deviceName}' yet — its app " +
                         "has not picked up the link. Open the app once on that phone " +
@@ -587,13 +604,13 @@ init {
                             "That phone tried to apply the link but failed ($reason). " +
                                 "Update it to v1.19.4+ and send again."
                     }
-                    _ui.value.copy(
+                    cur.copy(
                         linkBusy = false,
                         linkMessage = hint,
                         linkError = true,
                     )
                 }
-            }
+            } }
             loadDevices(quiet = true)
         }
     }
@@ -1308,6 +1325,21 @@ init {
      */
     private val liveDecodeFailures = java.util.concurrent.atomic.AtomicInteger(0)
 
+    /**
+     * v1.23.77 (deep-audit D-4): chunks this session that actually DECODED
+     * (frame or playable audio) — unlike [liveSeenDocs], which is populated
+     * the moment a chunk doc is SEEN, before decrypt/WAV decode. The old
+     * delivered-no-data watchdog keyed on liveSeenDocs.isEmpty(), so a kid
+     * that delivered 1-4 UNDECODABLE chunks and then went silent kept the
+     * LIVE card on "starting the stream…" forever: the watchdog saw a
+     * non-empty set, and the idle watchdog waits for phase=="live" which
+     * undecodable chunks never produce. This counter is the honest signal:
+     * zero after the 2-min window means nothing PLAYABLE ever arrived.
+     * Reset beside [liveDecodeFailures] at every session start; incremented
+     * ONLY on a successful decode (the `decoded` branch in handleLiveChunk).
+     */
+    private val liveDecodedChunks = java.util.concurrent.atomic.AtomicInteger(0)
+
     /** Start a near-LIVE audio broadcast from the target phone. */
     fun startLiveAudio() {
         startLiveStream(SignalType.live_audio, "Live audio broadcast", com.signal.receiver.live.LiveStreamService.KIND_AUDIO)
@@ -1341,6 +1373,7 @@ init {
         liveAudio.beginSession()
         liveStopEpoch.incrementAndGet()
         liveDecodeFailures.set(0)
+        liveDecodedChunks.set(0)
         // v1.23.47 (full-project audit F-31): a fresh LIVE session starts
         // FRAME-LESS. The frame payload used to survive the previous
         // session — the new session's card showed the OLD stream's last
@@ -1733,6 +1766,9 @@ init {
         // forever on data nothing can play.
         if (decoded) {
             liveDecodeFailures.set(0)
+            // v1.23.77 (deep-audit D-4): count ONLY real decodes — see
+            // [liveDecodedChunks].
+            liveDecodedChunks.incrementAndGet()
         } else if (liveDecodeFailures.incrementAndGet() >= 5) {
             _ui.update { it.copy(
                 isError = true,
@@ -1837,17 +1873,28 @@ init {
                                 launch {
                                     delay(LiveStream.LIVE_DELIVERED_NO_DATA_MS)
                                     val st = _ui.value.live
+                                    // v1.23.77 (deep-audit D-4): fire not only
+                                    // when NO chunk doc was seen, but also when
+                                    // chunks arrived yet NONE decoded — an
+                                    // undecodable trickle used to populate
+                                    // liveSeenDocs, fail both this watchdog and
+                                    // the idle one (which waits for
+                                    // phase=="live"), and hang the card on
+                                    // "starting the stream…" forever.
                                     if (st.active && st.phase == "delivered" &&
-                                        liveSeenDocs.isEmpty()
+                                        (liveSeenDocs.isEmpty() ||
+                                            liveDecodedChunks.get() == 0)
                                     ) {
                                         _ui.update { it.copy(
                                             isError = true,
                                             resultText = "The phone picked the " +
-                                                "command up but no stream data arrived " +
-                                                "within 2 minutes — the stream died on " +
-                                                "that phone (deep freeze or its uploads " +
-                                                "were refused). Try again; if it repeats, " +
-                                                "update the app on that phone.",
+                                                "command up but no playable stream data " +
+                                                "arrived within 2 minutes — the stream died " +
+                                                "or is stuck on that phone (deep freeze, " +
+                                                "undecodable chunks, or refused uploads). " +
+                                                "The session was closed here; try again, and " +
+                                                "if it repeats, update the app on that " +
+                                                "phone.",
                                         ) }
                                         endLiveStreamLocally(false)
                                     }
@@ -2107,8 +2154,18 @@ init {
      *  RESOLVED ("Photos received…", "Screen LOCKED…") must not be
      *  overwritten by an older command timing out. */
     private fun resultBarStillWaiting(): Boolean {
-        val t = _ui.value.resultText
-        return t.contains("waiting") || t.contains("Asking") || t.contains("waking")
+        // v1.23.77 (deep-audit D-3): lowercase BOTH sides — the writers use
+        // capital-W texts ("Signal sent. Waiting for photos…", "…Waiting for
+        // screenshot…"), so the old case-sensitive `t.contains("waiting")"
+        // never matched them and a give-up watchdog stayed silent while the
+        // bar sat on a waiting-class text. "muting"/"unmuting" join the
+        // checked words: the in-flight mute texts ("Muting that phone…" /
+        // "Unmuting that phone…") are waiting-class too — without them the
+        // 10-min mute give-up skipped its own honest line and the bar kept
+        // the amber ⏳ forever.
+        val t = _ui.value.resultText.lowercase()
+        return t.contains("waiting") || t.contains("asking") || t.contains("waking") ||
+            t.contains("muting") || t.contains("unmuting")
     }
 
     // =====================================================================

@@ -262,8 +262,14 @@ object PayloadCrypto {
      * the capture (the audit's queue-on-no-key end state, reached by making
      * the no-key window vanish instead of buffering). Suspend-safe; callers
      * already run on Dispatchers.IO.
+     *
+     * v1.23.77 (deep-audit): the ceiling is 10 s now (was 2.5 s). The wait
+     * only BITES when the /api/key fetch is SLOW — exactly the captures on
+     * a slow-but-alive network that would otherwise be PERMANENTLY enc1
+     * (a written blob never re-encrypts). A healthy phone still returns
+     * from here in one 250 ms poll; only the enc1-fallback window grew.
      */
-    suspend fun awaitRealKey(timeoutMs: Long = 2_500L) {
+    suspend fun awaitRealKey(timeoutMs: Long = 10_000L) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (primaryServerKey != null || derivedKey != null) return

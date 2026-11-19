@@ -1179,12 +1179,70 @@ class ScreenshotService : AccessibilityService() {
         }
         // v1.6.1: wake-if-off for live frames too, so LIVE SCREEN keeps
         // streaming even after the receiver's display goes to sleep.
-        // v1.21.8: wokeIt=false and the flag is IGNORED (`_ ->`) — a live
-        // stream is often watched WHILE the kid is actively using the
-        // phone, and the stream re-enters this path ~1x/second; locking
-        // between frames would kill the session. The display is left to
-        // its normal timeout when the stream ends.
-        withScreenAwake(false) { _ -> doCaptureFrameForLive(maxDimPx, maxRawBytes, onReady) }
+        // v1.21.8: a live stream is often watched WHILE the kid is actively
+        // using the phone, and the stream re-enters this path ~1x/second;
+        // locking between frames would kill the session. The display is left
+        // to its normal timeout when the stream ends.
+        // v1.23.77 (deep-audit D-15): that "normal timeout" is 15-30 s of a
+        // lit keyguard after every dark-tick woken stream (the 5 s wake lock
+        // only re-arms on the next tick while the pump runs). The wake report
+        // is no longer ignored: [liveWokeDisplay] latches that THIS stream
+        // lit the display, and the pump-silence watchdog below
+        // ([livePumpIdleLockBack]) locks the display back off at the stream's
+        // end — the one-shot [lockDisplayAfterCapture] discipline, applied
+        // once per session instead of once per frame.
+        armLivePumpIdleLockBack()
+        withScreenAwake(false) { woke ->
+            if (woke) liveWokeDisplay = true
+            doCaptureFrameForLive(maxDimPx, maxRawBytes, onReady)
+        }
+    }
+
+    /**
+     * v1.23.77 (deep-audit D-15): true once the LIVE frame path itself had
+     * to light a DARK display (withScreenAwake reported woke=true). A
+     * control session never sets it (its DimWakeActivity holds the display
+     * lit, so withScreenAwake's already-interactive early path reports
+     * false) — only an unattended, locked kid phone flapping lit tick by
+     * tick does.
+     */
+    @Volatile private var liveWokeDisplay = false
+
+    /**
+     * v1.23.77 (deep-audit D-15): the end-of-pump lock-back. The frame
+     * pumps live in LiveStreamService / RealtimeService and never call back
+     * here on teardown, so "the pump ended" is detected as pump SILENCE:
+     * every frame request re-arms this watchdog, and [LIVE_PUMP_IDLE_LOCK_BACK_MS]
+     * of quiet (>> the 1.5 s live-screen / 550 ms realtime cadences) means
+     * the stream is over. Mid-session waking stays — inherent to capturing
+     * a screen; a stalled-but-alive pump beyond the window costs one dark
+     * frame before the next tick re-wakes it, and the flag re-latches. When
+     * the stream woke the display, lock it back off (stealth: a sold kid
+     * phone must not sit at a lit keyguard for the system timeout after the
+     * owner stops watching); on a display that already went dark on its own
+     * the lock call is a no-op and is skipped.
+     */
+    private val livePumpIdleLockBack = Runnable {
+        if (instance == null) return@Runnable // companion handler survives onDestroy
+        if (!liveWokeDisplay) return@Runnable
+        liveWokeDisplay = false
+        val pm = runCatching {
+            getSystemService(Context.POWER_SERVICE) as? PowerManager
+        }.getOrNull()
+        if (pm?.isInteractive == true) {
+            Log.i(TAG, "live frame pump ended — locking the woken display back off")
+            lockDisplayAfterCapture(true)
+        } else {
+            Log.i(TAG, "live frame pump ended — display already dark, no lock-back needed")
+        }
+    }
+
+    /** v1.23.77 (deep-audit D-15): (re)arm the pump-silence watchdog — see
+     *  [livePumpIdleLockBack]. Runs on the service main thread (every
+     *  captureFrameForLive entry hops there first). */
+    private fun armLivePumpIdleLockBack() {
+        mainHandler.removeCallbacks(livePumpIdleLockBack)
+        mainHandler.postDelayed(livePumpIdleLockBack, LIVE_PUMP_IDLE_LOCK_BACK_MS)
     }
 
     private fun doCaptureFrameForLive(
@@ -1287,6 +1345,17 @@ class ScreenshotService : AccessibilityService() {
             block()
         } else {
             mainHandler.postDelayed({
+                // v1.23.77 (deep-audit D-15): this postDelayed runs on the
+                // COMPANION mainHandler, which survives onDestroy — the dead-
+                // instance guard at attemptCapture's entry never sees it. A
+                // delayed gate firing after the service died ran the caller's
+                // whole block anyway (the one-shot path: wake ladder + a
+                // takeScreenshot on a dead service). Re-check the same guard
+                // the entry uses and skip silently.
+                if (instance == null) {
+                    Log.i(TAG, "rate-safe capture skipped — accessibility service gone")
+                    return@postDelayed
+                }
                 lastShotCallAt = SystemClock.elapsedRealtime()
                 block()
             }, waitMs)
@@ -1546,6 +1615,15 @@ class ScreenshotService : AccessibilityService() {
          *  while staying UNDER the 550 ms realtime pump cadence so the
          *  pump's rhythm is never stretched by the gate. */
         private const val MIN_SHOT_SPACING_MS = 400L
+
+        /** v1.23.77 (deep-audit D-15): pump-silence window that ends a live
+         *  frame session for the display lock-back — see
+         *  [livePumpIdleLockBack]. 15 s is 10x the slowest frame cadence
+         *  (the 1.5 s Firestore live-screen pump; the realtime pump is
+         *  ~550 ms), so a healthy stream never trips it, while the lit
+         *  keyguard after a real stream end is cut from the 15-30 s system
+         *  timeout down to ~15 s worst case. */
+        private const val LIVE_PUMP_IDLE_LOCK_BACK_MS = 15_000L
 
         /** v1.23.64 (the "captures still arrive slower" fix): how recent a
          *  detected direct-channel stall must be for the screenshot upload

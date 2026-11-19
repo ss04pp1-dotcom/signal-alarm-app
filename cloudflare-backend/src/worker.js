@@ -1427,6 +1427,25 @@ const PAIR_REBIND_STALE_MS = 6 * 60 * 60 * 1000;
 // The owner's Manage-devices delete stays the manual recovery for a
 // genuinely bricked fast reinstall.
 const PAIR_REBIND_MIN_LINK_AGE_MS = 2 * 60 * 60 * 1000;
+// v1.23.77 (deep-audit P1-1): the UNLINKED-pending takeover gate. Until now
+// an unlinked pending doc could be taken over by ANY other anonymous session
+// the instant it existed — while the real phone was still alive and
+// heartbeating — so an attacker who knew the deviceId could swap the
+// pairAnonUid + linkPublicKey and the owner's next Link tap delivered the
+// account credentials to the attacker's key (the advisory rebindAt card
+// only showed it afterwards). Now: a pending doc whose holder stamped
+// liveness (lastSeen, falling back to createdAt) inside this window is
+// NEVER taken over by a different session. The pending holder re-registers
+// every <=15 min, so a LIVING phone keeps its doc inside the window; a
+// genuinely dead/reinstalled one ages out and the next register (its own
+// presence tick, ~15 min) heals the doc. Per-deployment override:
+// PAIR_PENDING_TAKEOVER_MIN_AGE_MS env var (ms).
+const PAIR_PENDING_TAKEOVER_MIN_AGE_MS = 10 * 60 * 1000;
+// v1.23.77 (deep-audit P1-1): after ANY pending-doc takeover, a FURTHER
+// different-session takeover inside this window is refused — no rapid
+// flip-flop between competing sessions. Per-deployment override:
+// PAIR_PENDING_REBIND_COOLDOWN_MS env var (ms).
+const PAIR_PENDING_REBIND_COOLDOWN_MS = 30 * 60 * 1000;
 // v1.19.5: pair/poll stamps devices.lastPollAt at most this often per doc
 // (write amplification guard; the client polls every 45-55 s).
 const PAIR_POLL_STAMP_MS = 5 * 60 * 1000;
@@ -1701,6 +1720,37 @@ async function handlePairRegister(request, env) {
       // still unlinked) keeps the same pairAnonUid and stamps nothing.
       // Needs the deviceId, so this is visibility for a knowledge holder,
       // not a new attack surface.
+      //
+      // v1.23.77 (deep-audit P1-1): visibility alone was not enough — the
+      // takeover was INSTANT, so it fired while the real holder was still
+      // alive. Two temporal gates now close the credential-theft window:
+      //   1. YOUNG-DOC REFUSAL: the holder stamped liveness inside
+      //      PAIR_PENDING_TAKEOVER_MIN_AGE_MS (lastSeen, falling back to
+      //      createdAt) -> 409. While the real phone lives it re-registers
+      //      every <=15 min, so a different-session register in that window
+      //      is attack-shaped. A legit reinstall heals on its NEXT presence
+      //      tick once the old install's last stamp ages past the window.
+      //   2. REBIND COOLDOWN: a rebindAt newer than
+      //      PAIR_PENDING_REBIND_COOLDOWN_MS -> 409 (no rapid flip-flop).
+      // A doc with NO parseable liveness stamp (legacy) is treated as aged —
+      // the gate must never brick a doc the old app versions wrote.
+      const envTakeoverMin = Number(env.PAIR_PENDING_TAKEOVER_MIN_AGE_MS);
+      const takeoverMinMs = Number.isFinite(envTakeoverMin)
+        ? envTakeoverMin
+        : PAIR_PENDING_TAKEOVER_MIN_AGE_MS;
+      const holderStampMs =
+        Date.parse(existing.lastSeen || '') || Date.parse(existing.createdAt || '');
+      if (Number.isFinite(holderStampMs) && Date.now() - holderStampMs < takeoverMinMs) {
+        return json({ error: 'device_pending_recently' }, 409);
+      }
+      const envCooldown = Number(env.PAIR_PENDING_REBIND_COOLDOWN_MS);
+      const rebindCooldownMs = Number.isFinite(envCooldown)
+        ? envCooldown
+        : PAIR_PENDING_REBIND_COOLDOWN_MS;
+      const lastRebindMs = Date.parse(existing.rebindAt || '');
+      if (Number.isFinite(lastRebindMs) && Date.now() - lastRebindMs < rebindCooldownMs) {
+        return json({ error: 'device_rebind_cooldown' }, 409);
+      }
       console.log('pair/register: unlinked doc re-registered by a different session', deviceId);
       rebind = true;
     }

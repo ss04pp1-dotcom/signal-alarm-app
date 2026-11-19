@@ -336,8 +336,9 @@ export default async function handler(req, res) {
 
 // v1.23.47 (audit F-41): the signal doc's createdAt as epoch ms — the
 // admin SDK returns a Timestamp ({_seconds,_nanoseconds}); a legacy doc
-// may carry an ISO string or nothing at all. 0 = unknown (caller falls
-// back to Date.now()).
+// may carry an ISO string or nothing at all. 0 = unknown (v1.23.76: the
+// push lane then stamps ts=0 — "expired" — so the receiver drops the
+// doc, matching the Worker's verdict; no fabricated freshness).
 function docCreatedAtMs(data) {
   const c = data && data.createdAt;
   if (!c) return 0;

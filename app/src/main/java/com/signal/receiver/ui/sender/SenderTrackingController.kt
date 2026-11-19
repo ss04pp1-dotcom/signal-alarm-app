@@ -12,6 +12,16 @@ import kotlinx.coroutines.withTimeoutOrNull
  *  moved here with the tracking controller (it has exactly one caller). */
 internal const val TRACKING_STATUS_PROBE_MS = 25_000L
 
+/** v1.23.77 (deep-audit D-2): the PICKUP CEILING — how long a sent
+ *  location_start may sit unpicked (status still "sent") before the
+ *  owner's START button is un-stuck. A kid that never polls leaves
+ *  trackingActive=true forever (START disabled, "tracking running"
+ *  implied) with nothing but the kid's 60-min GPS session cap to end the
+ *  lie. 10 min matches the VM's observeStatus give-up ceiling, so the
+ *  generic command verdict and the tracking-session verdict land
+ *  together. */
+internal const val TRACKING_PICKUP_CEILING_MS = 10 * 60_000L
+
 /**
  * =============================================================================
  * v1.23.33 (audit H-21, phase 2): the GPS TRACKING controller — the second
@@ -197,6 +207,47 @@ internal class SenderTrackingController(
                     }
                 }
                 updateState { it.copy(trackingActive = true) }
+                // v1.23.77 (deep-audit D-2): the PICKUP WATCHDOG. trackingActive
+                // flips true on send-success alone, so a never-picked-up START
+                // left a false "tracking running" + a disabled START button
+                // forever. Child of trackingJob (the gate/cancellation pattern
+                // the sibling controllers use): stopTracking's success path and
+                // handleTargetSwitch cancel trackingJob, which cancels this
+                // watchdog with it; an ack (the observed pair leaving "sent"
+                // for THIS signal) or arriving GPS data disarms it at fire
+                // time. The ViewModel's observeStatus 10-min give-up owns the
+                // GENERIC command verdict; this one only clears the session
+                // flag and — when OUR signal still owns the observed pair (no
+                // newer command superseded it) — adds the tracking-specific
+                // advice, so the two bar texts never duplicate each other.
+                launch {
+                    kotlinx.coroutines.delay(TRACKING_PICKUP_CEILING_MS)
+                    if (!readState().trackingActive) return@launch
+                    // Arriving GPS data IS the ack — the map is live even if
+                    // the status text lags (the 25 s probe's locFresh case).
+                    if (readState().targetLocationUpdatedAt > 0L) return@launch
+                    val (probeId, probeStatus) = observedProbe()
+                    // Any non-sent status for OUR signal = the kid answered
+                    // (picked up, failed, expired) — not our case to judge.
+                    if (probeId == signalId && probeStatus != null &&
+                        probeStatus != com.signal.receiver.model.SignalStatus.sent
+                    ) return@launch
+                    // Clear the session flag either way (a newer command may
+                    // own the bar — only the button state is ours to fix).
+                    updateState { it.copy(trackingActive = false) }
+                    // Speak only if our signal still owns the observed pair;
+                    // otherwise the VM's generic give-up (or the newer
+                    // command's own verdict) already said its honest piece.
+                    if (probeId == signalId &&
+                        probeStatus == com.signal.receiver.model.SignalStatus.sent
+                    ) {
+                        updateState { it.copy(
+                            isError = true,
+                            resultText = "No pickup after 10 min — tracking may " +
+                                "not be running. Try STOP then START.",
+                        ) }
+                    }
+                }
                 app.firestoreRepository.getDeviceLocation(target).collect { loc ->
                     updateState { it.copy(
                         targetLat = loc["lat"] as? Double,

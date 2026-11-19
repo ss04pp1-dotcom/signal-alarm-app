@@ -1490,8 +1490,90 @@ android {
         //      the deploy unit-test gate + the KV fail-open strip
         //      deletes ONLY the kv_namespaces block (the old sed-to-EOF
         //      took the R2 binding with it -> silent media 503s).
-        versionCode = 194
-        versionName = "1.23.76"
+        //
+        // v1.23.77 (the deep-audit completion round — every remaining
+        //      open finding from the fresh-pull audit, fixed and
+        //      self-reviewed):
+        //      KID-PHONE SLOWNESS (the user's field report): the v1.23.68
+        //      always-on sig-bridge poll now backs off 45s -> 90s -> 180s
+        //      after 5 empty polls (reset on any result or stall; the 15s
+        //      degraded lane unchanged); the presence tick is de-duped
+        //      across its FOUR drivers (PresenceTickGate, 10-min window —
+        //      alarm + worker + FCM no longer triple-run the same 8-10
+        //      RPC tick); the kid a11y notificationTimeout 100 -> 300 ms
+        //      (system-wide content-change IPC pressure); the FCM
+        //      real-token re-verify throttled to 6 h (was every pass —
+        //      GMS-poor phones stretched every tick toward its 10 s
+        //      ceiling).
+        //      SECURITY: pair/register unlinked-pending takeover gets a
+        //      temporal gate (holder liveness < 10 min -> 409) + a 30-min
+        //      rebind cooldown (env-tunable, negative tests added; 14/14
+        //      worker suites green); the plaintext-PIN fallback's doc now
+        //      carries a 15-min expiresAt (was 26 h at the TTL cron's
+        //      mercy); MediaKeyStore no longer persists the whole key
+        //      ring plaintext when the Keystore is broken (in-memory
+        //      only; /api/key re-fetches).
+        //      DATA LOSS / HONESTY: call-rec finalize is guarded against
+        //      the second-stop cancellation (finalizeInFlight — the meta
+        //      write can no longer be cancelled mid-flight into
+        //      sweepOrphans' delete); a stop()-threw 3GP is no longer
+        //      uploaded as playable audio; the live-screen pump locks the
+        //      display back off ~15 s after the last frame (the beacon);
+        //      a permanently undecodable call-rec chunk is blacklisted
+        //      after 3 passes (was re-downloaded forever); ugrec chunks
+        //      are sized PER CHUNK (a tap-heavy opening no longer blows
+        //      the wire target on the fat path chunks old owners drop);
+        //      a missing swipe/path "d" rejects as bad_message.
+        //      RACES: LiveStreamService ghost displacement (currentKind
+        //      cleared at stream end + stop latched at call time with a
+        //      generation re-check — a warm-hold corpse can no longer
+        //      cancel a just-started successor); RealtimeService
+        //      runningKind cleared at session end + eScope cancelled at
+        //      takeover + takeControlDisplayLock synchronized + the
+        //      E-path engine build runCatching-guarded; RealtimeClient DC
+        //      observers epoch-guarded (native UAF window) +
+        //      appliedCandidates locked (a rebuild can no longer strand a
+        //      consumed candidate) + observerLosses reset on healthy
+        //      re-attach; RealtimeEngine senders check nativesFreed before
+        //      native calls; the owner's rt read ladder skips the
+        //      guaranteed-403 kid-bridge hop (AppMode.KID branch).
+        //      UI: capture send windows freeze their target (the reports
+        //      requestTarget port — a picker switch mid-send can no
+        //      longer attach the OLD phone's observers under the NEW
+        //      selection; nudge ladders bound at arm time);
+        //      applyDevices/linkAccount/watchLinkOutcome atomic _ui.update;
+        //      tracking pickup watchdog (10 min); the mute in-flight text
+        //      no longer renders as resolved green; the LIVE card's
+        //      delivered watchdog now also fires when chunks arrived but
+        //      NONE decoded; still images decode with inSampleSize (was
+        //      full-sensor ~12.6 MB each); formatFileSize decimal units;
+        //      download/peek timeout ceilings cancel their gates; dead
+        //      saveDownloadedFile + the auto-pass guard wired.
+        //      INFRA: boundedSignalWrite rethrows CancellationException
+        //      (the R-4 rule; markSignalStopped same); the six
+        //      withTimeoutOrNull{runCatching{}} sites in the presence
+        //      chain rethrow (a timeout now actually aborts the block);
+        //      Breadcrumbs' two mutex-held RPCs bounded (8 s);
+        //      listCallRecMetas queries metas only (callAt >= 0 — chunk
+        //      bodies never download); clearPrevious* sweeps .limit(30);
+        //      PendingAudioWorker KEEP-when-RUNNING (the v1.23.70 callrec
+        //      fix ported); AdminPowers degraded reads skip keyguard
+        //      keys (a broken read can no longer wipe the sibling
+        //      keyguard blocks); ProcessedSignalsStore on
+        //      elapsedRealtime + format v2 (NTP-jump-proof dedup);
+        //      SignalHandler STOP scope + ambient duration parse
+        //      structured-first (prose heuristics demoted to legacy
+        //      fallback); PayloadCrypto awaitRealKey ceiling 2.5 -> 10 s
+        //      (fewer permanent enc1 writes); audio wake margin 60 ->
+        //      150 s (the bridge tail no longer outlives the lock);
+        //      getDevices .limit(200); NotificationHelper id spacing
+        //      collision-free; DimWakeActivity instance-counted isUp;
+        //      CameraService replacement-stop no longer races the upload
+        //      verdict; screenshot postDelayed dead-service re-check;
+        //      rtStop clears the frame; the old-kid detector is
+        //      session-bound.
+        versionCode = 195
+        versionName = "1.23.77"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

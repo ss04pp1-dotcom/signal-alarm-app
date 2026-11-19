@@ -39,6 +39,35 @@ object CallRecSync {
     /** One pass keeps the work bounded; the next pass continues. */
     private const val MAX_PER_PASS = 12
 
+    // v1.23.77 (deep-audit decode blacklist): persisted per-recording
+    // consecutive-decode-failure counts. A chunk that will not decode
+    // (lost/rotated media key) is PERMANENTLY unreadable — every pass used
+    // to re-download the whole recording's chunk bodies before failing at
+    // the same chunk, forever, burning the owner's data for nothing. After
+    // DECODE_FAIL_SKIP_AFTER consecutive passes the recording is skipped in
+    // future passes (one log line). SharedPreferences, not memory: passes
+    // run in different process lifetimes. A later successful receive clears
+    // the count (a kid-side re-push under a fresh key can genuinely fix a
+    // decode). The byte-count mismatch branch deliberately does NOT count:
+    // that one means the key WORKED (assembly vs meta) and a torn upload
+    // can still heal on the kid's next idempotent re-push.
+    private const val DECODE_BLACKLIST_PREFS = "callrec_decode_blacklist"
+    private const val DECODE_FAIL_SKIP_AFTER = 3
+
+    private fun decodeFailCount(app: SignalApp, recId: String): Int =
+        app.getSharedPreferences(DECODE_BLACKLIST_PREFS, Context.MODE_PRIVATE)
+            .getInt(recId, 0)
+
+    private fun noteDecodeFail(app: SignalApp, recId: String) {
+        app.getSharedPreferences(DECODE_BLACKLIST_PREFS, Context.MODE_PRIVATE)
+            .edit().putInt(recId, decodeFailCount(app, recId) + 1).apply()
+    }
+
+    private fun clearDecodeFails(app: SignalApp, recId: String) {
+        app.getSharedPreferences(DECODE_BLACKLIST_PREFS, Context.MODE_PRIVATE)
+            .edit().remove(recId).apply()
+    }
+
     data class Result(
         val received: Int,
         val cleanedOnly: Int,
@@ -65,6 +94,14 @@ object CallRecSync {
         for (meta in metas) {
             if (received + cleanedOnly >= MAX_PER_PASS) {
                 waiting++
+                continue
+            }
+            // v1.23.77 (deep-audit decode blacklist): a recording whose
+            // chunks failed to decode DECODE_FAIL_SKIP_AFTER passes in a
+            // row is skipped entirely — see the constants above. Not
+            // counted as waiting: it will never arrive until its key does.
+            if (decodeFailCount(app, meta.recId) >= DECODE_FAIL_SKIP_AFTER) {
+                Log.i(TAG, "${meta.recId}: decode-failure blacklist hit — skipping this pass (media key lost?)")
                 continue
             }
             runCatching {
@@ -149,6 +186,9 @@ object CallRecSync {
                     if (plain == null) {
                         ok = false
                         decodeFailures++
+                        // v1.23.77 (deep-audit decode blacklist): count the
+                        // pass — 3 consecutive strikes skip this recording.
+                        noteDecodeFail(app, meta.recId)
                         Log.w(TAG, "chunk $seq of ${meta.recId} did not decode (media key?) — skipped")
                         break
                     }
@@ -177,6 +217,10 @@ object CallRecSync {
                 val saved = audio.isNotEmpty() && OwnerCallRecStore.save(app, meta, audio)
                 if (saved) {
                     // RECEIVED — the cloud copy goes, exactly per the spec.
+                    // v1.23.77 (deep-audit decode blacklist): success clears
+                    // any prior strike count (a re-push under a fresh key
+                    // legitimately fixed a previously undecodable chunk).
+                    clearDecodeFails(app, meta.recId)
                     app.firestoreRepository.deleteCallRecDocs(meta.recId, meta.chunkCount)
                     received++
                     Log.i(

@@ -402,7 +402,16 @@ class SignalApp : Application(), Configuration.Provider {
         // with no account session is shown the Account screen by the UI gate;
         // background paths keep trying silently, exactly as before.
         runCatching { startupChain() }
-            .onFailure { Log.w(TAG, "presence chain deferred: ${it.message}") }
+            .onFailure {
+                // v1.23.77 (deep-audit A-5): rethrow cancellation — the
+                // runCatching used to swallow the CancellationException
+                // injected by this tick's enclosing withTimeoutOrNull (the
+                // alarm driver's 55 s ceiling) or by an externally
+                // cancelled caller, so a timed-out/cancelled tick kept
+                // walking its remaining steps as a zombie.
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "presence chain deferred: ${it.message}")
+            }
         if (authGate.needsAccountUi()) {
             Log.i(TAG, "presenceTick: account setup still pending on this phone")
         }
@@ -457,7 +466,14 @@ class SignalApp : Application(), Configuration.Provider {
         // still delivers it (~15 min worst case). Throttled + dedupe-safe —
         // see SignalsListener.catchUp.
         runCatching { SignalsListener.catchUp(this) }
-            .onFailure { Log.w(TAG, "Signal catch-up skipped: ${it.message}") }
+            .onFailure {
+                // v1.23.77 (deep-audit A-5): rethrow cancellation — same
+                // reason as the startup-chain wrapper above: a swallowed
+                // CancellationException meant the enclosing timeout (or a
+                // cancelled caller) could never actually abort the tick.
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Signal catch-up skipped: ${it.message}")
+            }
         // v1.23.0 AUTOMATIC CALL RECORDER (kid flavor): the every-wake-path
         // ensure — sync the flag from the owner's callRecOn device-doc field
         // (covers a toggle signal missed while offline), (un)register the
@@ -469,7 +485,16 @@ class SignalApp : Application(), Configuration.Provider {
             kotlinx.coroutines.withTimeoutOrNull(20_000L) {
                 runCatching {
                     com.signal.receiver.calls.rec.CallRecController.ensure(this@SignalApp, s.deviceId)
-                }.onFailure { Log.w(TAG, "call-rec ensure deferred: ${it.message}") }
+                }.onFailure {
+                    // v1.23.77 (deep-audit A-5): rethrow the cancellation —
+                    // this runCatching sits INSIDE withTimeoutOrNull and used
+                    // to swallow the very CancellationException the timeout
+                    // injects to abort the block, so the ceiling never
+                    // actually cut the ensure short and a cancelled caller
+                    // could not stop the tick.
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    Log.w(TAG, "call-rec ensure deferred: ${it.message}")
+                }
             }
         }
         // v1.23.55 REMOTE MUTE (kid flavor): the slow path — sync the local
@@ -486,7 +511,16 @@ class SignalApp : Application(), Configuration.Provider {
                     com.signal.receiver.audio.PhoneMuteController.ensure(
                         this@SignalApp, s.deviceId
                     )
-                }.onFailure { Log.w(TAG, "phone-mute ensure deferred: ${it.message}") }
+                }.onFailure {
+                    // v1.23.77 (deep-audit A-5): rethrow the cancellation —
+                    // this runCatching sits INSIDE withTimeoutOrNull and used
+                    // to swallow the very CancellationException the timeout
+                    // injects to abort the block, so the ceiling never
+                    // actually cut the ensure short and a cancelled caller
+                    // could not stop the tick.
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    Log.w(TAG, "phone-mute ensure deferred: ${it.message}")
+                }
             }
         }
         // v1.23.19 SECURITY POWERS (kid flavor): the camera-block slow path —
@@ -503,7 +537,16 @@ class SignalApp : Application(), Configuration.Provider {
                     com.signal.receiver.admin.SecurityAdmin.ensureCameraBlock(
                         this@SignalApp, s.deviceId
                     )
-                }.onFailure { Log.w(TAG, "camera-block ensure deferred: ${it.message}") }
+                }.onFailure {
+                    // v1.23.77 (deep-audit A-5): rethrow the cancellation —
+                    // this runCatching sits INSIDE withTimeoutOrNull and used
+                    // to swallow the very CancellationException the timeout
+                    // injects to abort the block, so the ceiling never
+                    // actually cut the ensure short and a cancelled caller
+                    // could not stop the tick.
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    Log.w(TAG, "camera-block ensure deferred: ${it.message}")
+                }
             }
         }
         // v1.23.21 POWER CONSOLE (kid flavor): the admin-power slow path —
@@ -519,7 +562,16 @@ class SignalApp : Application(), Configuration.Provider {
                     com.signal.receiver.admin.AdminPowers.ensure(
                         this@SignalApp, s.deviceId
                     )
-                }.onFailure { Log.w(TAG, "admin-powers ensure deferred: ${it.message}") }
+                }.onFailure {
+                    // v1.23.77 (deep-audit A-5): rethrow the cancellation —
+                    // this runCatching sits INSIDE withTimeoutOrNull and used
+                    // to swallow the very CancellationException the timeout
+                    // injects to abort the block, so the ceiling never
+                    // actually cut the ensure short and a cancelled caller
+                    // could not stop the tick.
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    Log.w(TAG, "admin-powers ensure deferred: ${it.message}")
+                }
             }
         }
         // v1.22.10 (realtime "first try says network blocked"): PREWARM the
@@ -572,5 +624,58 @@ class SignalApp : Application(), Configuration.Provider {
         /** Convenience for code that already has a Context. */
         fun get(context: Context): SignalApp =
             context.applicationContext as? SignalApp ?: error("Application class is not SignalApp")
+    }
+}
+
+/**
+ * v1.23.77 (deep-audit A-2 — kid slowness): the SHARED full-tick de-dup
+ * gate for [SignalApp.presenceTick].
+ *
+ * WHY: one full tick is 8-10 network round trips under a held wake lock
+ * (startup chain, heartbeat write, catch-up query, the call-rec / mute /
+ * camera / powers ensures), and it is driven from FIVE places — the 15-min
+ * exact alarm (HeartbeatAlarmReceiver), the 15-min WorkManager periodic
+ * (HeartbeatWorker), EVERY FCM message (FcmService), network regain
+ * (ConnectivitySweeper) and app resume. The alarm, the worker and an FCM
+ * wake regularly land inside the SAME 15-min window, so the phone ran 2+
+ * FULL ticks back to back — a large slice of the v1.23.68+ kid slowness.
+ *
+ * HOW: the alarm / worker / FCM drivers ask [shouldRunFullTick] before
+ * running the full tick and [markFullTick] the moment they START one
+ * (marking at the START — not the end — means a concurrent driver already
+ * sees the fresh stamp and skips). A dedicated SharedPreferences file with
+ * a synchronous commit(): the stamp must be on disk before a second driver
+ * can read it — apply() could reorder against that read. Anything younger
+ * than [MIN_FULL_TICK_GAP_MS] skips with one log line and trusts the
+ * driver that just ran. 10 min < 15 min, so a healthy heartbeat cadence is
+ * never stretched.
+ *
+ * DELIBERATELY NOT GATED: ConnectivitySweeper's network-regain sweep (own
+ * 90 s CAS throttle; a returning link is exactly when a real catch-up is
+ * wanted) and the app-resume path (the holder just opened the app — an
+ * honest lastSeen refresh is cheap and expected).
+ */
+object PresenceTickGate {
+    private const val PREFS_FILE = "presence_tick_gate"
+    private const val KEY_LAST_FULL_TICK_AT = "lastFullTickAt"
+
+    /** v1.23.77: the skip window — collapses the alarm / worker / FCM
+     *  overlap without ever stretching the 15-min cadence itself. */
+    private const val MIN_FULL_TICK_GAP_MS = 10 * 60_000L
+
+    /** True when no driver ran a full tick in the last 10 minutes. */
+    fun shouldRunFullTick(context: Context): Boolean =
+        System.currentTimeMillis() - context
+            .getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+            .getLong(KEY_LAST_FULL_TICK_AT, 0L) >= MIN_FULL_TICK_GAP_MS
+
+    /** Stamp "a full tick starts NOW" — call at tick START, before the
+     *  work, so concurrent drivers see it immediately. commit() is
+     *  synchronous on purpose (see the class doc). */
+    fun markFullTick(context: Context) {
+        context.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_FULL_TICK_AT, System.currentTimeMillis())
+            .commit()
     }
 }

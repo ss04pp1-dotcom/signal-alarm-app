@@ -255,9 +255,10 @@ jobs:
           # Worker treats MEDIA_R2 as OPTIONAL (the /api/media/* routes
           # answer an honest 503 r2_not_configured), so a permission gap
           # can never block the Worker deploy itself (KV fail-open
-          # doctrine). NOTE: the KV fail-open branch above deletes to EOF
-          # and would take this block with it — the grep guard below makes
-          # that combination a no-op instead of a crash.
+          # doctrine). v1.23.77: the KV fail-open branch above now strips
+          # ONLY the kv_namespaces block (awk) — it can no longer take
+          # this block with it; the grep guard below stays as belt-and-
+          # suspenders.
           set -u
           if ! grep -q '^\[\[r2_buckets\]\]$' wrangler.toml; then
             echo 'No [[r2_buckets]] block in wrangler.toml (stripped by an earlier step) — nothing to ensure.'
@@ -298,7 +299,11 @@ jobs:
               echo "create response body: $(printf '%s' "$CREATE_JSON" | head -c 500)"
             fi
             echo '::warning::Could not list/create the signal-alarm-media R2 bucket (token lacks Workers R2 Storage: Edit, or R2 is not activated on the account?). Deploying WITHOUT the media lane — /api/media/* keeps answering 503 r2_not_configured.'
-            sed -i '/^\[\[r2_buckets\]\]$/,$d' wrangler.toml
+            # v1.23.77: awk deletes ONLY the [[r2_buckets]] block (until the
+            # next header/comment) — the old sed-to-EOF was safe only while
+            # this block sat last in the file; a block appended below it
+            # would have been silently stripped too.
+            awk 'BEGIN{skip=0} /^\[\[r2_buckets\]\]$/{skip=1; next} skip && (/^\[\[/ || /^#/){skip=0} !skip{print}' wrangler.toml > wrangler.toml.tmp && mv wrangler.toml.tmp wrangler.toml
           fi
 
       - name: Deploy Worker

@@ -51,6 +51,20 @@ internal class SenderRealtimeController(
 ) {
     private var rtClient: RealtimeClient? = null
 
+    /**
+     * v1.23.77 (deep-audit B-11b): identity token of the rt session the UI
+     * is currently running. Bumped on every [rtStart]; the 10 s old-kid
+     * detector (armed in onVideoFormat) captures it at ARM time and
+     * compares it at FIRE time — the delayed coroutine used to read
+     * whatever session happened to be current 10 s later, so a detector
+     * armed by a session the owner had already replaced could brand a
+     * BRAND-NEW kid "app is OLD" for the crime of not having sent its
+     * caminfo in the first milliseconds of a session that started after
+     * the timer was armed.
+     */
+    private val rtSessionCounter = java.util.concurrent.atomic.AtomicLong(0)
+    @Volatile private var currentRtSessionToken = 0L
+
     /** GL context shared with the UI's video renderer (null = no session). */
     val eglContext: org.webrtc.EglBase.Context?
         get() = rtClient?.eglContext
@@ -218,6 +232,11 @@ internal class SenderRealtimeController(
         rtClient = null
         // v1.22.3 (audit H10): a fresh session starts with a clean frame.
         clearFrame()
+        // v1.23.77 (deep-audit B-11b): mint THIS session's identity token —
+        // see [currentRtSessionToken]. (rtCheck needs no token of its own:
+        // the detector only ever arms inside rtStart's listener.)
+        val mySessionToken = rtSessionCounter.incrementAndGet()
+        currentRtSessionToken = mySessionToken
         updateState { it.copy(
             rt = RtUiState(active = true, kind = kind, phase = "connecting",
                 cameraSide = when (kind) {
@@ -407,6 +426,11 @@ internal class SenderRealtimeController(
                         ) {
                             scope.launch {
                                 kotlinx.coroutines.delay(10_000L)
+                                // v1.23.77 (deep-audit B-11b): only judge the
+                                // session that ARMED this check — a newer
+                                // rtStart bumped the token, and its fresh
+                                // caminfo window is not this timer's business.
+                                if (currentRtSessionToken != mySessionToken) return@launch
                                 val cur = readState().rt
                                 if (cur.active && cur.phase == "live" &&
                                     cur.cameraInfo.isBlank()
@@ -851,6 +875,13 @@ internal class SenderRealtimeController(
     fun rtStop() {
         rtClient?.stop(byOwner = true)
         rtClient = null
+        // v1.23.77 (deep-audit B-11a): drop the last frame too — every
+        // other end path does (the phase "stopped"/"failed" branches, the
+        // setup-failure and cancelled-setup paths in rtStart), but the
+        // owner's own STOP left the last ~38 KB JPEG alive in the rtFrame
+        // flow, and the preview kept painting a dead session's final
+        // frame until the next one started.
+        clearFrame()
         updateState { it.copy(rt = RtUiState(checkOk = readState().rt.checkOk, checkText = readState().rt.checkText)) }
     }
 

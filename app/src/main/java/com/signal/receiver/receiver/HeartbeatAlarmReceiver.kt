@@ -8,6 +8,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.PowerManager
 import android.util.Log
+import com.signal.receiver.PresenceTickGate
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Presence
 import com.signal.receiver.util.CrashGuard
@@ -94,9 +95,40 @@ class HeartbeatAlarmReceiver : BroadcastReceiver() {
                 // OWN foreground service (LinkApplyService), so cutting the
                 // tick here never aborts an in-flight apply; whatever is
                 // interrupted is idempotent and retries on the next tick.
-                withTimeoutOrNull(55_000L) {
-                    runCatching { app.presenceTick() }
-                        .onFailure { Log.w(TAG, "Alarm presence tick failed: ${it.message}") }
+                //
+                // v1.23.77 (deep-audit A-2 — kid slowness): the SHARED tick
+                // de-dup gate. This alarm, the WorkManager periodic and any
+                // FCM wake regularly land inside the same 15-min window,
+                // and each duplicate ran a FULL tick (8-10 network round
+                // trips under the 65 s wake lock held above). Skip (one log
+                // line) when a driver ran the full tick < 10 min ago; the
+                // stamp is written at tick START so a concurrent driver
+                // already sees it. The next alarm was re-armed FIRST above —
+                // a skipped tick never breaks the 15-min chain.
+                if (!PresenceTickGate.shouldRunFullTick(context)) {
+                    Log.i(TAG, "full presence tick skipped — a driver ran one <10 min ago")
+                } else {
+                    PresenceTickGate.markFullTick(context)
+                    withTimeoutOrNull(55_000L) {
+                        runCatching { app.presenceTick() }
+                            .onFailure {
+                                // v1.23.77 (deep-audit A-5): rethrow the
+                                // cancellation — this runCatching used to
+                                // swallow the CancellationException that the
+                                // withTimeoutOrNull injects at 55 s (or an
+                                // externally cancelled caller), so the
+                                // ceiling never actually aborted the tick.
+                                // withTimeoutOrNull catches its OWN
+                                // TimeoutCancellationException and returns
+                                // null; the finally below still releases the
+                                // wake lock and finishes the broadcast. An
+                                // EXTERNAL cancellation keeps propagating —
+                                // a cancelled caller must be able to stop
+                                // the tick.
+                                if (it is kotlinx.coroutines.CancellationException) throw it
+                                Log.w(TAG, "Alarm presence tick failed: ${it.message}")
+                            }
+                    }
                 }
             } finally {
                 runCatching { tickLock?.takeIf { it.isHeld }?.release() }

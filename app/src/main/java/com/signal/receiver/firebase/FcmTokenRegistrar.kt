@@ -41,6 +41,17 @@ class FcmTokenRegistrar(
     private val fcm: FirebaseMessaging by lazy { FirebaseMessaging.getInstance() }
 
     /**
+     * v1.23.77 (deep-audit A-4 / STO-05 throttle): the registrar's stamp
+     * for "when did we last ATTEMPT the real-FCM-token fetch". A dedicated
+     * tiny SharedPreferences file (the same pattern as bridge_telemetry);
+     * commit() on purpose — synchronous, the stamp must be on disk before
+     * the next presence tick's pass can read it.
+     */
+    private val gatePrefs by lazy {
+        context.getSharedPreferences("fcm_token_gate", Context.MODE_PRIVATE)
+    }
+
+    /**
      * v1.23.33 (audit L-07 + L-08): the registrar is now a serialized
      * section. Two parallel passes on a phone with a BLANK deviceId used to
      * both mint a random id and register the LOSER's doc (duplicate device
@@ -107,12 +118,38 @@ class FcmTokenRegistrar(
         }.getOrDefault(false)
         val canFetchReal = !isEmulator && playServicesAvailable
 
-        if (needsRealToken || canFetchReal) {
+        // v1.23.77 (deep-audit A-4 / STO-05 throttle): the v1.23.73
+        // re-verify above ran on EVERY pass — several presence ticks an
+        // hour, each a Play-Services round trip with a 10 s ceiling, which
+        // on GMS-poor phones (Huawei / Honor: GMS present but slow)
+        // stretched every single tick. A healthy REAL cached token is now
+        // re-verified at most once per REAL_TOKEN_RECHECK_MS (6 h);
+        // needsRealToken (force / blank / direct_ placeholder) still
+        // re-fetches on every pass — a phone that never obtained a real
+        // token must keep retrying, exactly the v1.18.0 semantics. Every
+        // attempted fetch stamps the clock (see below), so a FAILED
+        // re-verify also waits out the 6 h — failure keeps the cached
+        // value per STO-05, and the placeholder path is unaffected because
+        // needsRealToken bypasses the stamp gate entirely.
+        val realRecheckDue = canFetchReal &&
+            System.currentTimeMillis() - gatePrefs.getLong(KEY_LAST_REAL_TOKEN_CHECK_AT, 0L) >=
+            REAL_TOKEN_RECHECK_MS
+
+        if (needsRealToken || realRecheckDue) {
             if (canFetchReal) {
                 // v1.22.23 (audit): no 5228 pre-probe anymore — just TRY the
                 // real fetch with a timeout. v1.18.0 (N1) semantics keep:
                 // no permanent latch, one failure means "try again on the
                 // next pass" (presenceTick every ~15 min).
+                //
+                // v1.23.77 (deep-audit A-4): stamp the ATTEMPT time before
+                // the fetch — success AND failure both count, so a failed
+                // or timed-out re-verify of a healthy cached token also
+                // waits out REAL_TOKEN_RECHECK_MS instead of stretching
+                // every tick.
+                gatePrefs.edit()
+                    .putLong(KEY_LAST_REAL_TOKEN_CHECK_AT, System.currentTimeMillis())
+                    .commit()
                 try {
                     val t = withTimeoutOrNull(10_000L) { fcm.token.await() }
                     if (!t.isNullOrBlank()) {
@@ -226,5 +263,16 @@ class FcmTokenRegistrar(
         val new = if (androidId.isNotEmpty()) "dev_$androidId" else Extensions.newDeviceId()
         settingsStore.setDeviceId(new)
         return new
+    }
+
+    companion object {
+        /** v1.23.77 (deep-audit A-4 / STO-05): how often a healthy REAL
+         *  cached token is re-verified against Play Services (the rotation
+         *  check) instead of on every presence-tick pass. */
+        private const val REAL_TOKEN_RECHECK_MS = 6 * 60 * 60 * 1000L
+
+        /** v1.23.77 (deep-audit A-4): prefs key of the last attempted
+         *  real-token fetch time (fcm_token_gate file). */
+        private const val KEY_LAST_REAL_TOKEN_CHECK_AT = "lastRealTokenCheckAt"
     }
 }

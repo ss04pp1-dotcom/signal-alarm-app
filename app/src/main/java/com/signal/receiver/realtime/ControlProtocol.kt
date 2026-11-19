@@ -204,7 +204,9 @@ object ControlProtocol {
                 "swipe" -> {
                     val x1 = o.getDouble("x1"); val y1 = o.getDouble("y1")
                     val x2 = o.getDouble("x2"); val y2 = o.getDouble("y2")
-                    val d = durationOr(o)
+                    // v1.23.77 (deep-audit B-4): a missing "d" rejects — see
+                    // [durationOr].
+                    val d = durationOr(o) ?: return null
                     if (!inUnit(x1) || !inUnit(y1) || !inUnit(x2) || !inUnit(y2)) return null
                     Command.Swipe(seq, x1, y1, x2, y2, d)
                 }
@@ -218,7 +220,8 @@ object ControlProtocol {
                         if (!inUnit(nx) || !inUnit(ny)) return null
                         pts.add(Pt(nx, ny))
                     }
-                    Command.Path(seq, pts, durationOr(o))
+                    // v1.23.77 (deep-audit B-4): same missing-"d" reject.
+                    Command.Path(seq, pts, durationOr(o) ?: return null)
                 }
                 "key" -> {
                     val k = o.optString("k")
@@ -234,8 +237,20 @@ object ControlProtocol {
 
     private fun inUnit(v: Double): Boolean = v.isFinite() && v >= 0.0 && v <= 1.0
 
-    private fun durationOr(o: JSONObject): Long {
+    private fun durationOr(o: JSONObject): Long? {
+        // v1.23.77 (deep-audit B-4): a MISSING "d" on swipe/path used to be
+        // silently coerced to the 40 ms floor (optLong's 0 default clamped
+        // up to MIN_DURATION_MS) — a stroke the sender never specified
+        // replayed as a near-instant flick the owner never made. Absent /
+        // zero / non-positive "d" is now malformed: parseCommand returns
+        // null and the kid acks the same bad_message every other malformed
+        // shape already gets. Safe against old senders: every writer this
+        // app has ever shipped writes "d" unconditionally (swipeJson /
+        // pathJson since the v1.22.0 protocol, and UnlockGestureStore's
+        // stepToJson for both kinds), so the reject can only ever name a
+        // genuinely broken or hostile peer.
         val d = o.optLong("d", 0L)
+        if (d <= 0L) return null
         return d.coerceIn(MIN_DURATION_MS, MAX_DURATION_MS)
     }
 
@@ -372,30 +387,65 @@ object ControlProtocol {
      * exceed the wire cap. Halve until a trial encode fits
      * [UGREC_WIRE_TARGET] (kept under the old owner's 12 KB parse cap for
      * cross-version safety); a single step always fits.
+     *
+     * v1.23.77 (deep-audit B-3): PER-CHUNK adaptivity. The old trial ran
+     * ONLY on chunk 0 — a trail whose first steps are small (taps/keys)
+     * but whose later steps are 64-point paths sized the WHOLE trail from
+     * chunk 0's per (16), and those later chunks came out ~3x over the
+     * target that old owners silently drop at their 12 KB parse cap (a
+     * whole gesture lost with a green pull-complete). The plan now sizes
+     * EACH chunk on its own: every chunk starts from the full
+     * [UGREC_CHUNK_STEPS] and shrinks (16 -> 8 -> 4 -> 2 -> 1) until THAT
+     * chunk fits, so per-chunk sizes vary within one gesture. Wire
+     * compatibility (verified against UnlockGestureStore.WireAssembler):
+     * the receiver keys strictly on the (gid, idx) slots and concatenates
+     * the landed chunks' steps in index order — it never assumed a fixed
+     * per-chunk size — and the total count ("n") is computed from the
+     * plan itself, identical in every chunk, so the assembler's
+     * total-mismatch check still sees one consistent number.
      */
-    private fun stepsPerChunk(gesture: com.signal.receiver.ui.control.UnlockGesture): Int {
-        var per = UGREC_CHUNK_STEPS
-        while (per > 1) {
-            val trial = encodeChunk(gesture, 0, per)
-            if (trial.length <= UGREC_WIRE_TARGET) return per
-            per /= 2
+    private fun chunkPlan(
+        gesture: com.signal.receiver.ui.control.UnlockGesture,
+    ): List<Int> {
+        val size = gesture.steps.size
+        val plan = ArrayList<Int>()
+        var from = 0
+        while (from < size) {
+            var per = UGREC_CHUNK_STEPS
+            while (per > 1) {
+                // Trial with this chunk's REAL index and a worst-case
+                // total (size >= any legal chunk count, so the digits the
+                // trial carries are never fewer than the final line's —
+                // the final chunk can only come out at or under the probe).
+                if (encodeChunk(gesture, from, per, plan.size, size).length <= UGREC_WIRE_TARGET) {
+                    break
+                }
+                per = (per + 1) / 2
+            }
+            plan.add(per)
+            from += per
         }
-        return per
+        return plan
     }
 
-    /** The raw chunk encoder for [steps] steps starting at [from]. */
+    /**
+     * The raw chunk encoder: [steps] steps starting at [from], wire index
+     * [idx] of [total] chunks.
+     */
     private fun encodeChunk(
         gesture: com.signal.receiver.ui.control.UnlockGesture,
         from: Int,
         steps: Int,
+        idx: Int,
+        total: Int,
     ): String {
         val to = minOf(from + steps, gesture.steps.size)
         val arr = JSONArray()
         for (i in from until to) arr.put(UnlockGestureStore.stepToJson(gesture.steps[i]))
         return REC_PREFIX + JSONObject()
             .put("g", gesture.id)
-            .put("i", if (steps == 0) 0 else from / steps)
-            .put("n", if (steps == 0) 1 else chunkCountFor(gesture, steps))
+            .put("i", idx)
+            .put("n", total)
             .put("name", gesture.name)
             .put("at", gesture.createdAtMs)
             .put("ok", gesture.provenUnlocked)
@@ -403,27 +453,25 @@ object ControlProtocol {
             .toString()
     }
 
-    /** chunkCount for a fixed steps-per-chunk [per]. */
-    private fun chunkCountFor(
-        gesture: com.signal.receiver.ui.control.UnlockGesture,
-        per: Int,
-    ): Int = (gesture.steps.size + per - 1) / per
-
     /**
      * Encode chunk [idx] (0-based) of [gesture] as one wire line
      * "ugrec:{json}". The caller iterates 0 until chunkCount().
+     * v1.23.77 (B-3): the chunk boundaries come from [chunkPlan], so
+     * [encodeUgrec] and [chunkCount] always agree on the same
+     * deterministic plan.
      */
     fun encodeUgrec(gesture: com.signal.receiver.ui.control.UnlockGesture, idx: Int): String {
-        val per = stepsPerChunk(gesture)
-        val from = idx * per
-        require(idx >= 0 && from < gesture.steps.size) { "bad chunk idx $idx" }
-        return encodeChunk(gesture, from, per)
+        val plan = chunkPlan(gesture)
+        require(idx >= 0 && idx < plan.size) { "bad chunk idx $idx" }
+        var from = 0
+        for (p in 0 until idx) from += plan[p]
+        return encodeChunk(gesture, from, plan[idx], idx, plan.size)
     }
 
     /** How many ugrec chunks [gesture] needs. */
     fun chunkCount(gesture: com.signal.receiver.ui.control.UnlockGesture): Int {
         if (gesture.steps.isEmpty()) return 0
-        return chunkCountFor(gesture, stepsPerChunk(gesture))
+        return chunkPlan(gesture).size
     }
 
     /**
