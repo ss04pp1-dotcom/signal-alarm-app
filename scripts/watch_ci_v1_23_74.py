@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""v1.23.74 CI watcher — polls the run for head 9241b67 until done."""
+"""v1.23.74 CI watcher — polls the run for head 9241b67 until done.
+Token comes from env (GH_PAT) — never persisted in the tree."""
 import json
+import os
 import subprocess
 import sys
 import time
 
-PAT = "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"
+PAT = os.environ.get("GH_PAT", "")
+assert PAT, "set GH_PAT"
 REPO = "ss04pp1-dotcom/signal-alarm-app"
 HEAD = "9241b67"
 
@@ -28,11 +31,10 @@ while time.time() < deadline:
             continue
         seen.add(key)
         print(f"run {r['id']} [{r['name']}] {r['status']} {r.get('conclusion')}", flush=True)
-    done = [r for r in rs if r["status"] == "completed"]
-    if rs and len(done) == len(rs) and rs:
-        for r in done:
+    if rs and all(r["status"] == "completed" for r in rs):
+        for r in rs:
             print(f"FINAL run {r['id']}: {r['conclusion']} -> {r['html_url']}", flush=True)
-        sys.exit(0 if all(r["conclusion"] == "success" for r in done) else 1)
+        sys.exit(0 if all(r["conclusion"] == "success" for r in rs) else 1)
     time.sleep(30)
 print("TIMEOUT waiting for CI", flush=True)
 sys.exit(2)
