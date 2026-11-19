@@ -889,10 +889,119 @@ async function zombieDeviceSweep(pid, token, now) {
 //     via "Manage devices" has no doc left, so it can never nag.
 // ---------------------------------------------------------------------------
 
+/** v1.23.75 (audit BE-04): how far AHEAD of the server clock a lastSeen
+ * stamp may sit before it is treated as a BROKEN DEVICE CLOCK instead of
+ * liveness (app <= v1.23.74 wrote the field with the phone's own wall
+ * clock; auto-time-off phones stamped futures). Generous vs the ~15-min
+ * heartbeat cadence + normal NTP skew. Used by the silence watchdog's
+ * future-clock pass and the pairing rebind guard. */
+const LASTSEEN_FUTURE_TOLERANCE_MS = 60 * 60 * 1000; // 1 h
+
 const WATCHDOG_SILENCE_MS = 4 * 60 * 60 * 1000; // 4 h without a heartbeat
 const WATCHDOG_REALERT_MS = 24 * 60 * 60 * 1000; // re-nag at most daily while dead
 const WATCHDOG_STALE_LIMIT = 50;
 const WATCHDOG_OWNER_LIMIT = 20;
+
+/** v1.23.75 (audit BE-04): the push+stamp half of BOTH watchdog passes —
+ *  mechanical extraction of the original inline block (behavior for the
+ *  silence pass unchanged): FCM data push to every owner device, the
+ *  v1.23.70 terminal-404 dead-owner-token clear, and the L-82
+ *  two-attempt silentAlertAt stamp that only lands after at least one
+ *  owner was reached. */
+async function watchdogPushAndStamp(pid, token, owners, now, device, title, msg, logSuffix) {
+  let pushed = 0;
+  for (const o of owners) {
+    const res = await fetch(
+      'https://fcm.googleapis.com/v1/projects/' + encodeURIComponent(pid) + '/messages:send',
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: {
+            token: o.fields.fcmToken,
+            android: { priority: 'HIGH', ttl: '86400s' },
+            data: {
+              // Unique per alert → the owner app's dedupe ring admits it.
+              signalId: 'wd-' + device.id + '-' + now,
+              type: 'message',
+              title: title,
+              message: msg,
+              sender: 'Watchdog',
+              ts: String(now),
+            },
+          },
+        }),
+      }
+    );
+    if (res.ok) {
+      pushed++;
+    } else {
+      const errBody = (await res.text()).slice(0, 200);
+      console.error('watchdog: FCM send failed:', res.status, errBody);
+      // v1.23.70 (audit #23): a 404 from FCM v1 means the token is
+      // GONE (app uninstalled / data wiped / token rotated without a
+      // new registration). The old code only logged — the dead token
+      // stayed in the doc, matched every future owner query, and
+      // burned a doomed send + error line on every 30-min pass (log
+      // spam, and an owner whose ONLY phone died was permanently
+      // unalertable with no trace). Delete the field (updateMask
+      // without the value = field delete); the phone's next
+      // FcmTokenRegistrar run re-stamps a live token, and the next
+      // owner query skips the corpse. A transient 5xx NEVER lands
+      // here — only the terminal 404 does.
+      if (res.status === 404) {
+        try {
+          await fsCommitWrites(pid, token, [
+            {
+              update: {
+                name:
+                  'projects/' + encodeURIComponent(pid) +
+                  '/databases/(default)/documents/devices/' +
+                  encodeURIComponent(o.id),
+                fields: {},
+              },
+              updateMask: { fieldPaths: ['fcmToken'] },
+            },
+          ]);
+          console.warn(
+            'watchdog: cleared a dead owner fcmToken (404 from FCM) on device ' + o.id
+          );
+        } catch (e) {
+          console.error(
+            'watchdog: dead-token clear failed for ' + o.id + ':',
+            e && e.message
+          );
+        }
+      }
+    }
+  }
+
+  if (pushed > 0) {
+    // Stamp the episode marker ONLY after at least one owner was reached —
+    // a total push failure retries on the next cron pass instead of
+    // silently swallowing the alert. v1.23.33 (audit L-82): the stamp now
+    // RETRIES once — a single transient PATCH failure used to leave the
+    // episode unrecorded, and the very next 30-min pass re-alerted the
+    // owner for the SAME silence (double-alert).
+    let stamped = false;
+    for (let attempt = 1; attempt <= 2 && !stamped; attempt++) {
+      try {
+        await fsPatchFields(pid, token, 'devices/' + encodeURIComponent(device.id), {
+          silentAlertAt: { timestampValue: new Date(now).toISOString() },
+        });
+        stamped = true;
+      } catch (e) {
+        console.warn(
+          'watchdog: silentAlertAt stamp failed (attempt ' + attempt + ') for ' + device.id + ':',
+          e && e.message
+        );
+      }
+    }
+    if (stamped) {
+      console.log('watchdog: alerted owner for ' + device.id + ' (' + logSuffix + ')');
+    }
+  }
+}
 
 async function silenceWatchdog(env) {
   const sa = serviceAccount(env);
@@ -934,7 +1043,36 @@ async function silenceWatchdog(env) {
   const silentKids = staleRows.filter(
     (r) => r.fields && r.fields.appType === 'kid' && r.fields.lastSeen
   );
-  if (!silentKids.length) return;
+
+  // v1.23.75 (audit BE-04): the FUTURE-CLOCK pass. lastSeen rode the
+  // phone's DEVICE clock until the v1.23.75 app (serverTimestamp() now);
+  // a kid with auto-time off stamped dates AHEAD of the server, and such
+  // docs can never match the stale query above — a dead phone with a fast
+  // clock looked permanently fresh and this watchdog never fired. A
+  // stamp beyond the tolerance is not liveness, it is a broken clock:
+  // alert the owner to fix the phone's date & time (once the phone runs
+  // the v1.23.75+ app, its next heartbeat re-stamps server time and the
+  // doc drops out of this pass on its own).
+  let futureKids = [];
+  try {
+    futureKids = (
+      await fsRunQuery(pid, token, {
+        from: [{ collectionId: 'devices' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'lastSeen' },
+            op: 'GREATER_THAN',
+            value: { timestampValue: new Date(now + LASTSEEN_FUTURE_TOLERANCE_MS).toISOString() },
+          },
+        },
+        limit: WATCHDOG_STALE_LIMIT,
+      })
+    ).filter((r) => r.fields && r.fields.appType === 'kid' && r.fields.lastSeen);
+  } catch (e) {
+    console.warn('watchdog: future-clock query failed:', e && e.message);
+  }
+
+  if (!silentKids.length && !futureKids.length) return;
 
   // 2) The alert targets: full-flavor (owner) devices with a live token.
   let owners;
@@ -964,7 +1102,8 @@ async function silenceWatchdog(env) {
   }
   if (!owners.length) {
     console.warn(
-      'watchdog: ' + silentKids.length + ' silent kid device(s) but no owner phone with an FCM token — cannot alert'
+      'watchdog: ' + silentKids.length + ' silent / ' + futureKids.length +
+        ' clock-broken kid device(s) but no owner phone with an FCM token — cannot alert'
     );
     return;
   }
@@ -986,97 +1125,33 @@ async function silenceWatchdog(env) {
     const msg =
       label + ' silent for ' + hours + ' h — phone off / app killed / offline. Check the phone.';
 
-    let pushed = 0;
-    for (const o of owners) {
-      const res = await fetch(
-        'https://fcm.googleapis.com/v1/projects/' + encodeURIComponent(pid) + '/messages:send',
-        {
-          method: 'POST',
-          headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: {
-              token: o.fields.fcmToken,
-              android: { priority: 'HIGH', ttl: '86400s' },
-              data: {
-                // Unique per alert → the owner app's dedupe ring admits it.
-                signalId: 'wd-' + r.id + '-' + now,
-                type: 'message',
-                title: 'Kid phone silent',
-                message: msg,
-                sender: 'Watchdog',
-                ts: String(now),
-              },
-            },
-          }),
-        }
-      );
-      if (res.ok) {
-        pushed++;
-      } else {
-        const errBody = (await res.text()).slice(0, 200);
-        console.error('watchdog: FCM send failed:', res.status, errBody);
-        // v1.23.70 (audit #23): a 404 from FCM v1 means the token is
-        // GONE (app uninstalled / data wiped / token rotated without a
-        // new registration). The old code only logged — the dead token
-        // stayed in the doc, matched every future owner query, and
-        // burned a doomed send + error line on every 30-min pass (log
-        // spam, and an owner whose ONLY phone died was permanently
-        // unalertable with no trace). Delete the field (updateMask
-        // without the value = field delete); the phone's next
-        // FcmTokenRegistrar run re-stamps a live token, and the next
-        // owner query skips the corpse. A transient 5xx NEVER lands
-        // here — only the terminal 404 does.
-        if (res.status === 404) {
-          try {
-            await fsCommitWrites(pid, token, [
-              {
-                update: {
-                  name:
-                    'projects/' + encodeURIComponent(pid) +
-                    '/databases/(default)/documents/devices/' +
-                    encodeURIComponent(o.id),
-                  fields: {},
-                },
-                updateMask: { fieldPaths: ['fcmToken'] },
-              },
-            ]);
-            console.warn(
-              'watchdog: cleared a dead owner fcmToken (404 from FCM) on device ' + o.id
-            );
-          } catch (e) {
-            console.error(
-              'watchdog: dead-token clear failed for ' + o.id + ':', e && e.message
-            );
-          }
-        }
-      }
-    }
+    await watchdogPushAndStamp(
+      pid, token, owners, now, r,
+      'Kid phone silent', msg, 'silent ' + hours + ' h'
+    );
+  }
 
-    if (pushed > 0) {
-      // Stamp the episode marker ONLY after at least one owner was reached —
-      // a total push failure retries on the next cron pass instead of
-      // silently swallowing the alert. v1.23.33 (audit L-82): the stamp now
-      // RETRIES once — a single transient PATCH failure used to leave the
-      // episode unrecorded, and the very next 30-min pass re-alerted the
-      // owner for the SAME silence (double-alert).
-      let stamped = false;
-      for (let attempt = 1; attempt <= 2 && !stamped; attempt++) {
-        try {
-          await fsPatchFields(pid, token, 'devices/' + encodeURIComponent(r.id), {
-            silentAlertAt: { timestampValue: new Date(now).toISOString() },
-          });
-          stamped = true;
-        } catch (e) {
-          console.warn(
-            'watchdog: silentAlertAt stamp failed (attempt ' + attempt + ') for ' + r.id + ':',
-            e && e.message
-          );
-        }
-      }
-      if (stamped) {
-        console.log('watchdog: alerted owner for ' + r.id + ' (silent ' + hours + ' h)');
-      }
-    }
+  // 4) v1.23.75 (audit BE-04): the FUTURE-CLOCK kids. A stamp ahead of the
+  //    server clock beyond the tolerance carries no episode semantics (it
+  //    never "moves forward" when the phone heartbeats — the clock itself
+  //    is broken), so the daily re-nag budget alone applies.
+  for (const r of futureKids) {
+    const alertedMs = r.fields.silentAlertAt ? Date.parse(r.fields.silentAlertAt) : 0;
+    if (Number.isFinite(alertedMs) && now - alertedMs < WATCHDOG_REALERT_MS) continue;
+    const label = String(r.fields.ownerLabel || r.fields.deviceName || r.id || 'Kid phone')
+      .trim()
+      .slice(0, 40) || 'Kid phone';
+    const aheadMin = Math.max(1, Math.round((Date.parse(r.fields.lastSeen) - now) / 60_000));
+    const ahead = aheadMin >= 60 ? Math.round(aheadMin / 60) + ' h' : aheadMin + ' min';
+    const msg =
+      label + "'s clock is set AHEAD of real time by ~" + ahead +
+      " — its 'last seen' time cannot be trusted and the silence alarm cannot " +
+      'watch it. Check the phone (Settings, date & time, turn automatic date & ' +
+      'time ON) or update the app on it.';
+    await watchdogPushAndStamp(
+      pid, token, owners, now, r,
+      'Kid phone clock wrong', msg, 'clock ahead ~' + aheadMin + ' min'
+    );
   }
 }
 
@@ -1587,7 +1662,19 @@ async function handlePairRegister(request, env) {
       const seenMs = existing.lastSeen ? Date.parse(existing.lastSeen) : NaN;
       // v1.23.32 (audit H-02): env-tunable stale window — see the constant.
       const staleMs = Number(env.PAIR_REBIND_STALE_MS) || PAIR_REBIND_STALE_MS;
-      const stale = !Number.isFinite(seenMs) || Date.now() - seenMs >= staleMs;
+      // v1.23.75 (audit BE-04): FUTURE-DATE CLAMP. lastSeen rode the DEVICE
+      // clock until the v1.23.75 app (serverTimestamp() now), and a phone
+      // with auto-time off stamped dates in the FUTURE — this guard read
+      // them raw, so a "fresh" stamp years ahead could never go stale and
+      // a phone whose link session died answered device_linked (409)
+      // FOREVER: the exact "app open, latest version, still not linking"
+      // trap the v1.19.5 rebind was built to cure. A stamp further ahead
+      // than LASTSEEN_FUTURE_TOLERANCE_MS is not liveness — it is a broken
+      // clock; treat it as stale and let the rebind heal the doc.
+      const stale =
+        !Number.isFinite(seenMs) ||
+        Date.now() - seenMs >= staleMs ||
+        seenMs - Date.now() > LASTSEEN_FUTURE_TOLERANCE_MS;
       if (!stale) {
         return json({ error: 'device_linked' }, 409);
       }

@@ -466,7 +466,17 @@ class FirestoreRepository(
         // applies to every interactive one-shot write.
         withTimeout(SIGNAL_RPC_BOUND_MS) {
             fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
-                .update("lastSeen", Timestamp.now())
+                // v1.23.75 (audit BE-04): SERVER-stamped. Timestamp.now()
+                // rode the WRITER's wall clock — a phone with auto-time off
+                // (clock skew is seen in the wild on these ROMs) pushed
+                // lastSeen into the future, and every server consumer of
+                // the field (worker zombie sweep, SILENCE watchdog, pairing
+                // rebind guard) then read a permanently "fresh" phone: the
+                // watchdog never fired, a dead doc never swept, and the
+                // self-healing rebind answered device_linked 409 forever.
+                // serverTimestamp() resolves at the Firestore server — the
+                // same cure sendSignal's createdAt got in v1.23.51 (SNR-4).
+                .update("lastSeen", FieldValue.serverTimestamp())
                 .await()
         }
     }
@@ -754,8 +764,12 @@ class FirestoreRepository(
             "chg" to status.charging,
             "net" to status.net,
             "wifi" to status.wifiSsid,
-            "updatedAt" to Timestamp.now(),
-            "lastSeen" to Timestamp.now(),
+            // v1.23.75 (audit BE-04): both liveness stamps SERVER-resolved —
+            // the heartbeat's lastSeen used to ride this phone's wall clock,
+            // and a future-dated stamp made the worker's watchdog + rebind
+            // logic see a permanently-fresh phone (see pingDevice above).
+            "updatedAt" to FieldValue.serverTimestamp(),
+            "lastSeen" to FieldValue.serverTimestamp(),
             // v1.23.61 (audit idea 2): the channel telemetry snapshot —
             // "stalls,bridgeWrites,lastStallEpochMs,kicks" (BridgeTelemetry).
             // A liveness-adjacent string the kid rules' device-update branch
@@ -772,7 +786,10 @@ class FirestoreRepository(
         // bug back through the worker path. Only a SUCCESSFUL read that
         // shows the field missing may mint one; a failed read leaves the
         // key out entirely so merge() keeps the server value.
-        if (existingCreatedAt == null && existing != null) data["createdAt"] = Timestamp.now()
+        if (existingCreatedAt == null && existing != null)
+            // v1.23.75 (audit BE-04): server-stamped for the same clock-skew
+            // reason as lastSeen/updatedAt above.
+            data["createdAt"] = FieldValue.serverTimestamp()
         // v1.19.0 ACCOUNT LINK: publish this phone's RSA public key (the
         // owner encrypts the account credentials to it when remotely linking
         // this phone) + the linked state, which self-heals on every
