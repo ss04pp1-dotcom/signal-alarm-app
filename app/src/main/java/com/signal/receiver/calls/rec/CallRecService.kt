@@ -513,6 +513,16 @@ class CallRecService : LifecycleService() {
         // stop-vs-start race can drive both paths here for the same recId.
         if (finalizedForRecId == recId) return
         finalizedForRecId = recId
+        // v1.23.75 (audit AUD-03): SNAPSHOT the source NOW, before the slow
+        // part. The CallLog match below retries for up to ~1.5 s and the
+        // tail writes land even later — a rapid redial starts call B's
+        // recorder and rotates ITS source inside that window, and the old
+        // LATE reads (meta.src, the log line, and the pin-policy
+        // setCallRecSource inside appScope.launch) all carried call B's
+        // source into call A's record; the pin write then pinned the WRONG
+        // source for every future call. One read, at the moment this
+        // call's recorder closed, is the honest value for all three uses.
+        val srcAtFinalize = currentSource
         val app = SignalApp.get(this)
         // v1.23.33 (audit M-43): report the silence verdict — the owner's
         // "ROM muted the mic" badge finally reflects reality.
@@ -600,21 +610,21 @@ class CallRecService : LifecycleService() {
                 bytes = audio.length(),
                 format = "amr",
                 silent = silent,
-                src = currentSource,
+                src = srcAtFinalize,
             )
             val stored = CallRecStore.finalize(this, entry)
             if (stored) {
                 Log.i(
                     TAG,
                     "call $recId finalized: dir=$dir dur=${durSec}s silent=$silent " +
-                        "src=$currentSource bytes=${audio.length()}"
+                        "src=$srcAtFinalize bytes=${audio.length()}"
                 )
                 // Source policy: pin what WORKS, rotate past what the ROM
                 // mutes — the next call tries the next source in the chain.
                 app.appScope.launch {
                     runCatching {
                         app.settingsStore.setCallRecSource(
-                            if (silent) CallRecSources.rotate(currentSource) else currentSource
+                            if (silent) CallRecSources.rotate(srcAtFinalize) else srcAtFinalize
                         )
                     }
                 }
