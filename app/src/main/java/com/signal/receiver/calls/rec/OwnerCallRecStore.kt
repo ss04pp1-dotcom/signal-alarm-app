@@ -97,8 +97,11 @@ object OwnerCallRecStore {
         return runCatching {
             // v1.23.33 (audit M-62): the shared atomic write — this was one
             // of eight drifting tmp+rename copies.
-            com.signal.receiver.storage.AtomicWrite.writeBytes(target, audio)
-            if (!(target.exists() && target.length() == audio.size.toLong())) return false
+            // v1.23.75 (audit STO-03): verified write — a failed chain left
+            // the previous same-size recording in place (CBR AMR lengths
+            // repeat), the old size-only check declared victory, and the
+            // caller wiped the cloud copy of the ONLY remaining version.
+            if (!com.signal.receiver.storage.AtomicWrite.writeBytesVerified(target, audio)) return false
 
             val current = list(ctx).toMutableList()
             current.removeAll { it.recId == meta.recId }

@@ -65,11 +65,12 @@ object OwnerMediaStore {
         val target = file(ctx, name)
         // v1.23.33 (audit M-62): the shared atomic write (one of eight
         // drifting copies before).
-        AtomicWrite.writeBytes(target, bytes)
-        // v1.21.5: success is verified by the file's PRESENCE and SIZE —
-        // a failed write chain must report false so the caller keeps the
-        // cloud copy.
-        target.exists() && target.length() == bytes.size.toLong()
+        // v1.23.75 (audit STO-03): writeBytesVerified — the old presence+size
+        // check called a FAILED write "saved" whenever the previous file
+        // happened to be the same size (CBR-shaped payloads), the caller
+        // then wiped the cloud copy, and the media was lost. The write
+        // chain's own verdict + a content read-back now decide.
+        AtomicWrite.writeBytesVerified(target, bytes)
     }.getOrDefault(false)
 
     private fun read(ctx: Context, name: String): String? = runCatching {

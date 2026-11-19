@@ -35,12 +35,53 @@ object AtomicWrite {
         File(target.parentFile, target.name + ".tmp")
     }
 
+    /**
+     * v1.23.75 (audit STO-01): the synced write primitive. The old
+     * writeText/writeBytes only handed the bytes to the OS page cache —
+     * the rename that followed could land a directory entry pointing at
+     * CONTENTS that a power loss / violent crash had not yet flushed to
+     * flash, so the "atomic" file was half-written despite the dance.
+     * Every path below now fsync()s the tmp's FileDescriptor BEFORE any
+     * rename, and the last-resort direct write gets the same treatment.
+     */
+    private fun writeSynced(file: File, bytes: ByteArray) {
+        java.io.FileOutputStream(file).use { fos ->
+            fos.write(bytes)
+            fos.flush()
+            fos.fd.sync()
+        }
+    }
+
+    /**
+     * v1.23.75 (audit STO-01): best-effort fsync of the PARENT directory
+     * after a successful rename — without it the rename itself is only
+     * durable to the page cache. Opening a directory fd is refused by
+     * some JVMs/ROMs; a refusal is swallowed (the FILE-data sync above
+     * is the load-bearing half — this only widens the window the
+     * directory entry survives).
+     */
+    private fun syncDirBestEffort(dir: File?) {
+        if (dir == null) return
+        runCatching {
+            java.nio.channels.FileChannel.open(
+                dir.toPath(), java.nio.file.StandardOpenOption.READ
+            ).use { ch -> ch.force(true) }
+        }
+    }
+
     fun write(target: File, text: String): Boolean = try {
         val tmp = uniqueTmp(target)
-        tmp.writeText(text)
-        if (tmp.renameTo(target)) return true
-        keepLastGoodAndRetryRename(target, tmp)?.let { return it }
-        target.writeText(text)
+        writeSynced(tmp, text.toByteArray(Charsets.UTF_8))
+        if (tmp.renameTo(target)) {
+            syncDirBestEffort(target.parentFile)
+            return true
+        }
+        keepLastGoodAndRetryRename(target, tmp)?.let {
+            if (it) syncDirBestEffort(target.parentFile)
+            return it
+        }
+        writeSynced(target, text.toByteArray(Charsets.UTF_8))
+        syncDirBestEffort(target.parentFile)
         runCatching { tmp.delete() }
         true
     } catch (t: Throwable) {
@@ -49,14 +90,43 @@ object AtomicWrite {
 
     fun writeBytes(target: File, bytes: ByteArray): Boolean = try {
         val tmp = uniqueTmp(target)
-        tmp.writeBytes(bytes)
-        if (tmp.renameTo(target)) return true
-        keepLastGoodAndRetryRename(target, tmp)?.let { return it }
-        target.writeBytes(bytes)
+        writeSynced(tmp, bytes)
+        if (tmp.renameTo(target)) {
+            syncDirBestEffort(target.parentFile)
+            return true
+        }
+        keepLastGoodAndRetryRename(target, tmp)?.let {
+            if (it) syncDirBestEffort(target.parentFile)
+            return it
+        }
+        writeSynced(target, bytes)
+        syncDirBestEffort(target.parentFile)
         runCatching { tmp.delete() }
         true
     } catch (t: Throwable) {
         false
+    }
+
+    /**
+     * v1.23.75 (audit STO-03): write + VERIFY — for the vaults whose
+     * caller wipes the CLOUD copy after a "successful" save. The stores
+     * used to ignore [writeBytes]'s Boolean and check presence + SIZE
+     * only: a FAILED write chain (disk full, every rename refused + the
+     * direct write throwing) left the PREVIOUS file in place, and when
+     * old and new payloads happened to be the same size (CBR AMR audio
+     * is exactly this shape, same-length recordings minute over minute)
+     * the size check passed, the caller reported success and wiped the
+     * cloud copy — the only remaining version of that media, gone.
+     * True only when the write chain succeeded AND the bytes on disk
+     * read back identical.
+     */
+    fun writeBytesVerified(target: File, bytes: ByteArray): Boolean {
+        if (!writeBytes(target, bytes)) return false
+        return try {
+            target.length() == bytes.size.toLong() && target.readBytes().contentEquals(bytes)
+        } catch (t: Throwable) {
+            false
+        }
     }
 
     /**
@@ -80,12 +150,17 @@ object AtomicWrite {
         if (hadTarget) runCatching { target.renameTo(bak) }
         if (tmp.renameTo(target)) {
             runCatching { bak.delete() }
+            // v1.23.75 (audit STO-01): same durability as the primary path.
+            syncDirBestEffort(target.parentFile)
             return true
         }
         if (hadTarget && bak.exists()) {
             // Last good file restored — nothing was lost, but the new bytes
             // did not land; report failure so the caller retries later.
             runCatching { bak.renameTo(target) }
+            // v1.23.75 (audit STO-01): the restore rename deserves the same
+            // directory sync — the store must SURVIVE as the old version.
+            syncDirBestEffort(target.parentFile)
             runCatching { tmp.delete() }
             return false
         }
