@@ -1145,10 +1145,21 @@ init {
 
     // ------------------------------------------------------------ LIVE broadcast
 
-    /** One chunk collector per wake-retry signal — all feed the same UI. */
-    private val liveCollectors = mutableListOf<Job>()
-    /** One status watcher per wake-retry signal. */
-    private val liveWatchers = mutableListOf<Job>()
+    /** One chunk collector per wake-retry signal — all feed the same UI.
+     *  v1.23.75 (audit SND-05): CONCURRENT — cancelLiveJobs() runs from
+     *  ANY thread (the decode-failure path hops it onto Dispatchers.Default
+     *  at handleLiveChunk; onCleared is Main) while the wake loop appends
+     *  here from Main — a plain ArrayList's forEach raced the add and
+     *  crashed STOP LIVE with a ConcurrentModificationException. Tiny list,
+     *  iteration is a snapshot, add is atomic: CopyOnWriteArrayList (the
+     *  same cure liveSeenDocs got in v1.23.12 / audit H1). */
+    private val liveCollectors: MutableList<Job> =
+        java.util.concurrent.CopyOnWriteArrayList()
+    /** One status watcher per wake-retry signal.
+     *  v1.23.75 (audit SND-05): same concurrent cure — cleared from
+     *  Default, appended from Main. */
+    private val liveWatchers: MutableList<Job> =
+        java.util.concurrent.CopyOnWriteArrayList()
     /** v1.13.0 COLD-WAKE: the wake loop itself (sends the retry signals). */
     private var liveWakeJob: Job? = null
 
@@ -1160,11 +1171,18 @@ init {
      *  with trackingDeviceId in v1.22.3). */
     private var liveDeviceId: String? = null
     /** Every signal id sent for the current live session (for the end-of-
-     *  session chunk sweep + cancel-before-pickup on STOP). */
-    private val liveWakeIds = mutableListOf<String>()
+     *  session chunk sweep + cancel-before-pickup on STOP).
+     *  v1.23.75 (audit SND-05): CONCURRENT — added from the wake loop
+     *  (Main), filtered/cleared from the STOP path which can run on
+     *  Default (see handleLiveChunk's hop); CopyOnWriteArrayList. */
+    private val liveWakeIds: MutableList<String> =
+        java.util.concurrent.CopyOnWriteArrayList()
     /** Signal ids the kid already picked up (delivered) — the others get
-     *  status=stopped so their delayed pushes are skipped by the kid. */
-    private val livePickedUp = mutableSetOf<String>()
+     *  status=stopped so their delayed pushes are skipped by the kid.
+     *  v1.23.75 (audit SND-05): CONCURRENT set — added from the watcher
+     *  coroutines, cleared from the STOP path. */
+    private val livePickedUp: MutableSet<String> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet()
     /** Doc-key dedupe "{sid}:{seq}" — seq numbers restart per retry signal.
      *  v1.23.12 (audit H1): CONCURRENT set — it was a plain HashSet mutated
      *  from the Firestore snapshot-listener thread while the Main thread
@@ -1174,8 +1192,13 @@ init {
         java.util.concurrent.ConcurrentHashMap.newKeySet()
     /** v1.21.5 (audit N3): the live session's reorder buffers, by signal id —
      *  flushed at end-of-stream so a tail behind a lost chunk is neither
-     *  lost playback nor a leaked chunk doc. */
-    private val liveReorderers = mutableMapOf<String, ChunkReorderer>()
+     *  lost playback nor a leaked chunk doc.
+     *  v1.23.75 (audit SND-05): CONCURRENT map — the synchronized blocks
+     *  below stay (they make the flush+clear composite atomic), but the
+     *  map itself is a ConcurrentHashMap so no iteration of it can ever
+     *  CME against a collector-thread put, re-entrant or not. */
+    private val liveReorderers: MutableMap<String, ChunkReorderer> =
+        java.util.concurrent.ConcurrentHashMap()
 
     /** v1.19.10: idle-finish watchdog — restarted on every chunk doc that
      *  lands; when it fires, data was flowing and has gone silent → the
@@ -1697,8 +1720,10 @@ init {
             // Hop OFF this thread: handleLiveChunk also runs from inside
             // endLiveStreamLocally's reorder-flush, and a re-entrant call
             // would iterate liveReorderers while this frame's caller is
-            // still inside its own synchronized flush (LinkedHashMap +
-            // reentrant monitor = ConcurrentModificationException).
+            // still inside its own synchronized flush. v1.23.75 (SND-05):
+            // the map is a ConcurrentHashMap now, so that iteration can no
+            // longer CME — the hop stays as hygiene (never run a stream
+            // teardown on the snapshot-delivery frame).
             viewModelScope.launch(Dispatchers.Default) { endLiveStreamLocally(false) }
         }
     }
