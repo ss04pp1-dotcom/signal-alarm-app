@@ -43,11 +43,16 @@ object MediaLaneClient {
 
     /**
      * Upload one ENCRYPTED envelope (the PayloadCrypto string itself —
-     * "enc3:<id>:<iv||ct>"; ASCII, JSON-safe, NO double base64). Failure
-     * shapes: returns Result.success only on the Worker's ok:true; a 409
-     * already_exists is returned as a failure carrying that exact message
-     * (the caller can treat it as done for create-only flows — v1.23.62's
-     * file-download lane does exactly that).
+     * "enc3:<id>:<iv||ct>"; ASCII, JSON-safe, NO double base64).
+     *
+     * v1.23.75 (audit MED-01): the create-only 409 already_exists folds
+     * into the CLIENT's success. It used to ride back as a failure whose
+     * message only FileService's string-sniff recognized — every other
+     * retried-upload caller would have burned its whole retry ladder
+     * against a 409 that can never clear, then reported an honest-looking
+     * upload failure for bytes that were already safely stored. Puts are
+     * namespaced to the WRITER's did with deterministic keys, so "my own
+     * object is already there" IS the win condition of a retry.
      */
     suspend fun put(
         app: SignalApp,
@@ -64,7 +69,7 @@ object MediaLaneClient {
             val resp = BridgeTransport.postJson(
                 Constants.MEDIA_PUT_URL, token, body, callTimeoutMs = 110_000L
             )
-            if (!resp.optBoolean("ok", false)) {
+            if (!parsePutAccepted(resp.toString())) {
                 throw IOException("media put rejected: " + resp.optString("error", "?"))
             }
         }.onFailure {
@@ -121,6 +126,19 @@ object MediaLaneClient {
     /** PURE — ok-flag extraction for put/delete verdicts. */
     fun parseOk(body: String): Boolean = runCatching {
         JSONObject(body).optBoolean("ok", false)
+    }.getOrDefault(false)
+
+    /**
+     * PURE — the put verdict (JVM-tested). TRUE for ok:true AND for the
+     * create-only 409 shape {error:"already_exists"}: a retried upload
+     * that finds its own object already landed is DONE, not failed
+     * (v1.23.75, audit MED-01 — see [put]). Everything else — including
+     * unparseable / empty bodies — is a failure.
+     */
+    fun parsePutAccepted(body: String): Boolean = runCatching {
+        val root = JSONObject(body)
+        root.optBoolean("ok", false) ||
+            root.optString("error") == "already_exists"
     }.getOrDefault(false)
 
     private suspend fun currentIdToken(): String? = runCatching {

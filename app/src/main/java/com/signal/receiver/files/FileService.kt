@@ -375,11 +375,11 @@ class FileService : LifecycleService() {
                         }
                         when {
                             put == null -> false
+                            // v1.23.75 (audit MED-01): the client folds the
+                            // create-only 409 already_exists into SUCCESS —
+                            // the string-sniff that used to live only here is
+                            // every retried-upload caller's birthright now.
                             put.isSuccess -> true
-                            // Create-only idempotence: a retried chunk whose
-                            // object already landed is a SUCCESS (the owner
-                            // will pull exactly those bytes).
-                            put.exceptionOrNull()?.message?.contains("already_exists") == true -> true
                             else -> false
                         } && withTimeoutOrNull(45_000L) {
                             app.firestoreRepository.writeLiveChunkResilient(signalId, seq, KIND_FILE, "")
