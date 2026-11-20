@@ -357,4 +357,57 @@ class SenderVmDecodersTest {
         assertTrue(PhotoMeta.HD_INFER_MIN_PX > 1600)
         assertTrue(PhotoMeta.HD_INFER_MIN_PX < 2560)
     }
+
+    // ------------------------------------------------------------------
+    // v1.23.88 (the "HD copy eshechhe kintu shobi onek chhoto" round).
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `viewer decode puts every common sensor class at sample 1`() {
+        // THE FIELD TRAP (the owner's 2026-11-20 screenshots): the v1.23.87
+        // viewer ceiling of 2048 quantised the back lens's 2304 px HD copy
+        // to sample 2 = 1152 px — the SAME pixels as the 1280-ceiling card,
+        // so the "full-screen zoom" showed no HD detail at all. The card
+        // keeps its 1280 ceiling (four photos in heap); the viewer's 4608
+        // decodes every sensor class up to 16 MP NATIVE (worst case ONE
+        // ~64 MB ARGB bitmap, native heap, transient).
+        val card = 1280
+        val viewer = 4608
+        // Card ladder: sane at card size.
+        assertEquals(2, stillDecodeSampleSize(2304, card))   // back HD 2026 field
+        assertEquals(2, stillDecodeSampleSize(2448, card))   // front 8 MP landscape
+        assertEquals(4, stillDecodeSampleSize(3264, card))   // front 8 MP portrait (longSide)
+        assertEquals(4, stillDecodeSampleSize(4608, card))   // 16 MP full
+        // Viewer ladder: the classes the field actually lands.
+        assertEquals(1, stillDecodeSampleSize(2304, viewer)) // 4 MP binned
+        assertEquals(1, stillDecodeSampleSize(2448, viewer)) // 8 MP front
+        assertEquals(1, stillDecodeSampleSize(2560, viewer)) // the A3 rung
+        assertEquals(1, stillDecodeSampleSize(3072, viewer)) // 3072-class sensor
+        assertEquals(1, stillDecodeSampleSize(3264, viewer)) // 8 MP portrait front (longSide)
+        assertEquals(1, stillDecodeSampleSize(4000, viewer)) // 12 MP binned / A2 output
+        assertEquals(1, stillDecodeSampleSize(4608, viewer)) // 16 MP full
+        assertEquals(2, stillDecodeSampleSize(6144, viewer)) // 6144-class -> 3072 px
+        assertEquals(2, stillDecodeSampleSize(8000, viewer)) // 48 MP native -> 4000 px
+        // The old bug, pinned so it can never return silently: at the
+        // v1.23.87 ceiling the 2304 px photo had to fall to sample 2.
+        assertEquals(2, stillDecodeSampleSize(2304, 2048))
+        // Degenerate inputs stay at sample 1 (the plain decode path).
+        assertEquals(1, stillDecodeSampleSize(0, viewer))
+        assertEquals(1, stillDecodeSampleSize(-5, viewer))
+        assertEquals(1, stillDecodeSampleSize(2304, 0))
+    }
+
+    @Test
+    fun `pin failure text names the Android 7 locked-phone refusal honestly`() {
+        // v1.23.88: on a locked phone the system refuses resetPassword
+        // BEFORE any policy check (AOSP android-10.0.0_r41: "Cannot change
+        // current password") — the text must say the CATEGORY is refused,
+        // not send the owner re-trying different PINs.
+        val locked = pinFailureText("password_change_locked")
+        assertTrue(locked.contains("ALREADY has a screen lock"))
+        assertTrue(locked.contains("Android 7+"))
+        assertTrue(locked.contains("different PIN cannot help"))
+        // The real policy refusal keeps its retry advice.
+        assertTrue(pinFailureText("password_rejected").contains("Try a different one"))
+    }
 }

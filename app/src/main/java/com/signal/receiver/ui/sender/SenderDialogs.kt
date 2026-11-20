@@ -513,13 +513,24 @@ internal fun SetPinDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "Replaces the other phone's screen-unlock PIN / password " +
-                        "with the one you type here — its old PIN, pattern and " +
-                        "password stop working immediately (enrolled fingerprints " +
-                        "keep working). 4-16 letters or digits.\n\n" +
+                    // v1.23.88: honest scope — verified against the AOSP
+                    // android-10.0.0_r41 DevicePolicyManagerService source:
+                    // since Android 7 a plain device admin's resetPassword
+                    // throws "Cannot change current password" whenever a
+                    // lock is already set, so the old "its old PIN, pattern
+                    // and password stop working immediately" promise was
+                    // false on every locked phone. The dialog now says
+                    // exactly when this power bites and what happens when
+                    // it cannot.
+                    "Sets the other phone's screen-unlock PIN to the one you " +
+                        "type here — 4-16 letters or digits. This works while " +
+                        "that phone has NO lock set (fresh or unlocked). If it " +
+                        "already has a PIN/pattern, Android 7+ forbids any app " +
+                        "— even this one with its device admin — from replacing " +
+                        "it remotely, and you will get an honest refusal naming " +
+                        "exactly that (a different PIN will not help).\n\n" +
                         "The new PIN is wiped from the cloud the moment it is " +
-                        "applied. Keep it somewhere safe: without it that phone " +
-                        "can only be unlocked by fingerprint."
+                        "applied. Keep it somewhere safe."
                 )
                 OutlinedTextField(
                     value = pin,

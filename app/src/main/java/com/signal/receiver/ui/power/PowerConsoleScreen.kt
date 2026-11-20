@@ -192,11 +192,23 @@ object PowerCatalog {
         PowerFeature(
             key = "pin",
             title = "Set New Unlock PIN",
-            subtitle = "Replace that phone's unlock PIN",
+            subtitle = "Set that phone's unlock PIN",
             kind = PowerKind.ACTION_PIN,
-            description = "Replaces the other phone's screen-unlock PIN / " +
-                "password with one you choose (4-16 letters/digits). Its old PIN " +
-                "and pattern stop working; enrolled fingerprints keep working.",
+            // v1.23.88: the old text promised "Its old PIN and pattern stop
+            // working" — FALSE on Android 7+ whenever a lock is already
+            // set (verified against the AOSP
+            // android-10.0.0_r41 DevicePolicyManagerService source: a
+            // plain device admin's resetPassword throws
+            // SecurityException("Cannot change current password") when
+            // isLockScreenSecureUnchecked — before any policy check). The
+            // description now says exactly when this power works and what
+            // happens when it cannot.
+            description = "Sets the other phone's screen-unlock PIN remotely " +
+                "(4-16 letters/digits) — but ONLY while that phone has NO lock " +
+                "set. Android 7+ forbids any app, even an active device admin, " +
+                "from REPLACING a PIN/pattern that already exists; on a locked " +
+                "phone you get an honest refusal naming exactly that (a different " +
+                "PIN cannot help). Lock, wipe and camera block are unaffected.",
         ),
         PowerFeature(
             key = "wipe",

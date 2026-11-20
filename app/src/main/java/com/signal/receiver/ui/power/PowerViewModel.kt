@@ -723,8 +723,14 @@ class PowerViewModel(
                     "owner app — the kid app has no Power tab; the grant lives in its " +
                     "setup walk.)"
             r == "auto_time_refused" ->
-                "this ROM reserves the force-network-time power for device-owner " +
-                    "apps — a plain device admin cannot set it on that phone."
+                // v1.23.88: wording corrected — verified in the AOSP
+                // android-10.0.0_r41 DevicePolicyManagerService source:
+                // setAutoTimeRequired enforces USES_POLICY_PROFILE_OWNER,
+                // so it is ANDROID itself (not just this ROM) that keeps
+                // this power for device-owner / profile-owner apps.
+                "Android reserves the force-network-time power for " +
+                    "device-owner level apps — a plain device admin cannot set " +
+                    "it on any phone."
             r == "keyguard_biometrics_refused" ->
                 "that phone's ROM (EMUI-type hardening) refuses to switch " +
                     "fingerprint/face unlock off for a normal device admin — and " +
@@ -746,6 +752,17 @@ class PowerViewModel(
             r == "password_rejected" ->
                 "that phone rejected the PIN (its password policy refused it) — try " +
                     "a different one."
+            r == "password_change_locked" ->
+                // v1.23.88 (verified against the AOSP
+                // android-10.0.0_r41 DevicePolicyManagerService source):
+                // since Android 7 a plain device admin's resetPassword
+                // throws "Cannot change current password" whenever a lock
+                // is already set — no PIN retry can beat that.
+                "that phone ALREADY has a lock (PIN/pattern) set — Android 7+ " +
+                    "forbids any app, even its device admin, from replacing an " +
+                    "existing lock remotely. This power works only on a phone " +
+                    "with no lock set; a different PIN cannot help. Lock / wipe / " +
+                    "camera block are unaffected."
             r == "password_invalid" -> "the PIN is invalid (4-16 letters/digits, no spaces)."
             r == "wipe_failed" -> "that phone's system refused the wipe."
             r.startsWith("power_") || r.endsWith("_refused") ->

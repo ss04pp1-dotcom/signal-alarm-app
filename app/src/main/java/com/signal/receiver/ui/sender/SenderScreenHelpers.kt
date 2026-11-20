@@ -356,14 +356,14 @@ internal fun decodeBase64Bitmap(base64: String?, maxDim: Int = STILL_DECODE_MAX_
         // at card size. Null-return contract unchanged (a failed bounds
         // decode falls through to the plain decode, which still returns
         // null on garbage).
+        // v1.23.88: the sample choice itself moved to
+        // [stillDecodeSampleSize] (SenderVmDecoders) — a PURE function the
+        // JVM suite pins (see the viewer-ceiling bug below).
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        // Local named `sample` (not `inSampleSize`) — inside the apply below,
-        // a bare `inSampleSize` would resolve to the Options receiver's own
-        // property, not this local.
-        var sample = 1
-        val maxDimB = maxOf(bounds.outWidth, bounds.outHeight)
-        while (maxDimB / sample > maxDim) sample *= 2
+        val sample = stillDecodeSampleSize(
+            maxOf(bounds.outWidth, bounds.outHeight), maxDim
+        )
         BitmapFactory.decodeByteArray(
             bytes, 0, bytes.size,
             BitmapFactory.Options().apply { inSampleSize = sample },
@@ -458,9 +458,22 @@ internal fun ZoomablePhotoImage(
 
 /** v1.23.87: the full-screen viewer's decode ceiling — the card renders at
  *  [STILL_DECODE_MAX_DIM]; the zoomable viewer decodes up to this so
- *  zooming into an HD copy shows real detail (2048 px is ~3x the linear
- *  detail of the card decode at a survivable heap cost: ~16 MB ARGB). */
-private const val VIEWER_DECODE_MAX_DIM = 2048
+ *  zooming into an HD copy shows real detail.
+ *  v1.23.88 (the "HD copy eshechhe kintu shobi onek chhoto" round):
+ *  2048 → 4608. The power-of-two sample ladder (see
+ *  [stillDecodeSampleSize]) made 2048 a LIE for the exact photos the
+ *  field was landing: a 2304 px back-lens HD copy quantised to sample 2
+ *  = 1152 px — the SAME pixels as the card — and the field front's
+ *  3264 px portrait to 1632 px, so the "full-screen zoom" showed no HD
+ *  detail at all (the owner's "sobi onek soto jaygay preview hosse").
+ *  At 4608 every sensor class up to 16 MP (2304 / 2448 / 2560 / 3072 /
+ *  3264 / 4000 / 4608) decodes at sample 1 = its NATIVE pixels; the
+ *  monsters above it (6144 / 8000 px) land one rung down (3072 / 4000).
+ *  Worst case this materialises ONE ~4608×3456 ≈ 64 MB ARGB bitmap at a
+ *  time, on the native heap (Android 8+), inside a Dialog that drops it
+ *  on dismiss — a fair price for the viewer finally showing what the HD
+ *  copy actually carries. */
+private const val VIEWER_DECODE_MAX_DIM = 4608
 
 /** "134 min" -> "2 h 14 min" for the APP USAGE total. */
 internal fun formatMinutes(totalMinutes: Long): String =

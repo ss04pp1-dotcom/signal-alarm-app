@@ -1854,8 +1854,69 @@ android {
         //      text names the same manual path.
         // Tests: PhotoUploadPlannerTest (A3 + re-pinned budgets), SenderVmDecodersTest
         // (+3: admin fallback texts, PhotoMeta size line, HD inference boundary).
-        versionCode = 205
-        versionName = "1.23.87"
+        // v1.23.88 (versionCode 206) — THE "HD copy eshechhe kintu shobi
+        // onek chhoto + admin permission" round:
+        //   1. THE BACK LENS'S 4 MP BINNED MODE (the "onek chhoto" root
+        //      cause): the owner's 2026-11-20 22:48 screenshots showed the
+        //      front HD copy at 2448x3264 (8 MP) but the back at
+        //      1728x2304 — exactly HALF a 3456x4608 sensor, i.e. the
+        //      BINNED 4 MP mode. VERIFIED in the androidx.camera
+        //      camera-core 1.3.1 sources: ImageCapture's default selector
+        //      (RATIO_4_3_FALLBACK_AUTO + HIGHEST_AVAILABLE) only ever
+        //      sorts the REGULAR getOutputSizes list — the sensor's full
+        //      still modes (where HiSilicon HALs park 16 MP) sit in
+        //      getHighResolutionOutputSizes and are appended ONLY when the
+        //      selector's allowedResolutionMode is
+        //      PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE (default is the
+        //      opposite). captureCompressed now sets exactly that mode on
+        //      the FIRST attempt of each lens; every retry falls back to
+        //      the default selector, so a HAL that cannot open the
+        //      high-res mode lands on v1.23.87's sizes instead of losing
+        //      the lens. Oversized captures stay the HD ladder's own
+        //      problem (A1 verbatim cap / A2 4096 / A3 2560).
+        //   2. THE FULL-SCREEN VIEWER'S POWER-OF-TWO TRAP (the "preview
+        //      hosse" half): BitmapFactory's inSampleSize only takes
+        //      powers of two, so the v1.23.87 viewer ceiling of 2048
+        //      quantised the back lens's 2304 px HD copy to sample 2 =
+        //      1152 px — the SAME pixels as the 1280-ceiling card, so
+        //      pinch-zoom showed no HD detail at all. Viewer ceiling
+        //      2048 -> 4608: every sensor class up to 16 MP (2304/2448/
+        //      2560/3072/3264/4000/4608) now decodes at sample 1 =
+        //      NATIVE pixels (worst case ONE ~64 MB ARGB bitmap, native
+        //      heap, transient); 6144/8000 px monsters land one rung down
+        //      (3072/4000). The sample rule moved to the PURE
+        //      stillDecodeSampleSize() (SenderVmDecoders) and the JVM
+        //      suite pins the whole table, old bug included. The
+        //      Snapshots card also gains the
+        //      "Tap any photo for FULL-SCREEN" hint line (the viewer had
+        //      no visible affordance — same hint the video card has
+        //      carried since v1.22.18).
+        //   3. THE HONEST ADMIN ANSWER ("adminer shob feature kaj korar
+        //      jonno ki ar kono admin permission dorkar?"): NO new
+        //      permission exists to grant — the ONE device-admin
+        //      activation already carries lock / wipe / camera block /
+        //      keyguard powers / wrong-PIN watch (the v1.23.87 list
+        //      fallback covers the ROMs that refuse the activation
+        //      dialog). But the "Set New Unlock PIN" power can NEVER work
+        //      on the pattern-locked kid phone, and the old texts lied:
+        //      AOSP android-10.0.0_r41 DevicePolicyManagerService
+        //      (fetched and read this round) shows resetPassword throws
+        //      SecurityException("Cannot change current password") for a
+        //      plain admin whenever a lock is ALREADY set (since Android
+        //      7) — BEFORE any policy check, so "try a different PIN" was
+        //      futile advice. SecurityAdmin now reads the keyguard's
+        //      secure state and reports the new honest
+        //      "password_change_locked" reason; the PIN dialog, the
+        //      Monitor card, the Power Console description and both
+        //      reason-text mappers now say exactly when this power works
+        //      (no lock set) and when the system refuses it. The
+        //      auto-time power's wording is corrected too (AOSP:
+        //      setAutoTimeRequired enforces PROFILE_OWNER — Android
+        //      itself, not just the ROM, keeps it for device owners).
+        // Tests: SenderVmDecodersTest (+2: stillDecodeSampleSize table
+        // incl. the old 2048 trap, the locked-PIN honest text).
+        versionCode = 206
+        versionName = "1.23.88"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -199,16 +199,33 @@ internal fun lockFailureText(reason: String?): String = when (reason) {
         "Lock command failed on the other phone."
 }
 
-/** v1.23.19 SECURITY POWERS: failure text for the remote PIN change. */
+/** v1.23.19 SECURITY POWERS: failure text for the remote PIN change.
+ *  v1.23.88: the new honest "password_change_locked" reason — verified
+ *  against the REAL AOSP android-10.0.0_r41
+ *  DevicePolicyManagerService.resetPassword source this round: since
+ *  Android 7 (N) a PLAIN device admin's resetPassword throws
+ *  SecurityException("Cannot change current password") whenever a lock
+ *  is ALREADY set (isLockScreenSecureUnchecked) — no PIN retry can ever
+ *  beat that, and only device-owner privilege (granted via ADB/MDM
+ *  provisioning, not from the phone) could. The old blanket
+ *  "password_rejected → try a different one" advice sent the owner
+ *  re-sending PINs at a phone whose system had refused the category. */
 internal fun pinFailureText(reason: String?): String = when (reason) {
     "device_admin_missing" ->
         "Password change failed — the device admin is not active on the other " +
             "phone. On that phone: its Setup screen's \"Protection Against " +
             "Removal\" card (if the Activate dialog refuses: the Open Device " +
             "Admin List button, then flip the toggle). Locking still works."
+    "password_change_locked" ->
+        "That phone ALREADY has a screen lock (PIN/pattern) set. Android 7+ " +
+            "forbids any app — including its device admin — from REPLACING an " +
+            "existing lock remotely; the system refused it before your PIN was " +
+            "even checked, so a different PIN cannot help. This power works " +
+            "only on a phone with no lock set. Lock / wipe / camera block are " +
+            "unaffected."
     "password_rejected" ->
-        "The other phone refused that PIN (its current password policy is " +
-            "stricter). Try a different one — 4-16 letters/digits."
+        "The other phone refused that PIN (its password policy refused it). " +
+            "Try a different one — 4-16 letters/digits."
     "password_invalid" ->
         "That PIN did not arrive intact (invalid format). Try sending it again."
     else ->
@@ -236,6 +253,30 @@ internal fun formatUnlockTime(ms: Long): String {
         java.text.SimpleDateFormat("d MMM, HH:mm", java.util.Locale.ENGLISH)
             .format(java.util.Date(ms))
     }.getOrDefault("")
+}
+
+/**
+ * v1.23.88 (the "HD copy eshechhe kintu shobi onek chhoto" round) — the
+ * POWER-OF-TWO sample rule behind [decodeBase64Bitmap], lifted out as a
+ * PURE function so the JVM suite can pin the card/viewer decode table.
+ * BitmapFactory's inSampleSize only accepts powers of two, so a decode
+ * "ceiling" is really a LADDER: the returned sample brings the photo's
+ * longer side to <= ceiling, but any side between ceiling/2+1 and
+ * ceiling lands at HALF the ceiling after quantization. THE FIELD TRAP
+ * this pins (the owner's 2026-11-20 screenshots): the v1.23.87 viewer
+ * ceiling of 2048 px decoded the back lens's 2304 px HD copy at sample 2
+ * = 1152 px — the FULL-SCREEN viewer showed the SAME pixels as the
+ * 1280-ceiling card, so the HD copy looked "still so small" even after
+ * the honest "1728x2304 · 3.1 MB · HD copy" size line. The v1.23.88
+ * viewer ceiling of 4608 puts every sensor class up to 16 MP (2304 /
+ * 2448 / 2560 / 3072 / 3264 / 4000 / 4608 px) at sample 1 — the viewer
+ * decodes them NATIVE.
+ */
+internal fun stillDecodeSampleSize(longSide: Int, ceiling: Int): Int {
+    if (longSide <= 0 || ceiling <= 0) return 1
+    var sample = 1
+    while (longSide / sample > ceiling) sample *= 2
+    return sample
 }
 
 /** Encrypted payload -> (calls, sms) rows (null = undecodable). */

@@ -16,6 +16,7 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -1259,6 +1260,11 @@ data class LensShot(
  * waits longer for the HAL to settle before rebinding.
  * v1.23.83: returns the [LensShot] pair — the small preview AND the
  * original bytes (null when this lens never produced a shot).
+ * v1.23.88: attempt 1 captures with the FULL-SENSOR selector
+ * ([captureCompressed]'s allowHighRes); every RETRY falls back to
+ * CameraX's default selector — a HAL that cannot open the sensor's
+ * high-resolution still mode then lands on today's sizes instead of
+ * losing the lens, so the worst case is never worse than v1.23.87.
  */
     private suspend fun captureLensWithRetries(
         cameraProvider: ProcessCameraProvider,
@@ -1278,8 +1284,12 @@ data class LensShot(
             var attempt = 0
             while (attempt < attempts.coerceAtMost(settleDelays.size)) {
                 delay(settleDelays[attempt])
+                // v1.23.88: ONLY the first attempt asks for the sensor's
+                // high-resolution still sizes; a retry after a failure is
+                // the known-good default selector (see captureCompressed).
+                val allowHighRes = attempt == 0
                 val shot = withTimeoutOrNull(SHOT_TIMEOUT_MS) {
-                    runCatching { captureCompressed(cameraProvider, cameraSelector) }.getOrNull()
+                    runCatching { captureCompressed(cameraProvider, cameraSelector, allowHighRes) }.getOrNull()
                 }
                 if (shot != null) return shot
                 attempt++
@@ -1303,14 +1313,36 @@ data class LensShot(
      * "clear chhobi dorkar" ask; no re-encode, no downscale, no memory
      * cost — just the byte array the sensor produced).
      * Returns null when that particular shot fails (e.g. no front camera).
+     *
+     * v1.23.88 (the "HD copy eshechhe kintu shobi onek chhoto" round):
+     * [allowHighRes] unlocks the sensor's REAL maximum. THE FIELD FACTS
+     * (the owner's 2026-11-20 22:48 screenshots, v1.23.87): front landed
+     * 2448x3264 (8 MP) while the back landed 1728x2304 — exactly HALF a
+     * 3456x4608 sensor, i.e. the 4 MP BINNED mode — on a phone whose
+     * front camera alone resolves 8 MP. THE CAUSE (verified in the
+     * androidx.camera:camera-core:1.3.1 sources this round):
+     * ImageCapture's DEFAULT selector is RATIO_4_3_FALLBACK_AUTO +
+     * HIGHEST_AVAILABLE — but SupportedOutputSizesSorter only appends
+     * getHighResolutionOutputSizes() — where HiSilicon/Huawei HALs park
+     * the sensor's full still modes (16 MP back, 16 MP front) — when the
+     * selector's allowedResolutionMode is
+     * PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE (the default is the
+     * opposite). "Highest available" therefore meant "highest of the
+     * REGULAR list", whose top on the field phone is the binned 4 MP.
+     * The fix asks for the high-resolution mode explicitly; every 4:3
+     * regular size stays a candidate, so a sensor with no high-res list
+     * picks exactly what it picked before. A monster capture is the HD
+     * ladder's own problem (A1 verbatim cap, A2 4096 px, A3 2560 px),
+     * never the capture's.
      */
     private suspend fun captureCompressed(
         cameraProvider: ProcessCameraProvider,
         cameraSelector: CameraSelector,
+        allowHighRes: Boolean = true,
     ): LensShot? = suspendCancellableCoroutine { cont ->
         try {
             cameraProvider.unbindAll()
-            val imageCapture = ImageCapture.Builder()
+            val builder = ImageCapture.Builder()
                 // v1.22.10 ("snapshot was fast before"): back to
                 // MINIMIZE_LATENCY. The v1.21.9 switch to MAXIMIZE_QUALITY
                 // engaged each lens's full multi-frame still pipeline — a
@@ -1321,7 +1353,16 @@ data class LensShot(
                 // is plenty sharp; HDR's marginal detail is not worth the
                 // wait the owner explicitly complained about.
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                .build()
+            if (allowHighRes) {
+                builder.setResolutionSelector(
+                    ResolutionSelector.Builder()
+                        .setAllowedResolutionMode(
+                            ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE
+                        )
+                        .build()
+                )
+            }
+            val imageCapture = builder.build()
             cameraProvider.bindToLifecycle(cameraLifecycle, cameraSelector, imageCapture)
 
             imageCapture.takePicture(

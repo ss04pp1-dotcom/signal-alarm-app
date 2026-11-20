@@ -89,15 +89,40 @@ object SecurityAdmin {
     /**
      * Replace the phone's screen-unlock PIN/password (the "change
      * screen-unlock password" Find Hub power). Returns null on success,
-     * an honest reason otherwise. A PIN the device's active password
-     * policy rejects (or a ROM refusal) reports "password_rejected" —
-     * the owner tries a different one.
+     * an honest reason otherwise.
+     *
+     * v1.23.88 — THE HONEST LOCKED REASON. Verified against the REAL AOSP
+     * android-10.0.0_r41 DevicePolicyManagerService.resetPassword source
+     * this round: since Android 7 (N), a PLAIN device admin's resetPassword
+     * throws SecurityException("Cannot change current password") whenever
+     * a lock is ALREADY set (isLockScreenSecureUnchecked) — the exception
+     * fires BEFORE any password-policy check, so on the field kid phone
+     * (pattern-locked, EMUI 10) every PIN the owner sent was refused by
+     * the SYSTEM while the owner-side text blamed the PIN ("try a
+     * different one"). setUnlockPassword now reads the keyguard's secure
+     * state FIRST: a refusal on a secured keyguard is reported as
+     * "password_change_locked" — a verdict no PIN retry can ever change
+     * (only device-owner privilege, granted via ADB/MDM provisioning,
+     * could lift it) — while a refusal with NO lock set stays the honest
+     * "password_rejected" (a real policy/quality refusal). A PIN the
+     * device's active password policy rejects (or a ROM refusal) reports
+     * "password_rejected" — the owner tries a different one.
      */
     fun setUnlockPassword(context: Context, pin: String): String? {
         val dpm = dpm(context) ?: return "password_rejected"
         if (!isAdminActive(context)) return "device_admin_missing"
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+        val lockAlreadySet = km?.isKeyguardSecure ?: false
         val applied = runCatching { dpm.resetPassword(pin, 0) }
         return when {
+            applied.isFailure && lockAlreadySet -> {
+                Log.w(
+                    TAG,
+                    "resetPassword refused with a lock set — the Android 7+ " +
+                        "plain-admin restriction (Cannot change current password)"
+                )
+                "password_change_locked"
+            }
             applied.isFailure -> {
                 Log.w(TAG, "resetPassword refused: ${applied.exceptionOrNull()?.message}")
                 "password_rejected"

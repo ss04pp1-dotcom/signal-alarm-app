@@ -1029,6 +1029,17 @@ private fun LiveViewTab(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                // v1.23.88 (the "sobi onek soto jaygay preview hosse" round):
+                // the v1.23.87 full-screen zoom viewer existed but had NO
+                // visible affordance — the owner saw small card previews and
+                // had no way to know a tap opens the HD detail. The video
+                // card has carried this exact hint since v1.22.18; the photo
+                // card now does too.
+                Text(
+                    "Tap any photo for FULL-SCREEN — pinch to zoom into the HD detail.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Amber,
+                )
                 Spacer(modifier = Modifier.height(8.dp))
 
                 if (state.frontImageBase64 != null) {
@@ -2410,9 +2421,12 @@ private fun MonitorTab(
                 )
             }
             Text(
-                "Replaces that phone's screen-unlock PIN / password with one you " +
-                    "choose (4-16 letters/digits). Its old PIN and pattern stop " +
-                    "working; enrolled fingerprints keep working.",
+                "Sets that phone's screen-unlock PIN / password remotely (4-16 " +
+                    "letters/digits) — but ONLY while it has NO lock set: Android 7+ " +
+                    "forbids any app, even an active device admin, from REPLACING a " +
+                    "PIN/pattern that already exists (if one is set you get an honest " +
+                    "refusal naming exactly that). Lock, wipe and camera block are " +
+                    "unaffected.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
