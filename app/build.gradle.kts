@@ -1679,8 +1679,16 @@ android {
         //   the permanent fix is billing on the Firebase project.
         // Tests: sig-bridge +4 (probe idle/full, compat, quota map),
         // read-bridge +1 (quota map), planner +2, banner +1.
-        versionCode = 199
-        versionName = "1.23.81"
+        // v1.23.82 (the D1 + push-wake round): Cloudflare D1 signal inbox
+        // (the pending poll's quota-free query surface), /api/signal/put
+        // one-call owner send (D1 insert + Firestore mirror + FCM push,
+        // token from the D1 mirror), and the app-side push-wake
+        // architecture — the always-on Firestore listener AND the
+        // always-on 15 s/45 s pending poll are GONE; FCM is the wake path
+        // and the wake-path reconcile is bridge-first. Tests: signal-put
+        // +14, sig-bridge +6 (D1 modes), SignalPutParseTest +5.
+        versionCode = 200
+        versionName = "1.23.82"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

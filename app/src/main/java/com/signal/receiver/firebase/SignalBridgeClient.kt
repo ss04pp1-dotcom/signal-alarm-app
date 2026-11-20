@@ -163,6 +163,96 @@ object SignalBridgeClient {
     }
 
     /**
+     * v1.23.82 (the D1 round) — the OWNER-side result of /api/signal/put.
+     *
+     *  [Ok]       — the signal landed. [mirrored] tells whether the Worker
+     *              could ALSO write the Firestore doc (false -> the caller
+     *              must write it directly, the legacy path); [pushed] tells
+     *              whether the FCM message was accepted (false -> the
+     *              caller fires the legacy push backends itself); [deferred]
+     *              mirrors the Worker's "no token yet" answer.
+     *  [Refused]  — the Worker answered and said no (auth / rate /
+     *              bad_field / quota). The caller falls back to the legacy
+     *              direct-write + /api/send flow.
+     *  [LinkFailed] — no HTTP answer at all; same fallback.
+     */
+    sealed class PutSignalResult {
+        data class Ok(
+            val signalId: String,
+            val mirrored: Boolean,
+            val pushed: Boolean,
+            val deferred: Boolean = false,
+        ) : PutSignalResult()
+
+        data class Refused(val error: String) : PutSignalResult()
+        data object LinkFailed : PutSignalResult()
+    }
+
+    /**
+     * PURE (org.json only) — JVM-tested (SignalPutParseTest). Parses the
+     * Worker's /api/signal/put response into a [PutSignalResult]. Accepts
+     * exactly the three documented body shapes:
+     *   { ok: true, signalId, mirrored, pushed, deferred? }
+     *   { error: "..." }  (any non-ok answer)
+     *   anything else     -> LinkFailed (a shape deviation is a link
+     *                        failure exactly like every other lane here)
+     */
+    fun parsePutResponse(body: String): PutSignalResult = runCatching {
+        val root = JSONObject(body)
+        if (root.optBoolean("ok", false)) {
+            val id = root.optString("signalId", "")
+            if (id.isEmpty()) return@runCatching PutSignalResult.LinkFailed
+            PutSignalResult.Ok(
+                signalId = id,
+                mirrored = root.optBoolean("mirrored", false),
+                pushed = root.optBoolean("pushed", false),
+                deferred = root.optBoolean("deferred", false),
+            )
+        } else {
+            val err = root.optString("error", "")
+            if (err.isNotBlank()) PutSignalResult.Refused(err)
+            else PutSignalResult.LinkFailed
+        }
+    }.getOrDefault(PutSignalResult.LinkFailed)
+
+    /**
+     * v1.23.82 (the D1 round) — the owner's ONE-CALL send: POSTs the full
+     * command to /api/signal/put; the Worker inserts it into its D1 inbox,
+     * mirrors the doc to Firestore and pushes FCM with the full payload
+     * (HIGH priority), reading the push token from its D1 devices mirror.
+     * OWNER-session only (the Worker rejects kid sessions hard). Never
+     * throws: every failure is a sealed [PutSignalResult] so the caller can
+     * fall back to the legacy direct-write + /api/send path without
+     * exception plumbing.
+     */
+    suspend fun putSignal(
+        app: SignalApp,
+        type: String,
+        title: String,
+        message: String,
+        targetDeviceId: String,
+        senderName: String?,
+        ttlMs: Long,
+        callTimeoutMs: Long = 15_000L,
+    ): PutSignalResult = withContext(Dispatchers.IO) {
+        runCatching {
+            val token = currentIdToken() ?: return@runCatching PutSignalResult.LinkFailed
+            val body = JSONObject()
+                .put("type", type)
+                .put("title", title)
+                .put("message", message)
+                .put("targetDeviceId", targetDeviceId)
+                .put("ttlMs", ttlMs)
+            if (!senderName.isNullOrBlank()) body.put("senderName", senderName)
+            val resp = BridgeTransport.postJson(Constants.SIGNAL_PUT_URL, token, body, callTimeoutMs)
+            parsePutResponse(resp.toString())
+        }.getOrElse {
+            Log.w(TAG, "signal/put call failed: ${it.message}")
+            PutSignalResult.LinkFailed
+        }
+    }
+
+    /**
      * v1.23.59 (RT-D): the gate against a hot loop — catchUp's bridge
      * fallback fires at most this often per process regardless of how
      * many wake paths stack up (the Worker's own per-did rate limit is

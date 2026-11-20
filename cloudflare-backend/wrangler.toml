@@ -88,6 +88,24 @@ PROJECT_NUMBER = "1042705255107"
 binding = "RATE_LIMIT_KV"
 id = "__RATE_LIMIT_KV_ID__"
 
+# v1.23.82 (the D1 round) — THE SIGNAL INBOX + push-token mirror, on D1.
+# The deploy workflow (.github/workflows/deploy-backends.yml, "Ensure D1
+# signal database" step) finds (or creates) the "signal-alarm-db" database
+# via the Cloudflare API right before `wrangler deploy` — the exact
+# find-or-create pattern RATE_LIMIT_KV (v1.23.7) and MEDIA_R2 (RT-G) got —
+# then applies migrations/0001_init.sql with `wrangler d1 execute --remote`.
+# If the token lacks D1:Edit, that step strips this block and warns (the
+# KV/R2 fail-open doctrine): the Worker treats SIGNAL_DB as OPTIONAL and
+# every lane falls back to the exact v1.23.81 Firestore behavior — the
+# app-side push-wake round still ships (FCM-first, no always-on poll).
+# Local manual deploys: create the database once yourself —
+#   npx wrangler d1 create signal-alarm-db
+#   npx wrangler d1 execute signal-alarm-db --remote --file migrations/0001_init.sql --yes
+[[d1_databases]]
+binding = "SIGNAL_DB"
+database_name = "signal-alarm-db"
+database_id = "__SIGNAL_DB_ID__"
+
 # RT-G (2026-11-16) — THE R2 MEDIA LANE binding is ACTIVE. The deploy
 # workflow (.github/workflows/deploy-backends.yml, "Ensure R2 media
 # bucket" step) finds-or-creates the signal-alarm-media bucket via the

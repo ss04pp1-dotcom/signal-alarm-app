@@ -163,6 +163,17 @@ object Constants {
      */
     const val DEFAULT_BACKEND_URL = "https://signal-alarm-app-peach.vercel.app/api/send"
     /**
+     * v1.23.82 (the D1 round) — THE OWNER'S ONE-CALL SEND LANE. One POST =
+     * the Worker's D1 inbox insert + Firestore mirror + FCM HIGH-priority
+     * push with the full payload: the "ami signal pathano matro app jegbe"
+     * path, with the push token read from the D1 devices mirror so a dead
+     * Firestore read quota can no longer kill command delivery. The
+     * FirestoreRepository.sendSignal PRIMARY path; the legacy direct-write +
+     * /api/send flow below stays as the fallback (mirrored:false /
+     * pushed:false / any refusal -> the app runs the legacy path itself).
+     */
+    const val SIGNAL_PUT_URL = "https://signal-alarm-push.salman61902.workers.dev/api/signal/put"
+    /**
      * v1.10.7 REALTIME — short-lived TURN relay credentials endpoint on the
      * same Cloudflare Worker. The old free openrelay.metered.ca TURN is dead
      * (DNS -> TEST-NET placeholder), which is why realtime sessions between

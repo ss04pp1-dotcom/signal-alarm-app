@@ -176,7 +176,8 @@ jobs:
           # exactly that contract would deploy green (the audit round's
           # own finding). Every test/*.mjs except the LIVE smoke template
           # is listed; new suites must be added here or they are theater.
-          for t in mint-smoke ttl-cron watchdog-cron pair-report pair-rebind media-key-race rt-bridge rec-bridge sig-bridge live-bridge read-bridge media-lane appcheck-stats push-ts-lane; do
+          # v1.23.82: + signal-put — the D1-round owner send lane.
+          for t in mint-smoke ttl-cron watchdog-cron pair-report pair-rebind media-key-race rt-bridge rec-bridge sig-bridge live-bridge read-bridge media-lane appcheck-stats push-ts-lane signal-put; do
             echo "== test/$t.mjs =="
             node "test/$t.mjs"
           done
@@ -304,6 +305,61 @@ jobs:
             # this block sat last in the file; a block appended below it
             # would have been silently stripped too.
             awk 'BEGIN{skip=0} /^\[\[r2_buckets\]\]$/{skip=1; next} skip && (/^\[\[/ || /^#/){skip=0} !skip{print}' wrangler.toml > wrangler.toml.tmp && mv wrangler.toml.tmp wrangler.toml
+          fi
+
+      - name: Ensure D1 signal database (v1.23.82)
+        working-directory: cloudflare-backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          # v1.23.82 (the D1 round): wrangler.toml ships the SIGNAL_DB
+          # binding with a PLACEHOLDER id. Find (or create) the
+          # "signal-alarm-db" D1 database via the Cloudflare API right
+          # before `wrangler deploy` — the exact find-or-create pattern
+          # RATE_LIMIT_KV (v1.23.7) and MEDIA_R2 (RT-G) got — then apply
+          # migrations/0001_init.sql with `wrangler d1 execute --remote`
+          # (idempotent: every statement is IF NOT EXISTS). If the token
+          # lacks D1:Edit, strip the binding and warn — the Worker treats
+          # SIGNAL_DB as OPTIONAL (every lane falls back to the exact
+          # v1.23.81 Firestore behavior), so a permission gap can never
+          # block the Worker deploy itself (the KV/R2 fail-open doctrine).
+          set -u
+          if ! grep -q '^\[\[d1_databases\]\]$' wrangler.toml; then
+            echo 'No [[d1_databases]] block in wrangler.toml — nothing to ensure.'
+            exit 0
+          fi
+          API="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database"
+          AUTH="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          # One-liner parsers only (the v1.23.7 fixup lesson). The D1 list
+          # endpoint returns result as an ARRAY of {uuid, name, ...}; be
+          # tolerant of shape drift anyway (the deploy #78 R2 lesson).
+          LIST_JSON="$(curl -s -H "$AUTH" "$API?per_page=100" || true)"
+          DB_ID="$(printf '%s' "$LIST_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("result"); r=r if isinstance(r,list) else (r or {}).get("databases") or []; print(next((str(x.get("uuid") or "") for x in r if (x or {}).get("name")=="signal-alarm-db"), ""))' || true)"
+          if [ -z "$DB_ID" ] && printf '%s' "$LIST_JSON" | grep -q '"success":true'; then
+            CREATE_JSON="$(curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+              -d '{"name":"signal-alarm-db"}' "$API" || true)"
+            DB_ID="$(printf '%s' "$CREATE_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(str((d.get("result") or {}).get("uuid") or "") if d.get("success") else "")' || true)"
+            [ -n "$DB_ID" ] && echo "Created new D1 database: signal-alarm-db ($DB_ID)"
+          fi
+          if [ -n "$DB_ID" ]; then
+            sed -i "s|__SIGNAL_DB_ID__|$DB_ID|" wrangler.toml
+            echo "SIGNAL_DB database bound: $DB_ID"
+            # Apply the schema (idempotent). A failure here with the
+            # binding bound would be the worst silent state (bound but
+            # tableless), so fail the deploy LOUDLY instead.
+            npx wrangler d1 execute signal-alarm-db --remote --file=migrations/0001_init.sql --yes
+            echo "D1 schema applied."
+          else
+            echo "D1 ensure state: no id (list response: $(printf '%s' "$LIST_JSON" | head -c 300))"
+            echo '::warning::Could not list/create the signal-alarm-db D1 database (token lacks D1:Edit?). Deploying WITHOUT the D1 signal inbox — every lane falls back to the v1.23.81 Firestore behavior. Add the D1:Edit permission to CLOUDFLARE_API_TOKEN and re-run to activate.'
+            awk 'BEGIN{skip=0} /^\[\[d1_databases\]\]$/{skip=1; next} skip && (/^\[\[/ || /^#/){skip=0} !skip{print}' wrangler.toml > wrangler.toml.tmp && mv wrangler.toml.tmp wrangler.toml
+          fi
+          # Belt and braces: a placeholder id that survived would fail the
+          # deploy with a confusing database-not-found error later.
+          if grep -q '__SIGNAL_DB_ID__' wrangler.toml; then
+            echo "::error::D1 placeholder survived the substitution — refusing to deploy an invalid wrangler.toml."
+            exit 1
           fi
 
       - name: Deploy Worker

@@ -841,5 +841,162 @@ store.set('signals/sig_q_new', {
   );
 }
 
+// 34-39. v1.23.82 (the D1 round): the pending poll's D1-PRIMARY path. With
+// SIGNAL_DB bound, the poll reads the D1 inbox (quota-free) and NEVER
+// touches Firestore; the since-gate probe + full pull keep their exact
+// semantics; the write lane mirrors its status meta into the D1 row; and a
+// D1 outage falls back to the unchanged Firestore path.
+
+// The D1 double (in-memory, the exact statement shapes the worker issues).
+import { makeFakeD1 } from './helpers/d1.mjs';
+
+const postD1 = (path, token, body, d1) =>
+  worker.fetch(
+    new Request(BASE + path, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+    { SERVICE_ACCOUNT: JSON.stringify(SA), OWNER_EMAIL: 'owner@example.com', SIGNAL_DB: d1 }
+  );
+
+// Seed a fresh D1 inbox for dev_d1: one old pushed row + one new sent row.
+const mkD1Inbox = () => {
+  const { d1, tables } = makeFakeD1();
+  d1.prepare('INSERT OR IGNORE INTO signals (signalId, targetDeviceId, type, title, message, senderName, status, createdAt, updatedAt, expiresAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind('sig_d1_old', 'dev_d1', 'screenshot', 'Old', '', 'Owner', 'pushed', T_OLD, T_OLD, T_OLD + 86400000).run();
+  d1.prepare('INSERT OR IGNORE INTO signals (signalId, targetDeviceId, type, title, message, senderName, status, createdAt, updatedAt, expiresAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind('sig_d1_new', 'dev_d1', 'snapshot', 'New', '', 'Owner', 'sent', T_NEW, T_NEW, T_NEW + 86400000).run();
+  return { d1, tables };
+};
+
+// 34. D1 idle probe: watermark covers the newest row -> EMPTY answer, no
+//     Firestore query issued at all (lastQueryLimit stays null).
+{
+  const { d1 } = mkD1Inbox();
+  lastQueryLimit = 'unset';
+  const r = await postD1('/api/sig-bridge/pending', kidToken('dev_d1'), {
+    deviceId: 'dev_d1',
+    since: T_NEW,
+  }, d1);
+  const b = await r.json();
+  check(
+    'D1: since >= newest -> empty answer, ZERO Firestore queries',
+    r.status === 200 && b.signals.length === 0 && b.newestAt === T_NEW &&
+      lastQueryLimit === 'unset',
+    `status=${r.status} n=${b.signals.length} newestAt=${b.newestAt} fsQuery=${lastQueryLimit}`
+  );
+}
+
+// 35. D1 catch-up: older watermark -> the full page returns the rows with
+//     the EXACT response shape the Firestore lane produces (ISO createdAt).
+{
+  const { d1 } = mkD1Inbox();
+  lastQueryLimit = 'unset';
+  const r = await postD1('/api/sig-bridge/pending', kidToken('dev_d1'), {
+    deviceId: 'dev_d1',
+    since: T_OLD,
+  }, d1);
+  const b = await r.json();
+  const ids = (b.signals || []).map((s) => s.signalId);
+  check(
+    'D1: since < newest -> full page, ISO createdAt, no Firestore',
+    r.status === 200 && ids.includes('sig_d1_new') && ids.includes('sig_d1_old') &&
+      b.newestAt === T_NEW &&
+      b.signals.find((s) => s.signalId === 'sig_d1_new').type === 'snapshot' &&
+      lastQueryLimit === 'unset',
+    `status=${r.status} ids=${ids.join(',')} newestAt=${b.newestAt} fsQuery=${lastQueryLimit}`
+  );
+}
+
+// 36. D1 no-since: the old app's full pull works against the inbox too.
+{
+  const { d1 } = mkD1Inbox();
+  const r = await postD1('/api/sig-bridge/pending', kidToken('dev_d1'), {
+    deviceId: 'dev_d1',
+  }, d1);
+  const b = await r.json();
+  check(
+    'D1: no since -> full pull (old app compatibility)',
+    r.status === 200 && (b.signals || []).length === 2 && b.newestAt === T_NEW,
+    `status=${r.status} n=${b.signals && b.signals.length}`
+  );
+}
+
+// 37. The write lane mirrors status meta into the D1 row (Firestore doc
+//     AND the inbox row both say delivered).
+{
+  store.set('signals/sig_d1_new', {
+    targetDeviceId: { stringValue: 'dev_d1' },
+    type: { stringValue: 'snapshot' },
+    title: { stringValue: 'New' },
+    message: { stringValue: '' },
+    senderName: { stringValue: 'Owner' },
+    createdAt: { timestampValue: '2026-11-20T04:00:00.000Z' },
+    status: { stringValue: 'sent' },
+  });
+  const { d1, tables } = mkD1Inbox();
+  const r = await postD1('/api/sig-bridge/write', kidToken('dev_d1'), {
+    signalId: 'sig_d1_new',
+    status: 'delivered',
+    deliveredAt: true,
+  }, d1);
+  const row = tables.signals.get('sig_d1_new');
+  const doc = store.get('signals/sig_d1_new');
+  check(
+    'write lane: Firestore patch AND D1 status mirror both land',
+    r.status === 200 && doc.status.stringValue === 'delivered' &&
+      row.status === 'delivered' && Number(row.deliveredAt) > 0,
+    `res=${r.status} fs=${doc.status && doc.status.stringValue} d1=${row.status}`
+  );
+}
+
+// 38. D1 outage (prepare throws) -> the poll falls back to the unchanged
+//     Firestore path and still serves.
+{
+  const { d1 } = mkD1Inbox();
+  const broken = {
+    prepare() { throw new Error('D1 is down'); },
+  };
+  store.set('signals/sig_d1_new', {
+    targetDeviceId: { stringValue: 'dev_d1' },
+    type: { stringValue: 'snapshot' },
+    title: { stringValue: 'New' },
+    message: { stringValue: '' },
+    senderName: { stringValue: 'Owner' },
+    createdAt: { timestampValue: '2026-11-20T04:00:00.000Z' },
+    status: { stringValue: 'sent' },
+  });
+  lastQueryLimit = null;
+  const r = await postD1('/api/sig-bridge/pending', kidToken('dev_d1'), {
+    deviceId: 'dev_d1',
+  }, broken);
+  const b = await r.json();
+  const ids = (b.signals || []).map((s) => s.signalId);
+  check(
+    'D1 outage -> Firestore fallback serves the poll',
+    r.status === 200 && ids.includes('sig_d1_new') && lastQueryLimit === 50,
+    `status=${r.status} ids=${ids.join(',')} fsQuery=${lastQueryLimit}`
+  );
+}
+
+// 39. Quota-dead Firestore + healthy D1: the pending poll — the lane that
+//     died all day on 2026-11-20 — keeps serving from the inbox.
+{
+  const { d1 } = mkD1Inbox();
+  quotaMode = true;
+  const r = await postD1('/api/sig-bridge/pending', kidToken('dev_d1'), {
+    deviceId: 'dev_d1',
+    since: T_OLD,
+  }, d1);
+  const b = await r.json();
+  quotaMode = false;
+  check(
+    'Firestore 429 + D1 alive -> the poll STILL serves',
+    r.status === 200 && (b.signals || []).some((s) => s.signalId === 'sig_d1_new'),
+    `status=${r.status} n=${b.signals && b.signals.length}`
+  );
+}
+
 console.log(failures === 0 ? '\nALL SIG-BRIDGE TESTS PASS' : `\n${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);

@@ -200,11 +200,17 @@ class SignalApp : Application(), Configuration.Provider {
         // (step 2) so it is ordered before the v1.21.0 pairing + key steps
         // on EVERY wake path, not just process start.
 
-        // v1.7.3 — SECOND delivery path: while this process is alive, a direct
-        // Firestore listener receives signals addressed to this device even
-        // when the OEM ROM blocks or heavily throttles FCM (vivo / Honor treat
-        // a swipe-close like force-stop, so FCM never arrives at all). Dedupe
-        // in SignalHandler makes FCM + listener double delivery safe.
+        // v1.23.82 (the push-wake round) — the receiver's delivery paths
+        // are FCM-first: (1) the Worker's HIGH-priority FCM push carries
+        // the full command payload the moment a signal is written (Google
+        // Play Services holds that connection, not our process — the app
+        // sleeps until a signal arrives); (2) SignalsListener's SPARSE
+        // reconcile (bridge-first, the Worker's D1 inbox) rides every wake
+        // path below (heartbeat ~15 min, connectivity regain, FCM
+        // delivery, resume) as the safety net. The always-on Firestore
+        // listener and the always-on 15 s/45 s pending poll are GONE — the
+        // two loops that kept the process permanently warm and burned the
+        // free plan's 50K daily reads on their own (2026-11-20).
         SignalsListener.ensureStarted(this)
 
         // v1.23.30 (kid build) — CONNECTIVITY-REGAIN SWEEP: the moment a

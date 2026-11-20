@@ -725,6 +725,214 @@ function fsErrorJson(error, lane) {
 }
 
 // ---------------------------------------------------------------------------
+// v1.23.82 (the D1 round) — THE SIGNAL INBOX ON D1.
+//
+// THE SPLIT ("kisu firestore kisu d1 e" — the owner's exact ask): the kid's
+// HOT lanes move to a Cloudflare D1 database (free tier: 5M rows read /
+// 100K rows written per day) while Firestore keeps the full documents —
+// payloads (screenshots / photos / audio / reports), the owner's reads, the
+// pairing channel and the Vercel backup all keep reading Firestore exactly
+// as before. What moves:
+//
+//   * /api/sig-bridge/pending's query surface — the single biggest read
+//     burner of the 2026-11-20 quota death (5,760 polls/day x up to 50
+//     reads each on the BD-NAT phone). D1 rows are tiny (< ~3 KB): the
+//     pending response NEVER echoes payload fields, so the inbox row only
+//     ever carries dispatch-relevant meta.
+//   * /api/signal/put (NEW, owner lane): one call = D1 inbox insert +
+//     Firestore mirror + FCM HIGH-priority push with the full payload —
+//     the "ami signal pathano matro app jegbe" path. The send path reads
+//     the push token from the D1 devices mirror FIRST, so a dead Firestore
+//     read quota can no longer kill command delivery.
+//   * /api/sig-bridge/write + /api/send + /api/pair/register +
+//     /api/dev-bridge/write mirror their meta into D1 so the inbox and the
+//     token mirror stay current for every app generation.
+//
+// FALLBACK DOCTRINE (the RATE_LIMIT_KV / MEDIA_R2 rule): the SIGNAL_DB
+// binding is OPTIONAL at runtime. Missing binding, missing table, or a D1
+// error -> the caller falls back to the exact v1.23.81 Firestore behavior,
+// so a permission gap or a D1 outage can never take a lane down.
+// ---------------------------------------------------------------------------
+
+/** True when the D1 binding exists (and the schema has been applied). */
+function d1Available(env) {
+  return !!(env && env.SIGNAL_DB);
+}
+
+/** INSERT a signal meta row (idempotent on signalId). Never throws —
+ *  callers treat D1 as the optional fast lane. */
+async function d1InsertSignal(env, s) {
+  try {
+    await env.SIGNAL_DB
+      .prepare(
+        'INSERT OR IGNORE INTO signals ' +
+          '(signalId, targetDeviceId, type, title, message, senderName, status, createdAt, updatedAt, expiresAt) ' +
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      .bind(
+        s.signalId, s.targetDeviceId, s.type || '', s.title || '', s.message || '',
+        s.senderName || null, s.status || null,
+        s.createdAt || 0, s.updatedAt || s.createdAt || 0, s.expiresAt || null
+      )
+      .run();
+    return true;
+  } catch (e) {
+    console.warn('d1InsertSignal failed (falling back to Firestore-only):', e && e.message);
+    return false;
+  }
+}
+
+/** Update a signal's meta (status / deliveredAt). Never throws. */
+async function d1UpdateSignal(env, signalId, fields) {
+  try {
+    const sets = [];
+    const vals = [];
+    if (fields.status !== undefined) { sets.push('status = ?'); vals.push(fields.status); }
+    if (fields.deliveredAt !== undefined) { sets.push('deliveredAt = ?'); vals.push(fields.deliveredAt); }
+    if (fields.title !== undefined) { sets.push('title = ?'); vals.push(fields.title); }
+    if (fields.message !== undefined) { sets.push('message = ?'); vals.push(fields.message); }
+    if (fields.senderName !== undefined) { sets.push('senderName = ?'); vals.push(fields.senderName); }
+    if (fields.type !== undefined) { sets.push('type = ?'); vals.push(fields.type); }
+    if (!sets.length) return false;
+    sets.push('updatedAt = ?');
+    vals.push(Date.now());
+    vals.push(signalId);
+    await env.SIGNAL_DB
+      .prepare('UPDATE signals SET ' + sets.join(', ') + ' WHERE signalId = ?')
+      .bind(...vals)
+      .run();
+    return true;
+  } catch (e) {
+    console.warn('d1UpdateSignal failed:', e && e.message);
+    return false;
+  }
+}
+
+/** The pending poll's LIMIT-1 probe: the newest row's createdAt for the did
+ *  (null when the inbox has no row for it). Never throws. */
+async function d1NewestCreatedAt(env, did) {
+  try {
+    const res = await env.SIGNAL_DB
+      .prepare('SELECT createdAt FROM signals WHERE targetDeviceId = ? ORDER BY createdAt DESC LIMIT 1')
+      .bind(did)
+      .first();
+    return res ? Number(res.createdAt) || 0 : null;
+  } catch (e) {
+    console.warn('d1NewestCreatedAt failed:', e && e.message);
+    return null;
+  }
+}
+
+/** The pending poll's page: newest-first meta rows for the did. The shape
+ *  EXACTLY matches the Firestore lane's response projection (createdAt is
+ *  an ISO string — parsePendingList on the app side is shared). Never
+ *  throws; null means "D1 unusable, use Firestore". */
+async function d1PendingRows(env, did, limit) {
+  try {
+    const res = await env.SIGNAL_DB
+      .prepare('SELECT signalId, type, title, message, senderName, createdAt, status FROM signals WHERE targetDeviceId = ? ORDER BY createdAt DESC LIMIT ?')
+      .bind(did, limit)
+      .all();
+    const rows = (res && res.results) || [];
+    return rows.map((r) => ({
+      signalId: r.signalId,
+      type: typeof r.type === 'string' ? r.type : '',
+      title: typeof r.title === 'string' ? r.title : '',
+      message: typeof r.message === 'string' ? r.message : '',
+      senderName: typeof r.senderName === 'string' ? r.senderName : null,
+      createdAt: r.createdAt ? new Date(Number(r.createdAt)).toISOString() : null,
+      status: typeof r.status === 'string' ? r.status : null,
+    }));
+  } catch (e) {
+    console.warn('d1PendingRows failed (falling back to Firestore):', e && e.message);
+    return null;
+  }
+}
+
+/** Upsert the devices mirror (the push-token source for /api/signal/put).
+ *  Never throws; fcmToken null/undefined keeps the stored one. */
+async function d1UpsertDevice(env, d) {
+  try {
+    await env.SIGNAL_DB
+      .prepare(
+        'INSERT INTO devices (deviceId, fcmToken, appType, deviceName, ownerUid, updatedAt) ' +
+          'VALUES (?, ?, ?, ?, ?, ?) ' +
+          'ON CONFLICT(deviceId) DO UPDATE SET ' +
+          'fcmToken = COALESCE(excluded.fcmToken, devices.fcmToken), ' +
+          'appType = COALESCE(excluded.appType, devices.appType), ' +
+          'deviceName = COALESCE(excluded.deviceName, devices.deviceName), ' +
+          'ownerUid = COALESCE(excluded.ownerUid, devices.ownerUid), ' +
+          'updatedAt = excluded.updatedAt'
+      )
+      .bind(
+        d.deviceId,
+        d.fcmToken !== undefined ? d.fcmToken : null,
+        d.appType !== undefined ? d.appType : null,
+        d.deviceName !== undefined ? d.deviceName : null,
+        d.ownerUid !== undefined ? d.ownerUid : null,
+        Date.now()
+      )
+      .run();
+    return true;
+  } catch (e) {
+    console.warn('d1UpsertDevice failed:', e && e.message);
+    return false;
+  }
+}
+
+/** Read the device's push token from the D1 mirror. Null = miss/absent
+ *  (the caller falls to the Firestore devices doc). Never throws. */
+async function d1GetDeviceToken(env, deviceId) {
+  try {
+    const res = await env.SIGNAL_DB
+      .prepare('SELECT fcmToken FROM devices WHERE deviceId = ?')
+      .bind(deviceId)
+      .first();
+    if (!res) return null;
+    const t = res.fcmToken;
+    return typeof t === 'string' && t.length > 0 ? t : null;
+  } catch (e) {
+    console.warn('d1GetDeviceToken failed:', e && e.message);
+    return null;
+  }
+}
+
+/** Map an unwrapped Firestore signal doc (fsGetDoc's product) to the D1
+ *  inbox meta row — the /api/send mirror path (old-owner apps write
+ *  Firestore directly; mirroring their signals keeps the kid's D1 pending
+ *  complete during the upgrade window). */
+function d1SignalMetaFromDoc(signalId, doc) {
+  const createdAtMs = doc.createdAt ? Date.parse(doc.createdAt) || 0 : 0;
+  const expiresAtMs = doc.expiresAt ? Date.parse(doc.expiresAt) || 0 : 0;
+  return {
+    signalId,
+    targetDeviceId: String(doc.targetDeviceId || ''),
+    type: typeof doc.type === 'string' ? doc.type : '',
+    title: typeof doc.title === 'string' ? doc.title : '',
+    message: typeof doc.message === 'string' ? doc.message : '',
+    senderName: typeof doc.senderName === 'string' ? doc.senderName : null,
+    status: typeof doc.status === 'string' ? doc.status : null,
+    createdAt: createdAtMs,
+    expiresAt: expiresAtMs || null,
+  };
+}
+
+/** The TTL cron's D1 half: delete inbox rows older than the cutoff.
+ *  Never throws. */
+async function d1SweepSignals(env, cutoffMs) {
+  try {
+    const res = await env.SIGNAL_DB
+      .prepare('DELETE FROM signals WHERE createdAt > 0 AND createdAt < ?')
+      .bind(cutoffMs)
+      .run();
+    return (res && res.meta && res.meta.changes) || 0;
+  } catch (e) {
+    console.warn('d1SweepSignals failed:', e && e.message);
+    return 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // v1.19.2 CRON — TTL cleanup (moved from Firebase Functions; billing-free)
 // ---------------------------------------------------------------------------
 // The GCP project has NO billing account (no card), so Firebase Functions
@@ -846,11 +1054,18 @@ async function ttlSweep(env) {
   } catch (e) {
     console.warn('media r2 sweep failed:', e && e.message);
   }
-  if (signalsDeleted || sessionsDeleted || zombiesDeleted) {
+  // v1.23.82 (the D1 round): the D1 inbox's TTL — same 26 h rule as the
+  // Firestore signals sweep, one DELETE. No-op when SIGNAL_DB is absent.
+  let d1Deleted = 0;
+  if (d1Available(env)) {
+    d1Deleted = await d1SweepSignals(env, now - TTL_SIGNAL_MS);
+  }
+  if (signalsDeleted || sessionsDeleted || zombiesDeleted || d1Deleted) {
     console.log(
       'TTL cleanup: ' + signalsDeleted + ' signal(s), ' +
         sessionsDeleted + ' rt_session(s), ' +
-        zombiesDeleted + ' zombie device(s) removed'
+        zombiesDeleted + ' zombie device(s), ' +
+        d1Deleted + ' D1 inbox row(s) removed'
     );
   }
 }
@@ -1880,6 +2095,20 @@ async function handlePairRegister(request, env) {
       fields.createdAt = { timestampValue: parseTs(body.createdAt) || nowIso };
     }
     await fsPatchFields(pid, token, path, fields);
+    // v1.23.82 (the D1 round): mirror the registration into the D1 devices
+    // table — /api/signal/put's push-token lookup reads THIS first, so the
+    // mirror must carry every registration (fresh install, self-heal,
+    // rebind) or the push lane would fall to the Firestore doc every time.
+    // Best-effort: a failed mirror only costs one Firestore read per send.
+    if (d1Available(env)) {
+      await d1UpsertDevice(env, {
+        deviceId,
+        fcmToken: fcmToken || '',
+        appType: effectiveAppType || 'kid',
+        deviceName,
+        ownerUid: ownerUid || id.uid,
+      });
+    }
     return json({ success: true }, 200);
   } catch (error) {
     // v1.23.33 (audit L-76): opaque 500 — the old body echoed the upstream
@@ -3231,6 +3460,292 @@ const SIG_BRIDGE_STR = {
   backPhotoError: 64,
 };
 
+// v1.23.82 (the D1 round) — /api/signal/put caps. The title/message caps
+// MATCH the app's Constants (MAX_TITLE_LENGTH 120 / MAX_MESSAGE_LENGTH
+// 1000); the Worker enforces < (strictly less), exactly like the rules'
+// mediaFieldsBounded and SIG_BRIDGE_STR caps.
+const SIGNAL_PUT_TITLE_MAX = 120;
+const SIGNAL_PUT_MESSAGE_MAX = 1000;
+const SIGNAL_PUT_SENDER_MAX = 100;
+const SIGNAL_PUT_TYPE_MAX = 40;
+// ttl bounds: 1 minute .. 7 days; the app default is 24 h (SIGNAL_TTL_MS).
+const SIGNAL_PUT_TTL_MIN_MS = 60 * 1000;
+const SIGNAL_PUT_TTL_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * v1.23.82 (the D1 round) — THE OWNER'S ONE-CALL SEND LANE.
+ *
+ * WHY THIS EXISTS: the owner app used to (a) write the signal doc DIRECTLY
+ * to Firestore, then (b) POST /api/send which re-READ that doc + the
+ * devices doc from Firestore before pushing FCM — two more Firestore reads
+ * per send, and the whole chain died the moment the free plan's daily read
+ * quota did (2026-11-20: every fs read 429'd while both phones sat on
+ * perfect networks). This lane does the whole send in ONE request with
+ * Firestore as the OPTIONAL half:
+ *
+ *   1. D1 inbox INSERT (the kid's pending poll reads D1 — quota-free);
+ *   2. Firestore MIRROR of the full doc (best-effort; reported as
+ *      `mirrored` so the app can write it directly when the mirror fails —
+ *      old kid apps' listeners and the owner's result reads live there);
+ *   3. FCM HIGH-priority push carrying the FULL payload (the instant
+ *      "signal pathano matro app jagbe" wake) — the push token is read
+ *      from the D1 devices mirror FIRST, so a dead Firestore read quota
+ *      can no longer kill command delivery.
+ *
+ * Response: { ok: true, signalId, mirrored: bool, pushed: bool } — the app
+ * falls back to the legacy direct-write + /api/send path on any refusal,
+ * and fires the push backends itself only when pushed === false, so the
+ * happy path costs ONE round trip and every failure mode keeps the exact
+ * v1.23.81 recovery nets.
+ *
+ * AUTH: the exact /api/send gate — verified ID token, OWNER_EMAIL match,
+ * kid-role rejection (a swapped kid session carrying the account's email
+ * claim must never originate commands), App Check, and the SAME
+ * send/<identity> rate bucket (the two lanes are one action).
+ */
+async function handleSignalPut(request, env) {
+  if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const sa = serviceAccount(env);
+  if (!sa) return json({ error: 'SERVICE_ACCOUNT secret not configured' }, 500);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON body' }, 400);
+  }
+  try {
+    const verdict = await verifyIdToken(request, sa).catch((e) => ({
+      ok: false,
+      reason: 'verify_error: ' + (e && e.message),
+    }));
+    if (!verdict.ok) return json({ error: 'unauthorized: ' + verdict.reason }, 401);
+    if (!env.OWNER_EMAIL) return json({ error: 'owner_email_not_configured' }, 500);
+    if (String(verdict.email).toLowerCase() !== String(env.OWNER_EMAIL).toLowerCase()) {
+      return json({ error: 'forbidden: not the owner account' }, 403);
+    }
+    if (verdict.role === 'kid') return json({ error: 'forbidden: kid session' }, 403);
+    if (!(await appCheckOk(request, env))) return json({ error: 'app_check_failed' }, 403);
+    const identity = 'id:' + verdict.email;
+    if (!(await allowRequest(env, 'send/' + identity, SEND_LIMIT, SEND_WINDOW_MS))) {
+      return json({ error: 'rate_limited' }, 429);
+    }
+
+    // --- shape validation (audit S6 doctrine: every field bounded) ------
+    let signalId = body && body.signalId;
+    if (signalId !== undefined && signalId !== null) {
+      if (typeof signalId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(signalId)) {
+        return json({ error: 'Invalid signalId' }, 400);
+      }
+    } else {
+      signalId = 'sig_' + crypto.randomUUID().replace(/-/g, '');
+    }
+    const type = body && body.type;
+    if (typeof type !== 'string' || type.length === 0 || type.length >= SIGNAL_PUT_TYPE_MAX) {
+      return json({ error: 'bad_field: type' }, 400);
+    }
+    const title = typeof (body && body.title) === 'string' ? body.title : '';
+    if (title.length >= SIGNAL_PUT_TITLE_MAX) return json({ error: 'bad_field: title' }, 400);
+    const message = typeof (body && body.message) === 'string' ? body.message : '';
+    if (message.length >= SIGNAL_PUT_MESSAGE_MAX) return json({ error: 'bad_field: message' }, 400);
+    const targetDeviceId = body && body.targetDeviceId;
+    if (typeof targetDeviceId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(targetDeviceId)) {
+      return json({ error: 'bad_field: targetDeviceId' }, 400);
+    }
+    const senderName =
+      typeof (body && body.senderName) === 'string' && body.senderName.length > 0
+        ? body.senderName.slice(0, SIGNAL_PUT_SENDER_MAX)
+        : 'owner';
+    let ttlMs = Constants_SignalTtlMs;
+    if (body && body.ttlMs !== undefined && body.ttlMs !== null) {
+      if (!Number.isFinite(Number(body.ttlMs)) ||
+          Number(body.ttlMs) < SIGNAL_PUT_TTL_MIN_MS ||
+          Number(body.ttlMs) > SIGNAL_PUT_TTL_MAX_MS) {
+        return json({ error: 'bad_field: ttlMs' }, 400);
+      }
+      ttlMs = Number(body.ttlMs);
+    }
+
+    const createdAtMs = Date.now();
+    const expiresAtMs = createdAtMs + ttlMs;
+
+    // --- 1. the D1 inbox insert (the quota-free hot lane) ---------------
+    if (d1Available(env)) {
+      await d1InsertSignal(env, {
+        signalId,
+        targetDeviceId,
+        type,
+        title,
+        message,
+        senderName,
+        status: 'sent',
+        createdAt: createdAtMs,
+        expiresAt: expiresAtMs,
+      });
+    }
+
+    // --- 2. the Firestore mirror (best-effort, honestly reported) -------
+    let mirrored = true;
+    try {
+      const token = await getAccessToken(sa);
+      const pid = sa.project_id;
+      const docFields = {
+        signalId: { stringValue: signalId },
+        title: { stringValue: title },
+        message: { stringValue: message },
+        type: { stringValue: type },
+        targetDeviceId: { stringValue: targetDeviceId },
+        senderUid: { stringValue: String(verdict.uid || verdict.email) },
+        senderName: { stringValue: senderName },
+        createdAt: { timestampValue: new Date(createdAtMs).toISOString() },
+        status: { stringValue: 'sent' },
+        expiresAt: { timestampValue: new Date(expiresAtMs).toISOString() },
+      };
+      await fsSetDoc(pid, token, 'signals/' + encodeURIComponent(signalId), docFields);
+    } catch (e) {
+      mirrored = false;
+      console.warn('signal/put: Firestore mirror failed:', e && e.message);
+      // When D1 is ALSO unavailable, nothing durable landed — fail loudly
+      // so the app falls back to its own direct write.
+      if (!d1Available(env)) {
+        return fsErrorJson(e, 'signal/put');
+      }
+    }
+
+    // --- 3. the FCM push (full payload, HIGH priority) -------------------
+    let pushed = false;
+    let token = null;
+    try {
+      const accessToken = await getAccessToken(sa);
+      const pid = sa.project_id;
+      // The push token: D1 mirror FIRST (no Firestore read), then the
+      // devices doc — and remember which source it came from so an
+      // UNREGISTERED verdict can re-read the other side once.
+      let tokenFromD1 = false;
+      if (d1Available(env)) {
+        token = await d1GetDeviceToken(env, targetDeviceId);
+        tokenFromD1 = token !== null;
+      }
+      let deviceDoc = null;
+      if (!token) {
+        deviceDoc = await fsGetDoc(pid, accessToken, 'devices/' + encodeURIComponent(targetDeviceId));
+        if (!deviceDoc) {
+          // Same doctrine as /api/send: mark expired + device_not_found
+          // everywhere the row/doc exists, same-shape 404.
+          if (d1Available(env)) {
+            await d1UpdateSignal(env, signalId, { status: 'expired' });
+          }
+          try {
+            await fsPatchFields(pid, accessToken, 'signals/' + encodeURIComponent(signalId), {
+              status: { stringValue: 'expired' },
+              reason: { stringValue: 'device_not_found' },
+            });
+          } catch (e) { /* mirror-only; D1 carries the verdict */ }
+          return json({ error: 'Device not found' }, 404);
+        }
+        token = deviceDoc.fcmToken || null;
+      }
+      if (!token) {
+        // No token yet (fresh install mid-registration) — deferred, the
+        // same /api/send doctrine: never write "failed" over a catch-up
+        // candidate.
+        return json({ ok: true, signalId, mirrored, pushed: false, deferred: true }, 200);
+      }
+      const fcmSend = async (tok) =>
+        fetch(
+          'https://fcm.googleapis.com/v1/projects/' + encodeURIComponent(pid) + '/messages:send',
+          {
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              message: {
+                token: tok,
+                android: { priority: 'HIGH', ttl: '86400s' },
+                data: {
+                  signalId: String(signalId),
+                  type: String(type),
+                  title: String(title),
+                  message: String(message),
+                  sender: String(senderName),
+                  ts: String(createdAtMs),
+                },
+              },
+            }),
+          }
+        );
+      let fcmRes = await fcmSend(token);
+      if (!fcmRes.ok) {
+        const errText = await fcmRes.text();
+        console.error('FCM send failed:', fcmRes.status, errText.slice(0, 300));
+        const deadToken =
+          /UNREGISTERED/i.test(errText) ||
+          (/INVALID_ARGUMENT/i.test(errText) && /token/i.test(errText));
+        if (deadToken) {
+          // Capture the freshest token from the OTHER surface BEFORE the
+          // clears (the clears must not erase the retry candidate): a
+          // rotated token the D1 mirror never saw (registerDevice writes
+          // Firestore directly), or a D1 token a stale FS read missed.
+          let retryTok = null;
+          if (tokenFromD1) {
+            try {
+              const doc = await fsGetDoc(pid, accessToken, 'devices/' + encodeURIComponent(targetDeviceId));
+              retryTok = (doc && doc.fcmToken) || null;
+            } catch (e) { /* quota/dead FS — no retry candidate */ }
+          } else if (d1Available(env)) {
+            retryTok = await d1GetDeviceToken(env, targetDeviceId);
+          }
+          // Clear the dead token on BOTH surfaces — the phone's next
+          // heartbeat registers a FRESH one on each.
+          if (d1Available(env)) {
+            await d1UpsertDevice(env, { deviceId: targetDeviceId, fcmToken: '' });
+          }
+          try {
+            await fsPatchFields(pid, accessToken, 'devices/' + encodeURIComponent(targetDeviceId), {
+              fcmToken: { stringValue: '' },
+            });
+          } catch (e) { /* best-effort */ }
+          if (retryTok && retryTok !== token) {
+            token = retryTok;
+            fcmRes = await fcmSend(retryTok);
+          }
+        }
+      }
+      if (fcmRes.ok) {
+        pushed = true;
+        // Honest-status doctrine (v1.19.6): 'pushed', never 'delivered' —
+        // only the receiver's own markSignalDelivered says delivered.
+        if (d1Available(env)) {
+          await d1UpdateSignal(env, signalId, { status: 'pushed' });
+        }
+        if (mirrored) {
+          try {
+            await fsPatchFields(pid, accessToken, 'signals/' + encodeURIComponent(signalId), {
+              status: { stringValue: 'pushed' },
+              pushedAt: { timestampValue: new Date().toISOString() },
+            });
+          } catch (e) { /* mirror-only */ }
+        }
+      } else {
+        // Push-channel failure is NOT a kid failure: status stays 'sent'
+        // (the pending poll + catch-up still deliver); the app fires the
+        // legacy push backends on pushed === false.
+        const errText2 = await fcmRes.text().catch(() => '');
+        console.error('FCM send retry failed:', fcmRes.status, errText2.slice(0, 300));
+      }
+    } catch (e) {
+      // The push half died AFTER the doc landed — honest partial success:
+      // the app learns pushed === false and fires the backup triggers.
+      console.error('signal/put push half failed:', e && e.message);
+    }
+    return json({ ok: true, signalId, mirrored, pushed }, 200);
+  } catch (error) {
+    return fsErrorJson(error, 'signal/put');
+  }
+}
+
+// The app's 24 h default TTL (Constants.SIGNAL_TTL_MS) — declared AFTER the
+// handler for readability, hoisted like every const above.
+const Constants_SignalTtlMs = 24 * 60 * 60 * 1000;
+
 async function handleSigBridgeWrite(request, env) {
   if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
   const sa = serviceAccount(env);
@@ -3326,6 +3841,16 @@ async function handleSigBridgeWrite(request, env) {
     }
     if (deliveredAtStamp) wrapped.deliveredAt = { timestampValue: new Date().toISOString() };
     await fsPatchFields(pid, token, path, wrapped);
+    // v1.23.82 (the D1 round): mirror the dispatch-relevant META into the
+    // D1 inbox so the kid's pending poll reflects the new status/delivered
+    // state without a Firestore read. Payload fields stay Firestore-only
+    // (the owner reads them there) — this mirror is best-effort by design.
+    if (d1Available(env)) {
+      const meta = {};
+      if (fields.status !== undefined) meta.status = fields.status;
+      if (deliveredAtStamp) meta.deliveredAt = Date.now();
+      if (Object.keys(meta).length) await d1UpdateSignal(env, signalId, meta);
+    }
     return json({ ok: true }, 200);
   } catch (error) {
     return fsErrorJson(error, 'sig-bridge/write');
@@ -3360,6 +3885,38 @@ async function handleSigBridgePending(request, env) {
   const did = verdict.did;
   if (body && body.deviceId !== undefined && body.deviceId !== null && body.deviceId !== did) {
     return json({ error: 'forbidden: deviceId does not match the session' }, 403);
+  }
+  // v1.23.82 (the D1 round): D1 IS THE PRIMARY QUERY SURFACE for the
+  // pending poll — the exact lane that burned the free plan's 50K daily
+  // reads (5,760 polls/day x up to 50 reads on the BD-NAT phone, proven
+  // live on 2026-11-20). D1's free tier meters this in the millions of
+  // rows/day, so the poll is effectively quota-free. The Firestore path
+  // below stays as the FALLBACK for the no-D1 deployment (the KV/R2
+  // fail-open doctrine) and keeps its exact v1.23.81 shape.
+  if (d1Available(env)) {
+    const sinceMs = Number(body && body.since);
+    const gated = Number.isFinite(sinceMs) && sinceMs > 0;
+    let newestMs = 0;
+    if (gated) {
+      const probe = await d1NewestCreatedAt(env, did);
+      if (probe === null) {
+        // D1 unusable (missing table / error) — fall through to Firestore.
+      } else {
+        newestMs = probe;
+        if (newestMs <= sinceMs) {
+          return json({ ok: true, signals: [], newestAt: newestMs }, 200);
+        }
+      }
+    }
+    const rows = await d1PendingRows(env, did, 50);
+    if (rows !== null) {
+      for (const r of rows) {
+        const rowMs = r.createdAt ? Date.parse(r.createdAt) || 0 : 0;
+        if (rowMs > newestMs) newestMs = rowMs;
+      }
+      return json({ ok: true, signals: rows, newestAt: newestMs }, 200);
+    }
+    // rows === null: D1 query failed — the Firestore fallback below serves.
   }
   try {
     const token = await getAccessToken(sa);
@@ -3594,6 +4151,14 @@ async function handleDevBridgeWrite(request, env) {
       fields.locationUpdatedAt = { timestampValue: nowIso };
     }
     await fsPatchFields(pid, token, path, fields);
+    // v1.23.82 (the D1 round): refresh the device's updatedAt in the D1
+    // mirror on every heartbeat/wake — the mirror stays warm for
+    // /api/signal/put's token lookup without any extra Firestore read.
+    // The fcmToken is deliberately NOT touched here (this lane's schema
+    // has no push fields at all).
+    if (d1Available(env)) {
+      await d1UpsertDevice(env, { deviceId: did });
+    }
     return json({ ok: true }, 200);
   } catch (error) {
     return fsErrorJson(error, 'dev-bridge/write');
@@ -4376,6 +4941,11 @@ export default {
     if (path === '/api/appcheck-stats') {
       return handleAppCheckStats(request, env);
     }
+    // v1.23.82 (the D1 round): the owner's ONE-CALL send lane — D1 inbox
+    // insert + Firestore mirror + FCM push (see handleSignalPut).
+    if (path === '/api/signal/put') {
+      return handleSignalPut(request, env);
+    }
     // v1.23.57 (full audit B-6): /api/send is matched EXACTLY like every
     // other route — the old fallthrough ran the owner-authenticated send
     // flow for ANY unmatched POST path (POST /, /api/sendx, /anything),
@@ -4456,23 +5026,39 @@ export default {
       if (!signal) return json({ error: 'Signal not found' }, 404);
 
       const targetDeviceId = signal.targetDeviceId;
-      const device = targetDeviceId
+      // v1.23.82 (the D1 round): the push token comes from the D1 devices
+      // MIRROR first — one D1 read instead of a Firestore document read, so
+      // a dead Firestore read quota can no longer kill the legacy push
+      // trigger either. Only a D1 miss falls to the Firestore devices doc
+      // (which also distinguishes "device not found" from "no token yet").
+      let d1Token = null;
+      if (d1Available(env) && targetDeviceId) {
+        d1Token = await d1GetDeviceToken(env, targetDeviceId);
+      }
+      const device = targetDeviceId && d1Token === null
         ? await fsGetDoc(pid, token, 'devices/' + encodeURIComponent(targetDeviceId))
         : null;
-      if (!device) {
+      if (!device && d1Token === null) {
         await fsPatchFields(pid, token, 'signals/' + encodeURIComponent(signalId), {
           status: { stringValue: 'expired' },
           reason: { stringValue: 'device_not_found' },
         });
+        if (d1Available(env)) {
+          await d1InsertSignal(env, d1SignalMetaFromDoc(signalId, signal));
+          await d1UpdateSignal(env, signalId, { status: 'expired' });
+        }
         return json({ error: 'Device not found' }, 404);
       }
 
-      const fcmToken = device.fcmToken;
+      const fcmToken = d1Token !== null ? d1Token : (device && device.fcmToken) || null;
       if (!fcmToken) {
         // No token yet (fresh install mid-registration). Do NOT write
         // "failed" — the receiver's v1.10.1 catch-up still delivers this
         // signal on its next wake; a "failed" status would make the
         // catch-up skip it forever.
+        if (d1Available(env)) {
+          await d1InsertSignal(env, d1SignalMetaFromDoc(signalId, signal));
+        }
         return json({ success: false, deferred: true }, 202);
       }
 
@@ -4531,6 +5117,11 @@ export default {
           } catch (e) {
             console.warn('token clear failed:', e && e.message);
           }
+          // v1.23.82: the D1 mirror carries the same dead token — clear it
+          // too, so /api/signal/put's D1-first lookup stops pushing to it.
+          if (d1Available(env)) {
+            await d1UpsertDevice(env, { deviceId: targetDeviceId, fcmToken: '' });
+          }
         }
         return json({ error: extractFcmError(errText) || 'fcm_send_failed: ' + fcmRes.status }, 500);
       }
@@ -4559,6 +5150,16 @@ export default {
         pushPatch.status = { stringValue: 'pushed' };
       }
       await fsPatchFields(pid, token, 'signals/' + encodeURIComponent(signalId), pushPatch);
+      // v1.23.82 (the D1 round): mirror the signal into the D1 inbox so a
+      // NEW kid app's pending poll (D1-primary) sees OLD-owner-app sends
+      // during the upgrade window. INSERT OR IGNORE keeps an existing row;
+      // the status update carries the same honest 'pushed' verdict.
+      if (d1Available(env)) {
+        await d1InsertSignal(env, d1SignalMetaFromDoc(signalId, signal));
+        if (String(signal.type || '') !== 'account_link') {
+          await d1UpdateSignal(env, signalId, { status: 'pushed' });
+        }
+      }
 
       return json({ success: true }, 200);
     } catch (error) {

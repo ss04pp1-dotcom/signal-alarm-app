@@ -944,14 +944,126 @@ class FirestoreRepository(
         // audit F2) now guards the send path too. The Firestore rules
         // already reject kid-role signal CREATES; this is the app-side twin
         // (defense in depth for a tampered/rebuilt app holding a kid
-        // session).
+        // session). v1.23.82: the guard now also protects the Worker's
+        // /api/signal/put lane below (the Worker rejects kid sessions on
+        // its own too — three layers).
         val kidRole = runCatching {
             auth.currentUser?.getIdToken(false)?.await()
                 ?.claims?.get("role") == "kid"
         }.getOrDefault(false)
         if (kidRole) error("kid-role sessions cannot send owner commands")
 
+        // v1.23.82 (the D1 round) — THE ONE-CALL LANE FIRST. The owner app
+        // used to write the doc directly and then trigger /api/send (which
+        // re-READ the doc + the devices doc from Firestore before pushing) —
+        // on the 2026-11-20 quota-death day that whole chain 429'd while
+        // both phones sat on perfect networks. /api/signal/put does the
+        // whole send in ONE request with Firestore as the optional half:
+        // D1 inbox insert + Firestore mirror + FCM HIGH-priority push with
+        // the full payload, the push token read from the Worker's own D1
+        // devices mirror. A 6 s call bound: the happy path lands in 1-2 s,
+        // and a dead/slow Worker fails fast into the unchanged legacy path
+        // below (a black-holed *.workers.dev fails in well under a second —
+        // DNS/TLS — exactly like the old primary trigger's 3 s bound).
+        val sender = senderName ?: auth.currentUser?.displayName ?: "owner"
+        val putOutcome = runCatching {
+            SignalBridgeClient.putSignal(
+                app = SignalApp.get(),
+                type = type.name.lowercase(),
+                title = title.take(Constants.MAX_TITLE_LENGTH),
+                message = message.take(Constants.MAX_MESSAGE_LENGTH),
+                targetDeviceId = targetDeviceId,
+                senderName = sender,
+                ttlMs = ttlMs,
+                callTimeoutMs = 6_000L,
+            )
+        }.getOrNull()
+        if (putOutcome is SignalBridgeClient.PutSignalResult.Ok) {
+            val signalId = putOutcome.signalId
+            if (!putOutcome.mirrored) {
+                // The Worker landed the D1 row but could NOT mirror the doc
+                // to Firestore (a quota-dead day, an FS hiccup): write it
+                // directly so the owner's result reads and every legacy net
+                // (old kid listeners, the pair poll, the Vercel backup)
+                // still see it. A failure here throws — the honest verdict
+                // for a send that reached only the new phone generation.
+                writeSignalDoc(
+                    signalId, uid,
+                    title.take(Constants.MAX_TITLE_LENGTH),
+                    message.take(Constants.MAX_MESSAGE_LENGTH),
+                    type, targetDeviceId, sender, ttlMs,
+                ).getOrThrow()
+            }
+            if (!putOutcome.pushed) {
+                // FCM was not accepted (dead token, FCM hiccup) — the doc
+                // is in, so fire the legacy push backends as the backup,
+                // exactly the old chain.
+                runCatching {
+                    SignalApp.get().appScope.launch {
+                        triggerPushBackend(Constants.DEFAULT_BACKEND_URL, signalId)
+                    }
+                }.onFailure {
+                    Log.w("FirestoreRepository", "Backup backend trigger not launched", it)
+                }
+                triggerPushBackend(Constants.PUSH_PRIMARY_URL, signalId)
+            }
+            return@runCatching signalId
+        }
+        // Refused / LinkFailed -> the unchanged legacy path (the exact
+        // v1.23.81 flow: direct Firestore write + both push backends).
+
         val signalId = fs.collection(Constants.FS_COLLECTION_SIGNALS).document().id
+        val writeRes = writeSignalDoc(
+            signalId, uid,
+            title.take(Constants.MAX_TITLE_LENGTH),
+            message.take(Constants.MAX_MESSAGE_LENGTH),
+            type, targetDeviceId, sender, ttlMs,
+        )
+        if (writeRes.isFailure) {
+            throw writeRes.exceptionOrNull()
+                ?: IllegalStateException("signal write failed")
+        }
+
+        // Trigger the push backends — FIXED since v1.10.5 (no user-editable
+        // URL anywhere). v1.21.11 (connection audit): BOTH backends now fire
+        // in PARALLEL. The old order — await the Worker trigger (5 s connect
+        // + 5 s read), THEN launch the Vercel backup — meant a network that
+        // blackholes the Worker endpoint (the mirror of the known BD-ISP
+        // vercel.app blocking) burned up to ~10 s before the backup even
+        // started, and a caller's 10 s budget (rtSetupOk's withTimeoutOrNull)
+        // could cancel the whole send BEFORE the backup fired: the signal
+        // doc was written, the kid woke and started — while the owner's UI
+        // said "network problem, try again". Now the backup launches
+        // immediately on the app scope and the primary is still awaited
+        // (sent ⇒ push attempted) but with tightened 3 s timeouts, so the
+        // send always returns comfortably inside every caller budget.
+        runCatching {
+            SignalApp.get().appScope.launch {
+                triggerPushBackend(Constants.DEFAULT_BACKEND_URL, signalId)
+            }
+        }.onFailure {
+            Log.w("FirestoreRepository", "Backup backend trigger not launched", it)
+        }
+        triggerPushBackend(Constants.PUSH_PRIMARY_URL, signalId)
+        signalId
+    }
+
+    /**
+     * v1.23.82 (the D1 round): the shared direct-write step — the exact
+     * v1.23.37+ bounded write (8 s deadline, channel kick on timeout),
+     * extracted so the one-call lane's mirrored=false complement and the
+     * legacy path write the IDENTICAL doc shape.
+     */
+    private suspend fun writeSignalDoc(
+        signalId: String,
+        uid: String,
+        title: String,
+        message: String,
+        type: SignalType,
+        targetDeviceId: String,
+        senderName: String,
+        ttlMs: Long,
+    ): Result<Unit> {
         // v1.23.51 (SNR-4): createdAt is SERVER-STAMPED. The old
         // Timestamp.now() rode the OWNER's wall clock — an owner phone
         // >24 h behind made every signal look older than the 24 h TTL to
@@ -965,12 +1077,12 @@ class FirestoreRepository(
         // because docs only exist once committed.
         val payload = mapOf(
             "signalId" to signalId,
-            "title" to title.take(Constants.MAX_TITLE_LENGTH),
-            "message" to message.take(Constants.MAX_MESSAGE_LENGTH),
+            "title" to title,
+            "message" to message,
             "type" to type.name.lowercase(),
             Constants.FS_FIELD_TARGET_DEVICE_ID to targetDeviceId,
             "senderUid" to uid,
-            "senderName" to (senderName ?: auth.currentUser?.displayName ?: "owner"),
+            "senderName" to senderName,
             Constants.FS_FIELD_CREATED_AT to FieldValue.serverTimestamp(),
             Constants.FS_FIELD_STATUS to SignalStatus.sent.name.lowercase(),
             // v1.23.73 (audit FR-03): server-anchored clock, not the owner's
@@ -1011,32 +1123,8 @@ class FirestoreRepository(
                     Log.w("FirestoreRepository", "channel kick failed: ${it.message}")
                 }
             }
-            throw writeRes.exceptionOrNull()
-                ?: IllegalStateException("signal write failed")
         }
-
-        // Trigger the push backends — FIXED since v1.10.5 (no user-editable
-        // URL anywhere). v1.21.11 (connection audit): BOTH backends now fire
-        // in PARALLEL. The old order — await the Worker trigger (5 s connect
-        // + 5 s read), THEN launch the Vercel backup — meant a network that
-        // blackholes the Worker endpoint (the mirror of the known BD-ISP
-        // vercel.app blocking) burned up to ~10 s before the backup even
-        // started, and a caller's 10 s budget (rtSetupOk's withTimeoutOrNull)
-        // could cancel the whole send BEFORE the backup fired: the signal
-        // doc was written, the kid woke and started — while the owner's UI
-        // said "network problem, try again". Now the backup launches
-        // immediately on the app scope and the primary is still awaited
-        // (sent ⇒ push attempted) but with tightened 3 s timeouts, so the
-        // send always returns comfortably inside every caller budget.
-        runCatching {
-            SignalApp.get().appScope.launch {
-                triggerPushBackend(Constants.DEFAULT_BACKEND_URL, signalId)
-            }
-        }.onFailure {
-            Log.w("FirestoreRepository", "Backup backend trigger not launched", it)
-        }
-        triggerPushBackend(Constants.PUSH_PRIMARY_URL, signalId)
-        signalId
+        return writeRes
     }
 
     // =========================================================================
