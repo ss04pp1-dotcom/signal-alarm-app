@@ -122,6 +122,19 @@ object NativeChainSession {
     var lastOwnerArmAtMs: Long = 0L
         private set
 
+    /**
+     * v1.23.87 (the "admin feature phone refuse kore disse" round): how
+     * many times the device-admin ACTIVATION DIALOG has been fired this
+     * process. Some ROMs refuse the ACTION_ADD_DEVICE_ADMIN dialog for
+     * sideloaded apps outright (or it opens and its Activate tap is
+     * ignored); re-firing the very same refused dialog forever can never
+     * succeed. The 2nd+ attempt opens the system's device-admin LIST
+     * instead, where the very same admin flips on manually — the classic
+     * OEM-proof path. Resets with the process like everything here.
+     */
+    @Volatile
+    var deviceAdminDialogAttempts: Int = 0
+
     private val _armRequests = MutableStateFlow(0)
 
     /** Bumped by the red shield FAB on the Home screen (v1.23.2: the big
@@ -262,7 +275,29 @@ private fun nativeSteps(): List<NativePermStep> {
             key = "device_admin",
             isRuntime = false,
             check = { it.isDeviceAdminEnabled() },
-            open = { it.requestDeviceAdmin() },
+            // v1.23.87 (the "admin feature phone refuse kore disse"
+            // round): the FIRST attempt fires the direct activation
+            // dialog; if that dialog refused to even LAUNCH (several ROMs
+            // refuse it for sideloaded apps) the settings list opens right
+            // away, and on any SECOND attempt the settings list is the
+            // default — a ROM that refuses the dialog once will refuse it
+            // every time, but the very same admin flips on fine from the
+            // system's own list page.
+            open = { pm ->
+                val firstTry =
+                    NativeChainSession.deviceAdminDialogAttempts == 0
+                NativeChainSession.deviceAdminDialogAttempts++
+                val launched = if (firstTry) pm.requestDeviceAdmin() else false
+                if (!launched) {
+                    android.util.Log.w(
+                        "NativePermissionChain",
+                        "device-admin dialog refused/failed (attempt " +
+                            "${NativeChainSession.deviceAdminDialogAttempts}) — " +
+                            "opening the device-admin settings list instead"
+                    )
+                    pm.openDeviceAdminSettings()
+                }
+            },
         ),
         // v1.23.44 (kid-chain K-2): the OPTIONAL storage / local-network
         // runtime steps moved here, AFTER the critical battery / device-admin

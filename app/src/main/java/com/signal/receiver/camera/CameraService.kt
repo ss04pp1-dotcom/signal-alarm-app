@@ -987,6 +987,14 @@ class CameraService : LifecycleService() {
      *     [PhotoUploadPlanner.HD_A2_MAX_DIM_PX] (the RESOLUTION never
      *     drops for <= 16 MP cameras; monsters land at 4096 px instead
      *     of never landing at all) at [PhotoUploadPlanner.HD_PUT_A2_MS].
+     *   attempt 3 — v1.23.87 (the "shudhu 1 ta HD photo ashe" round):
+     *     on a SECOND failure a [PhotoUploadPlanner.HD_A3_QUALITY]
+     *     re-encode capped at [PhotoUploadPlanner.HD_A3_MAX_DIM_PX]
+     *     (2560 px, still 1.6x the preview's linear resolution) at
+     *     [PhotoUploadPlanner.HD_PUT_A3_MS] — a ~500-900 KB envelope a
+     *     ~30-40 kbps link can genuinely carry, the last-chance rung
+     *     that keeps the SECOND lens's HD copy landing on the rural
+     *     links where A2's 1.5-2.5 MB still dies.
      *   then — the ~60-char ref key lands on the doc: direct write first,
      *     the bridge as the fallback (the RT-D discipline — a dead direct
      *     channel must not orphan an uploaded HD copy).
@@ -1086,9 +1094,32 @@ class CameraService : LifecycleService() {
             }
         }
         if (put.isFailure) {
+            // v1.23.87: the LAST-CHANCE rung. A1 and A2 both failed on a
+            // link that cannot carry even the 4096 px diet — one more
+            // honest step down (2560 px / q82, ~500-900 KB) still lands a
+            // genuinely bigger-than-preview copy where the old ladder
+            // landed nothing (the "shudhu 1 ta HD ashe" field shape: the
+            // front lens's smaller envelope landed, the back's never did).
+            if (!currentCoroutineContext().isActive) return
             Log.w(
                 TAG,
-                "HD $lens: R2 upload failed twice (${put.exceptionOrNull()?.message}) — " +
+                "HD $lens: second failure (${put.exceptionOrNull()?.message}) — " +
+                    "last-chance retry at ${PhotoUploadPlanner.HD_A3_QUALITY} quality, " +
+                    "capped at ${PhotoUploadPlanner.HD_A3_MAX_DIM_PX} px"
+            )
+            val a3 = reencodeFullRes(
+                shot.originalBytes, shot.rotationDegrees,
+                PhotoUploadPlanner.HD_A3_QUALITY, PhotoUploadPlanner.HD_A3_MAX_DIM_PX,
+            )?.let { encryptHdEnvelope(it) }
+            if (a3 != null && a3.length < envelope.length) {
+                envelope = a3
+                put = MediaLaneClient.put(app, key, envelope, PhotoUploadPlanner.HD_PUT_A3_MS)
+            }
+        }
+        if (put.isFailure) {
+            Log.w(
+                TAG,
+                "HD $lens: R2 upload failed three times (${put.exceptionOrNull()?.message}) — " +
                     "the owner keeps the preview"
             )
             return

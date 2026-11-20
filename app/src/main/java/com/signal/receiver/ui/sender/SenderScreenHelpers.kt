@@ -11,8 +11,13 @@ package com.signal.receiver.ui.sender
 // from private to internal within the app module.
 // =============================================================================
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -36,9 +42,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.ui.theme.Amber
@@ -331,7 +341,7 @@ internal fun decodedStillBitmap(base64: String?): android.graphics.Bitmap? {
     return lastGood.value
 }
 
-internal fun decodeBase64Bitmap(base64: String?): android.graphics.Bitmap? {
+internal fun decodeBase64Bitmap(base64: String?, maxDim: Int = STILL_DECODE_MAX_DIM): android.graphics.Bitmap? {
     if (base64 == null) return null
     return runCatching {
         val bytes = Base64.decode(base64, Base64.DEFAULT)
@@ -352,8 +362,8 @@ internal fun decodeBase64Bitmap(base64: String?): android.graphics.Bitmap? {
         // a bare `inSampleSize` would resolve to the Options receiver's own
         // property, not this local.
         var sample = 1
-        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-        while (maxDim / sample > STILL_DECODE_MAX_DIM) sample *= 2
+        val maxDimB = maxOf(bounds.outWidth, bounds.outHeight)
+        while (maxDimB / sample > maxDim) sample *= 2
         BitmapFactory.decodeByteArray(
             bytes, 0, bytes.size,
             BitmapFactory.Options().apply { inSampleSize = sample },
@@ -361,10 +371,96 @@ internal fun decodeBase64Bitmap(base64: String?): android.graphics.Bitmap? {
     }.getOrNull()
 }
 
-/** v1.23.77 (deep-audit D-5): the still-image decode ceiling — decode
+/** v1.22.3 (audit H11): the still-image decode ceiling — decode
  *  bounds first, then decode at a power-of-two inSampleSize that brings
  *  the larger dimension down to ≤ this (see [decodeBase64Bitmap]). */
 private const val STILL_DECODE_MAX_DIM = 1280
+
+/**
+ * v1.23.87 (the "high resolution er photo eto soto kno" round): the
+ * Snapshots card's photo — full-width as before, but a TAP now opens a
+ * full-screen viewer with pinch zoom + pan, decoded at a HIGHER ceiling
+ * than the card ([VIEWER_DECODE_MAX_DIM]) so the owner can actually SEE
+ * the extra detail an HD copy carries (a 4608 px photo squeezed into a
+ * 300 dp card looks identical to the 1600 px preview — the exact reason
+ * the field report read the HD copies as "still so small"). The viewer
+ * bitmap decodes ASYNC from the same payload (produceState, cancellable,
+ * never on main) and falls back to the card bitmap while it arrives.
+ */
+@Composable
+internal fun ZoomablePhotoImage(
+    cardBitmap: android.graphics.Bitmap?,
+    base64: String?,
+    contentDescription: String,
+) {
+    var viewerOpen by remember { mutableStateOf(false) }
+    if (cardBitmap != null) {
+        Image(
+            bitmap = cardBitmap.asImageBitmap(),
+            contentDescription = contentDescription,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 8.dp)
+                .clickable { viewerOpen = true },
+        )
+    }
+    if (viewerOpen && base64 != null) {
+        Dialog(onDismissRequest = { viewerOpen = false }) {
+            var scale by remember { mutableFloatStateOf(1f) }
+            var offsetX by remember { mutableFloatStateOf(0f) }
+            var offsetY by remember { mutableFloatStateOf(0f) }
+            // The hi-detail decode — same payload, higher ceiling, off the
+            // main thread, cancelled automatically when the dialog closes.
+            val hiRes by produceState(initialValue = cardBitmap, key1 = base64) {
+                value = withContext(Dispatchers.Default) {
+                    decodeBase64Bitmap(base64, VIEWER_DECODE_MAX_DIM)
+                } ?: cardBitmap
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .pointerInput(Unit) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            scale = (scale * zoom).coerceIn(1f, 6f)
+                            // Panning only bites once zoomed in (scale 1 =
+                            // the photo fills the screen edge to edge).
+                            if (scale > 1f) {
+                                offsetX += pan.x
+                                offsetY += pan.y
+                            } else {
+                                offsetX = 0f
+                                offsetY = 0f
+                            }
+                        }
+                    }
+                    .clickable { viewerOpen = false },
+                contentAlignment = Alignment.Center,
+            ) {
+                hiRes?.let {
+                    Image(
+                        bitmap = it.asImageBitmap(),
+                        contentDescription = contentDescription,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offsetX,
+                                translationY = offsetY,
+                            ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** v1.23.87: the full-screen viewer's decode ceiling — the card renders at
+ *  [STILL_DECODE_MAX_DIM]; the zoomable viewer decodes up to this so
+ *  zooming into an HD copy shows real detail (2048 px is ~3x the linear
+ *  detail of the card decode at a survivable heap cost: ~16 MB ARGB). */
+private const val VIEWER_DECODE_MAX_DIM = 2048
 
 /** "134 min" -> "2 h 14 min" for the APP USAGE total. */
 internal fun formatMinutes(totalMinutes: Long): String =

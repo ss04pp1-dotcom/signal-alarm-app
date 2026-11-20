@@ -305,4 +305,56 @@ class SenderVmDecodersTest {
         assertTrue(fileFailureText("file_too_large").contains("20 MB"))
         assertTrue(fileFailureText("mystery_reason").contains("failed"))
     }
+
+    // ------------------------------------------------------------------
+    // v1.23.87 (the "admin feature phone refuse kore disse" round): the
+    // device-admin-missing texts must carry the MANUAL second path (the
+    // Open Device Admin List button), or a ROM that refuses the direct
+    // activation dialog leaves the owner with no next step.
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `admin-missing failure texts name the device admin list fallback`() {
+        assertTrue(lockFailureText("device_admin_missing").contains("Device Admin List"))
+        assertTrue(pinFailureText("device_admin_missing").contains("Device Admin List"))
+        assertTrue(wipeFailureText("device_admin_missing").contains("Device Admin List"))
+    }
+
+    // ------------------------------------------------------------------
+    // v1.23.87 (the "high resolution er photo eto soto kno" round): the
+    // photo size line — the honest per-lens dimensions + byte size the
+    // Snapshots card prints under every photo.
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `photo meta sizes format as KB and MB with a dot decimal`() {
+        // Delegates to the shared decimal formatter (formatFileSize), so the
+        // exact shape matches the file manager everywhere.
+        assertEquals("240.0 KB", PhotoMeta(1600, 1200, 240_000, isHd = false).sizeText())
+        assertEquals("3.7 MB", PhotoMeta(4608, 3456, 3_700_000, isHd = true).sizeText())
+        // The formatter's own decimal boundary: 999,999 bytes is still KB
+        // (rounds up to "1000.0 KB"); 1,000,000 flips to MB.
+        assertEquals("1000.0 KB", PhotoMeta(1000, 800, 999_999, isHd = false).sizeText())
+        assertEquals("1.0 MB", PhotoMeta(1000, 800, 1_000_000, isHd = true).sizeText())
+    }
+
+    @Test
+    fun `photo meta line names the copy HD or standard`() {
+        val hd = PhotoMeta(4608, 3456, 3_700_000, isHd = true).line()
+        assertTrue(hd.contains("4608×3456"))
+        assertTrue(hd.contains("3.7 MB"))
+        assertTrue(hd.endsWith("HD copy"))
+        val standard = PhotoMeta(1600, 1200, 240_000, isHd = false).line()
+        assertTrue(standard.contains("1600×1200"))
+        assertTrue(standard.endsWith("standard"))
+    }
+
+    @Test
+    fun `photo meta HD inference boundary separates preview from HD lanes`() {
+        // The preview lane tops out at 1600 px; the HD lane's own floor
+        // (the v1.23.87 A3 rung) is 2560 px. The hydration inference
+        // boundary sits between them, so a saved copy is never misbadged.
+        assertTrue(PhotoMeta.HD_INFER_MIN_PX > 1600)
+        assertTrue(PhotoMeta.HD_INFER_MIN_PX < 2560)
+    }
 }

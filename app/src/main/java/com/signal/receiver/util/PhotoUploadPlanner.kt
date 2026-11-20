@@ -117,8 +117,23 @@ object PhotoUploadPlanner {
 
     /** HD attempt 2 (a quality-85 re-encode of the SAME full resolution)
      * ceiling — smaller bytes, tighter budget; a slower link than this
-     * keeps the preview (an honest verdict, not a silent one). */
+     * falls to A3. */
     const val HD_PUT_A2_MS = 180_000L
+
+    /** v1.23.87 (the "shudhu 1 ta HD photo ashe" round): HD attempt 3 —
+     * the LAST-CHANCE rung. The v1.23.85 A2 rescue capped a monster at
+     * 4096 px / q85 (~1.5-2.5 MB), which still needs a sustained
+     * ~70-110 kbps uplink for its whole 180 s — on the rural BD links the
+     * owner's kid phone actually lives on, the SECOND lens's A2 dies with
+     * the front's smaller envelope already landed: exactly the field
+     * report "shudhu 1 ta high resolution er photo ashe". A3 re-encodes
+     * at 2560 px / q82 (~500-900 KB) — a payload a ~30-40 kbps link can
+     * genuinely carry inside 150 s. 2560 px is still 1.6x the 1600 px
+     * preview's LINEAR resolution (2.56x the pixels) — a photo that
+     * ARRIVES beats a 4096 px one that never does (the same honesty the
+     * v1.23.85 cap was built on). Never runs unless A1 AND A2 both
+     * failed, so a healthy link never sees it. */
+    const val HD_PUT_A3_MS = 150_000L
 
     /** The ref-field write budget (a ~60-char string; 20 s is generous). */
     const val HD_REF_WRITE_MS = 20_000L
@@ -128,6 +143,9 @@ object PhotoUploadPlanner {
      * 16 MP+ monsters — v1.23.85) — only the JPEG quality of a photo that
      * already proved too fat for the link at its camera-native quality. */
     const val HD_A2_QUALITY = 85
+
+    /** v1.23.87: the A3 re-encode's quality — see [HD_PUT_A3_MS]. */
+    const val HD_A3_QUALITY = 82
 
     /** v1.23.85 (the "back camera high resolution ashe na" round): the
      * A2 rescue re-encode's RESOLUTION CEILING — 4096 px on the longest
@@ -143,6 +161,11 @@ object PhotoUploadPlanner {
      * never does. Cameras at or below 4096 px (every phone <= 16 MP 4:3)
      * are untouched by the cap. */
     const val HD_A2_MAX_DIM_PX = 4096
+
+    /** v1.23.87: the A3 rung's resolution ceiling — see [HD_PUT_A3_MS].
+     * Pinned ABOVE the preview lane's 1600 px so the last-chance rung is
+     * always a real upgrade over the standard copy it rescues. */
+    const val HD_A3_MAX_DIM_PX = 2560
 
     /** v1.23.85: the verbatim-attempt byte ceiling. Above this the original
      * JPEG is never even encrypted-verbatim: a 12-20 MB monster (100 MP+
@@ -162,7 +185,7 @@ object PhotoUploadPlanner {
      * BACK lens (always the second upload) died while the front's smaller
      * envelope had already landed. Re-armed to this budget right before
      * the ladder starts (CameraService.rearmWakeLockForHd). */
-    const val HD_WAKELOCK_MS = 1_000_000L
+    const val HD_WAKELOCK_MS = 1_300_000L
 
     /** The guard-path re-encode quality for monsters: a 100 MP-class JPEG
      * can exceed the Worker's 25 M-char envelope cap on its own; decode +
@@ -176,12 +199,13 @@ object PhotoUploadPlanner {
     const val HD_ENVELOPE_MAX_CHARS = 20_000_000
 
     /** The owner's HD watcher ceiling: the kid's worst-case HD ladder is
-     * 2 lenses x (240 s + 180 s) + 4 ref writes = 920 s — the ceiling
-     * covers it whole (the unit test pins this inequality) so the owner
-     * never retires while the kid is still honestly fighting a slow
-     * link. After this the watcher retires silently — the preview copy
-     * stays saved, the R2 object (if any) TTL-sweeps after 7 days. */
-    const val HD_OWNER_WATCH_MS = 960_000L
+     * v1.23.87: 2 lenses x (240 s + 180 s + 150 s) + 4 ref writes =
+     * 1220 s — the ceiling covers it whole (the unit test pins this
+     * inequality) so the owner never retires while the kid is still
+     * honestly fighting a slow link. After this the watcher retires with
+     * the honest per-lens verdict — the preview copy stays saved, the
+     * R2 object (if any) TTL-sweeps after 7 days. */
+    const val HD_OWNER_WATCH_MS = 1_260_000L
 
     /** One lens's upload outcome. */
     enum class Kind { OK, TIMEOUT, REJECTED }

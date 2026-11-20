@@ -451,10 +451,31 @@ fun OnboardingScreen(
         // admin is deactivated in Settings — the practical "can't be
         // removed by the holder" barrier the owner asked for.
         if (com.signal.receiver.util.AppMode.KID) {
+            // v1.23.87 (the "admin feature phone refuse kore disse" round):
+            // the manual second path. Several ROMs refuse the direct
+            // activation DIALOG for sideloaded apps while accepting the very
+            // same admin through the system's device-admin LIST — when the
+            // Enable button keeps failing, this opens that list so the
+            // toggle flips by hand. The card body stays as-is (the direct
+            // dialog is still the first, cleanest path).
+            if (!state.permDeviceAdmin) {
+                Text(
+                    "The Activate dialog refused by this phone? Open the device admin list and flip the toggle there instead:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = { permissionManager.openDeviceAdminSettings() },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Open Device Admin List")
+                }
+            }
             OnboardingCard(
                 title = "6. Protection Against Removal",
                 description = "Activates device admin so this app cannot be uninstalled from the launcher. " +
-                    "To remove it later you would first have to deactivate the admin in Settings → Security → Device admin apps.",
+                    "To remove it later you would first have to deactivate the admin in Settings → Security → Device admin apps. " +
+                    "If the Activate dialog refuses, use the \"Open Device Admin List\" button above and flip the toggle there.",
                 status = state.permDeviceAdmin,
                 buttonLabel = if (state.permDeviceAdmin) "Active" else "Enable Protection",
             ) {

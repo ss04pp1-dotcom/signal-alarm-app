@@ -850,6 +850,8 @@ init {
                     isRequestingNotif = false,
                     frontImageBase64 = null,
                     backImageBase64 = null,
+                    frontPhotoMeta = null,
+                    backPhotoMeta = null,
                     screenshotBase64 = null,
                     audioBase64 = null,
                     usageApps = emptyList(),

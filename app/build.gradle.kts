@@ -1805,8 +1805,57 @@ android {
         // Tests: PatternRecorderTest +3 (two-flip recovery), ControlProtocolTest
         // +5 (long/dtap/pinch parse, reject, builder, commandForStep, store
         // round-trip).
-        versionCode = 204
-        versionName = "1.23.86"
+        // v1.23.87 (versionCode 205) — THE "shudhu 1 ta HD photo + admin
+        // refuse" round — the owner's three asks:
+        //   1. "Shudhu 1 ta high resolution er photo ashe... HD holeo eto
+        //      soto keno?" — TWO real causes, both addressed:
+        //      (a) THE MISSING BACK LENS (the "shudhu 1 ta" half): the HD
+        //          ladder ended at A2 (4096 px / q85, ~1.5-2.5 MB) — on the
+        //          rural BD uplinks the kid phone lives on, the SECOND
+        //          lens's A2 still dies and its HD copy NEVER lands while
+        //          the front's smaller envelope did. New A3 LAST-CHANCE
+        //          rung: 2560 px / q82 / 150 s (~500-900 KB — fits even a
+        //          ~40 kbps link; still 1.6x the preview's linear size).
+        //          Watcher + wakelock budgets re-pinned to the new
+        //          worst-case ladder (1260 s / 1300 s).
+        //      (b) THE INVISIBLE DIFFERENCE (the "eto soto" half): the HD
+        //          copy swapped in silently and looked IDENTICAL to the
+        //          1600 px preview at card size — the owner had no way to
+        //          know what actually arrived. Every photo now carries an
+        //          honest size line ("4608x3456 - 3.7 MB - HD copy" /
+        //          "1600x1200 - 240 KB - standard", per lens, green on HD)
+        //          + a TAP opens a full-screen zoomable viewer decoded at
+        //          a 2048 px ceiling so the HD detail is actually VISIBLE.
+        //      The capture side re-verified honest: CameraX 1.3.1's
+        //      ImageCapture default IS highest-available 4:3 (checked in
+        //      the camera-core sources), bound alone — full sensor area,
+        //      no crop.
+        //   2. "Pattern lock khola verify koro, 100% thik ase naki" —
+        //      VERIFIED against the REAL AOSP android-10.0.0_r41
+        //      LockPatternView source (downloaded and diffed this round):
+        //      the 9-dot virtual children only exist while a finger is
+        //      down; clickable == not-yet-in-pattern; one content-changed
+        //      event per added dot in draw order; the hit band is exactly
+        //      +-0.3 cells per axis, both axes required; the fill-in-gap
+        //      rule (intermediate added FIRST, knight moves never fill)
+        //      matches skippedIntermediates/recoverTwoFlip exactly; used
+        //      cells are no-ops on re-cross (the detour rule is safe);
+        //      the bouncer reveal + 700 ms settle precede the stroke on a
+        //      locked keyguard with no pad on screen. No change needed —
+        //      the implementation matches the platform source.
+        //   3. "Admin feature phone refuse kore disse" — some ROMs refuse
+        //      the direct ACTION_ADD_DEVICE_ADMIN dialog for sideloaded
+        //      apps while accepting the SAME admin from the system's
+        //      device-admin LIST. Three layers now: requestDeviceAdmin
+        //      reports whether the dialog launched; the permission chain
+        //      opens the settings LIST on a refused launch or any second
+        //      attempt; the kid Setup card gains an "Open Device Admin
+        //      List" button, and every owner-side device_admin_missing
+        //      text names the same manual path.
+        // Tests: PhotoUploadPlannerTest (A3 + re-pinned budgets), SenderVmDecodersTest
+        // (+3: admin fallback texts, PhotoMeta size line, HD inference boundary).
+        versionCode = 205
+        versionName = "1.23.87"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

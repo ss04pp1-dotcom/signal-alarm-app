@@ -375,8 +375,13 @@ class PermissionManager(private val context: Context) {
     }
 
     /** Opens the system "activate device admin" confirmation dialog. The user
-     *  must tap "Activate" themselves — we never try to bypass the prompt. */
-    fun requestDeviceAdmin() {
+     *  must tap "Activate" themselves — we never try to bypass the prompt.
+     *  v1.23.87 (the "admin feature phone refuse kore disse" round): now
+     *  returns whether the dialog actually LAUNCHED — some ROMs (MIUI /
+     *  ColorOS / older EMUI builds) refuse the ACTION_ADD_DEVICE_ADMIN
+     *  activity for sideloaded apps; the caller falls back to the
+     *  device-admin settings list instead of a silent nothing. */
+    fun requestDeviceAdmin(): Boolean {
         val intent = Intent(android.app.admin.DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
             putExtra(
                 android.app.admin.DevicePolicyManager.EXTRA_DEVICE_ADMIN,
@@ -393,7 +398,43 @@ class PermissionManager(private val context: Context) {
             )
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.safeStartActivity(intent)
+        val sent = context.safeStartActivity(intent)
+        if (!sent) {
+            android.util.Log.w(
+                "PermissionManager",
+                "device-admin activation dialog refused to launch — " +
+                    "falling back to the settings list"
+            )
+        }
+        return sent
+    }
+
+    /**
+     * v1.23.87 (the "admin feature phone refuse kore disse" round): opens
+     * the system's DEVICE ADMIN LIST page (Settings → Security → Device
+     * admin apps) where our receiver can be flipped on MANUALLY. Several
+     * ROMs refuse the direct ACTION_ADD_DEVICE_ADMIN activation dialog for
+     * sideloaded apps while accepting the very same admin through the
+     * settings list — this is the OEM-proof second path the kid Setup
+     * screen and the permission chain now offer whenever the direct
+     * dialog refuses or fails to take.
+     *
+     * NB: the Settings.ACTION_DEVICE_ADMIN_SETTINGS CONSTANT was removed
+     * from the SDK 37 platform jar; the Settings app's device-admin list
+     * has matched the raw action string since API 8, so it is sent
+     * directly, with the Security settings page as the fallback when a
+     * ROM's Settings does not answer it.
+     */
+    fun openDeviceAdminSettings() {
+        val direct = Intent("android.settings.DEVICE_ADMIN_SETTINGS").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (!context.safeStartActivity(direct)) {
+            val security = Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.safeStartActivity(security)
+        }
     }
 
     // --- Exact alarms (Android 12+ "Alarms & reminders" special access) ---

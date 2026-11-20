@@ -188,8 +188,11 @@ internal fun usageFailureText(reason: String?): String = when (reason) {
 /** Reason-aware failure text for the remote LOCK. */
 internal fun lockFailureText(reason: String?): String = when (reason) {
     "device_admin_missing" ->
-        "Lock failed — on the OTHER phone open this app's Setup screen and " +
-            "activate the \"Protection Against Removal\" card (device admin) first."
+        "Lock failed — the Protection (device admin) is not active on the other " +
+            "phone. On THAT phone open this app's Setup screen and activate the " +
+            "\"Protection Against Removal\" card. If its Activate dialog is " +
+            "refused, use the Open Device Admin List button there and flip the " +
+            "toggle in Settings."
     "lock_failed" ->
         "The other phone refused the lock command. Try again."
     else ->
@@ -200,7 +203,9 @@ internal fun lockFailureText(reason: String?): String = when (reason) {
 internal fun pinFailureText(reason: String?): String = when (reason) {
     "device_admin_missing" ->
         "Password change failed — the device admin is not active on the other " +
-            "phone (its Settings → Security → Device admin apps). Locking still works."
+            "phone. On that phone: its Setup screen's \"Protection Against " +
+            "Removal\" card (if the Activate dialog refuses: the Open Device " +
+            "Admin List button, then flip the toggle). Locking still works."
     "password_rejected" ->
         "The other phone refused that PIN (its current password policy is " +
             "stricter). Try a different one — 4-16 letters/digits."
@@ -214,7 +219,9 @@ internal fun pinFailureText(reason: String?): String = when (reason) {
 internal fun wipeFailureText(reason: String?): String = when (reason) {
     "device_admin_missing" ->
         "Wipe failed — the device admin is not active on the other phone " +
-            "(its Settings → Security → Device admin apps)."
+            "(its Setup screen's \"Protection Against Removal\" card; if the " +
+            "Activate dialog refuses: the Open Device Admin List button, then " +
+            "flip the toggle)."
     "wipe_failed" ->
         "The other phone refused the wipe command. Try again."
     else ->

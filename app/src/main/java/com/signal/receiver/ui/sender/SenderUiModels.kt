@@ -317,6 +317,36 @@ data class FilePeekUiState(
     val fullSizeBytes: Long = 0,
 )
 
+/** v1.23.87 (the "high resolution er photo eto soto keno" round):
+ *  what one received photo ACTUALLY is — the dimensions + byte size the
+ *  Snapshots card now prints under every photo, so the owner SEES the
+ *  difference between the 1600 px standard copy and the landed HD copy
+ *  (front AND back, each lens labelled) instead of guessing. [isHd] is
+ *  set by the lane that produced the bytes (preview vs HD pull); the
+ *  vault-hydration path infers it (a saved copy longer than 2000 px can
+ *  only be an HD copy — the preview lane is hard-capped at 1600 px). */
+data class PhotoMeta(
+    val width: Int,
+    val height: Int,
+    val bytes: Int,
+    val isHd: Boolean,
+) {
+    /** "3.7 MB" / "240.0 KB" — the card's size half-line, delegating to
+     *  the file manager's shared decimal formatter (one formatter, no
+     *  drifting copies). */
+    fun sizeText(): String = formatFileSize(bytes.toLong())
+
+    /** "4608×3456 • 3.7 MB — HD copy" / "1600×1200 • 240 KB — standard". */
+    fun line(): String = "${width}×${height} • ${sizeText()} — ${if (isHd) "HD copy" else "standard"}"
+
+    companion object {
+        /** The hydration inference boundary: the preview lane tops out at
+         *  1600 px, the HD lane's own floor (A3) is 2560 px — anything
+         *  longer than 2000 px on disk is an HD copy. */
+        const val HD_INFER_MIN_PX = 2000
+    }
+}
+
 data class SenderUiState(
     val title: String = "",
     val message: String = "",
@@ -339,6 +369,11 @@ data class SenderUiState(
     val isTakingSnapshot: Boolean = false,
     val frontImageBase64: String? = null,
     val backImageBase64: String? = null,
+    /** v1.23.87: what each displayed photo actually is (see [PhotoMeta]) —
+     *  recomputed at every swap (preview arrival, HD pull, recovery,
+     *  hydration) so the card's size line always matches the pixels. */
+    val frontPhotoMeta: PhotoMeta? = null,
+    val backPhotoMeta: PhotoMeta? = null,
     val isTakingScreenshot: Boolean = false,
     val screenshotBase64: String? = null,
     val isRecordingAudio: Boolean = false,

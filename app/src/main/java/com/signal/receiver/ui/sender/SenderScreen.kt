@@ -1033,20 +1033,43 @@ private fun LiveViewTab(
 
                 if (state.frontImageBase64 != null) {
                     Text("Front Camera:")
-                    val bitmap = decodedStillBitmap(state.frontImageBase64)
-                    if (bitmap != null) {
-                        Image(bitmap = bitmap.asImageBitmap(), contentDescription = "Front Camera", modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
+                    // v1.23.87 (the "high resolution er photo eto soto
+                    // kno" round): the honest size line under every photo —
+                    // the owner SEES whether this lens holds the 1600 px
+                    // standard copy or the landed HD copy, per lens, instead
+                    // of guessing which one "the high resolution photo" is.
+                    state.frontPhotoMeta?.let { m ->
+                        Text(
+                            m.line(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (m.isHd) Success else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
+                    val bitmap = decodedStillBitmap(state.frontImageBase64)
+                    ZoomablePhotoImage(
+                        cardBitmap = bitmap,
+                        base64 = state.frontImageBase64,
+                        contentDescription = "Front Camera",
+                    )
                 }
 
                 if (state.backImageBase64 != null) {
                     Text("Back Camera:")
+                    state.backPhotoMeta?.let { m ->
+                        Text(
+                            m.line(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (m.isHd) Success else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     // v1.22.3 (audit H11): async decode — see
                     // [decodedStillBitmap].
                     val bitmap = decodedStillBitmap(state.backImageBase64)
-                    if (bitmap != null) {
-                        Image(bitmap = bitmap.asImageBitmap(), contentDescription = "Back Camera", modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
-                    }
+                    ZoomablePhotoImage(
+                        cardBitmap = bitmap,
+                        base64 = state.backImageBase64,
+                        contentDescription = "Back Camera",
+                    )
                 }
             }
         }

@@ -403,18 +403,23 @@ class PhotoUploadPlannerTest {
     }
 
     @Test
-    fun `HD budgets - attempt 2 is tighter than attempt 1, both positive`() {
+    fun `HD budgets - each rung is tighter than the one before, all positive`() {
         assertTrue(PhotoUploadPlanner.HD_PUT_A1_MS > PhotoUploadPlanner.HD_PUT_A2_MS)
-        assertTrue(PhotoUploadPlanner.HD_PUT_A2_MS > 0)
+        assertTrue(PhotoUploadPlanner.HD_PUT_A2_MS > PhotoUploadPlanner.HD_PUT_A3_MS)
+        assertTrue(PhotoUploadPlanner.HD_PUT_A3_MS > 0)
         assertTrue(PhotoUploadPlanner.HD_REF_WRITE_MS in 1..60_000L)
     }
 
     @Test
     fun `HD owner ceiling - covers the kid's worst-case two-lens ladder`() {
-        // 2 lenses x (attempt 1 + attempt 2) + the ref writes must fit
-        // inside the watcher's ceiling, or the owner retires while the
-        // kid is still honestly fighting a slow link.
-        val kidWorst = 2 * (PhotoUploadPlanner.HD_PUT_A1_MS + PhotoUploadPlanner.HD_PUT_A2_MS) +
+        // 2 lenses x (attempt 1 + attempt 2 + attempt 3) + the ref writes
+        // must fit inside the watcher's ceiling, or the owner retires
+        // while the kid is still honestly fighting a slow link.
+        val kidWorst = 2 * (
+            PhotoUploadPlanner.HD_PUT_A1_MS +
+                PhotoUploadPlanner.HD_PUT_A2_MS +
+                PhotoUploadPlanner.HD_PUT_A3_MS
+            ) +
             4 * PhotoUploadPlanner.HD_REF_WRITE_MS
         assertTrue(PhotoUploadPlanner.HD_OWNER_WATCH_MS >= kidWorst)
     }
@@ -484,8 +489,48 @@ class PhotoUploadPlannerTest {
         // The v1.23.85 doze fix: the re-armed lock must outlast the whole
         // ladder (the same inequality the owner's watcher ceiling holds),
         // or the CPU can suspend mid-back-lens upload on a slow link.
-        val kidWorst = 2 * (PhotoUploadPlanner.HD_PUT_A1_MS + PhotoUploadPlanner.HD_PUT_A2_MS) +
+        // v1.23.87: the A3 rung joins the worst case.
+        val kidWorst = 2 * (
+            PhotoUploadPlanner.HD_PUT_A1_MS +
+                PhotoUploadPlanner.HD_PUT_A2_MS +
+                PhotoUploadPlanner.HD_PUT_A3_MS
+            ) +
             4 * PhotoUploadPlanner.HD_REF_WRITE_MS
         assertTrue(PhotoUploadPlanner.HD_WAKELOCK_MS >= kidWorst)
+    }
+
+    // ------------------------------------------------------------------
+    // v1.23.87 (the "shudhu 1 ta HD photo ashe" round): the A3 rung
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `HD A3 cap - pinned at 2560, above the preview, below the A2 cap`() {
+        // The last-chance rung's contract: smaller than A2's 4096 (the
+        // payload a dying link can still carry) but always BIGGER than the
+        // 1600 px preview it rescues — a photo that ARRIVES beats a
+        // bigger one that never does.
+        assertEquals(2560, PhotoUploadPlanner.HD_A3_MAX_DIM_PX)
+        assertTrue(PhotoUploadPlanner.HD_A3_MAX_DIM_PX < PhotoUploadPlanner.HD_A2_MAX_DIM_PX)
+        assertTrue(PhotoUploadPlanner.HD_A3_MAX_DIM_PX > 1600)
+    }
+
+    @Test
+    fun `HD A3 quality - a real diet below the A2 quality, still readable`() {
+        assertTrue(PhotoUploadPlanner.HD_A3_QUALITY < PhotoUploadPlanner.HD_A2_QUALITY)
+        assertTrue(PhotoUploadPlanner.HD_A3_QUALITY in 60..95)
+    }
+
+    @Test
+    fun `HD A3 rung - a ~700 KB envelope genuinely fits a 40 kbps link`() {
+        // The design math the rung was sized on: 2560 px q82 lands
+        // ~500-900 KB raw (~650-1200 KB on the wire with base64 + AES
+        // framing); 150 s * 40 kbps / 8 = 750 KB — the low end of the
+        // envelope fits, and the A2 payload (1.5-2.5 MB) NEVER could.
+        val a2Bytes = 1_500_000
+        val budgetBytes = PhotoUploadPlanner.HD_PUT_A2_MS / 1000 * 40_000 / 8
+        assertTrue(a2Bytes > budgetBytes) // A2 could not fit 40 kbps
+        val a3Bytes = 700_000
+        val a3BudgetBytes = PhotoUploadPlanner.HD_PUT_A3_MS / 1000 * 40_000 / 8
+        assertTrue(a3Bytes <= a3BudgetBytes) // A3 fits
     }
 }

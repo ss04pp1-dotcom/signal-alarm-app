@@ -313,7 +313,7 @@ internal class SenderCaptureController(
         if (readState().sending || readState().isTakingSnapshot) return
 
         scope.launch {
-            updateState { it.copy(sending = true, isError = false, resultText = "", isTakingSnapshot = true, frontImageBase64 = null, backImageBase64 = null) }
+            updateState { it.copy(sending = true, isError = false, resultText = "", isTakingSnapshot = true, frontImageBase64 = null, backImageBase64 = null, frontPhotoMeta = null, backPhotoMeta = null) }
             // PRIVACY: only the LATEST photos may exist.
             // v1.23.32 (audit H-08): local clearPhotos removed (saveFront /
             // saveBack atomically REPLACE the fixed-name files when the new
@@ -557,6 +557,13 @@ internal class SenderCaptureController(
                         ?: readState().frontImageBase64,
                     backImageBase64 = (backBytes?.let { toPlainBase64(it) })
                         ?: readState().backImageBase64,
+                    // v1.23.87: the honest per-lens size line — the preview
+                    // lane's own bytes (isHd=false; the HD pull swaps it
+                    // later when its copy lands).
+                    frontPhotoMeta = frontBytes?.let { b -> photoMetaOf(b, isHd = false) }
+                        ?: readState().frontPhotoMeta,
+                    backPhotoMeta = backBytes?.let { b -> photoMetaOf(b, isHd = false) }
+                        ?: readState().backPhotoMeta,
                     isTakingSnapshot = false,
                 ) }
                 val haveFront = readState().frontImageBase64 != null
@@ -1004,10 +1011,21 @@ internal class SenderCaptureController(
             } else {
                 null
             }
+            // v1.23.87: the HD swap carries its own size line — the owner
+            // SEES "4608×3456 • 3.7 MB — HD copy" the moment the full-res
+            // photo replaces the preview (the answer to "eto soto kno"
+            // printed under the photo itself).
+            val swappedMeta = photoMetaOf(upright, isHd = true)
             val swapped = if (isFront) {
-                s.copy(frontImageBase64 = toPlainBase64(upright))
+                s.copy(
+                    frontImageBase64 = toPlainBase64(upright),
+                    frontPhotoMeta = swappedMeta,
+                )
             } else {
-                s.copy(backImageBase64 = toPlainBase64(upright))
+                s.copy(
+                    backImageBase64 = toPlainBase64(upright),
+                    backPhotoMeta = swappedMeta,
+                )
             }
             if (note != null) swapped.copy(resultText = note) else swapped
         }
@@ -1037,6 +1055,27 @@ internal class SenderCaptureController(
         Log.w("CaptureCtrl", "HD upright rotate failed: ${t.message}")
         null
     }
+
+    /**
+     * v1.23.87 (the "high resolution er photo eto soto keno" round): the
+     * honest size/dimension line for one photo's raw bytes — a bounds-only
+     * decode (zero pixel memory) feeding [PhotoMeta]. Null when the bytes
+     * do not decode (the caller keeps the previous line). Runs wherever a
+     * photo swap already touches the state, on the same dispatcher.
+     */
+    private fun photoMetaOf(bytes: ByteArray, isHd: Boolean): PhotoMeta? = runCatching {
+        val opts = android.graphics.BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) return@runCatching null
+        PhotoMeta(
+            width = opts.outWidth,
+            height = opts.outHeight,
+            bytes = bytes.size,
+            isHd = isHd || maxOf(opts.outWidth, opts.outHeight) >= PhotoMeta.HD_INFER_MIN_PX,
+        )
+    }.getOrNull()
 
     /**
      * v1.23.83 — the honest HD follow-up note for a finished preview set
@@ -1556,7 +1595,15 @@ internal class SenderCaptureController(
                     decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { bytes ->
                         if (OwnerMediaStore.saveFront(app, deviceId, bytes)) {
                             savedAny = true
-                            showRecoveredMedia { it.copy(frontImageBase64 = toPlainBase64(bytes)) }
+                            // v1.23.87: the recovery path sets the size line
+                            // too (a recovered copy IS the preview lane's).
+                            val meta = photoMetaOf(bytes, isHd = false)
+                            showRecoveredMedia {
+                                it.copy(
+                                    frontImageBase64 = toPlainBase64(bytes),
+                                    frontPhotoMeta = meta,
+                                )
+                            }
                         }
                     }
                 }
@@ -1564,7 +1611,13 @@ internal class SenderCaptureController(
                     decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { bytes ->
                         if (OwnerMediaStore.saveBack(app, deviceId, bytes)) {
                             savedAny = true
-                            showRecoveredMedia { it.copy(backImageBase64 = toPlainBase64(bytes)) }
+                            val meta = photoMetaOf(bytes, isHd = false)
+                            showRecoveredMedia {
+                                it.copy(
+                                    backImageBase64 = toPlainBase64(bytes),
+                                    backPhotoMeta = meta,
+                                )
+                            }
                         }
                     }
                 }
@@ -1602,9 +1655,19 @@ internal class SenderCaptureController(
                         else OwnerMediaStore.saveBack(app, deviceId, upright)
                         if (saved) {
                             runCatching { MediaLaneClient.delete(app, key) }
+                            // v1.23.87: the recovered HD copy carries the HD
+                            // size line (isHd=true — this lane only ever
+                            // pulls the full-resolution object).
+                            val meta = photoMetaOf(upright, isHd = true)
                             showRecoveredMedia {
-                                if (lens == "front") it.copy(frontImageBase64 = toPlainBase64(upright))
-                                else it.copy(backImageBase64 = toPlainBase64(upright))
+                                if (lens == "front") it.copy(
+                                    frontImageBase64 = toPlainBase64(upright),
+                                    frontPhotoMeta = meta,
+                                )
+                                else it.copy(
+                                    backImageBase64 = toPlainBase64(upright),
+                                    backPhotoMeta = meta,
+                                )
                             }
                         }
                     }
@@ -1748,11 +1811,24 @@ internal class SenderCaptureController(
             if (s.sending || s.isTakingSnapshot || s.isTakingScreenshot || s.isRecordingAudio) {
                 return@launch
             }
+            // v1.23.87: rehydrate the size lines from the SAVED bytes —
+            // decode-back (the store keeps base64) + a bounds probe. The
+            // saved file carries no lane tag, so the HD badge infers off
+            // the dimensions (>= [PhotoMeta.HD_INFER_MIN_PX] can only be
+            // an HD copy — the preview lane is hard-capped at 1600 px).
+            fun metaOfBase64(b64: String?): PhotoMeta? = b64?.let {
+                runCatching { android.util.Base64.decode(it, android.util.Base64.NO_WRAP) }
+                    .getOrNull()?.let { bytes -> photoMetaOf(bytes, isHd = false) }
+            }
+            val frontMeta = metaOfBase64(front)
+            val backMeta = metaOfBase64(back)
             updateState { cur ->
                 if (readState().targetDeviceId != deviceId) cur
                 else cur.copy(
                     frontImageBase64 = front ?: cur.frontImageBase64,
                     backImageBase64 = back ?: cur.backImageBase64,
+                    frontPhotoMeta = frontMeta ?: cur.frontPhotoMeta,
+                    backPhotoMeta = backMeta ?: cur.backPhotoMeta,
                 )
             }
         }
