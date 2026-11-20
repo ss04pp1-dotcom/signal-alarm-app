@@ -1511,8 +1511,8 @@ private fun LiveViewTab(
                     }
                     Text(
                         if (state.speakerOn)
-                            "Playing on the MAIN SPEAKER (volume capped — only the ALERT alarm ever plays at full volume)."
-                        else "Playing on the EARPIECE — private listening.",
+                            "Playing on the MAIN SPEAKER — at YOUR OWN volume level (the app no longer raises it). The volume keys work live during the stream."
+                        else "Playing on the EARPIECE — private listening. The volume keys work live during the stream.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -2137,8 +2137,8 @@ private fun LiveViewTab(
                     }
                     Text(
                         if (state.speakerOn)
-                            "MAIN SPEAKER (volume capped) — switch to earpiece any time."
-                        else "EARPIECE — private listening. Switch back to the loud speaker any time.",
+                            "MAIN SPEAKER — at YOUR OWN volume level (the app no longer raises it); the volume keys work live. Switch to earpiece any time."
+                        else "EARPIECE — private listening. The volume keys work live; switch back to the loud speaker any time.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

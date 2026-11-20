@@ -1691,8 +1691,28 @@ android {
         // SIG_BRIDGE_STR + rules mediaFieldsBounded accept the ref fields.
         // Tests: PhotoUploadPlannerTest +11 (HD lane), sig-bridge +3,
         // rules.test.js +1.
-        versionCode = 201
-        versionName = "1.23.83"
+        // v1.23.84 (versionCode 202) — THE VOLUME ROUND — the owner's
+        // report: "realtime chalu korle automatic sound full hoye jay,
+        // control er regulation onek kom ar oikhaneu sound full hoye jay".
+        // Two root causes, both in the owner-side audio plumbing:
+        //   1. RtAudioRoute.apply() FORCE-RAISED the voice stream to 90% of
+        //      max (and music to 60%) on every realtime/LIVE session start —
+        //      90% of the ~6 in-call steps IS "full" to the ear. Replaced
+        //      with the floor-only doctrine: the user's own volume is king;
+        //      the app only rescues inaudible lows (voice < 40% of max ->
+        //      40%, music at literal zero -> 30%) and never raises above the
+        //      level it found. The keys then regulate live across the WHOLE
+        //      range all session.
+        //   2. The LIVE AudioTrack rode USAGE_MEDIA (the MUSIC stream) while
+        //      MODE_IN_COMMUNICATION pointed the volume keys at the
+        //      VOICE_CALL stream — the owner's key presses adjusted a stream
+        //      nothing was playing ("control er regulation onek kom"). Now
+        //      USAGE_VOICE_COMMUNICATION: LIVE and realtime share ONE
+        //      stream, ONE route, ONE set of keys that visibly works.
+        // SenderScreen's two volume notes now tell the truth. No schema, no
+        // wire, no worker change — pure owner-side playback policy.
+        versionCode = 202
+        versionName = "1.23.84"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

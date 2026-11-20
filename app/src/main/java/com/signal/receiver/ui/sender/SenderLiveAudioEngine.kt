@@ -178,7 +178,17 @@ internal class LiveAudioEngine(
         return null
     }
 
-    /** Lazily create the single streaming AudioTrack for this session. */
+    /** Lazily create the single streaming AudioTrack for this session.
+     * v1.23.84 (the volume round): USAGE_VOICE_COMMUNICATION — the SAME
+     * usage (and therefore the SAME stream + SAME communication-device
+     * route + SAME volume keys) as the realtime WebRTC output. The old
+     * USAGE_MEDIA rode the MUSIC stream while MODE_IN_COMMUNICATION pointed
+     * the volume keys at the VOICE_CALL stream — on most OEMs the keys then
+     * adjusted a stream nothing was playing ("control er regulation onek
+     * kom" — the owner's volume presses did NOTHING while LIVE audio
+     * blasted at whatever level the route had left the media stream at).
+     * One usage = one stream = one set of keys that visibly works, on every
+     * device, for BOTH the LIVE and the realtime lane. */
     private fun createTrack(): android.media.AudioTrack? = runCatching {
         val rate = sampleRate
         val minBuf = android.media.AudioTrack.getMinBufferSize(
@@ -188,7 +198,7 @@ internal class LiveAudioEngine(
         android.media.AudioTrack.Builder()
             .setAudioAttributes(
                 android.media.AudioAttributes.Builder()
-                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
                     .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
