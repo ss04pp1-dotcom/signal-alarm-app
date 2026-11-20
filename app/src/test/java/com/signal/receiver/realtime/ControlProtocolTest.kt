@@ -351,6 +351,173 @@ class ControlProtocolTest {
         assertEquals("home", cmdK.action)
     }
 
+    // ------------------------------------------- v1.23.86 advanced touch adds
+
+    /** The three new gesture kinds parse, clamp, and round-trip. */
+    @Test
+    fun parsesLongPress() {
+        val cmd = ControlProtocol.parseCommand(
+            """{"t":"long","n":5,"x":0.5,"y":0.31,"d":650}"""
+        )
+        assertTrue(cmd is ControlProtocol.Command.LongPress)
+        cmd as ControlProtocol.Command.LongPress
+        assertEquals(5L, cmd.seq)
+        assertEquals(0.5, cmd.nx, 1e-9)
+        assertEquals(0.31, cmd.ny, 1e-9)
+        assertEquals(650L, cmd.durationMs)
+        // A missing "d" defaults (the sender chose not to express the hold);
+        // an out-of-band hold clamps into the protocol's own bounds.
+        val defaulted = ControlProtocol.parseCommand(
+            """{"t":"long","n":6,"x":0.5,"y":0.31}"""
+        ) as ControlProtocol.Command.LongPress
+        assertEquals(ControlProtocol.DEFAULT_LONG_MS, defaulted.durationMs)
+        val clamped = ControlProtocol.parseCommand(
+            """{"t":"long","n":7,"x":0.5,"y":0.31,"d":9999}"""
+        ) as ControlProtocol.Command.LongPress
+        assertEquals(ControlProtocol.MAX_LONG_MS, clamped.durationMs)
+    }
+
+    @Test
+    fun parsesDoubleTap() {
+        val cmd = ControlProtocol.parseCommand("""{"t":"dtap","n":8,"x":0.42,"y":0.6}""")
+        assertTrue(cmd is ControlProtocol.Command.DTap)
+        cmd as ControlProtocol.Command.DTap
+        assertEquals(8L, cmd.seq)
+        assertEquals(0.42, cmd.nx, 1e-9)
+        assertEquals(0.6, cmd.ny, 1e-9)
+    }
+
+    @Test
+    fun parsesPinchBothDirections() {
+        val out = ControlProtocol.parseCommand(
+            """{"t":"pinch","n":9,"x":0.5,"y":0.5,"s":1,"d":350}"""
+        )
+        assertTrue(out is ControlProtocol.Command.Pinch)
+        out as ControlProtocol.Command.Pinch
+        assertTrue(out.spread)
+        assertEquals(350L, out.durationMs)
+        val inCmd = ControlProtocol.parseCommand(
+            """{"t":"pinch","n":10,"x":0.5,"y":0.5,"s":-1}"""
+        )
+        assertTrue(inCmd is ControlProtocol.Command.Pinch)
+        assertFalse((inCmd as ControlProtocol.Command.Pinch).spread)
+        val defaultedPinch = ControlProtocol.parseCommand(
+            """{"t":"pinch","n":11,"x":0.5,"y":0.5,"s":1}"""
+        ) as ControlProtocol.Command.Pinch
+        assertEquals(ControlProtocol.DEFAULT_PINCH_MS, defaultedPinch.durationMs)
+    }
+
+    @Test
+    fun rejectsMalformedAdvancedTouch() {
+        // Out-of-range coordinates reject like every other kind.
+        assertNull(ControlProtocol.parseCommand("""{"t":"long","n":1,"x":1.2,"y":0.5,"d":650}"""))
+        assertNull(ControlProtocol.parseCommand("""{"t":"dtap","n":1,"x":-0.2,"y":0.5}"""))
+        assertNull(ControlProtocol.parseCommand("""{"t":"pinch","n":1,"x":0.5,"y":9.0,"s":1}"""))
+        // The pinch direction is exactly +1 / -1 — anything else is garbage.
+        assertNull(ControlProtocol.parseCommand("""{"t":"pinch","n":1,"x":0.5,"y":0.5,"s":0}"""))
+        assertNull(ControlProtocol.parseCommand("""{"t":"pinch","n":1,"x":0.5,"y":0.5,"s":2}"""))
+    }
+
+    @Test
+    fun advancedTouchBuildersAndStepsRoundTrip() {
+        val long = ControlProtocol.parseCommand(ControlProtocol.longJson(31, 0.3, 0.4, 700))
+        assertEquals(700L, (long as ControlProtocol.Command.LongPress).durationMs)
+        val dtap = ControlProtocol.parseCommand(ControlProtocol.dtapJson(32, 0.3, 0.4))
+        assertTrue(dtap is ControlProtocol.Command.DTap)
+        val pinchOut = ControlProtocol.parseCommand(
+            ControlProtocol.pinchJson(33, 0.5, 0.5, spread = true)
+        )
+        assertTrue((pinchOut as ControlProtocol.Command.Pinch).spread)
+        val pinchIn = ControlProtocol.parseCommand(
+            ControlProtocol.pinchJson(34, 0.5, 0.5, spread = false)
+        )
+        assertFalse((pinchIn as ControlProtocol.Command.Pinch).spread)
+
+        // The recorded-trail replay path: every new kind builds a command
+        // the kid accepts, with the store's step fields intact.
+        val rLong = com.signal.receiver.ui.control.RecordedStep(
+            kind = "long", nx = 0.3, ny = 0.4, durMs = 800, dtMs = 300)
+        assertEquals(800L, (ControlProtocol.parseCommand(
+            ControlProtocol.commandForStep(41, rLong)
+        ) as ControlProtocol.Command.LongPress).durationMs)
+        val rDtap = com.signal.receiver.ui.control.RecordedStep(
+            kind = "dtap", nx = 0.3, ny = 0.4, dtMs = 300)
+        assertTrue(ControlProtocol.parseCommand(
+            ControlProtocol.commandForStep(42, rDtap)
+        ) is ControlProtocol.Command.DTap)
+        val rPinchOut = com.signal.receiver.ui.control.RecordedStep(
+            kind = "pinch", nx = 0.5, ny = 0.5, action = "out",
+            durMs = 400, dtMs = 300)
+        assertTrue((ControlProtocol.parseCommand(
+            ControlProtocol.commandForStep(43, rPinchOut)
+        ) as ControlProtocol.Command.Pinch).spread)
+        val rPinchIn = com.signal.receiver.ui.control.RecordedStep(
+            kind = "pinch", nx = 0.5, ny = 0.5, action = "in",
+            durMs = 400, dtMs = 300)
+        assertFalse((ControlProtocol.parseCommand(
+            ControlProtocol.commandForStep(44, rPinchIn)
+        ) as ControlProtocol.Command.Pinch).spread)
+    }
+
+    /**
+     * The store's JSON round-trip for the new kinds — a recorded trail
+     * must survive save + load + replay with its gesture parameters
+     * (pinch direction included) intact.
+     */
+    @Test
+    fun advancedTouchStepsSurviveStoreRoundTrip() {
+        val store = com.signal.receiver.ui.control.UnlockGestureStore
+        val steps = listOf(
+            com.signal.receiver.ui.control.RecordedStep(
+                kind = "long", nx = 0.31, ny = 0.52, durMs = 700, dtMs = 250),
+            com.signal.receiver.ui.control.RecordedStep(
+                kind = "dtap", nx = 0.62, ny = 0.48, dtMs = 250),
+            com.signal.receiver.ui.control.RecordedStep(
+                kind = "pinch", nx = 0.5, ny = 0.5, action = "out",
+                durMs = 400, dtMs = 250),
+            com.signal.receiver.ui.control.RecordedStep(
+                kind = "pinch", nx = 0.5, ny = 0.5, action = "in",
+                durMs = 250, dtMs = 250),
+        )
+        for (s in steps) {
+            val clamped = store.clampStep(s)
+            assertEquals(s.kind, clamped.kind)
+            val back = store.stepFromJson(store.stepToJson(clamped))
+            assertNotNull("step ${s.kind} must round-trip", back)
+            back!!
+            assertEquals(s.kind, back.kind)
+            assertEquals(s.nx, back.nx, 1e-9)
+            assertEquals(s.ny, back.ny, 1e-9)
+            if (s.kind == "pinch") assertEquals(s.action, back.action)
+            if (s.kind == "long") assertEquals(
+                s.durMs.coerceIn(ControlProtocol.MIN_LONG_MS, ControlProtocol.MAX_LONG_MS),
+                back.durMs,
+            )
+        }
+        // clampStep keeps each kind inside its OWN duration band.
+        assertEquals(
+            ControlProtocol.MAX_LONG_MS,
+            store.clampStep(
+                com.signal.receiver.ui.control.RecordedStep(
+                    kind = "long", nx = 0.1, ny = 0.1, durMs = 9_999, dtMs = 200)
+            ).durMs,
+        )
+        assertEquals(
+            ControlProtocol.MIN_PINCH_MS,
+            store.clampStep(
+                com.signal.receiver.ui.control.RecordedStep(
+                    kind = "pinch", nx = 0.1, ny = 0.1, action = "out",
+                    durMs = 0, dtMs = 200)
+            ).durMs,
+        )
+        // A pinch without a direction never decodes.
+        assertNull(
+            store.stepFromJson(
+                org.json.JSONObject("""{"t":"pinch","x":0.5,"y":0.5,"d":300,"dt":200}""")
+            )
+        )
+    }
+
     // ------------------------------------------- v1.23.52 realtime audit adds
 
     /** UG-2: the pre-replay keyguard query parses + builds. */

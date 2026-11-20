@@ -90,6 +90,15 @@ data class ControlUiState(
      *  until they press LIGHT or end the session. Mirrored locally from
      *  the owner's own button presses (the kid's ack confirms each). */
     val displayDimmed: Boolean = false,
+    /**
+     *  v1.23.86 (advanced touch): the ONE-SHOT armed gesture for the
+     *  next tap on the feed — "" (a plain tap), "long" (long-press),
+     *  "dtap" (double tap), "pinch_out" (zoom in), "pinch_in" (zoom
+     *  out). Arming is one press on a chip; the next tap fires it and
+     *  disarms (a latched mode would silently eat every later tap).
+     *  LONG-PRESS also works the native way — hold a finger on the feed.
+     */
+    val armed: String = "",
 )
 
 class ScreenControlViewModel(
@@ -301,6 +310,9 @@ class ScreenControlViewModel(
                 // owner's no-change rule for the kid) — a previous
                 // session's DIM must not leak into the next one.
                 displayDimmed = false,
+                // v1.23.86: a previous session's armed gesture must not
+                // eat the first tap of the next one.
+                armed = "",
             )
         }
         viewModelScope.launch {
@@ -493,6 +505,46 @@ class ScreenControlViewModel(
         _ui.update { it.copy(mode = mode) }
     }
 
+    /**
+     * v1.23.86 (advanced touch): arm (or disarm) the one-shot gesture for
+     * the NEXT tap on the feed. Arming always switches to TOUCH mode —
+     * the armed gesture fires from the tap detector, which only runs
+     * there (a DRAW-mode drag stays a full stroke either way).
+     */
+    fun armGesture(g: String) {
+        _ui.update {
+            val next = if (it.armed == g) "" else g
+            it.copy(armed = next, mode = "touch")
+        }
+    }
+
+    /**
+     * v1.23.86: the feed's tap, routed through the armed gesture (if
+     * any). Firing consumes the arm — one chip press = one gesture, then
+     * plain taps again.
+     */
+    fun tapArmed(nx: Double, ny: Double) {
+        when (_ui.value.armed) {
+            "long" -> {
+                _ui.update { it.copy(armed = "") }
+                sendLong(nx, ny)
+            }
+            "dtap" -> {
+                _ui.update { it.copy(armed = "") }
+                sendDtap(nx, ny)
+            }
+            "pinch_out" -> {
+                _ui.update { it.copy(armed = "") }
+                sendPinch(nx, ny, spread = true)
+            }
+            "pinch_in" -> {
+                _ui.update { it.copy(armed = "") }
+                sendPinch(nx, ny, spread = false)
+            }
+            else -> sendTap(nx, ny)
+        }
+    }
+
     /** TOUCH mode tap. nx/ny are normalized 0..1 against the feed. */
     fun sendTap(nx: Double, ny: Double) {
         val c = rtClient ?: return
@@ -537,6 +589,57 @@ class ScreenControlViewModel(
         val c = rtClient ?: return
         if (c.sendControl(ControlProtocol.keyJson(nextSeq(), action))) {
             recordStep { dt -> RecordedStep("key", action = action, dtMs = dt) }
+        } else {
+            noteNotLive()
+        }
+    }
+
+    /**
+     * v1.23.86 (advanced touch): a LONG-PRESS at (nx, ny) — hold an app
+     * icon for its menu, start a text selection, drag-and-drop's first
+     * half. Also fires NATIVELY from a held finger on the feed.
+     */
+    fun sendLong(nx: Double, ny: Double, holdMs: Long = ControlProtocol.DEFAULT_LONG_MS) {
+        val c = rtClient ?: return
+        if (c.sendControl(ControlProtocol.longJson(nextSeq(), nx, ny, holdMs))) {
+            recordStep { dt ->
+                RecordedStep("long", nx = nx, ny = ny, durMs = holdMs, dtMs = dt)
+            }
+        } else {
+            noteNotLive()
+        }
+    }
+
+    /**
+     * v1.23.86 (advanced touch): a DOUBLE TAP at (nx, ny) — zoom into a
+     * map / photo, select a word. Both presses ride ONE command, so the
+     * phone sees them inside the system's double-tap window no matter
+     * how slow the link is.
+     */
+    fun sendDtap(nx: Double, ny: Double) {
+        val c = rtClient ?: return
+        if (c.sendControl(ControlProtocol.dtapJson(nextSeq(), nx, ny))) {
+            recordStep { dt -> RecordedStep("dtap", nx = nx, ny = ny, dtMs = dt) }
+        } else {
+            noteNotLive()
+        }
+    }
+
+    /**
+     * v1.23.86 (advanced touch): a two-finger PINCH centered on the
+     * tapped point — [spread]=true zooms IN (fingers apart), false zooms
+     * OUT. Works in maps, photos, the browser, any zoomable UI.
+     */
+    fun sendPinch(nx: Double, ny: Double, spread: Boolean) {
+        val c = rtClient ?: return
+        if (c.sendControl(ControlProtocol.pinchJson(nextSeq(), nx, ny, spread))) {
+            recordStep { dt ->
+                RecordedStep(
+                    "pinch", nx = nx, ny = ny,
+                    action = if (spread) "out" else "in",
+                    durMs = ControlProtocol.DEFAULT_PINCH_MS, dtMs = dt,
+                )
+            }
         } else {
             noteNotLive()
         }

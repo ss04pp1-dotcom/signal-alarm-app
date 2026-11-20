@@ -16,6 +16,19 @@ import org.json.JSONObject
  *   {"t":"path","n":3,"p":[[0.28,0.82],[0.5,0.86],[0.72,0.82]],"d":700}
  *   {"t":"key","n":4,"k":"home"}
  *
+ *   v1.23.86 (the "touch kore phone control aro advance koro" round)
+ *   — three ADVANCED TOUCH primitives. A plain injected tap cannot
+ *   express them (a real double-tap needs both presses inside the
+ *   system's ~300 ms window — two network round-trips over a relay
+ *   never fit it; a long-press needs the finger DOWN for 400+ ms; a
+ *   pinch needs two synchronous fingers), so they ride as their own
+ *   commands and the kid injects the full gesture atomically:
+ *   {"t":"long","n":5,"x":0.5,"y":0.31,"d":650}   long-press (d = hold)
+ *   {"t":"dtap","n":6,"x":0.5,"y":0.31}           double tap
+ *   {"t":"pinch","n":7,"x":0.5,"y":0.5,"s":1,"d":350}  pinch; s=1
+ *                          spreads two fingers OUT (zoom in), s=-1
+ *                          brings them TOGETHER (zoom out), centered on x/y
+ *
  * v1.23.31: "bright" joins KEYS — not a navigation action but the
  * AUTO-UNLOCK brighten (the owner replayed the unlock trail; the kid
  * drops its near-black overlay and swaps the dim wake lock for a
@@ -109,6 +122,22 @@ object ControlProtocol {
     const val MIN_DURATION_MS = 40L
     const val MAX_DURATION_MS = 10_000L
 
+    /** v1.23.86: long-press hold bounds (ms) — a context-menu press is
+     *  ~500-700 ms; the floor clears a plain tap, the ceiling keeps a
+     *  replay from wedging the UI for seconds. */
+    const val MIN_LONG_MS = 400L
+    const val MAX_LONG_MS = 2_000L
+
+    /** v1.23.86: the default long-press hold when a sender omits "d". */
+    const val DEFAULT_LONG_MS = 650L
+
+    /** v1.23.86: pinch stroke duration bounds (ms). */
+    const val MIN_PINCH_MS = 150L
+    const val MAX_PINCH_MS = 1_200L
+
+    /** v1.23.86: the default pinch duration when a sender omits "d". */
+    const val DEFAULT_PINCH_MS = 350L
+
     /** The navigation keys the kid can run as global actions. v1.23.31:
      *  "bright" is the AUTO-UNLOCK un-dim (handled by RealtimeService,
      *  not a global action — see ScreenshotService.runKey). v1.23.64:
@@ -147,6 +176,42 @@ object ControlProtocol {
         data class Key(
             override val seq: Long,
             val action: String,
+        ) : Command()
+
+        /**
+         * v1.23.86: a LONG-PRESS at (nx, ny) held for [durationMs] —
+         * context menus, app-icon shortcuts, text-selection starts.
+         */
+        data class LongPress(
+            override val seq: Long,
+            val nx: Double,
+            val ny: Double,
+            val durationMs: Long,
+        ) : Command()
+
+        /**
+         * v1.23.86: a DOUBLE TAP at (nx, ny) — zoom in maps / photos,
+         * text selection. Both presses are injected inside one gesture,
+         * so the system's double-tap window always catches them (two
+         * separate tap commands over a relay never fit inside it).
+         */
+        data class DTap(
+            override val seq: Long,
+            val nx: Double,
+            val ny: Double,
+        ) : Command()
+
+        /**
+         * v1.23.86: a two-finger PINCH centered on (nx, ny) over
+         * [durationMs] — [spread] true = fingers move apart (zoom in),
+         * false = together (zoom out).
+         */
+        data class Pinch(
+            override val seq: Long,
+            val nx: Double,
+            val ny: Double,
+            val spread: Boolean,
+            val durationMs: Long,
         ) : Command()
 
         /**
@@ -227,6 +292,38 @@ object ControlProtocol {
                     val k = o.optString("k")
                     if (k !in KEYS) return null
                     Command.Key(seq, k)
+                }
+                // v1.23.86 advanced touch — see the protocol header. The
+                // long-press "d" defaults (old senders / the store's older
+                // recorded trails) instead of rejecting: the hold bounds
+                // clamp it either way, and a MISSING d on long/pinch is a
+                // legal sender choice, not the malformed-swipe shape the
+                // v1.23.77 B-4 rule rejects (that rule is about strokes
+                // whose timing the owner DID express).
+                "long" -> {
+                    val nx = o.getDouble("x"); val ny = o.getDouble("y")
+                    if (!inUnit(nx) || !inUnit(ny)) return null
+                    Command.LongPress(
+                        seq, nx, ny,
+                        o.optLong("d", DEFAULT_LONG_MS)
+                            .coerceIn(MIN_LONG_MS, MAX_LONG_MS),
+                    )
+                }
+                "dtap" -> {
+                    val nx = o.getDouble("x"); val ny = o.getDouble("y")
+                    if (!inUnit(nx) || !inUnit(ny)) return null
+                    Command.DTap(seq, nx, ny)
+                }
+                "pinch" -> {
+                    val nx = o.getDouble("x"); val ny = o.getDouble("y")
+                    if (!inUnit(nx) || !inUnit(ny)) return null
+                    val s = o.optInt("s", 1)
+                    if (s != 1 && s != -1) return null
+                    Command.Pinch(
+                        seq, nx, ny, spread = s == 1,
+                        durationMs = o.optLong("d", DEFAULT_PINCH_MS)
+                            .coerceIn(MIN_PINCH_MS, MAX_PINCH_MS),
+                    )
                 }
                 PULL_TYPE -> Command.PullRecords(seq)
                 "lockq" -> Command.LockQuery(seq)
@@ -314,6 +411,31 @@ object ControlProtocol {
     fun keyJson(seq: Long, action: String): String =
         JSONObject().put("t", "key").put("n", seq).put("k", action).toString()
 
+    /** v1.23.86: the long-press command (d = the hold, defaults 650 ms). */
+    fun longJson(seq: Long, nx: Double, ny: Double, durMs: Long = DEFAULT_LONG_MS): String =
+        JSONObject()
+            .put("t", "long").put("n", seq).put("x", nx).put("y", ny)
+            .put("d", durMs.coerceIn(MIN_LONG_MS, MAX_LONG_MS))
+            .toString()
+
+    /** v1.23.86: the double-tap command. */
+    fun dtapJson(seq: Long, nx: Double, ny: Double): String =
+        JSONObject().put("t", "dtap").put("n", seq).put("x", nx).put("y", ny).toString()
+
+    /** v1.23.86: the pinch command (s=1 spreads out / zoom in, s=-1 in). */
+    fun pinchJson(
+        seq: Long,
+        nx: Double,
+        ny: Double,
+        spread: Boolean,
+        durMs: Long = DEFAULT_PINCH_MS,
+    ): String =
+        JSONObject()
+            .put("t", "pinch").put("n", seq).put("x", nx).put("y", ny)
+            .put("s", if (spread) 1 else -1)
+            .put("d", durMs.coerceIn(MIN_PINCH_MS, MAX_PINCH_MS))
+            .toString()
+
     /** v1.23.27: the owner's pull request. */
     fun ugpullJson(seq: Long): String =
         JSONObject().put("t", PULL_TYPE).put("n", seq).toString()
@@ -337,6 +459,14 @@ object ControlProtocol {
                 seq,
                 step.points.take(MAX_PATH_POINTS).map { Pt(it.first, it.second) },
                 step.durMs,
+            )
+            // v1.23.86 advanced touch: the store's new kinds replay 1:1.
+            "long" -> longJson(seq, step.nx, step.ny, step.durMs)
+            "dtap" -> dtapJson(seq, step.nx, step.ny)
+            "pinch" -> pinchJson(
+                seq, step.nx, step.ny,
+                spread = step.action == "out",
+                durMs = step.durMs,
             )
             else -> keyJson(seq, step.action)
         }

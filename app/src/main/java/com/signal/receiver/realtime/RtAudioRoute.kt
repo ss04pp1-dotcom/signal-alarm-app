@@ -41,6 +41,16 @@ import android.util.Log
  *    media stream). The volume keys then work live across the WHOLE range
  *    for the entire session, and restore() returns the pre-session levels.
  *
+ * v1.23.86 (the "control e realtime er moto sound bere jay" round): the
+ * CONTROL sessions drop even those floors. The owner's clarified rule —
+ * control is a SCREEN session; its sound is incidental, and ANY audible
+ * jump at session start reads as "the app raised my volume". apply()'s
+ * new [volumeFloors] flag: false = route + mode ONLY, not a single volume
+ * write (nothing saved, nothing raised, restore touches nothing); the
+ * realtime/LIVE listen kinds keep the audibility floors. The volume keys
+ * still regulate the live session either way (MODE_IN_COMMUNICATION makes
+ * them adjust STREAM_VOICE_CALL directly).
+ *
  * [restore] puts the phone back to MODE_NORMAL when the last session ends,
  * so ringtones/media on the owner phone behave normally afterwards.
  *
@@ -84,8 +94,11 @@ object RtAudioRoute {
      * it only rescues inaudible lows (voice below 40% of max -> 40%, music
      * at zero -> 30%). The volume keys work live across the full range all
      * session; restore() puts the pre-session levels back.
+     * v1.23.86: [volumeFloors]=false (the CONTROL session shape) skips
+     * EVERY volume write — route + mode only. The owner's clarified rule:
+     * a control session must never change what the phone sounds like.
      */
-    fun apply(context: Context, speakerOn: Boolean) {
+    fun apply(context: Context, speakerOn: Boolean, volumeFloors: Boolean = true) {
         val audio = am(context) ?: return
         runCatching {
             // WebRTC plays in communication mode; the LIVE AudioTrack rides
@@ -127,40 +140,60 @@ object RtAudioRoute {
             // stream is touched ONLY at literal zero (the OEM-oddity lane
             // where a voice-usage track rides the media stream): a nonzero
             // music level is the user's own and stays untouched.
-            val maxVoice = audio.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
-            val maxMusic = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            val voiceFloor = (maxVoice * 4 / 10).coerceAtLeast(1)
-            val musicFloor = (maxMusic * 3 / 10).coerceAtLeast(1)
-            // v1.21.10 (audit G): remember the ORIGINAL levels once, BEFORE
-            // the first raise — re-asserts (route re-assert at CONNECTED,
-            // speaker toggles mid-session) must not overwrite the baseline.
-            if (savedVoice == null && maxVoice > 0) {
-                runCatching {
-                    savedVoice = audio.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
-                }
-            }
-            if (savedMusic == null && maxMusic > 0) {
-                runCatching {
-                    savedMusic = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
-                }
-            }
-            if (maxVoice > 0) {
-                runCatching {
-                    val curVoice = audio.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
-                    if (curVoice < voiceFloor) {
-                        audio.setStreamVolume(AudioManager.STREAM_VOICE_CALL, voiceFloor, 0)
+            //
+            // v1.23.86: with [volumeFloors] == false (the CONTROL session)
+            // even these floors are skipped — the owner's report was
+            // "control e realtime er moto sound bere jay", and the fix is
+            // that a control session's start changes NOTHING about the
+            // phone's sound. Nothing is saved (restore() then also writes
+            // no volumes — there is nothing to put back).
+            if (volumeFloors) {
+                val maxVoice = audio.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                val maxMusic = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                val voiceFloor = (maxVoice * 4 / 10).coerceAtLeast(1)
+                val musicFloor = (maxMusic * 3 / 10).coerceAtLeast(1)
+                // v1.21.10 (audit G): remember the ORIGINAL levels once,
+                // BEFORE the first raise — re-asserts (route re-assert at
+                // CONNECTED, speaker toggles mid-session) must not overwrite
+                // the baseline.
+                if (savedVoice == null && maxVoice > 0) {
+                    runCatching {
+                        savedVoice = audio.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
                     }
                 }
-            }
-            if (maxMusic > 0) {
-                runCatching {
-                    val curMusic = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
-                    if (curMusic == 0) {
-                        audio.setStreamVolume(AudioManager.STREAM_MUSIC, musicFloor, 0)
+                if (savedMusic == null && maxMusic > 0) {
+                    runCatching {
+                        savedMusic = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
                     }
                 }
+                if (maxVoice > 0) {
+                    runCatching {
+                        val curVoice = audio.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+                        if (curVoice < voiceFloor) {
+                            audio.setStreamVolume(AudioManager.STREAM_VOICE_CALL, voiceFloor, 0)
+                        }
+                    }
+                }
+                if (maxMusic > 0) {
+                    runCatching {
+                        val curMusic = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+                        if (curMusic == 0) {
+                            audio.setStreamVolume(AudioManager.STREAM_MUSIC, musicFloor, 0)
+                        }
+                    }
+                }
+                Log.i(
+                    TAG,
+                    "audio route applied: speaker=$speakerOn " +
+                        "(floor-only volume: voice floor $voiceFloor/$maxVoice)"
+                )
+            } else {
+                Log.i(
+                    TAG,
+                    "audio route applied: speaker=$speakerOn " +
+                        "(control session — volume untouched)"
+                )
             }
-            Log.i(TAG, "audio route applied: speaker=$speakerOn (floor-only volume: voice floor $voiceFloor/$maxVoice)")
         }.onFailure { Log.w(TAG, "audio route apply failed: ${it.message}") }
     }
 

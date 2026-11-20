@@ -1835,15 +1835,34 @@ class RealtimeService : LifecycleService() {
                     var framesDropped = 0L
                     var bytesSent = 0L
                     var lastUplinkDiagAt = SystemClock.elapsedRealtime()
+                    // v1.23.86 (the control HD feed round): the CONTROL
+                    // session's adaptive frame profile. The watch kinds
+                    // stay pinned to the 720 px profile below; control
+                    // starts at HD (1080 px / 96 KB / 700 ms) and steps
+                    // itself down to the SD profile when the link drops
+                    // frames under the bigger payload, then back up when
+                    // the link proves itself clean — the owner READS text
+                    // off this feed, so the sharp profile is the default,
+                    // not a luxury.
+                    var controlHd = kind == KIND_CONTROL
+                    var controlSdCleanStreak = 0
+                    val controlOutcomes = ArrayDeque<Boolean>()
+                    val controlDimPx = Realtime.RT_CONTROL_HD_MAX_DIM_PX
+                    val controlRawBytes = Realtime.RT_CONTROL_HD_MAX_RAW_BYTES
+                    val controlIntervalMs = Realtime.RT_CONTROL_HD_FRAME_INTERVAL_MS
                     while (isActive) {
                         val engNow = currentEngine.get()
                         if (engNow == null || !engNow.isDataChannelOpen()) {
                             delay(200L)
                             continue
                         }
+                        val hdNow = kind == KIND_CONTROL && controlHd
+                        val dimPx = if (hdNow) controlDimPx else Realtime.RT_SCREEN_MAX_DIM_PX
+                        val rawBytes = if (hdNow) controlRawBytes else Realtime.RT_SCREEN_MAX_RAW_BYTES
+                        val intervalMs = if (hdNow) controlIntervalMs else Realtime.RT_SCREEN_FRAME_INTERVAL_MS
                         val started = SystemClock.elapsedRealtime()
                         val (bytes, errCode) = withTimeoutOrNull(8_000L) {
-                            captureScreenFrameWithCode()
+                            captureScreenFrameWithCode(dimPx, rawBytes)
                         } ?: (null to -1)
                         if (bytes != null && bytes.isNotEmpty()) {
                             consecutiveHardFailures = 0
@@ -1853,11 +1872,56 @@ class RealtimeService : LifecycleService() {
                             // (MAX_BUFFERED_BYTES) and the frame was DROPPED
                             // to keep the stream live (see sendFrame). The
                             // drop count is the "slow uplink" tell.
-                            if (engNow.sendFrame(bytes)) {
+                            val sentOk = engNow.sendFrame(bytes)
+                            if (sentOk) {
                                 framesSent++
                                 bytesSent += bytes.size
                             } else {
                                 framesDropped++
+                            }
+                            // v1.23.86: the CONTROL ladder's judge. A drop is
+                            // SCTP backpressure — the link cannot drain the
+                            // current profile's bytes fast enough. Three
+                            // drops inside the last 12 sends steps the
+                            // profile down; at SD, 12 clean sends in a row
+                            // step it back up. The watch kinds never take
+                            // this path (controlOutcomes stays empty).
+                            if (kind == KIND_CONTROL) {
+                                controlOutcomes.addLast(sentOk)
+                                if (controlOutcomes.size > Realtime.RT_CONTROL_HD_WINDOW_SENDS) {
+                                    controlOutcomes.removeFirst()
+                                }
+                                if (controlHd) {
+                                    val drops = controlOutcomes.count { !it }
+                                    if (drops >= Realtime.RT_CONTROL_HD_DEMOTE_DROPS) {
+                                        controlHd = false
+                                        controlSdCleanStreak = 0
+                                        controlOutcomes.clear()
+                                        diag(
+                                            "control feed: link dropped $drops HD frames " +
+                                                "— stepping down to the 720 px profile " +
+                                                "(recovers automatically)"
+                                        )
+                                    }
+                                } else {
+                                    if (sentOk) {
+                                        controlSdCleanStreak++
+                                        if (controlSdCleanStreak >=
+                                            Realtime.RT_CONTROL_HD_PROMOTE_CLEAN
+                                        ) {
+                                            controlHd = true
+                                            controlSdCleanStreak = 0
+                                            controlOutcomes.clear()
+                                            diag(
+                                                "control feed: link clean for " +
+                                                    "${Realtime.RT_CONTROL_HD_PROMOTE_CLEAN} frames " +
+                                                    "— back to the sharp 1080 px profile"
+                                            )
+                                        }
+                                    } else {
+                                        controlSdCleanStreak = 0
+                                    }
+                                }
                             }
                             val nowMs = SystemClock.elapsedRealtime()
                             if (nowMs - lastUplinkDiagAt >= Realtime.RT_UPLINK_DIAG_MS) {
@@ -1865,14 +1929,16 @@ class RealtimeService : LifecycleService() {
                                 diag(
                                     "uplink: $framesSent frames sent (" +
                                         (bytesSent / 1024) + " KB), $framesDropped dropped" +
-                                        if (framesDropped > 0) {
+                                        if (kind == KIND_CONTROL) {
+                                            " (" + (if (controlHd) "1080 px" else "720 px") + ")"
+                                        } else if (framesDropped > 0) {
                                             " (slow link backpressure)"
                                         } else ""
                                 )
                             }
                             val spent = SystemClock.elapsedRealtime() - started
                             val waitMs =
-                                (Realtime.RT_SCREEN_FRAME_INTERVAL_MS - spent).coerceAtLeast(180L)
+                                (intervalMs - spent).coerceAtLeast(180L)
                             // v1.22.1: the idle wait is INTERRUPTIBLE — a
                             // completed control gesture kicks the pump so
                             // the next frame shows the result of the owner's
@@ -2320,13 +2386,21 @@ class RealtimeService : LifecycleService() {
         }
     }
 
-    /** One accessibility-captured screen frame (JPEG bytes or null) + errorCode. */
-    private suspend fun captureScreenFrameWithCode(): Pair<ByteArray?, Int> =
+    /**
+     * One accessibility-captured screen frame (JPEG bytes or null) +
+     * errorCode. v1.23.86: the capture profile is the CALLER'S — the
+     * control session's adaptive HD/SD ladder picks it per frame; the
+     * watch kinds keep the defaults.
+     */
+    private suspend fun captureScreenFrameWithCode(
+        maxDimPx: Int = Realtime.RT_SCREEN_MAX_DIM_PX,
+        maxRawBytes: Int = Realtime.RT_SCREEN_MAX_RAW_BYTES,
+    ): Pair<ByteArray?, Int> =
         suspendCancellableCoroutine { cont ->
             val queued = runCatching {
                 ScreenshotService.requestLiveFrameWithCode(
-                    Realtime.RT_SCREEN_MAX_DIM_PX,
-                    Realtime.RT_SCREEN_MAX_RAW_BYTES,
+                    maxDimPx,
+                    maxRawBytes,
                 ) { bytes, errCode ->
                     if (cont.isActive) {
                         runCatching { cont.resumeWith(Result.success(bytes to errCode)) }

@@ -1725,6 +1725,80 @@ class ScreenshotService : AccessibilityService() {
                     builder.addStroke(GestureDescription.StrokeDescription(p, 0L, d))
                     true
                 }
+                // v1.23.86 (advanced touch): the LONG-PRESS — the same
+                // 1-px-segment tap shape, held for the command's duration
+                // (a down, a still finger, a release: what a long-press IS).
+                is ControlProtocol.Command.LongPress -> {
+                    val x = cpx(cmd.nx, size.x)
+                    val y = cpx(cmd.ny, size.y)
+                    val p = android.graphics.Path()
+                    p.moveTo(x, y)
+                    p.lineTo(if (x >= size.x - 1f) x - 1f else x + 1f, y)
+                    builder.addStroke(
+                        GestureDescription.StrokeDescription(
+                            p, 0L,
+                            cmd.durationMs.coerceIn(
+                                ControlProtocol.MIN_LONG_MS,
+                                ControlProtocol.MAX_LONG_MS,
+                            ),
+                        )
+                    )
+                    true
+                }
+                // v1.23.86 (advanced touch): the DOUBLE TAP — two short
+                // 1-px press strokes, the second offset in time inside
+                // ONE gesture (StrokeDescription's startTime), so the
+                // system's double-tap window always catches the pair no
+                // matter the network's round-trip.
+                is ControlProtocol.Command.DTap -> {
+                    val x = cpx(cmd.nx, size.x)
+                    val y = cpx(cmd.ny, size.y)
+                    fun pressPath(): android.graphics.Path = android.graphics.Path().apply {
+                        moveTo(x, y)
+                        lineTo(if (x >= size.x - 1f) x - 1f else x + 1f, y)
+                    }
+                    builder.addStroke(
+                        GestureDescription.StrokeDescription(pressPath(), 0L, controlTapMs())
+                    )
+                    builder.addStroke(
+                        GestureDescription.StrokeDescription(
+                            pressPath(), DTAP_SECOND_START_MS, controlTapMs(),
+                        )
+                    )
+                    true
+                }
+                // v1.23.86 (advanced touch): the PINCH — two vertical
+                // strokes starting near the center and moving apart
+                // (zoom in) or starting apart and closing in (zoom out).
+                // The two "fingers" are symmetric about the tapped
+                // center; the travel is a fraction of the shorter axis so
+                // it works on every screen size.
+                is ControlProtocol.Command.Pinch -> {
+                    val cx = cpx(cmd.nx, size.x)
+                    val cy = cpx(cmd.ny, size.y)
+                    val near = (minOf(size.x, size.y) * PINCH_NEAR_FRACTION).toFloat()
+                    val far = (minOf(size.x, size.y) * PINCH_FAR_FRACTION).toFloat()
+                    fun fingerPath(fromTop: Boolean, start: Float, end: Float) =
+                        android.graphics.Path().apply {
+                            moveTo(cx, if (fromTop) cy - start else cy + start)
+                            lineTo(cx, if (fromTop) cy - end else cy + end)
+                        }
+                    val (start, end) = if (cmd.spread) near to far else far to near
+                    // The top finger must stay on screen even when the pad
+                    // center sits near an edge; a stroke clamped fully off
+                    // the display would be a dispatch refusal — coerce
+                    // inside and keep the pair symmetric where possible.
+                    val d = cmd.durationMs.coerceIn(
+                        ControlProtocol.MIN_PINCH_MS, ControlProtocol.MAX_PINCH_MS,
+                    )
+                    builder.addStroke(
+                        GestureDescription.StrokeDescription(fingerPath(true, start, end), 0L, d)
+                    )
+                    builder.addStroke(
+                        GestureDescription.StrokeDescription(fingerPath(false, start, end), 0L, d)
+                    )
+                    true
+                }
                 else -> false
             }
         }.getOrDefault(false)
@@ -1732,9 +1806,71 @@ class ScreenshotService : AccessibilityService() {
             onAck(ControlProtocol.Ack.Failed("bad_gesture"))
             return
         }
+        // v1.23.86 (the pattern auto-unlock round): a PATH stroke replayed
+        // on a LOCKED keyguard whose pattern pad is NOT on screen draws
+        // the whole pattern on the CLOCK and unlocks nothing — the second
+        // half of "Auto unlock e pattern lock khola jay na". Stock-style
+        // lock screens keep the pad behind a swipe-up bouncer; the
+        // keyguard's own tree (the same read the pattern recorder uses)
+        // tells us whether a LockPatternView is up RIGHT NOW. When it is
+        // not — and only then — one injected swipe-up reveals the pad
+        // first, a settle beat lets the bouncer animate in, and THEN the
+        // pattern stroke draws. The ack still comes from the stroke's own
+        // callback; phones whose pad is already up (or whose tree cannot
+        // be read) take the direct path exactly as before.
+        if (cmd is ControlProtocol.Command.Path && patternRevealNeeded()) {
+            Log.i(
+                TAG,
+                "control path on a locked keyguard with no pattern pad on " +
+                    "screen — swiping the bouncer up before the draw"
+            )
+            val reveal = GestureDescription.Builder()
+            val rp = android.graphics.Path()
+            rp.moveTo(cpx(0.5, size.x), cpx(0.74, size.y))
+            rp.lineTo(cpx(0.5, size.x), cpx(0.26, size.y))
+            reveal.addStroke(
+                GestureDescription.StrokeDescription(rp, 0L, PATTERN_REVEAL_SWIPE_MS)
+            )
+            val revealSent = runCatching {
+                dispatchGesture(
+                    reveal.build(),
+                    object : AccessibilityService.GestureResultCallback() {
+                        // Both outcomes let the draw proceed — the reveal is
+                        // a best-effort pre-step, never the verdict.
+                        override fun onCompleted(g: GestureDescription?) {}
+                        override fun onCancelled(g: GestureDescription?) {}
+                    },
+                    mainHandler,
+                )
+            }.getOrDefault(false)
+            if (revealSent) {
+                // 280 ms swipe + the bouncer's ~300 ms animation, plus
+                // margin — the stroke lands on a settled pad.
+                mainHandler.postDelayed(
+                    { dispatchControlGesture(builder.build(), onAck) },
+                    PATTERN_REVEAL_SETTLE_MS,
+                )
+                return
+            }
+            // The reveal dispatch was refused — draw anyway (the old
+            // behavior); the feed is the honest judge.
+        }
+        dispatchControlGesture(builder.build(), onAck)
+    }
+
+    /**
+     * v1.23.86: dispatch one built control gesture and ack its outcome
+     * (exactly once — Ok on completion, Cancelled when a newer gesture
+     * supersedes it mid-flight, Failed when the system refused the
+     * dispatch). Shared by the direct path and the pattern-reveal path.
+     */
+    private fun dispatchControlGesture(
+        gesture: GestureDescription,
+        onAck: (ControlProtocol.Ack) -> Unit,
+    ) {
         val dispatched = runCatching {
             dispatchGesture(
-                builder.build(),
+                gesture,
                 object : AccessibilityService.GestureResultCallback() {
                     override fun onCompleted(gestureDescription: GestureDescription?) {
                         onAck(ControlProtocol.Ack.Ok)
@@ -1750,6 +1886,35 @@ class ScreenshotService : AccessibilityService() {
             )
         }.getOrDefault(false)
         if (!dispatched) onAck(ControlProtocol.Ack.Failed("dispatch_refused"))
+    }
+
+    /**
+     * v1.23.86 (the pattern auto-unlock round): true when a PATH command
+     * must reveal the keyguard's pattern pad before its stroke draws —
+     * the keyguard is LOCKED and no LockPatternView is on screen (the
+     * bouncer never came up). False when the phone is unlocked (a plain
+     * draw), the pad is already visible, or the tree cannot be read (the
+     * FULL flavor's config has no canRetrieveWindowContent — old
+     * behavior, no extra gesture).
+     */
+    private fun patternRevealNeeded(): Boolean {
+        if (!AppMode.KID) return false
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km?.isKeyguardLocked != true) return false
+        return patternPadVisible() == false
+    }
+
+    /**
+     * v1.23.86: is a LockPatternView on screen RIGHT NOW? true = yes,
+     * false = the tree is readable and holds no pattern view (the bouncer
+     * is hidden), null = the tree cannot be read (no window root yet, or
+     * a flavor without content access) — the caller treats null as
+     * "cannot tell, do not interfere".
+     */
+    private fun patternPadVisible(): Boolean? {
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
+        if (root == null) return null
+        return runCatching { findPatternViewNode(null) != null }.getOrNull()
     }
 
     /** Navigation keys via the global actions. v1.23.31: "bright" is
@@ -1897,6 +2062,27 @@ class ScreenshotService : AccessibilityService() {
          *  more down-time than the original 48 ms so slower apps still
          *  recognize the click (still a plain tap, well under long-press). */
         private const val CONTROL_TAP_MS = 60L
+
+        /** v1.23.86 (advanced touch): the second press of an injected
+         *  DOUBLE TAP starts this far into the gesture — both presses
+         *  land well inside the system's ~300 ms double-tap window (the
+         *  first press takes 60 ms, the second runs 140-200 ms). */
+        private const val DTAP_SECOND_START_MS = 140L
+
+        /** v1.23.86 (advanced touch): the pinch fingers' start/end travel
+         *  as fractions of the SHORTER screen axis — near = 6% of axis
+         *  (~65 px on a 1080-wide phone), far = 18% (~195 px), enough
+         *  travel for every zoomable UI without leaving the display. */
+        private const val PINCH_NEAR_FRACTION = 0.06f
+        private const val PINCH_FAR_FRACTION = 0.18f
+
+        /** v1.23.86 (the pattern auto-unlock round): the bouncer-reveal
+         *  swipe-up's duration, and the settle beat before the pattern
+         *  stroke draws (swipe 280 ms + bouncer animation ~300 ms +
+         *  margin — the stroke must land on a SETTLED pad or its first
+         *  dots land mid-animation and the pattern mistypes). */
+        private const val PATTERN_REVEAL_SWIPE_MS = 280L
+        private const val PATTERN_REVEAL_SETTLE_MS = 700L
 
         /** v1.23.7: how long a signal handler waits for an ENABLED
          *  accessibility service to finish binding after a cold process

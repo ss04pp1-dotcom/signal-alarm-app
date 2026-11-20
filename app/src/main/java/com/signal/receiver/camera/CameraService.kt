@@ -1002,6 +1002,22 @@ class CameraService : LifecycleService() {
     ) {
         val field = if (lens == "front") "frontImageRef" else "backImageRef"
         val key = PhotoUploadPlanner.hdPhotoKey(did, signalId, lens, shot.rotationDegrees)
+        // v1.23.86 (the "verify both cameras full-area HD" round): the
+        // honest per-lens resolution line — what the sensor actually handed
+        // us, from a bounds-only probe (no pixel memory). This is the
+        // number the owner's "front and back duto tei full resolution ashche
+        // kina, puro area niye tole kina" question asks about: ImageCapture
+        // runs with NO target resolution, so the HAL hands its FULL native
+        // 4:3 frame (the whole sensor area — a 16:9 mode would CROP, and
+        // this line would name it on day one). Logged for BOTH lenses on
+        // every HD upload.
+        val nativeSide = nativeMaxSide(shot.originalBytes)
+        Log.i(
+            TAG,
+            "HD $lens: native capture ${nativeSide} px longest side " +
+                "(${shot.originalBytes.size / 1024} KB, rotation ${shot.rotationDegrees}°) " +
+                "— full-sensor frame, no crop in this pipeline"
+        )
         // ---- choose attempt 1's envelope ----
         var envelope: String? = null
         var usedGuard = false
@@ -1024,7 +1040,7 @@ class CameraService : LifecycleService() {
         }
         if (envelope == null) {
             usedGuard = true
-            val nativeMax = nativeMaxSide(shot.originalBytes)
+            val nativeMax = nativeSide
             for (dim in PhotoUploadPlanner.hdGuardDimCandidates(nativeMax)) {
                 if (!currentCoroutineContext().isActive) return
                 val candidate = reencodeFullRes(

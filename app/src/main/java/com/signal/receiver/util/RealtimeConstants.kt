@@ -147,6 +147,43 @@ object Realtime {
     const val RT_SCREEN_FRAME_INTERVAL_MS = 550L
     const val RT_SCREEN_MAX_DIM_PX = 720
     const val RT_SCREEN_MAX_RAW_BYTES = 38_000
+
+    // ------------------------------------------- v1.23.86 control HD feed
+    //
+    // "control e screen er resulation onek low... lekha thik vabe bojha
+    // jay na eto kom" — the CONTROL feed is the one place the owner READS
+    // text off the other phone (to know what to tap), and the shared
+    // 720 px / 38 KB watch profile made every label a smear. The control
+    // session now runs its own HD frame profile with an ADAPTIVE ladder:
+    //
+    //  - HD (the default): 1080 px longest side / 96 KB JPEG / 700 ms
+    //    cadence. A 1080x2400 panel lands at 486x1080 — text is legible
+    //    at reading distance; screen content (text on flat backgrounds)
+    //    compresses cleanly, so 96 KB holds the quality loop high where
+    //    the watch profile's 38 KB floor was already crushing it. The
+    //    byte rate (~137 KB/s ≈ 1.1 Mbps) sits under the camera relay
+    //    lane's 3 Mbps ceiling; the 700 ms cadence (vs the watch kinds'
+    //    550 ms) trades ~0.4 fps for the bigger frames.
+    //  - SD (the fallback): exactly the old watch profile (720 px /
+    //    38 KB / 550 ms). The ladder steps down when the link proves it
+    //    cannot carry HD — 3 dropped frames (SCTP backpressure) inside
+    //    the last 12 sends — and steps back up after 12 consecutive
+    //    clean sends, so a weak-link session still steers (just softer)
+    //    and recovers the sharp feed the moment the link allows.
+    //  - The watch kinds (rt_screen / rt_screen_audio) keep the fixed
+    //    720 px profile: they are glance views, not reading surfaces.
+    const val RT_CONTROL_HD_MAX_DIM_PX = 1080
+    const val RT_CONTROL_HD_MAX_RAW_BYTES = 96_000
+    const val RT_CONTROL_HD_FRAME_INTERVAL_MS = 700L
+
+    /** The adaptive ladder's step-down trigger: drops inside the window. */
+    const val RT_CONTROL_HD_DEMOTE_DROPS = 3
+
+    /** The window (in sends) the drop count is judged over. */
+    const val RT_CONTROL_HD_WINDOW_SENDS = 12
+
+    /** The step-back-up trigger: consecutive clean sends at SD. */
+    const val RT_CONTROL_HD_PROMOTE_CLEAN = 12
     /**
      * v1.23.15: after a completed control gesture kicks the screen pump, the
      * result frame may come as soon as this far after the PREVIOUS capture.

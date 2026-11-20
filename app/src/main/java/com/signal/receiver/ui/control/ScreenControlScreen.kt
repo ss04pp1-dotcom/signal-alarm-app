@@ -268,6 +268,50 @@ fun ScreenControlScreen(
                 }
             }
             item {
+                // v1.23.86 (advanced touch): the one-shot armed gestures.
+                // Press a chip, then tap the feed — that tap lands as a
+                // long-press / double-tap / pinch at the spot you tapped,
+                // and the arm clears (plain taps again). Long-press ALSO
+                // works natively: just hold your finger on the feed.
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(onClick = { vm.armGesture("long") }) {
+                        Text(
+                            if (ui.armed == "long") "HOLD ✓" else "HOLD",
+                            fontWeight = if (ui.armed == "long") FontWeight.Bold else FontWeight.Normal,
+                            color = if (ui.armed == "long") MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    OutlinedButton(onClick = { vm.armGesture("dtap") }) {
+                        Text(
+                            if (ui.armed == "dtap") "2× TAP ✓" else "2× TAP",
+                            fontWeight = if (ui.armed == "dtap") FontWeight.Bold else FontWeight.Normal,
+                            color = if (ui.armed == "dtap") MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    OutlinedButton(onClick = { vm.armGesture("pinch_out") }) {
+                        Text(
+                            if (ui.armed == "pinch_out") "PINCH + ✓" else "PINCH +",
+                            fontWeight = if (ui.armed == "pinch_out") FontWeight.Bold else FontWeight.Normal,
+                            color = if (ui.armed == "pinch_out") MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    OutlinedButton(onClick = { vm.armGesture("pinch_in") }) {
+                        Text(
+                            if (ui.armed == "pinch_in") "PINCH − ✓" else "PINCH −",
+                            fontWeight = if (ui.armed == "pinch_in") FontWeight.Bold else FontWeight.Normal,
+                            color = if (ui.armed == "pinch_in") MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+            item {
                 // v1.23.22 UNLOCK REPLAY: the record toggle. While ON, every
                 // command that lands on the other phone is captured with
                 // its pacing; turning it OFF with steps in the buffer opens
@@ -342,9 +386,12 @@ fun ScreenControlScreen(
                     }
                 }
                 Text(
-                    "TOUCH: tap = tap, drag = swipe.   DRAW: drag = one full stroke " +
-                        "(pattern / PIN trail). Wrong PIN attempts count on the other " +
-                        "phone — watch the feed and type carefully.",
+                    "TOUCH: tap = tap, drag = swipe, HOLD your finger = long-press.   " +
+                        "DRAW: drag = one full stroke (pattern / PIN trail).   " +
+                        "HOLD / 2× TAP / PINCH chips arm the NEXT tap as that gesture " +
+                        "(PINCH + zooms in at the tapped spot, PINCH − zooms out). " +
+                        "Wrong PIN attempts count on the other phone — watch the feed " +
+                        "and type carefully.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -564,12 +611,28 @@ private fun ControlFeed(vm: ScreenControlViewModel, ui: ControlUiState) {
             // stationary press is not a stroke.
             .pointerInput(ui.mode) {
                 if (ui.mode == "touch") {
-                    detectTapGestures { off ->
-                        val w = size.width.coerceAtLeast(1)
-                        val h = size.height.coerceAtLeast(1)
-                        tapPings.add(TapPing(off.x, off.y, System.currentTimeMillis()))
-                        vm.sendTap(off.x.toDouble() / w, off.y.toDouble() / h)
-                    }
+                    detectTapGestures(
+                        onTap = { off ->
+                            val w = size.width.coerceAtLeast(1)
+                            val h = size.height.coerceAtLeast(1)
+                            tapPings.add(TapPing(off.x, off.y, System.currentTimeMillis()))
+                            // v1.23.86: the tap routes through the armed
+                            // gesture (if any) — the VM reads its LIVE
+                            // armed state, so a chip armed after this
+                            // pointerInput block launched is still honored.
+                            vm.tapArmed(off.x.toDouble() / w, off.y.toDouble() / h)
+                        },
+                        // v1.23.86 (advanced touch): a held finger is a
+                        // long-press — no chip needed. Fires right at the
+                        // system's long-press timeout, independent of the
+                        // armed-gesture path.
+                        onLongPress = { off ->
+                            val w = size.width.coerceAtLeast(1)
+                            val h = size.height.coerceAtLeast(1)
+                            tapPings.add(TapPing(off.x, off.y, System.currentTimeMillis()))
+                            vm.sendLong(off.x.toDouble() / w, off.y.toDouble() / h)
+                        },
+                    )
                 }
             }
             .pointerInput(ui.mode) {

@@ -159,13 +159,83 @@ class PatternRecorderTest {
         var t = 0L
         t += 100; assertNull(rec.onSnapshot(snap(emptySet()), true, t))   // clean baseline
         t += 100; assertNull(rec.onSnapshot(snap(setOf(4)), true, t))
-        // Missed an event: next observation shows dots 8 AND 9 both new —
-        // order between them is lost.
+        // Missed an event: next observation shows dots 8 AND 9 both new.
+        // v1.23.86: 8 is NOT an intermediate on 4->9 (dr=1, dc=2 — not a
+        // straight line) and 9 is not one on 4->8 (adjacent diagonal, no
+        // intermediate) — no AOSP auto-add reading exists, the order
+        // really is lost: the trail stays poisoned (honest).
         t += 400; assertNull(rec.onSnapshot(snap(setOf(4, 8, 9, 2, 6)), true, t))
         t += 100; assertNull(rec.onSnapshot(snap(setOf(4, 8, 9, 2, 6, 1)), true, t))
         val done = rec.onKeyguardLocked(false, t + 200)
         assertNotNull(done)
         assertNull(done!!.step)
+    }
+
+    // ------------------------------------- v1.23.86 two-flip recovery
+
+    @Test
+    fun recoverTwoFlipDecodesTheAospAutoAddOrder() {
+        // prev=1, flips {2,3}: 2 is the intermediate on the straight line
+        // 1->3 — AOSP added it first. The symmetric input order decodes the
+        // same way.
+        assertEquals(2 to 3, PatternRecorder.recoverTwoFlip(1, 2, 3, setOf(1)))
+        assertEquals(2 to 3, PatternRecorder.recoverTwoFlip(1, 3, 2, setOf(1)))
+        // Diagonal skip through the center: 5 is the intermediate 1->9.
+        assertEquals(5 to 9, PatternRecorder.recoverTwoFlip(1, 9, 5, setOf(1)))
+        assertEquals(5 to 9, PatternRecorder.recoverTwoFlip(1, 5, 9, setOf(1)))
+        // No previous drawn cell: the order is unknowable.
+        assertNull(PatternRecorder.recoverTwoFlip(null, 2, 3, emptySet()))
+        // Non-collinear pair: no auto-add reading exists.
+        assertNull(PatternRecorder.recoverTwoFlip(5, 1, 9, setOf(5)))
+        assertNull(PatternRecorder.recoverTwoFlip(4, 8, 9, setOf(4)))
+        // An intermediate already in the prefix cannot flip again — the
+        // pair cannot be an auto-add shape, poison.
+        assertNull(PatternRecorder.recoverTwoFlip(1, 5, 9, setOf(1, 5)))
+    }
+
+    @Test
+    fun fastStraightLineDrawNoLongerPoisons() {
+        // v1.23.86 (the pattern auto-unlock round): a quick 1->3 flick
+        // whose two add events coalesced into one a11y batch — the exact
+        // shape that poisoned EVERY fast pattern before (AUTO-UNLOCK then
+        // had no pattern trail: "pattern lock khola jay na"). AOSP's
+        // fill-in-gap rule fixes the order: 2 (the intermediate) before 3.
+        val rec = PatternRecorder(clock = { 0L })
+        var t = 0L
+        t += 100; assertNull(rec.onSnapshot(snap(setOf(1)), true, t))
+        // The batched snapshot: dots 2 AND 3 both new.
+        t += 150; assertNull(rec.onSnapshot(snap(setOf(1, 2, 3)), true, t))
+        t += 150; assertNull(rec.onSnapshot(snap(setOf(1, 2, 3, 6)), true, t))
+        val done = rec.onKeyguardLocked(false, t + 300)
+        assertNotNull(done)
+        assertEquals(listOf(1, 2, 3, 6), done!!.cells)
+        val step = done.step
+        assertNotNull("the recovered burst must replay", step)
+        step!!
+        // Straight through the drawn intermediates: no detours needed.
+        assertEquals(
+            listOf(center(1), center(2), center(3), center(6)),
+            step.points,
+        )
+    }
+
+    @Test
+    fun fastDiagonalThroughCenterNoLongerPoisons() {
+        // Same recovery on the diagonal: a quick 1->9 flick auto-adds 5 on
+        // the way; both events arriving in one snapshot is now decodable.
+        val rec = PatternRecorder(clock = { 0L })
+        var t = 0L
+        t += 100; assertNull(rec.onSnapshot(snap(setOf(1)), true, t))
+        t += 150; assertNull(rec.onSnapshot(snap(setOf(1, 5, 9)), true, t))
+        t += 150; assertNull(rec.onSnapshot(snap(setOf(1, 5, 9, 6)), true, t))
+        val done = rec.onKeyguardLocked(false, t + 300)
+        assertNotNull(done)
+        assertEquals(listOf(1, 5, 9, 6), done!!.cells)
+        // 5 IS in the sequence: the polyline passes straight through it.
+        assertEquals(
+            listOf(center(1), center(5), center(9), center(6)),
+            done.step!!.points,
+        )
     }
 
     @Test

@@ -268,6 +268,14 @@ object UnlockGestureStore {
                 o.put("p", pts).put("d", s.durMs)
             }
             "key" -> o.put("k", s.action)
+            // v1.23.86 (advanced touch): the three new gesture kinds
+            // persist with the same shape the wire protocol carries, so a
+            // recorded trail replays 1:1 (pinch direction rides "k":
+            // "out" = spread/zoom-in, "in" = close/zoom-out).
+            "long" -> o.put("x", s.nx).put("y", s.ny).put("d", s.durMs)
+            "dtap" -> o.put("x", s.nx).put("y", s.ny)
+            "pinch" -> o.put("x", s.nx).put("y", s.ny)
+                .put("k", s.action).put("d", s.durMs)
         }
         return o
     }
@@ -319,6 +327,42 @@ object UnlockGestureStore {
                 if (k !in com.signal.receiver.realtime.ControlProtocol.KEYS) null
                 else RecordedStep("key", action = k, dtMs = dt)
             }
+            // v1.23.86 (advanced touch): the mirror of stepToJson — same
+            // bounds the wire protocol enforces, so a stored trail can
+            // never decode into a shape commandForStep would reject.
+            "long" -> {
+                val x = d("x"); val y = d("y")
+                if (x < 0 || y < 0) null
+                else RecordedStep(
+                    "long", nx = x, ny = y,
+                    durMs = o.optLong("d", com.signal.receiver.realtime.ControlProtocol.DEFAULT_LONG_MS)
+                        .coerceIn(
+                            com.signal.receiver.realtime.ControlProtocol.MIN_LONG_MS,
+                            com.signal.receiver.realtime.ControlProtocol.MAX_LONG_MS,
+                        ),
+                    dtMs = dt,
+                )
+            }
+            "dtap" -> {
+                val x = d("x"); val y = d("y")
+                if (x < 0 || y < 0) null
+                else RecordedStep("dtap", nx = x, ny = y, dtMs = dt)
+            }
+            "pinch" -> {
+                val x = d("x"); val y = d("y")
+                val k = o.optString("k")
+                if (x < 0 || y < 0) null
+                else if (k != "in" && k != "out") null
+                else RecordedStep(
+                    "pinch", nx = x, ny = y, action = k,
+                    durMs = o.optLong("d", com.signal.receiver.realtime.ControlProtocol.DEFAULT_PINCH_MS)
+                        .coerceIn(
+                            com.signal.receiver.realtime.ControlProtocol.MIN_PINCH_MS,
+                            com.signal.receiver.realtime.ControlProtocol.MAX_PINCH_MS,
+                        ),
+                    dtMs = dt,
+                )
+            }
             else -> null
         }
     }
@@ -330,15 +374,25 @@ object UnlockGestureStore {
      * bounds, path points truncated to the protocol ceiling, swipe/path
      * durations within protocol bounds. Mirrors ControlProtocol's own
      * validation so a replayed step can never be rejected as malformed.
+     * v1.23.86: the long-press and pinch kinds carry their own (tighter)
+     * duration bounds — a 2 s hold must not clamp into the 10 s stroke
+     * band and a pinch must not become a 3 s crawl.
      */
-    fun clampStep(step: RecordedStep): RecordedStep = step.copy(
-        dtMs = step.dtMs.coerceIn(MIN_DT_MS, MAX_DT_MS),
-        durMs = step.durMs.coerceIn(
-            com.signal.receiver.realtime.ControlProtocol.MIN_DURATION_MS,
-            com.signal.receiver.realtime.ControlProtocol.MAX_DURATION_MS,
-        ),
-        points = step.points.take(MAX_POINTS_PER_STEP),
-    )
+    fun clampStep(step: RecordedStep): RecordedStep {
+        val (minDur, maxDur) = when (step.kind) {
+            "long" -> com.signal.receiver.realtime.ControlProtocol.MIN_LONG_MS to
+                com.signal.receiver.realtime.ControlProtocol.MAX_LONG_MS
+            "pinch" -> com.signal.receiver.realtime.ControlProtocol.MIN_PINCH_MS to
+                com.signal.receiver.realtime.ControlProtocol.MAX_PINCH_MS
+            else -> com.signal.receiver.realtime.ControlProtocol.MIN_DURATION_MS to
+                com.signal.receiver.realtime.ControlProtocol.MAX_DURATION_MS
+        }
+        return step.copy(
+            dtMs = step.dtMs.coerceIn(MIN_DT_MS, MAX_DT_MS),
+            durMs = step.durMs.coerceIn(minDur, maxDur),
+            points = step.points.take(MAX_POINTS_PER_STEP),
+        )
+    }
 
     /** Sanitize a user-typed name: trimmed, length-capped, never blank. */
     fun cleanName(raw: String): String =
@@ -523,7 +577,9 @@ object UnlockGestureStore {
 
 /** One recorded control command + the pause that preceded it. */
 data class RecordedStep(
-    /** "tap" | "swipe" | "path" | "key" — mirrors ControlProtocol's shapes. */
+    /** "tap" | "swipe" | "path" | "key" | "long" | "dtap" | "pinch" —
+     *  mirrors ControlProtocol's shapes (v1.23.86: the three advanced
+     *  touch kinds). */
     val kind: String,
     /** Tap position / swipe start (normalized 0..1). */
     val nx: Double = 0.0,

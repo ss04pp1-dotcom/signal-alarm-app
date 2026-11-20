@@ -1746,8 +1746,67 @@ android {
         //      virtually every BD session rides).
         // Tests: PhotoUploadPlannerTest +5 (guard ladder, A2 cap, verbatim
         // ceiling, HD wake lock), OwnerMediaStoreDeviceIdTest +4 (new).
-        versionCode = 203
-        versionName = "1.23.85"
+        // v1.23.86 (versionCode 204) — THE "pattern auto-unlock + control
+        // round" — the owner's five asks:
+        //   1. "Auto unlock e pattern lock khola jay na" — two real root
+        //      causes, both fixed:
+        //      (a) THE POISONED RECORDER: a quick pattern draw (a straight
+        //          1->3 flick) coalesces its two dot-add events into ONE
+        //          a11y batch; the recorder saw "two new dots, order
+        //          unknowable" and POISONED every such burst — a fast
+        //          drawer left almost NO pattern trail in the store, so
+        //          AUTO-UNLOCK had nothing to replay. AOSP's own
+        //          fill-in-gap rule DETERMINES the order of a two-flip
+        //          burst (the straight line's intermediate is added
+        //          first) — recoverTwoFlip decodes it; 3+ flips and
+        //          non-collinear pairs still poison (honest).
+        //      (b) THE HIDDEN BOUNCER: stock-style lock screens keep the
+        //          pattern pad behind a swipe-up; the replayed stroke drew
+        //          the whole pattern on the CLOCK and unlocked nothing.
+        //          The kid now checks the keyguard tree (the same read
+        //          the recorder uses) before a Path command draws on a
+        //          LOCKED keyguard — no LockPatternView on screen means
+        //          one injected swipe-up reveals the pad first, then the
+        //          stroke draws on a settled pad.
+        //   2. "Front and back duto camera-i high resolution + puro area"
+        //      — VERIFIED against the whole pipeline and pinned with a
+        //      per-lens native-resolution log line: ImageCapture runs
+        //      with NO target resolution (the HAL hands its FULL native
+        //      4:3 sensor frame — no crop anywhere), the preview lane
+        //      downscales aspect-true, the HD lane uploads the ORIGINAL
+        //      bytes verbatim (guard ladder steps 8192->4096 px
+        //      aspect-true), and the owner watcher pulls BOTH lenses'
+        //      refs into the per-device vault (v1.23.85) with honest
+        //      missing-lens verdicts.
+        //   3. "Control e realtime er moto sound bere jay" — the CONTROL
+        //      session's RtAudioRoute.apply now passes volumeFloors=false:
+        //      route + mode ONLY, not one volume write (the v1.23.84
+        //      floors still rescue inaudible lows on the LISTEN kinds).
+        //      A control session changes nothing about the phone's sound.
+        //   4. "Control e screen er resolution onek low, lekha bojha jay
+        //      na" — the control feed leaves the shared 720 px / 38 KB
+        //      watch profile and runs its own ADAPTIVE HD ladder: 1080 px
+        //      / 96 KB / 700 ms by default (text legible — the owner
+        //      READS this feed to know what to tap), stepping down to the
+        //      old profile when the link drops 3 frames in 12 sends and
+        //      back up after 12 clean sends. The watch kinds keep their
+        //      tuned profile.
+        //   5. "Touch kore phone control aro advance koro" — three new
+        //      atomic touch primitives the network could never express
+        //      before: LONG-PRESS (hold 400-2000 ms; native hold on the
+        //      feed OR the HOLD chip), DOUBLE TAP (both presses inside
+        //      ONE gesture — the system's ~300 ms window could never
+        //      catch two relay round-trips), and two-finger PINCH +/-
+        //      (zoom in/out centered on the tapped spot). All three ride
+        //      the ctl: protocol as their own kinds, inject via
+        //      GestureDescription multi-stroke/startTime, record + replay
+        //      through the unlock-trail store 1:1, and the armed-gesture
+        //      chips are ONE-SHOT (fire once, then plain taps again).
+        // Tests: PatternRecorderTest +3 (two-flip recovery), ControlProtocolTest
+        // +5 (long/dtap/pinch parse, reject, builder, commandForStep, store
+        // round-trip).
+        versionCode = 204
+        versionName = "1.23.86"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

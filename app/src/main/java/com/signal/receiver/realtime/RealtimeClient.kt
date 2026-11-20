@@ -1252,12 +1252,21 @@ class RealtimeClient(private val context: Context) {
                 // trampoline-legal), so the owner hears the phone while
                 // driving it. On a pre-v1.22.16 kid there is simply no
                 // audio track to route — the call is harmless.
+                // v1.23.86 (the "control e realtime er moto sound bere
+                // jay" fix): the CONTROL session routes with
+                // volumeFloors=false — NOT ONE volume write. The listen
+                // kinds keep the v1.23.84 audibility floors; control is a
+                // SCREEN session and must never change what the phone
+                // sounds like. (The floors' log line names the shape.)
                 if (kind == RealtimeService.KIND_AUDIO ||
                     kind == RealtimeService.KIND_CAM_AUDIO ||
                     kind == RealtimeService.KIND_SCREEN_AUDIO ||
                     kind == RealtimeService.KIND_CONTROL
                 ) {
-                    RtAudioRoute.apply(context, speakerPref)
+                    RtAudioRoute.apply(
+                        context, speakerPref,
+                        volumeFloors = kind != RealtimeService.KIND_CONTROL,
+                    )
                     routedAudio = true
                 }
 
@@ -1471,7 +1480,14 @@ class RealtimeClient(private val context: Context) {
                         cancelConnectDeadline()
                         // Re-assert the output route at media start — some
                         // ROMs reset routing when the audio unit spins up.
-                        if (routedAudio) RtAudioRoute.apply(context, speakerPref)
+                        // v1.23.86: the CONTROL shape keeps its zero-volume
+                        // guarantee on every re-assert too.
+                        if (routedAudio) {
+                            RtAudioRoute.apply(
+                                context, speakerPref,
+                                volumeFloors = kind != RealtimeService.KIND_CONTROL,
+                            )
+                        }
                         listener?.onPhase("live", "")
                         // v1.15.0: which path actually won (direct vs TURN)
                         // and its measured RTT — the owner's answer to "why
@@ -2153,7 +2169,14 @@ class RealtimeClient(private val context: Context) {
     /** v1.14.0: switch this session's audio output — loud speaker <-> earpiece. */
     fun setLoudspeaker(on: Boolean) {
         speakerPref = on
-        if (routedAudio && !stopped) RtAudioRoute.apply(context, on)
+        // v1.23.86: a CONTROL session's speaker switch stays a pure ROUTE
+        // change — no volume side effects on any path.
+        if (routedAudio && !stopped) {
+            RtAudioRoute.apply(
+                context, on,
+                volumeFloors = kind != RealtimeService.KIND_CONTROL,
+            )
+        }
     }
 
     /**

@@ -33,10 +33,24 @@ import kotlin.math.hypot
  *
  * HONESTY RULES (a wrong replay costs a real failed-attempt on the kid's
  * phone, and this app never guesses):
- *  - A snapshot that shows TWO OR MORE newly-used dots means we missed an
- *    event and the ORDER within it is unknowable — the burst is POISONED
- *    (observed, never replayed). Same for joining a draw already in
- *    progress (first snapshot already has 2+ used dots).
+ *  - A snapshot that shows THREE OR MORE newly-used dots means we missed
+ *    too much and the ORDER within it is unknowable — the burst is
+ *    POISONED (observed, never replayed). Same for joining a draw already
+ *    in progress (first snapshot already has 2+ used dots).
+ *  - v1.23.86 (the pattern auto-unlock round): a snapshot with EXACTLY
+ *    TWO newly-used dots is now RECOVERABLE when the previous drawn cell
+ *    exists — AOSP's own fill-in-gap rule (verified in the same
+ *    android-10.0.0_r41 source as everything else here) adds a straight
+ *    line's intermediate dots BEFORE its endpoint, in that order. So when
+ *    one of the two flips is an intermediate on the straight line from
+ *    the last drawn cell to the other, the order is DETERMINED: the
+ *    intermediate first, the endpoint second. This is the common fast
+ *    straight-line draw (a quick 1→3 flick whose two add events coalesced
+ *    into one a11y batch) — previously EVERY such burst poisoned, a fast
+ *    drawer left almost no pattern trail in the store, and AUTO-UNLOCK
+ *    had nothing to replay ("pattern lock khola jay na"). Two flips with
+ *    NO straight-line reading still poison (the order really is
+ *    unknowable — honest).
  *  - A pattern needs >= 4 cells (Android's own minimum) and every cell's
  *    position; anything less is kept as evidence but builds no step.
  *  - While [UnlockRecorder.controlSessionActive] the recorder discards:
@@ -103,6 +117,30 @@ class PatternRecorder(
         private val DETOUR_DEPTH_LADDER = doubleArrayOf(
             DETOUR_CELL_MULT, 0.70, 0.55, 0.45,
         )
+
+        /**
+         * v1.23.86 (the pattern auto-unlock round): decode a TWO-flip
+         * burst using AOSP's fill-in-gap rule. When the previous drawn
+         * cell [prev] exists and one flip is a straight-line intermediate
+         * between [prev] and the other, AOSP added the intermediate FIRST
+         * — the order is determined, not guessed. Returns the two cells in
+         * draw order, or null when no straight-line reading exists (the
+         * caller poisons honestly — the order really is unknowable).
+         */
+        fun recoverTwoFlip(
+            prev: Int?,
+            a: Int,
+            b: Int,
+            drawnPrefix: Set<Int>,
+        ): Pair<Int, Int>? {
+            if (prev == null) return null
+            // a sits on the straight line prev->b (and is not yet drawn):
+            // AOSP added a while the stroke traveled prev->b, then b.
+            if (a in skippedIntermediates(prev, b, drawnPrefix)) return a to b
+            // Symmetric: b is the intermediate on prev->a.
+            if (b in skippedIntermediates(prev, a, drawnPrefix)) return b to a
+            return null
+        }
 
         /**
          * Extract a dot number (1..9) from a virtual child's text — the
@@ -457,7 +495,28 @@ class PatternRecorder(
                         lastCellAtMs = atMs
                     }
                 }
-                newFlips.size >= 2 -> poisoned = true // missed events: order lost
+                // v1.23.86: TWO flips are decodable when AOSP's auto-add
+                // rule fixes their order off the previous drawn cell (see
+                // [recoverTwoFlip]) — the fast straight-line draw that used
+                // to poison every quick pattern. Both cells share this
+                // snapshot's timestamp (the sub-tick order is exactly what
+                // the rule recovers; the span stays ticker-granular).
+                newFlips.size == 2 -> {
+                    val pair = recoverTwoFlip(
+                        prev = usedCells.keys.lastOrNull(),
+                        a = newFlips[0],
+                        b = newFlips[1],
+                        drawnPrefix = usedCells.keys,
+                    )
+                    if (pair == null) {
+                        poisoned = true // no straight-line reading: order lost
+                    } else {
+                        usedCells[pair.first] = positions[pair.first]!!
+                        usedCells[pair.second] = positions[pair.second]!!
+                        lastCellAtMs = atMs
+                    }
+                }
+                newFlips.size >= 3 -> poisoned = true // missed events: order lost
             }
         }
         prevUsed = used
