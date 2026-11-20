@@ -87,6 +87,13 @@ class CameraService : LifecycleService() {
         private const val PROVIDER_TIMEOUT_MS = 15_000L
         private const val SHOT_TIMEOUT_MS = 10_000L
         private const val MAX_DIM_PX = 1600
+
+        /** v1.23.85: the PREVIEW chain's wake-lock budget (the old inline
+         *  480 s, now named) — the HD ladder re-arms to its own much
+         *  larger budget (PhotoUploadPlanner.HD_WAKELOCK_MS) before it
+         *  starts. */
+        private const val CAPTURE_WAKELOCK_MS = 480_000L
+
         // v1.23.68 (the 2026-11-17 "83 s wait" field report): 330 K -> 240 K.
         // The raw cap is the ONLY knob the kid's uplink time scales with —
         // a ~330 K photo rides the wire as a ~440 K enc3 envelope, and on
@@ -933,6 +940,17 @@ class CameraService : LifecycleService() {
             Log.w(TAG, "HD ladder: no local deviceId — the R2 lane is unreachable, previews stay")
             return
         }
+        // v1.23.85 (the "back camera high resolution ashe na" round): the
+        // HD ladder's worst case is ~920 s (2 lenses x (240+180) s + 4 ref
+        // writes) but the capture chain's wake lock was sized for the
+        // PREVIEW chain (480 s). On a slow link the front HD legitimately
+        // eats 240-420 s of it, the lock expires UNDER the back lens's
+        // upload, doze suspends the CPU mid-transfer, the socket stalls —
+        // and the BACK HD copy (always the second upload) never lands
+        // while the front's smaller envelope did. Re-arm the lock to the
+        // HD budget ([PhotoUploadPlanner.HD_WAKELOCK_MS]) right here, at
+        // the moment the preview chain is provably done.
+        rearmWakeLockForHd()
         front?.takeIf { frontOk }?.let {
             uploadHdLens(app, signalId, "front", it, did)
         }
@@ -943,18 +961,32 @@ class CameraService : LifecycleService() {
     }
 
     /**
-     * v1.23.83 — ONE lens's HD upload, the [uploadPhotoViaBridgeBounded]
-     * ladder discipline on a bigger carrier:
-     *   attempt 1 — the camera's ORIGINAL JPEG bytes, verbatim (zero
-     *     re-encode, zero memory cost, true maximum quality) at
-     *     [PhotoUploadPlanner.HD_PUT_A1_MS]. A 100 MP-class monster that
-     *     would trip the Worker's 25 M-char cap is guard-re-encoded FIRST
-     *     (same full resolution, [PhotoUploadPlanner.HD_GUARD_QUALITY]).
-     *   attempt 2 — a [PhotoUploadPlanner.HD_A2_QUALITY] re-encode of the
-     *     SAME full resolution (the resolution NEVER drops — only the
-     *     quality of a photo the link already proved too fat for) at
-     *     [PhotoUploadPlanner.HD_PUT_A2_MS]. A create-only 409
+     * v1.23.83 — ONE lens's HD upload; v1.23.85 — the honest, memory-safe
+     * ladder for EVERY sensor size (the "back camera high resolution ashe
+     * na" field round: the old same-resolution A2 could never rescue a
+     * 50-108 MP back camera, and the single-shot guard gave up where a
+     * ladder belongs):
+     *   envelope selection (attempt 1's carrier) —
+     *     a) the camera's ORIGINAL JPEG bytes verbatim (zero re-encode,
+     *        true maximum quality) when it is <=
+     *        [PhotoUploadPlanner.HD_VERBATIM_MAX_BYTES] and its envelope
+     *        fits the Worker's cap; monsters skip straight to (b) — a
+     *        12-20 MB original costs a 40-60 MB in-memory chain (an OOM
+     *        the encrypt folds into a silent skip) and no link that
+     *        cannot carry 12 MB in 240 s will carry 20 MB either;
+     *     b) the GUARD LADDER ([PhotoUploadPlanner.hdGuardDimCandidates]):
+     *        full-res [PhotoUploadPlanner.HD_GUARD_QUALITY] re-encode
+     *        first, then 8192/6144/5120/4096 px steps — first envelope
+     *        under the cap wins (the 4096 floor is still 2.56x the
+     *        preview's linear resolution).
+     *   attempt 1 — put the chosen envelope at
+     *     [PhotoUploadPlanner.HD_PUT_A1_MS]. A create-only 409
      *     already_exists folds into success (the MED-01 discipline).
+     *   attempt 2 — on a TIMEOUT the link proved SLOW: a
+     *     [PhotoUploadPlanner.HD_A2_QUALITY] re-encode capped at
+     *     [PhotoUploadPlanner.HD_A2_MAX_DIM_PX] (the RESOLUTION never
+     *     drops for <= 16 MP cameras; monsters land at 4096 px instead
+     *     of never landing at all) at [PhotoUploadPlanner.HD_PUT_A2_MS].
      *   then — the ~60-char ref key lands on the doc: direct write first,
      *     the bridge as the fallback (the RT-D discipline — a dead direct
      *     channel must not orphan an uploaded HD copy).
@@ -970,25 +1002,48 @@ class CameraService : LifecycleService() {
     ) {
         val field = if (lens == "front") "frontImageRef" else "backImageRef"
         val key = PhotoUploadPlanner.hdPhotoKey(did, signalId, lens, shot.rotationDegrees)
-        var envelope = encryptHdEnvelope(shot.originalBytes)
-        if (envelope == null) {
-            Log.w(TAG, "HD $lens: envelope encrypt failed — skipping the HD copy")
-            return
-        }
-        if (PhotoUploadPlanner.hdNeedsGuardReencode(envelope.length)) {
+        // ---- choose attempt 1's envelope ----
+        var envelope: String? = null
+        var usedGuard = false
+        if (shot.originalBytes.size <= PhotoUploadPlanner.HD_VERBATIM_MAX_BYTES) {
+            envelope = encryptHdEnvelope(shot.originalBytes)
+            if (envelope != null && PhotoUploadPlanner.hdNeedsGuardReencode(envelope.length)) {
+                Log.i(
+                    TAG,
+                    "HD $lens: verbatim envelope ${envelope.length} chars over the cap — " +
+                        "the guard ladder"
+                )
+                envelope = null
+            }
+        } else {
             Log.i(
                 TAG,
-                "HD $lens: envelope ${envelope.length} chars over the guard — " +
-                    "re-encoding at ${PhotoUploadPlanner.HD_GUARD_QUALITY} (same resolution)"
+                "HD $lens: original ${shot.originalBytes.size / 1_000_000} MB over the " +
+                    "verbatim ceiling — the guard ladder (memory + slow-link honesty)"
             )
-            val guarded = reencodeFullRes(
-                shot.originalBytes, shot.rotationDegrees, PhotoUploadPlanner.HD_GUARD_QUALITY
-            )?.let { encryptHdEnvelope(it) }
-            if (guarded == null || PhotoUploadPlanner.hdNeedsGuardReencode(guarded.length)) {
-                Log.w(TAG, "HD $lens: still over the R2 cap after the guard — the preview stays")
+        }
+        if (envelope == null) {
+            usedGuard = true
+            val nativeMax = nativeMaxSide(shot.originalBytes)
+            for (dim in PhotoUploadPlanner.hdGuardDimCandidates(nativeMax)) {
+                if (!currentCoroutineContext().isActive) return
+                val candidate = reencodeFullRes(
+                    shot.originalBytes, shot.rotationDegrees,
+                    PhotoUploadPlanner.HD_GUARD_QUALITY, dim,
+                )?.let { encryptHdEnvelope(it) } ?: continue
+                if (!PhotoUploadPlanner.hdNeedsGuardReencode(candidate.length)) {
+                    envelope = candidate
+                    Log.i(TAG, "HD $lens: guard ladder landed at ${dim} px (${candidate.length} chars)")
+                    break
+                }
+            }
+            if (envelope == null) {
+                Log.w(
+                    TAG,
+                    "HD $lens: still over the R2 cap after the whole guard ladder — the preview stays"
+                )
                 return
             }
-            envelope = guarded
         }
         var put = MediaLaneClient.put(app, key, envelope, PhotoUploadPlanner.HD_PUT_A1_MS)
         if (put.isFailure) {
@@ -996,15 +1051,22 @@ class CameraService : LifecycleService() {
             if (!currentCoroutineContext().isActive) return
             Log.w(
                 TAG,
-                "HD $lens: original-bytes upload failed (${put.exceptionOrNull()?.message}) — " +
-                    "quality-drop retry at the same resolution"
+                "HD $lens: upload failed (${put.exceptionOrNull()?.message}) — " +
+                    "rescue retry at ${PhotoUploadPlanner.HD_A2_QUALITY} quality, " +
+                    "capped at ${PhotoUploadPlanner.HD_A2_MAX_DIM_PX} px"
             )
             val reencoded = reencodeFullRes(
-                shot.originalBytes, shot.rotationDegrees, PhotoUploadPlanner.HD_A2_QUALITY
+                shot.originalBytes, shot.rotationDegrees,
+                PhotoUploadPlanner.HD_A2_QUALITY, PhotoUploadPlanner.HD_A2_MAX_DIM_PX,
             )?.let { encryptHdEnvelope(it) }
             if (reencoded != null && reencoded.length < envelope.length) {
                 envelope = reencoded
                 put = MediaLaneClient.put(app, key, envelope, PhotoUploadPlanner.HD_PUT_A2_MS)
+            } else if (reencoded == null && usedGuard) {
+                // The guard already re-encoded once and even the A2 re-encode
+                // failed (OOM-class) — nothing left to try honestly.
+                Log.w(TAG, "HD $lens: A2 re-encode failed after the guard — the preview stays")
+                return
             }
         }
         if (put.isFailure) {
@@ -1041,7 +1103,8 @@ class CameraService : LifecycleService() {
     }
 
     /** v1.23.83 — the HD envelope (enc3 of the raw bytes). Null = crypto
-     *  not ready / failure — the caller skips honestly. */
+     *  not ready / failure (an OOM on a monster payload folds here too —
+     *  runCatching catches Throwable) — the caller's ladder handles it. */
     private suspend fun encryptHdEnvelope(bytes: ByteArray): String? =
         runCatching {
             PayloadCrypto.awaitRealKey()
@@ -1049,18 +1112,40 @@ class CameraService : LifecycleService() {
         }.onFailure { Log.w(TAG, "HD envelope encrypt failed: ${it.message}") }
             .getOrNull()
 
+    /** v1.23.85 — the JPEG's native longest side, bounds-decode only
+     *  (zero pixel memory). 0 when the bytes do not decode. */
+    private fun nativeMaxSide(jpegBytes: ByteArray): Int = try {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)
+        maxOf(opts.outWidth, opts.outHeight)
+    } catch (t: Throwable) {
+        Log.w(TAG, "native side probe failed: ${t.message}")
+        0
+    }
+
     /**
-     * v1.23.83 — the full-RESOLUTION re-encode (decode at native size,
-     * bake the capture-time rotation, compress at [quality]). Used by the
-     * R2 cap guard and the slow-link quality-drop retry — NEVER by the
-     * happy path (attempt 1 uploads the original bytes verbatim). The
-     * OOM catch is the honest boundary: a ~100 MP frame is ~400 MB of
-     * ARGB and some phones simply cannot hold it — null means "keep the
-     * preview", never a crash.
+     * v1.23.83 — the full-RESOLUTION re-encode (decode, bake the
+     * capture-time rotation, compress at [quality]); v1.23.85: the decode
+     * is now SUBSAMPLED to [maxDim] (the [decodeScaled] bounds-first +
+     * inSampleSize discipline the preview has always used). The old
+     * native-size decode of a 100 MP-class monster was a ~400 MB ARGB
+     * allocation — an instant OOM on every phone, which the catch folded
+     * into a silent skip (yet another "back camera HD never lands"
+     * path). At [maxDim] = 4096 the decode peaks around ~110-160 MB
+     * (survivable on 3 GB+ phones; an OOM is still caught honestly as
+     * null and the ladder simply moves on / the preview stays).
+     * Used by the guard ladder and the A2 rescue — NEVER by the verbatim
+     * happy path (attempt 1 uploads the original bytes as-is). Null on
+     * any failure means "keep the preview", never a crash.
      */
-    private fun reencodeFullRes(jpegBytes: ByteArray, rotationDegrees: Int, quality: Int): ByteArray? =
+    private fun reencodeFullRes(
+        jpegBytes: ByteArray,
+        rotationDegrees: Int,
+        quality: Int,
+        maxDim: Int,
+    ): ByteArray? =
         try {
-            val bmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return null
+            val bmp = decodeScaled(jpegBytes, maxDim) ?: return null
             val upright = if (rotationDegrees % 360 != 0) {
                 val m = android.graphics.Matrix().apply {
                     postRotate(rotationDegrees.toFloat())
@@ -1392,13 +1477,31 @@ data class LensShot(
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
         } else 0
 
-    private fun acquireWakeLock() {
+    private fun acquireWakeLock(timeoutMs: Long = CAPTURE_WAKELOCK_MS) {
         if (wakeLock?.isHeld == true) return
         val pm = getSystemService<PowerManager>() ?: return
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "SignalReceiver::CameraService",
-        ).apply { acquire(480_000L) /* v1.23.44 (trio audit CS-1): was 300 s — the worst-case chain (lens ladder ~110 s incl. dim-wake retries + sequential front-then-back uploads, 2 × 45 s × 2 attempts ≈ 180 s) is ~290 s: almost ZERO margin, and on EMUI-class ROMs the tail could doze mid-upload. 480 s holds the whole chain with ~190 s of margin; the normal path still releases early in onDestroy when the service stops. */ }
+        ).apply { acquire(timeoutMs) /* v1.23.44 (trio audit CS-1): was 300 s — the worst-case chain (lens ladder ~110 s incl. dim-wake retries + sequential front-then-back uploads, 2 × 45 s × 2 attempts ≈ 180 s) is ~290 s: almost ZERO margin, and on EMUI-class ROMs the tail could doze mid-upload. 480 s holds the whole chain with ~190 s of margin; the normal path still releases early in onDestroy when the service stops. */ }
+    }
+
+    /**
+     * v1.23.85 (the "back camera high resolution ashe na" round): re-arm
+     * the CPU wake lock to the HD ladder's own budget
+     * ([PhotoUploadPlanner.HD_WAKELOCK_MS], ~= 16.7 min >= the ladder's
+     * ~920 s worst case). Called right before the HD ladder starts — the
+     * preview chain's 480 s lock (sized for the preview ladder alone,
+     * v1.23.44 CS-1) expired mid-BACK-lens-HD on slow links (the front
+     * lens's smaller envelope had already landed), doze suspended the
+     * CPU mid-transfer, the stalled socket burned its whole budget and
+     * the BACK HD copy never arrived. The service is still foreground
+     * (pendingOps holds it) — only the lock's timeout needed the HD size.
+     */
+    private fun rearmWakeLockForHd() {
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+        wakeLock = null
+        acquireWakeLock(PhotoUploadPlanner.HD_WAKELOCK_MS)
     }
 
     private fun releaseWakeLock() {

@@ -1711,8 +1711,43 @@ android {
         //      stream, ONE route, ONE set of keys that visibly works.
         // SenderScreen's two volume notes now tell the truth. No schema, no
         // wire, no worker change — pure owner-side playback policy.
-        versionCode = 202
-        versionName = "1.23.84"
+        // v1.23.85 (versionCode 203) — THE "back camera high resolution
+        // ashe na" + "device change korle photo delete hoya jay" round.
+        // The owner's three asks, verified against the code:
+        //   1. "Kid er alarm er sound kintu jor kore full korbe" —
+        //      CONFIRMED INTACT: AlarmAudioManager still forces STREAM_ALARM
+        //      to MAX on every alarm (the v1.23.55 owner rule, restored on
+        //      stop); the v1.23.84 volume round never touched that lane.
+        //   2. Back-camera HD photos never landing on one phone while the
+        //      app said they would — three real root causes fixed on the
+        //      kid side: (a) the camera service's 480 s wake lock was sized
+        //      for the PREVIEW chain and expired mid-BACK-lens HD upload on
+        //      slow links (doze stalled the socket) — the lock now re-arms
+        //      to the HD ladder's own ~16.7 min budget; (b) the A2 retry
+        //      re-encoded at the SAME resolution, so 50-108 MP back sensors
+        //      (6-15 MB JPEGs) could never fit a BD uplink — A2 now caps
+        //      at 4096 px (still 2.56x the preview's linear resolution);
+        //      (c) the guard path single-shot + native-size decode (a ~400
+        //      MB ARGB OOM on 100 MP sensors, folded into a silent skip) —
+        //      now a memory-safe subsampled dimension LADDER
+        //      (native/8192/6144/5120/4096) plus a 12 MB verbatim ceiling
+        //      that skips the doomed encrypt outright. Owner side: the HD
+        //      watcher's silent retire now posts the honest "could not be
+        //      uploaded — that phone's internet was too slow" note.
+        //   3. Device change deleted the photos: the owner's photo vault
+        //      was ONE global pair — a capture from device B replaced
+        //      device A's saved photos and the F-10 switch clear emptied
+        //      the screen. Photos are now PER-DEVICE slots
+        //      (front_<did>/back_<did>), hydrated on every target change
+        //      with a one-time legacy migration; captures, HD pulls and
+        //      recoveries all save into the capturing phone's own slot.
+        //      Plus the realtime relay video ceiling 2 -> 3 Mbps ("realtime
+        //      er resolution clear ta deikho" — the TURN relay is the path
+        //      virtually every BD session rides).
+        // Tests: PhotoUploadPlannerTest +5 (guard ladder, A2 cap, verbatim
+        // ceiling, HD wake lock), OwnerMediaStoreDeviceIdTest +4 (new).
+        versionCode = 203
+        versionName = "1.23.85"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -123,10 +123,46 @@ object PhotoUploadPlanner {
     /** The ref-field write budget (a ~60-char string; 20 s is generous). */
     const val HD_REF_WRITE_MS = 20_000L
 
-    /** The re-encode quality of HD attempt 2. The RESOLUTION never drops —
-     * only the JPEG quality of a photo that already proved too fat for the
-     * link at its camera-native quality. */
+    /** The re-encode quality of HD attempt 2. The RESOLUTION never drops
+     * below what the camera gave (capped at [HD_A2_MAX_DIM_PX] only for
+     * 16 MP+ monsters — v1.23.85) — only the JPEG quality of a photo that
+     * already proved too fat for the link at its camera-native quality. */
     const val HD_A2_QUALITY = 85
+
+    /** v1.23.85 (the "back camera high resolution ashe na" round): the
+     * A2 rescue re-encode's RESOLUTION CEILING — 4096 px on the longest
+     * side. WHY: the v1.23.83 A2 re-encoded at the SAME resolution, so a
+     * 50-108 MP back camera (a 6-15 MB JPEG) was still a 4-10 MB envelope
+     * after the quality drop — on a BD 4G uplink that burns the whole
+     * 180 s A2 budget and the HD copy NEVER lands (the exact field
+     * report: the front camera's smaller JPEG arrives, the back camera's
+     * monster does not, while the owner was told "full-resolution copies
+     * upload in the background"). 4096 px is still 2.56x the preview's
+     * 1600 px LINEAR resolution (6.5x the pixel count) — a genuinely
+     * clear photo that actually ARRIVES beats a full-sensor photo that
+     * never does. Cameras at or below 4096 px (every phone <= 16 MP 4:3)
+     * are untouched by the cap. */
+    const val HD_A2_MAX_DIM_PX = 4096
+
+    /** v1.23.85: the verbatim-attempt byte ceiling. Above this the original
+     * JPEG is never even encrypted-verbatim: a 12-20 MB monster (100 MP+
+     * sensors) costs a ~40-60 MB in-memory envelope chain (AES ct + base64
+     * String) — an OOM risk on 2-3 GB kid phones (the encrypt's runCatching
+     * folds an OOM into "skipping the HD copy", another silent never-lands
+     * path) — and no uplink that could not carry a 12 MB envelope in 240 s
+     * is going to carry a 20 MB one. The guard ladder below takes it from
+     * the top instead. 12 MB ~= a 40-50 MP JPEG — every normal camera keeps
+     * the verbatim happy path. */
+    const val HD_VERBATIM_MAX_BYTES = 12_000_000
+
+    /** v1.23.85: the CPU wake-lock budget for the whole HD ladder (2 lenses
+     * x (240 s + 180 s) + 4 ref writes ~= 920 s worst case + margin). The
+     * capture chain's own 480 s lock expired mid-back-HD on slow links —
+     * doze suspended the CPU mid-transfer, the socket stalled, and the
+     * BACK lens (always the second upload) died while the front's smaller
+     * envelope had already landed. Re-armed to this budget right before
+     * the ladder starts (CameraService.rearmWakeLockForHd). */
+    const val HD_WAKELOCK_MS = 1_000_000L
 
     /** The guard-path re-encode quality for monsters: a 100 MP-class JPEG
      * can exceed the Worker's 25 M-char envelope cap on its own; decode +
@@ -342,4 +378,31 @@ object PhotoUploadPlanner {
      */
     fun hdNeedsGuardReencode(envelopeChars: Int): Boolean =
         envelopeChars >= HD_ENVELOPE_MAX_CHARS
+
+    /**
+     * PURE (v1.23.85) — the guard path's DIMENSION LADDER, longest-side
+     * candidates in DESCENDING order for a sensor whose native longest
+     * side is [nativeMaxSide]: the native size first (full pixel count,
+     * zero downscale), then the 8192 / 6144 / 5120 / 4096 steps (each
+     * roughly a third of the area of the one above — a JPEG that could
+     * not fit the 20 M-char envelope one step up virtually always fits
+     * one step down). The first candidate whose re-encoded envelope fits
+     * under [HD_ENVELOPE_MAX_CHARS] wins; a non-positive / unparseable
+     * native falls back to the fixed steps so the ladder always has a
+     * rung to try. The 4096 floor mirrors [HD_A2_MAX_DIM_PX]: below it
+     * the HD copy stops being meaningfully higher-resolution than the
+     * preview and an honest skip ("the preview stays") beats a lie.
+     */
+    fun hdGuardDimCandidates(nativeMaxSide: Int): List<Int> {
+        val steps = listOf(8192, 6144, 5120, 4096)
+        // Unknown / unparseable native: the fixed steps remain as genuine
+        // reduction rungs (decodeScaled caps whatever the real size is).
+        if (nativeMaxSide <= 0) return steps
+        // Known native: the native size first, then only the steps BELOW
+        // it (a rung above the sensor decodes to the identical picture —
+        // decodeScaled never upscales — and would only burn a re-encode).
+        return (listOf(nativeMaxSide) + steps.filter { it < nativeMaxSide })
+            .distinct()
+            .sortedDescending()
+    }
 }

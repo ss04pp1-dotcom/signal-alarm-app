@@ -418,4 +418,74 @@ class PhotoUploadPlannerTest {
             4 * PhotoUploadPlanner.HD_REF_WRITE_MS
         assertTrue(PhotoUploadPlanner.HD_OWNER_WATCH_MS >= kidWorst)
     }
+
+    // ------------------------------------------------------------------
+    // v1.23.85 (the "back camera high resolution ashe na" round)
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `HD guard ladder - native first, only smaller steps, descending and deduped`() {
+        // A 108 MP-class sensor (12000 px long side): every rung available.
+        assertEquals(
+            listOf(12000, 8192, 6144, 5120, 4096),
+            PhotoUploadPlanner.hdGuardDimCandidates(12000),
+        )
+        // A 16 MP 4:3 sensor (4000 px): the native alone — every fixed step
+        // is at or above the sensor, and a rung above it would only burn a
+        // re-encode of the identical picture.
+        assertEquals(
+            listOf(4000),
+            PhotoUploadPlanner.hdGuardDimCandidates(4000),
+        )
+        // A rung exactly equal to a step dedupes (8192 native).
+        assertEquals(
+            listOf(8192, 6144, 5120, 4096),
+            PhotoUploadPlanner.hdGuardDimCandidates(8192),
+        )
+        // A 5000 px sensor: native plus the one step below it.
+        assertEquals(
+            listOf(5000, 4096),
+            PhotoUploadPlanner.hdGuardDimCandidates(5000),
+        )
+    }
+
+    @Test
+    fun `HD guard ladder - unparseable native falls back to the fixed steps`() {
+        assertEquals(
+            listOf(8192, 6144, 5120, 4096),
+            PhotoUploadPlanner.hdGuardDimCandidates(0),
+        )
+    }
+
+    @Test
+    fun `HD A2 cap - still far above the preview, at the promised 4096`() {
+        // The rescue ceiling must stay a real HD step up from the 1600 px
+        // preview (>= 2.5x linear) and is pinned exactly at 4096 — the
+        // number the v1.23.85 field round promised the owner.
+        assertEquals(4096, PhotoUploadPlanner.HD_A2_MAX_DIM_PX)
+        assertTrue(PhotoUploadPlanner.HD_A2_MAX_DIM_PX > 1600 * 5 / 2)
+    }
+
+    @Test
+    fun `HD verbatim ceiling - a max-size original can never trip the cap`() {
+        // base64 inflates by 4/3: the largest original we still encrypt
+        // verbatim (12 MB) must stay under the 20 M-char guard boundary,
+        // or the verbatim path would build an envelope the guard then has
+        // to throw away.
+        val maxVerbatimEnvelopeChars = PhotoUploadPlanner.HD_VERBATIM_MAX_BYTES * 4 / 3
+        assertTrue(maxVerbatimEnvelopeChars < PhotoUploadPlanner.HD_ENVELOPE_MAX_CHARS)
+        // And it must generously cover a normal camera's JPEG (a 12-50 MP
+        // phone photo is 2-10 MB) so the happy path stays verbatim.
+        assertTrue(PhotoUploadPlanner.HD_VERBATIM_MAX_BYTES >= 10_000_000)
+    }
+
+    @Test
+    fun `HD wake lock - covers the kid's worst-case two-lens ladder`() {
+        // The v1.23.85 doze fix: the re-armed lock must outlast the whole
+        // ladder (the same inequality the owner's watcher ceiling holds),
+        // or the CPU can suspend mid-back-lens upload on a slow link.
+        val kidWorst = 2 * (PhotoUploadPlanner.HD_PUT_A1_MS + PhotoUploadPlanner.HD_PUT_A2_MS) +
+            4 * PhotoUploadPlanner.HD_REF_WRITE_MS
+        assertTrue(PhotoUploadPlanner.HD_WAKELOCK_MS >= kidWorst)
+    }
 }

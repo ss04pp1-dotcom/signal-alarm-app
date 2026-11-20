@@ -1913,6 +1913,17 @@ class RealtimeEngine(
      * encodings list can be empty (Unified Plan fills it at the m-line);
      * the CONNECTED retry is guaranteed to see it, which is why the retry
      * exists.
+     *
+     * v1.23.85 (the "realtime er resolution clear ta deikho" round): the
+     * relay ceiling rises 2 -> 3 Mbps. BD-NAT sends virtually every
+     * session through the TURN relay, so the 2 Mbps relay cap was the
+     * ceiling the owner's live camera actually lived under — at 1280x960
+     * / 1600x1200 capture it read as "not clear". 3 Mbps is +50% detail
+     * headroom (a visibly sharper 960p-class picture); the quota math
+     * stays comfortable (3 Mbps ~= 1.35 GB/h vs the TURN allocation's
+     * monthly headroom — the monitoring app's real usage is a few hours
+     * a day at most). The floor stays 250 kbps: a weak link still sheds
+     * pixels to stay SMOOTH, exactly the v1.22.20 promise.
      */
     private fun applyPreferFramerate() {
         val p = pc ?: return
@@ -1927,11 +1938,12 @@ class RealtimeEngine(
                 val enc = params.encodings.firstOrNull()
                 if (enc != null) {
                     enc.minBitrateBps = 250_000
-                    // v1.22.21: relay-aware ceiling — 2 Mbps while a TURN
-                    // allocation carries the bytes (quota is billed per
-                    // GB), the full 5 Mbps on a direct path.
+                    // v1.22.21: relay-aware ceiling; v1.23.85: the relay leg
+                    // rises 2 -> 3 Mbps ("realtime er resolution clear ta
+                    // deikho" — the relay IS the path almost every BD session
+                    // rides, so it owned the picture's sharpness ceiling).
                     enc.maxBitrateBps =
-                        if (relayingNow == true) 2_000_000 else 5_000_000
+                        if (relayingNow == true) 3_000_000 else 5_000_000
                 }
                 if (!sender.setParameters(params)) {
                     Log.w(TAG, "degradationPreference not accepted yet (will retry on CONNECTED)")

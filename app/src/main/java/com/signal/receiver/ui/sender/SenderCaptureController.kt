@@ -351,7 +351,11 @@ internal class SenderCaptureController(
                 // (H-08), so it can safely run concurrently off the critical
                 // path; the next capture's sweep and the 26 h TTL cron still
                 // clean up anything it misses.
-                observeSnapshotResult(signalId)
+                // v1.23.85: the observers + the HD watcher now carry the
+                // FROZEN request target — every save lands in THAT kid
+                // device's own photo slot (the per-device vault round:
+                // "device change korle photo delete hoya jay").
+                observeSnapshotResult(signalId, requestTarget)
                 // v1.23.83 (the full-resolution photo round): arm the HD
                 // watcher when the target kid speaks the HD lane (its
                 // version gates the whole feature — an old kid never
@@ -359,7 +363,7 @@ internal class SenderCaptureController(
                 val kidVersion = readState().devices
                     .firstOrNull { it.deviceId == requestTarget }?.appVersion
                 hdFollowExpected = PhotoUploadPlanner.kidSupportsHdPhotos(kidVersion)
-                if (hdFollowExpected) startHdWatcher(signalId)
+                if (hdFollowExpected) startHdWatcher(signalId, requestTarget)
                 scope.launch {
                     runCatching {
                         app.firestoreRepository.clearPreviousImages(
@@ -380,7 +384,7 @@ internal class SenderCaptureController(
         }
     }
 
-    private fun observeSnapshotResult(signalId: String) {
+    private fun observeSnapshotResult(signalId: String, deviceForSave: String) {
         // v1.19.7 REWRITE — the old observer killed itself (AND wiped the
         // cloud copy) the moment the FIRST photo arrived. Since v1.19.3
         // the kid uploads front and back as TWO SEPARATE writes (front
@@ -521,7 +525,9 @@ internal class SenderCaptureController(
                     // cloud copy (falls through to the honest
                     // "could not be decoded" branch below).
                     decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { f ->
-                        if (OwnerMediaStore.saveFront(app, f)) {
+                        // v1.23.85: the save lands in the CAPTURING kid
+                        // device's own slot (the per-device vault).
+                        if (OwnerMediaStore.saveFront(app, deviceForSave, f)) {
                             frontBytes = f
                             frontSaved.set(true)
                         } else saveFailed = true
@@ -529,7 +535,7 @@ internal class SenderCaptureController(
                 }
                 if (!backSaved.get()) back?.let { raw ->
                     decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { b ->
-                        if (OwnerMediaStore.saveBack(app, b)) {
+                        if (OwnerMediaStore.saveBack(app, deviceForSave, b)) {
                             backBytes = b
                             backSaved.set(true)
                         } else saveFailed = true
@@ -870,8 +876,12 @@ internal class SenderCaptureController(
     /**
      * Arm the HD watcher for [signalId]. Cancels any previous watcher
      * (a newer capture owns the HD slots now — the L-17/privacy rule).
+     * v1.23.85: [deviceForSave] is the capture's FROZEN request target —
+     * each pulled HD copy saves into THAT kid device's own photo slot
+     * (the per-device vault), so a late copy can never write over
+     * another phone's photos even on disk.
      */
-    private fun startHdWatcher(signalId: String) {
+    private fun startHdWatcher(signalId: String, deviceForSave: String) {
         hdWatchJob?.cancel()
         hdOwnerSignalId.set(signalId)
         hdWatchJob = app.appScope.launch {
@@ -887,10 +897,10 @@ internal class SenderCaptureController(
                             return@collect
                         }
                         refs["frontRef"]?.takeIf { !frontDone.get() }?.let {
-                            pullHdCopy(signalId, it, "front", frontDone)
+                            pullHdCopy(signalId, it, "front", frontDone, deviceForSave)
                         }
                         refs["backRef"]?.takeIf { !backDone.get() }?.let {
-                            pullHdCopy(signalId, it, "back", backDone)
+                            pullHdCopy(signalId, it, "back", backDone, deviceForSave)
                         }
                     }
                 }.onFailure {
@@ -903,6 +913,37 @@ internal class SenderCaptureController(
                 "HD watcher retired for $signalId " +
                     "(front=${frontDone.get()}, back=${backDone.get()})"
             )
+            // v1.23.85 (the "kintu bole je ashse" honesty round): the
+            // ceiling expired with a lens still missing — the owner was
+            // PROMISED "full-resolution copies upload in the background",
+            // and the old retire was a silent log line, so the missing
+            // copy read as still-coming forever. Say the honest verdict
+            // instead — but ONLY while this capture still owns the slots
+            // and the screen is quiet (a newer capture, a target switch or
+            // an in-flight attempt owns the result line now).
+            if (hdOwnerSignalId.get() == signalId &&
+                (!frontDone.get() || !backDone.get())
+            ) {
+                val s = readState()
+                val quiet = !s.sending && !s.isTakingSnapshot &&
+                    !s.isTakingScreenshot && !s.isRecordingAudio
+                if (quiet) {
+                    val missing = listOfNotNull(
+                        if (!frontDone.get()) "front" else null,
+                        if (!backDone.get()) "back" else null,
+                    )
+                    val plural = missing.size > 1
+                    updateState {
+                        it.copy(
+                            resultText = "The full-resolution ${missing.joinToString(" and ")} " +
+                                "photo${if (plural) "s" else ""} could not be uploaded — that " +
+                                "phone's internet was too slow or dropped. The " +
+                                "standard-resolution cop${if (plural) "ies" else "y"} " +
+                                "stay${if (plural) "" else "s"} saved."
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -911,12 +952,15 @@ internal class SenderCaptureController(
      * [latch] latches ONLY on a successful decode+save path — a failed
      * pull (missing object / decode failure) leaves it open so the next
      * doc change (typically the OTHER lens's ref write) retries honestly.
+     * v1.23.85: [deviceForSave] targets the capturing kid device's own
+     * photo slot (the per-device vault).
      */
     private suspend fun pullHdCopy(
         signalId: String,
         key: String,
         lens: String,
         latch: AtomicBoolean,
+        deviceForSave: String,
     ) {
         Log.i("CaptureCtrl", "HD $lens copy announced — pulling from the media lane")
         val envelope = MediaLaneClient.get(app, key) ?: run {
@@ -938,8 +982,8 @@ internal class SenderCaptureController(
         // gallery — the original JPEG's EXIF is not honored uniformly).
         val rotation = (PhotoUploadPlanner.hdRotationFromKey(key) ?: 0) % 360
         val upright = if (rotation != 0) rotateImageBytes(bytes, rotation) ?: bytes else bytes
-        val saved = if (lens == "front") OwnerMediaStore.saveFront(app, upright)
-        else OwnerMediaStore.saveBack(app, upright)
+        val saved = if (lens == "front") OwnerMediaStore.saveFront(app, deviceForSave, upright)
+        else OwnerMediaStore.saveBack(app, deviceForSave, upright)
         if (!saved) {
             Log.w("CaptureCtrl", "HD $lens could not be saved locally — the preview copy stays")
             return
@@ -1510,7 +1554,7 @@ internal class SenderCaptureController(
                 var savedAny = false
                 pending.fields["frontImageBase64"]?.let { raw ->
                     decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { bytes ->
-                        if (OwnerMediaStore.saveFront(app, bytes)) {
+                        if (OwnerMediaStore.saveFront(app, deviceId, bytes)) {
                             savedAny = true
                             showRecoveredMedia { it.copy(frontImageBase64 = toPlainBase64(bytes)) }
                         }
@@ -1518,7 +1562,7 @@ internal class SenderCaptureController(
                 }
                 pending.fields["backImageBase64"]?.let { raw ->
                     decodePayloadWithKeyRetry(raw)?.takeIf { plausibleImageBytes(it) }?.let { bytes ->
-                        if (OwnerMediaStore.saveBack(app, bytes)) {
+                        if (OwnerMediaStore.saveBack(app, deviceId, bytes)) {
                             savedAny = true
                             showRecoveredMedia { it.copy(backImageBase64 = toPlainBase64(bytes)) }
                         }
@@ -1554,8 +1598,8 @@ internal class SenderCaptureController(
                             ?.takeIf { plausibleImageBytes(it) } ?: return@let
                         val rotation = (PhotoUploadPlanner.hdRotationFromKey(key) ?: 0) % 360
                         val upright = if (rotation != 0) rotateImageBytes(bytes, rotation) ?: bytes else bytes
-                        val saved = if (lens == "front") OwnerMediaStore.saveFront(app, upright)
-                        else OwnerMediaStore.saveBack(app, upright)
+                        val saved = if (lens == "front") OwnerMediaStore.saveFront(app, deviceId, upright)
+                        else OwnerMediaStore.saveBack(app, deviceId, upright)
                         if (saved) {
                             runCatching { MediaLaneClient.delete(app, key) }
                             showRecoveredMedia {
@@ -1674,5 +1718,43 @@ internal class SenderCaptureController(
                 android.util.Log.w("SenderViewModel", "all-keys refresh deferred: ${it.message}")
             }
         return PayloadCrypto.decodePayload(payload)
+    }
+
+    /**
+     * v1.23.85 (the "device change korle photo delete hoya jay" round):
+     * hydrate ONE kid device's saved photos into the UI. Called on every
+     * target change (the ViewModel's target collect) — the F-10 switch
+     * clear emptied the screen, and this is what puts the NEWLY picked
+     * phone's OWN photos back. The legacy global files migrate into the
+     * first non-own device's slots exactly once
+     * ([OwnerMediaStore.migrateLegacyPhotos]). Quiet by the same rule as
+     * [showRecoveredMedia]: never clobbers an in-flight attempt, and the
+     * write only lands while the picked target still IS this device (a
+     * rapid A→B→A switch must not paint A's photos under B's selection).
+     */
+    fun hydrateDevicePhotos(deviceId: String) {
+        if (deviceId.isBlank()) return
+        scope.launch(Dispatchers.IO) {
+            // The own-phone entry never captures — skip it entirely so
+            // the one-time legacy migration never strands the old global
+            // photo in a slot no picker path ever shows.
+            if (deviceId == readState().ownDeviceId) return@launch
+            runCatching { OwnerMediaStore.migrateLegacyPhotos(app, deviceId) }
+            val front = OwnerMediaStore.readFrontBase64(app, deviceId)
+            val back = OwnerMediaStore.readBackBase64(app, deviceId)
+            if (front == null && back == null) return@launch
+            if (readState().targetDeviceId != deviceId) return@launch
+            val s = readState()
+            if (s.sending || s.isTakingSnapshot || s.isTakingScreenshot || s.isRecordingAudio) {
+                return@launch
+            }
+            updateState { cur ->
+                if (readState().targetDeviceId != deviceId) cur
+                else cur.copy(
+                    frontImageBase64 = front ?: cur.frontImageBase64,
+                    backImageBase64 = back ?: cur.backImageBase64,
+                )
+            }
+        }
     }
 }

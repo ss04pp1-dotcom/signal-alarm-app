@@ -157,20 +157,23 @@ init {
             }
         }
 
-        // OWNER MEDIA VAULT: hydrate the locally saved LATEST audio / photos /
+        // OWNER MEDIA VAULT: hydrate the locally saved LATEST audio /
         // screenshot into the UI so they survive app restarts. The cloud copy
         // of every payload is wiped right after it is received, so this
         // phone's files are the ONLY copy that exists.
+        // v1.23.85 (the per-device photo vault round): photos NO LONGER
+        // hydrate from the old global pair here — each kid device's photos
+        // live in their own slots and hydrate from the target collect below
+        // ("hydrateDevicePhotos"), which fires for the initial target and
+        // every switch with the RIGHT device id (the old global read would
+        // have painted the last capture of ANY phone under whatever device
+        // the picker opened on).
         viewModelScope.launch(Dispatchers.IO) {
             val audio = OwnerMediaStore.readAudioBase64(app)
-            val front = OwnerMediaStore.readFrontBase64(app)
-            val back = OwnerMediaStore.readBackBase64(app)
             val shot = OwnerMediaStore.readScreenshotBase64(app)
-            if (audio != null || front != null || back != null || shot != null) {
+            if (audio != null || shot != null) {
                 _ui.update { it.copy(
                     audioBase64 = audio ?: _ui.value.audioBase64,
-                    frontImageBase64 = front ?: _ui.value.frontImageBase64,
-                    backImageBase64 = back ?: _ui.value.backImageBase64,
                     screenshotBase64 = shot ?: _ui.value.screenshotBase64,
                 ) }
             }
@@ -1054,7 +1057,16 @@ init {
     init {
         viewModelScope.launch {
             ui.map { it.targetDeviceId }.distinctUntilChanged().collect { deviceId ->
-                if (deviceId.isNotBlank()) capture.recoverPendingCaptureResults(deviceId)
+                if (deviceId.isNotBlank()) {
+                    // v1.23.85: the per-device photo vault — put the newly
+                    // picked phone's OWN saved photos on screen first, then
+                    // the pending-recovery pass overlays anything still
+                    // unconsumed in the cloud (the recovery's saves land in
+                    // the same per-device slots and its UI write is the
+                    // fresher verdict when both have something).
+                    capture.hydrateDevicePhotos(deviceId)
+                    capture.recoverPendingCaptureResults(deviceId)
+                }
             }
         }
     }
