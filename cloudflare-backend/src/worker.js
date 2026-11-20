@@ -3443,11 +3443,20 @@ const DEV_BRIDGE_WINDOW_MS = 5 * 60 * 1000;
 const DEV_BRIDGE_LOC_LIMIT = 60; // per 5 min per did, locEnc-carrying calls only
 
 /** The kid-writable signal-result STRING fields with their rules caps
- * (mediaFieldsBounded, kid-aware-8/10 — strictly less-than). */
+ * (mediaFieldsBounded, kid-aware-8/10 — strictly less-than).
+ * v1.23.83 (the full-resolution photo round): frontImageRef /
+ * backImageRef — the ~60-char R2 object keys of the HD photo copies
+ * ("<did>/<signalId>/hd-<lens>-r<deg>"). The payload itself rides the
+ * R2 media lane (25 M-char ceiling there); these fields are the pointer
+ * the owner's HD watcher reads off the doc. Same shape as the chunk-doc
+ * data caps: small strings, strictly less-than, kid-writable on its own
+ * command docs only. */
 const SIG_BRIDGE_STR = {
   screenshotBase64: 900000,
   frontImageBase64: 900000,
   backImageBase64: 900000,
+  frontImageRef: 220,
+  backImageRef: 220,
   audioBase64: 900000,
   usageReport: 900000,
   callsReport: 900000,

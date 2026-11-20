@@ -87,6 +87,66 @@ object PhotoUploadPlanner {
      *  snappy and ~0.56x the area is always enough from <= 240 KB). */
     const val SHRINK_DOWNSCALE_FACTOR = 0.75f
 
+    // =========================================================================
+    // v1.23.83 (the "full-resolution photo" round) — THE HD LANE CONSTANTS.
+    //
+    // THE OWNER'S ASK (2026-11-20): the front/back camera photos were being
+    // downscaled to 1600 px and ~240 KB. That diet exists for ONE reason:
+    // the preview photo rides the Firestore COMMAND DOC, and two lenses +
+    // the signal fields must fit the 1 MiB document cap. That ceiling can
+    // never hold a real 12 MP JPEG (3-5 MB) — so the HD copy rides a
+    // DIFFERENT carrier: the Worker's R2 media lane (MEDIA_MAX_BODY_CHARS
+    // = 25 M chars ≈ 18.7 MB binary per object, free tier, quota-free),
+    // and the doc only ever carries a ~60-char REFERENCE key. The preview
+    // (fast, small, old-app compatible) still lands exactly as before; the
+    // HD original uploads right after it and REPLACES the saved copy on
+    // the owner's phone when it arrives.
+    // =========================================================================
+
+    /** First kid version that uploads HD photo copies to R2. The owner only
+     * arms the HD watcher when the TARGET device's doc reports >= this —
+     * an old kid never writes refs and the watcher would be a wasted
+     * listener (the FileTransfer.R2_MIN_KID_VERSION gate discipline). */
+    const val HD_MIN_KID_VERSION = "1.23.83"
+
+    /** HD attempt 1 (the camera's ORIGINAL JPEG bytes, verbatim) whole-call
+     * transport ceiling. A ~3-5 MB envelope on a ~200 kbps BD 4G uplink
+     * legitimately needs 2-4 minutes; 240 s covers every link the small
+     * photo's own 60 s ladder could carry ~440 KB through. */
+    const val HD_PUT_A1_MS = 240_000L
+
+    /** HD attempt 2 (a quality-85 re-encode of the SAME full resolution)
+     * ceiling — smaller bytes, tighter budget; a slower link than this
+     * keeps the preview (an honest verdict, not a silent one). */
+    const val HD_PUT_A2_MS = 180_000L
+
+    /** The ref-field write budget (a ~60-char string; 20 s is generous). */
+    const val HD_REF_WRITE_MS = 20_000L
+
+    /** The re-encode quality of HD attempt 2. The RESOLUTION never drops —
+     * only the JPEG quality of a photo that already proved too fat for the
+     * link at its camera-native quality. */
+    const val HD_A2_QUALITY = 85
+
+    /** The guard-path re-encode quality for monsters: a 100 MP-class JPEG
+     * can exceed the Worker's 25 M-char envelope cap on its own; decode +
+     * rotate + re-encode at 90 keeps the full pixel count under the cap. */
+    const val HD_GUARD_QUALITY = 90
+
+    /** The envelope-size guard: the Worker refuses data >= 25,000,000
+     * chars (bad_field). The honest app re-encodes before ever sending a
+     * envelope at or above this bound (20 M leaves headroom for the JSON
+     * framing). */
+    const val HD_ENVELOPE_MAX_CHARS = 20_000_000
+
+    /** The owner's HD watcher ceiling: the kid's worst-case HD ladder is
+     * 2 lenses x (240 s + 180 s) + 4 ref writes = 920 s — the ceiling
+     * covers it whole (the unit test pins this inequality) so the owner
+     * never retires while the kid is still honestly fighting a slow
+     * link. After this the watcher retires silently — the preview copy
+     * stays saved, the R2 object (if any) TTL-sweeps after 7 days. */
+    const val HD_OWNER_WATCH_MS = 960_000L
+
     /** One lens's upload outcome. */
     enum class Kind { OK, TIMEOUT, REJECTED }
 
@@ -220,4 +280,66 @@ object PhotoUploadPlanner {
                 (if (refusalToken != null) "_" + refusalToken else "")
         }
     }
+
+    // =====================================================================
+    // v1.23.83 — the HD lane's PURE helpers (JVM-tested, zero Android
+    // imports — the CaptureUploadPlanner discipline).
+    // =====================================================================
+
+    /**
+     * PURE — does the target kid's reported appVersion upload HD photo
+     * copies? The exact [FileTransfer.kidSupportsR2Lane] parse: anchored
+     * at the start (flavor suffixes like "-kid" trail), unparseable /
+     * blank / missing versions answer FALSE (never arm a watcher on a
+     * version guess).
+     */
+    fun kidSupportsHdPhotos(appVersion: String?): Boolean {
+        val m = Regex("""^(\d+)\.(\d+)\.(\d+)""").find(appVersion.orEmpty()) ?: return false
+        val (maj, min, pat) = m.destructured
+        val have = listOf(maj.toInt(), min.toInt(), pat.toInt())
+        val want = HD_MIN_KID_VERSION.split('.').map { it.toInt() }
+        for (i in have.indices) {
+            if (have[i] != want[i]) return have[i] > want[i]
+        }
+        return true
+    }
+
+    /**
+     * PURE — the R2 object key of one lens's HD copy:
+     * "<did>/<signalId>/hd-<lens>-r<rotation>". The kid's did prefix is
+     * the Worker's namespace rule (handleMediaPut refuses keys outside
+     * the caller's own did); the rotation suffix is the capture-time
+     * rotationDegrees the owner needs to display the ORIGINAL bytes
+     * upright (the original JPEG's EXIF is not always honored by every
+     * decoder — the value is deterministic and free here, exactly the
+     * information the small pipeline bakes into its pixels).
+     */
+    fun hdPhotoKey(did: String, signalId: String, lens: String, rotationDegrees: Int): String =
+        "$did/$signalId/hd-$lens-r${rotationDegrees % 360}"
+
+    /** PURE — the lens ("front"/"back") encoded in an [hdPhotoKey], or
+     *  null for any other key shape. */
+    fun hdLensFromKey(key: String): String? {
+        val seg = key.split('/')
+        if (seg.size != 3) return null
+        val m = Regex("""^hd-([a-z]+)-r(\d+)$""").find(seg[2]) ?: return null
+        return m.groupValues[1]
+    }
+
+    /** PURE — the rotation degrees encoded in an [hdPhotoKey], or null. */
+    fun hdRotationFromKey(key: String): Int? {
+        val seg = key.split('/')
+        if (seg.size != 3) return null
+        val m = Regex("""^hd-([a-z]+)-r(\d+)$""").find(seg[2]) ?: return null
+        return m.groupValues[2].toIntOrNull()
+    }
+
+    /**
+     * PURE — does this envelope need the guard re-encode before an R2
+     * upload? The Worker refuses data >= 25 M chars; the honest app
+     * re-encodes (same resolution, [HD_GUARD_QUALITY]) at or above
+     * [HD_ENVELOPE_MAX_CHARS] so the refusal can never happen.
+     */
+    fun hdNeedsGuardReencode(envelopeChars: Int): Boolean =
+        envelopeChars >= HD_ENVELOPE_MAX_CHARS
 }

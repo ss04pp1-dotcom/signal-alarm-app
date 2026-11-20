@@ -706,6 +706,30 @@ describe('v1.21.0 kid sessions — signals + live chunks', () => {
     );
   });
 
+  // v1.23.83 (the full-resolution photo round): the HD copies ride the
+  // Worker's R2 media lane; the doc only carries the ~60-char ref keys.
+  // Bounded at < 220 — an oversized ref is refused like every other
+  // media field.
+  it('kid CAN write HD photo ref keys, NOT oversized ones (v1.23.83)', async () => {
+    await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
+    await assertSucceeds(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ frontImageRef: 'dev_kid1/sig_parent_kid/hd-front-r90' })
+    );
+    await assertSucceeds(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ backImageRef: 'dev_kid1/sig_parent_kid/hd-back-r0' })
+    );
+    await assertFails(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ backImageRef: 'z'.repeat(220) })
+    );
+    await assertFails(
+      kidDb().collection('signals').doc('sig_parent_kid')
+        .update({ frontImageRef: 42 })
+    );
+  });
+
   it('kid can CREATE its OWN hybrid live chunk (did + parent targets it)', async () => {
     await assertSucceeds(ownerDb().collection('signals').doc('sig_parent_kid').set(parentForKid));
     await assertSucceeds(

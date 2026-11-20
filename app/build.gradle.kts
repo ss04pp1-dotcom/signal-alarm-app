@@ -1679,16 +1679,20 @@ android {
         //   the permanent fix is billing on the Firebase project.
         // Tests: sig-bridge +4 (probe idle/full, compat, quota map),
         // read-bridge +1 (quota map), planner +2, banner +1.
-        // v1.23.82 (the D1 + push-wake round): Cloudflare D1 signal inbox
-        // (the pending poll's quota-free query surface), /api/signal/put
-        // one-call owner send (D1 insert + Firestore mirror + FCM push,
-        // token from the D1 mirror), and the app-side push-wake
-        // architecture — the always-on Firestore listener AND the
-        // always-on 15 s/45 s pending poll are GONE; FCM is the wake path
-        // and the wake-path reconcile is bridge-first. Tests: signal-put
-        // +14, sig-bridge +6 (D1 modes), SignalPutParseTest +5.
-        versionCode = 200
-        versionName = "1.23.82"
+        // v1.23.83 (the full-resolution photo round): "front/back camera-er
+        // resolution kome diyecho? clear chhobi dorkar" — the camera's
+        // ORIGINAL full-sensor JPEG now rides the Worker's R2 media lane
+        // (one object per lens, enc3, did-namespaced key) after the preview
+        // set; the doc only carries the ~60-char ref key. The preview path
+        // (1600 px / ~240 KB, instant display, old-app compat) is
+        // unchanged; the HD copy replaces the owner's SAVED photo when it
+        // lands (minutes on a slow uplink, honest budgets + texts). Owner
+        // HD watcher on the app scope + reopen recovery; worker
+        // SIG_BRIDGE_STR + rules mediaFieldsBounded accept the ref fields.
+        // Tests: PhotoUploadPlannerTest +11 (HD lane), sig-bridge +3,
+        // rules.test.js +1.
+        versionCode = 201
+        versionName = "1.23.83"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

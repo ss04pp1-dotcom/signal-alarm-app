@@ -251,6 +251,43 @@ store.set('devices/dev_other', {
   );
 }
 
+// 4b. v1.23.83 (the full-resolution photo round): the HD photo ref keys
+// land on the kid's own doc (small pointer strings, < 220), and an
+// oversized ref is refused with bad_field.
+{
+  const res = await post('/api/sig-bridge/write', kidToken('dev_mine'), {
+    signalId: 'sig_own',
+    frontImageRef: 'dev_mine/sig_own/hd-front-r90',
+    backImageRef: 'dev_mine/sig_own/hd-back-r0',
+  });
+  const doc = store.get('signals/sig_own');
+  check(
+    'HD photo ref keys land',
+    res.status === 200 &&
+      doc.frontImageRef.stringValue === 'dev_mine/sig_own/hd-front-r90' &&
+      doc.backImageRef.stringValue === 'dev_mine/sig_own/hd-back-r0',
+    `res=${res.status}`
+  );
+  const r2 = await post('/api/sig-bridge/write', kidToken('dev_mine'), {
+    signalId: 'sig_own',
+    frontImageRef: 'x'.repeat(220),
+  });
+  check(
+    'oversized HD ref (>= 220) refused with 400',
+    r2.status === 400,
+    `res=${r2.status}`
+  );
+  const r3 = await post('/api/sig-bridge/write', kidToken('dev_mine'), {
+    signalId: 'sig_own',
+    backImageRef: '',
+  });
+  check(
+    'empty HD ref refused with 400',
+    r3.status === 400,
+    `res=${r3.status}`
+  );
+}
+
 // 5. photoSetComplete:false refused; oversize failReason refused
 {
   const r1 = await post('/api/sig-bridge/write', kidToken('dev_mine'), {

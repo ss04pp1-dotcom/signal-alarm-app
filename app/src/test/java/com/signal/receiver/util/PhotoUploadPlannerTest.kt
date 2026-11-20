@@ -314,4 +314,108 @@ class PhotoUploadPlannerTest {
         assertEquals("rate_limited", PhotoUploadPlanner.Outcome.rejected("rate_limited").refusalToken)
         assertNull(PhotoUploadPlanner.Outcome.rejected().refusalToken)
     }
+
+    // ------------------------------------------- v1.23.83: the HD lane
+
+    @Test
+    fun `HD gate - exact minimum version speaks the lane`() {
+        assertTrue(PhotoUploadPlanner.kidSupportsHdPhotos("1.23.83"))
+    }
+
+    @Test
+    fun `HD gate - newer versions speak the lane, flavor suffixes trail`() {
+        assertTrue(PhotoUploadPlanner.kidSupportsHdPhotos("1.23.99"))
+        assertTrue(PhotoUploadPlanner.kidSupportsHdPhotos("1.24.0"))
+        assertTrue(PhotoUploadPlanner.kidSupportsHdPhotos("2.0.0"))
+        assertTrue(PhotoUploadPlanner.kidSupportsHdPhotos("1.23.83-kid"))
+    }
+
+    @Test
+    fun `HD gate - older, unparseable, blank and missing versions never arm the watcher`() {
+        assertFalse(PhotoUploadPlanner.kidSupportsHdPhotos("1.23.82"))
+        assertFalse(PhotoUploadPlanner.kidSupportsHdPhotos("1.22.100"))
+        assertFalse(PhotoUploadPlanner.kidSupportsHdPhotos("v1.23.83"))
+        assertFalse(PhotoUploadPlanner.kidSupportsHdPhotos(""))
+        assertFalse(PhotoUploadPlanner.kidSupportsHdPhotos(null))
+    }
+
+    @Test
+    fun `HD key - the did-namespaced shape with the baked rotation`() {
+        assertEquals(
+            "dev_kid1/sig_abc/hd-front-r90",
+            PhotoUploadPlanner.hdPhotoKey("dev_kid1", "sig_abc", "front", 90),
+        )
+        assertEquals(
+            "dev_kid1/sig_abc/hd-back-r0",
+            PhotoUploadPlanner.hdPhotoKey("dev_kid1", "sig_abc", "back", 0),
+        )
+    }
+
+    @Test
+    fun `HD key - rotation wraps modulo 360`() {
+        assertEquals(
+            "d/s/hd-front-r90",
+            PhotoUploadPlanner.hdPhotoKey("d", "s", "front", 450),
+        )
+        assertEquals(
+            "d/s/hd-front-r0",
+            PhotoUploadPlanner.hdPhotoKey("d", "s", "front", 360),
+        )
+    }
+
+    @Test
+    fun `HD key - stays inside the Worker's media key alphabet`() {
+        // MEDIA_KEY_RE on the Worker: ^[A-Za-z0-9_/.-]{1,200}$ (mirrored
+        // here — MediaLaneClient itself is Android-entangled, not JVM).
+        val re = Regex("^[A-Za-z0-9_/.-]{1,200}$")
+        assertTrue(re.matches(PhotoUploadPlanner.hdPhotoKey("dev_kid1", "sig_abc-XYZ_9", "front", 270)))
+        assertTrue(re.matches(PhotoUploadPlanner.hdPhotoKey("dev_kid1", "sig_abc", "back", 0)))
+    }
+
+    @Test
+    fun `HD key parse - lens and rotation roundtrip`() {
+        val key = PhotoUploadPlanner.hdPhotoKey("dev_kid1", "sig_abc", "front", 270)
+        assertEquals("front", PhotoUploadPlanner.hdLensFromKey(key))
+        assertEquals(270, PhotoUploadPlanner.hdRotationFromKey(key))
+        val backKey = PhotoUploadPlanner.hdPhotoKey("dev_kid1", "sig_abc", "back", 0)
+        assertEquals("back", PhotoUploadPlanner.hdLensFromKey(backKey))
+        assertEquals(0, PhotoUploadPlanner.hdRotationFromKey(backKey))
+    }
+
+    @Test
+    fun `HD key parse - foreign key shapes answer null`() {
+        // the file lane's chunk key: "<did>/<signalId>/<seq>"
+        assertNull(PhotoUploadPlanner.hdLensFromKey("dev_kid1/sig_abc/0"))
+        assertNull(PhotoUploadPlanner.hdRotationFromKey("dev_kid1/sig_abc/0"))
+        // a 2-segment or 4-segment key is not ours either
+        assertNull(PhotoUploadPlanner.hdLensFromKey("dev_kid1/hd-front-r90"))
+        assertNull(PhotoUploadPlanner.hdLensFromKey("a/b/hd-front-r90/extra"))
+        assertNull(PhotoUploadPlanner.hdLensFromKey("a/b/hd-front-rXX"))
+        assertNull(PhotoUploadPlanner.hdRotationFromKey("a/b/hd-front-rXX"))
+    }
+
+    @Test
+    fun `HD guard - the envelope re-encode boundary is exactly 20 M chars`() {
+        assertFalse(PhotoUploadPlanner.hdNeedsGuardReencode(19_999_999))
+        assertTrue(PhotoUploadPlanner.hdNeedsGuardReencode(20_000_000))
+        // the Worker's hard refusal is 25 M — the guard must fire first
+        assertTrue(PhotoUploadPlanner.HD_ENVELOPE_MAX_CHARS < 25_000_000)
+    }
+
+    @Test
+    fun `HD budgets - attempt 2 is tighter than attempt 1, both positive`() {
+        assertTrue(PhotoUploadPlanner.HD_PUT_A1_MS > PhotoUploadPlanner.HD_PUT_A2_MS)
+        assertTrue(PhotoUploadPlanner.HD_PUT_A2_MS > 0)
+        assertTrue(PhotoUploadPlanner.HD_REF_WRITE_MS in 1..60_000L)
+    }
+
+    @Test
+    fun `HD owner ceiling - covers the kid's worst-case two-lens ladder`() {
+        // 2 lenses x (attempt 1 + attempt 2) + the ref writes must fit
+        // inside the watcher's ceiling, or the owner retires while the
+        // kid is still honestly fighting a slow link.
+        val kidWorst = 2 * (PhotoUploadPlanner.HD_PUT_A1_MS + PhotoUploadPlanner.HD_PUT_A2_MS) +
+            4 * PhotoUploadPlanner.HD_REF_WRITE_MS
+        assertTrue(PhotoUploadPlanner.HD_OWNER_WATCH_MS >= kidWorst)
+    }
 }

@@ -1,19 +1,28 @@
 package com.signal.receiver.ui.sender
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Log
 import com.signal.receiver.SignalApp
 import com.signal.receiver.firebase.FirestoreRepository
+import com.signal.receiver.firebase.MediaLaneClient
 import com.signal.receiver.model.SignalStatus
 import com.signal.receiver.model.SignalType
 import com.signal.receiver.realtime.RealtimeSignaling
 import com.signal.receiver.storage.OwnerMediaStore
 import com.signal.receiver.util.FileTransfer
 import com.signal.receiver.util.PayloadCrypto
+import com.signal.receiver.util.PhotoUploadPlanner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /** v1.6.1: overall wait limit for a screenshot reply from the receiver
  *  (covers wake + up to 3 capture attempts + 2 upload attempts). */
@@ -136,6 +145,33 @@ internal class SenderCaptureController(
     private var audioGate: Job? = null
 
     /**
+     * v1.23.83 (the full-resolution photo round) — THE HD WATCHER STATE.
+     * The kid's full-resolution copies upload to the Worker's R2 media
+     * lane AFTER the preview set completes (minutes on a slow uplink —
+     * the capture session itself finishes with the previews exactly as
+     * before). This watcher lives on the APP scope (NOT the session
+     * gate): it keeps listening for the kid's ref keys after the session
+     * closed and after the owner leaves the screen, pulls + uprights +
+     * CHECKED-saves each HD copy over the saved preview, deletes the R2
+     * object (the privacy contract on the R2 lane), and swaps the on-
+     * screen photo when this capture still owns the media slots.
+     * [hdOwnerSignalId] is the latest capture that owns the HD slots —
+     * a newer capture (or a target switch) retires the old watcher so a
+     * LATE old-capture HD copy can never clobber the newer photos (the
+     * "only the LATEST photos may exist" privacy rule).
+     */
+    private var hdWatchJob: Job? = null
+    private val hdOwnerSignalId = AtomicReference<String?>(null)
+
+    /**
+     * v1.23.83: does the CURRENT capture's target kid speak the HD lane?
+     * Set per-send (the [FileTransfer.kidSupportsR2Lane] gate
+     * discipline): the finish texts mention the HD follow-up only when
+     * the refs can actually come.
+     */
+    private var hdFollowExpected = false
+
+    /**
      * v1.23.76 (audit UI-02): a REAL picker switch retires the still-
      * attached capture observers of the OLD phone — the S-1 tracking
      * discipline, brought to the capture lane. Before this, the F-10
@@ -158,6 +194,13 @@ internal class SenderCaptureController(
         activeAudioSignalId = null
         audioGate?.cancel()
         audioGate = null
+        // v1.23.83: the picked phone changed — its pending HD copies must
+        // not land in the gallery under the NEW selection (the UI-02
+        // discipline, extended to the HD lane).
+        hdWatchJob?.cancel()
+        hdWatchJob = null
+        hdOwnerSignalId.set(null)
+        hdFollowExpected = false
     }
 
     /** v1.23.51 (SNR-3): devices whose pending capture payloads this
@@ -309,6 +352,14 @@ internal class SenderCaptureController(
                 // path; the next capture's sweep and the 26 h TTL cron still
                 // clean up anything it misses.
                 observeSnapshotResult(signalId)
+                // v1.23.83 (the full-resolution photo round): arm the HD
+                // watcher when the target kid speaks the HD lane (its
+                // version gates the whole feature — an old kid never
+                // writes refs and the watcher would be a dead listener).
+                val kidVersion = readState().devices
+                    .firstOrNull { it.deviceId == requestTarget }?.appVersion
+                hdFollowExpected = PhotoUploadPlanner.kidSupportsHdPhotos(kidVersion)
+                if (hdFollowExpected) startHdWatcher(signalId)
                 scope.launch {
                     runCatching {
                         app.firestoreRepository.clearPreviousImages(
@@ -411,7 +462,7 @@ internal class SenderCaptureController(
             val haveBack = readState().backImageBase64 != null
             val sb = StringBuilder()
             if (haveFront || haveBack) {
-                sb.append("Photos received — saved on this phone (cloud copy deleted).")
+                sb.append("Photos received — saved on this phone (cloud copy deleted)." + hdFollowNote())
             }
             if (!haveFront) {
                 sb.append("\n⚠ Front camera photo did not arrive")
@@ -506,7 +557,8 @@ internal class SenderCaptureController(
                 val haveBack = readState().backImageBase64 != null
                 if (haveFront && haveBack) {
                     finish(
-                        "Both photos received — saved on this phone (cloud copy deleted).",
+                        "Both photos received — saved on this phone (cloud copy deleted)." +
+                            hdFollowNote(),
                         error = false, wipe = true,
                     )
                 } else {
@@ -777,6 +829,182 @@ internal class SenderCaptureController(
                 error = true, wipe = false,
             )
         }
+    }
+
+    // =====================================================================
+    // v1.23.83 (the full-resolution photo round) — THE OWNER'S HD
+    // WATCHER + PULL LANE.
+    //
+    // THE ARCHITECTURE: the kid's camera produces a full-sensor JPEG
+    // (3-5 MB) that can NEVER fit the Firestore command doc (1 MiB, two
+    // lenses + fields). It rides the Worker's R2 media lane instead, and
+    // the doc only ever carries the ~60-char ref key — written AFTER the
+    // preview set + marker, because a slow uplink needs minutes for it.
+    // So the owner's capture session (previews, marker, wipe, finish
+    // texts) stays byte-identical to v1.23.82, and THIS watcher — on the
+    // app scope, NOT the session gate — is what turns the ref into a
+    // saved full-resolution photo:
+    //   1. it observes the doc's ref fields for up to
+    //      [PhotoUploadPlanner.HD_OWNER_WATCH_MS] (the kid's worst-case
+    //      ladder) and survives the session's finish + the owner leaving
+    //      the screen;
+    //   2. on a ref it pulls the enc3 envelope from /api/media/get (the
+    //      owner-role session may read anywhere — MediaLaneClient),
+    //      decodes with the key-retry discipline, sniffs the magic
+    //      numbers (the M-11 rule), uprights it with the rotation the
+    //      kid baked into the KEY (rotation 0 keeps the ORIGINAL bytes
+    //      verbatim — zero generational loss), and CHECKED-saves it over
+    //      the preview copy in OwnerMediaStore;
+    //   3. PRIVACY: the moment this phone owns the local copy the R2
+    //      object is deleted (the N4/N5 checked-save-then-wipe contract,
+    //      extended to the R2 lane);
+    //   4. the on-screen photo swaps to the HD copy ONLY while this
+    //      capture still owns the media slots ([hdOwnerSignalId]) — a
+    //      newer capture or a picker switch retired the watcher first,
+    //      so a late old HD copy can never clobber newer photos.
+    // The reopen-recovery twin of this lane lives in
+    // [recoverPendingCaptureResults] (the app was CLOSED when the HD
+    // upload finished — the refs + R2 objects outlive the session).
+    // =====================================================================
+
+    /**
+     * Arm the HD watcher for [signalId]. Cancels any previous watcher
+     * (a newer capture owns the HD slots now — the L-17/privacy rule).
+     */
+    private fun startHdWatcher(signalId: String) {
+        hdWatchJob?.cancel()
+        hdOwnerSignalId.set(signalId)
+        hdWatchJob = app.appScope.launch {
+            val frontDone = AtomicBoolean(false)
+            val backDone = AtomicBoolean(false)
+            withTimeoutOrNull(PhotoUploadPlanner.HD_OWNER_WATCH_MS) {
+                runCatching {
+                    app.firestoreRepository.observeSignalImageRefs(signalId).collect { refs ->
+                        if (frontDone.get() && backDone.get()) {
+                            // Both lenses resolved — retire the listener
+                            // early instead of parking it for the ceiling.
+                            hdWatchJob?.cancel()
+                            return@collect
+                        }
+                        refs["frontRef"]?.takeIf { !frontDone.get() }?.let {
+                            pullHdCopy(signalId, it, "front", frontDone)
+                        }
+                        refs["backRef"]?.takeIf { !backDone.get() }?.let {
+                            pullHdCopy(signalId, it, "back", backDone)
+                        }
+                    }
+                }.onFailure {
+                    if (it is CancellationException) throw it
+                    Log.w("CaptureCtrl", "HD watcher stream failed: ${it.message}")
+                }
+            }
+            Log.i(
+                "CaptureCtrl",
+                "HD watcher retired for $signalId " +
+                    "(front=${frontDone.get()}, back=${backDone.get()})"
+            )
+        }
+    }
+
+    /**
+     * Pull, upright, CHECKED-save and cloud-wipe ONE lens's HD copy.
+     * [latch] latches ONLY on a successful decode+save path — a failed
+     * pull (missing object / decode failure) leaves it open so the next
+     * doc change (typically the OTHER lens's ref write) retries honestly.
+     */
+    private suspend fun pullHdCopy(
+        signalId: String,
+        key: String,
+        lens: String,
+        latch: AtomicBoolean,
+    ) {
+        Log.i("CaptureCtrl", "HD $lens copy announced — pulling from the media lane")
+        val envelope = MediaLaneClient.get(app, key) ?: run {
+            Log.w(
+                "CaptureCtrl",
+                "HD $lens pull failed (missing/unreadable) — retrying on the next doc change"
+            )
+            return
+        }
+        val bytes = decodePayloadWithKeyRetry(envelope)?.takeIf { plausibleImageBytes(it) } ?: run {
+            Log.w("CaptureCtrl", "HD $lens decode failed — retrying on the next doc change")
+            return
+        }
+        latch.set(true)
+        // Upright for display+save: rotation 0 keeps the ORIGINAL camera
+        // bytes verbatim (zero re-encode — the maximum quality the owner
+        // asked for); a rotated sensor gets ONE quality-98 re-encode of
+        // the same resolution (visually lossless, upright in every
+        // gallery — the original JPEG's EXIF is not honored uniformly).
+        val rotation = (PhotoUploadPlanner.hdRotationFromKey(key) ?: 0) % 360
+        val upright = if (rotation != 0) rotateImageBytes(bytes, rotation) ?: bytes else bytes
+        val saved = if (lens == "front") OwnerMediaStore.saveFront(app, upright)
+        else OwnerMediaStore.saveBack(app, upright)
+        if (!saved) {
+            Log.w("CaptureCtrl", "HD $lens could not be saved locally — the preview copy stays")
+            return
+        }
+        // PRIVACY: this phone now owns the only local HD copy — the cloud
+        // object goes away right here (checked-save-then-wipe, the N4/N5
+        // contract on the R2 lane).
+        runCatching { MediaLaneClient.delete(app, key) }
+            .onFailure { Log.w("CaptureCtrl", "HD $lens cloud delete failed: ${it.message}") }
+        if (hdOwnerSignalId.get() != signalId) return // a newer capture owns the slots
+        val isFront = lens == "front"
+        updateState { s ->
+            val quiet = s.isTakingSnapshot ||
+                (!s.sending && !s.isTakingScreenshot && !s.isRecordingAudio)
+            val note = if (quiet) {
+                "Full-resolution ${if (isFront) "front" else "back"} photo received — " +
+                    "saved on this phone (cloud copy deleted)."
+            } else {
+                null
+            }
+            val swapped = if (isFront) {
+                s.copy(frontImageBase64 = toPlainBase64(upright))
+            } else {
+                s.copy(backImageBase64 = toPlainBase64(upright))
+            }
+            if (note != null) swapped.copy(resultText = note) else swapped
+        }
+    }
+
+    /**
+     * v1.23.83 — ONE upright re-encode at quality 98 (visually lossless;
+     * the resolution NEVER changes). Null on any failure — the caller
+     * falls back to the original bytes (better sideways than gone).
+     */
+    private fun rotateImageBytes(bytes: ByteArray, rotationDegrees: Int): ByteArray? = try {
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        val m = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+        val rotated = runCatching {
+            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        }.getOrNull()
+        if (rotated == null) {
+            bmp.recycle()
+            return null
+        }
+        if (rotated !== bmp) bmp.recycle()
+        val bos = ByteArrayOutputStream()
+        rotated.compress(Bitmap.CompressFormat.JPEG, 98, bos)
+        rotated.recycle()
+        bos.toByteArray()
+    } catch (t: Throwable) {
+        Log.w("CaptureCtrl", "HD upright rotate failed: ${t.message}")
+        null
+    }
+
+    /**
+     * v1.23.83 — the honest HD follow-up note for a finished preview set
+     * (empty when the target kid does not speak the HD lane): the
+     * full-resolution copies are still uploading on the other phone and
+     * replace the saved photos automatically.
+     */
+    private fun hdFollowNote(): String = if (hdFollowExpected) {
+        "\nFull-resolution copies upload in the background and replace the " +
+            "saved photos automatically (a slow internet on that phone can take a few minutes)."
+    } else {
+        ""
     }
 
     /** Send the remote SCREENSHOT command and watch for the result. */
@@ -1300,6 +1528,42 @@ internal class SenderCaptureController(
                     // Checked-save-before-wipe: only a payload this phone
                     // actually saved leaves the cloud.
                     runCatching { app.firestoreRepository.clearSignalImageFields(pending.signalId) }
+                }
+            }
+            // v1.23.83: HD COPIES of a previous capture — the owner's app
+            // can be CLOSED when the kid's full-resolution upload finishes
+            // (minutes on a slow uplink), and the session-scoped HD
+            // watcher died with the process. The ref fields + R2 objects
+            // outlive the session, so this pass pulls + uprights + saves
+            // each lens exactly like the live watcher (the preview
+            // recovery above already handled the small fields; the refs
+            // ride the SAME doc and are pulled once per lens) and deletes
+            // the R2 object the moment this phone owns the local copy.
+            runCatching {
+                app.firestoreRepository.findPendingMediaPayload(
+                    deviceId, SignalType.snapshot, "frontImageRef", "backImageRef",
+                )
+            }.getOrNull()?.let { pending ->
+                listOf(
+                    "frontImageRef" to "front",
+                    "backImageRef" to "back",
+                ).forEach { (field, lens) ->
+                    pending.fields[field]?.let { key ->
+                        val envelope = MediaLaneClient.get(app, key) ?: return@let
+                        val bytes = decodePayloadWithKeyRetry(envelope)
+                            ?.takeIf { plausibleImageBytes(it) } ?: return@let
+                        val rotation = (PhotoUploadPlanner.hdRotationFromKey(key) ?: 0) % 360
+                        val upright = if (rotation != 0) rotateImageBytes(bytes, rotation) ?: bytes else bytes
+                        val saved = if (lens == "front") OwnerMediaStore.saveFront(app, upright)
+                        else OwnerMediaStore.saveBack(app, upright)
+                        if (saved) {
+                            runCatching { MediaLaneClient.delete(app, key) }
+                            showRecoveredMedia {
+                                if (lens == "front") it.copy(frontImageBase64 = toPlainBase64(upright))
+                                else it.copy(backImageBase64 = toPlainBase64(upright))
+                            }
+                        }
+                    }
                 }
             }
             // SCREENSHOT — same contract, single field.

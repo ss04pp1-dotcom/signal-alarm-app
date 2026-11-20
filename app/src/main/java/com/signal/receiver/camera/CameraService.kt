@@ -27,17 +27,22 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.R
 import com.signal.receiver.SignalApp
+import com.signal.receiver.firebase.MediaLaneClient
 import com.signal.receiver.firebase.SignalBridgeClient
 import com.signal.receiver.realtime.RealtimeSignaling
 import com.signal.receiver.util.BridgeTelemetry
 import com.signal.receiver.util.CaptureUploadPlanner
+import com.signal.receiver.util.PayloadCrypto
 import com.signal.receiver.util.PhotoUploadPlanner
 import com.signal.receiver.util.ForegroundGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -361,7 +366,7 @@ class CameraService : LifecycleService() {
                 photosInFlight.incrementAndGet() // v1.23.77 (deep-audit D-14)
                 app.appScope.launch {
                     try {
-                        frontOut = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo)
+                        frontOut = uploadPhotoWithRetry(app, signalId, "frontImageBase64", photo.smallBase64)
                     } finally {
                         photosInFlight.decrementAndGet() // v1.23.77 (deep-audit D-14)
                         opsLeave()
@@ -421,7 +426,7 @@ class CameraService : LifecycleService() {
                 photosInFlight.incrementAndGet() // v1.23.77 (deep-audit D-14)
                 frontUploadJob = app.appScope.launch {
                     try {
-                        frontOut = uploadPhotoWithRetry(app, signalId, "frontImageBase64", lateFront)
+                        frontOut = uploadPhotoWithRetry(app, signalId, "frontImageBase64", lateFront.smallBase64)
                     } finally {
                         photosInFlight.decrementAndGet() // v1.23.77 (deep-audit D-14)
                         opsLeave()
@@ -455,7 +460,7 @@ class CameraService : LifecycleService() {
                 app.appScope.launch {
                     try {
                         frontUploadJob?.join()
-                        backOut = uploadPhotoWithRetry(app, signalId, "backImageBase64", photo)
+                        backOut = uploadPhotoWithRetry(app, signalId, "backImageBase64", photo.smallBase64)
                     } finally {
                         photosInFlight.decrementAndGet() // v1.23.77 (deep-audit D-14)
                         opsLeave()
@@ -534,6 +539,20 @@ class CameraService : LifecycleService() {
                                 Log.w(TAG, "photo-set marker bridge write failed: ${it.message}")
                             }
                         }
+                        // v1.23.83 (the full-resolution photo round): THE HD
+                        // LADDER. The previews are delivered and the marker is
+                        // final — NOW the camera's ORIGINAL full-resolution
+                        // JPEGs upload to the Worker's R2 media lane (one
+                        // object per lens, did-namespaced key) and their
+                        // ~60-char ref keys land on this doc. The owner's
+                        // preview experience is byte-identical to v1.23.82;
+                        // the HD copies REPLACE the owner's saved photos when
+                        // they arrive (slow uplinks legitimately take minutes
+                        // — the budgets in PhotoUploadPlanner are the honest
+                        // ceiling). Runs INSIDE this op's count: pendingOps
+                        // keeps the service + its wake lock alive until the
+                        // last HD attempt finishes.
+                        uploadHdCopies(app, signalId, front, back, frontOk, backOk)
                     }
                 } finally {
                     opsLeave()
@@ -889,6 +908,181 @@ class CameraService : LifecycleService() {
             }.getOrNull()
         }
 
+    /**
+     * v1.23.83 (the full-resolution photo round) — THE HD LADDER DRIVER.
+     * One lens at a time (front FIRST — the owner's v1.23.5 priority: one
+     * fat transfer owns the whole uplink at a time), only for lenses whose
+     * PREVIEW upload already succeeded (a lens that could not carry ~440 KB
+     * through the doc ladder can never carry 3-5 MB through R2 — the
+     * preview IS the link's verdict; skipping is the honest choice, and
+     * the owner keeps the preview). Each lens: envelope(original bytes) ->
+     * [uploadHdLens]; the between-lens cancellation check honors a
+     * replacement capture exactly like every other ladder here.
+     */
+    private suspend fun uploadHdCopies(
+        app: SignalApp,
+        signalId: String,
+        front: LensShot?,
+        back: LensShot?,
+        frontOk: Boolean,
+        backOk: Boolean,
+    ) {
+        val did = runCatching {
+            app.settingsStore.data.first().deviceId
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: run {
+            Log.w(TAG, "HD ladder: no local deviceId — the R2 lane is unreachable, previews stay")
+            return
+        }
+        front?.takeIf { frontOk }?.let {
+            uploadHdLens(app, signalId, "front", it, did)
+        }
+        if (!currentCoroutineContext().isActive) return
+        back?.takeIf { backOk }?.let {
+            uploadHdLens(app, signalId, "back", it, did)
+        }
+    }
+
+    /**
+     * v1.23.83 — ONE lens's HD upload, the [uploadPhotoViaBridgeBounded]
+     * ladder discipline on a bigger carrier:
+     *   attempt 1 — the camera's ORIGINAL JPEG bytes, verbatim (zero
+     *     re-encode, zero memory cost, true maximum quality) at
+     *     [PhotoUploadPlanner.HD_PUT_A1_MS]. A 100 MP-class monster that
+     *     would trip the Worker's 25 M-char cap is guard-re-encoded FIRST
+     *     (same full resolution, [PhotoUploadPlanner.HD_GUARD_QUALITY]).
+     *   attempt 2 — a [PhotoUploadPlanner.HD_A2_QUALITY] re-encode of the
+     *     SAME full resolution (the resolution NEVER drops — only the
+     *     quality of a photo the link already proved too fat for) at
+     *     [PhotoUploadPlanner.HD_PUT_A2_MS]. A create-only 409
+     *     already_exists folds into success (the MED-01 discipline).
+     *   then — the ~60-char ref key lands on the doc: direct write first,
+     *     the bridge as the fallback (the RT-D discipline — a dead direct
+     *     channel must not orphan an uploaded HD copy).
+     * Every failure is honest and silent-to-the-set: the owner keeps the
+     * preview, the R2 object (if any) TTL-sweeps after 7 days.
+     */
+    private suspend fun uploadHdLens(
+        app: SignalApp,
+        signalId: String,
+        lens: String,
+        shot: LensShot,
+        did: String,
+    ) {
+        val field = if (lens == "front") "frontImageRef" else "backImageRef"
+        val key = PhotoUploadPlanner.hdPhotoKey(did, signalId, lens, shot.rotationDegrees)
+        var envelope = encryptHdEnvelope(shot.originalBytes)
+        if (envelope == null) {
+            Log.w(TAG, "HD $lens: envelope encrypt failed — skipping the HD copy")
+            return
+        }
+        if (PhotoUploadPlanner.hdNeedsGuardReencode(envelope.length)) {
+            Log.i(
+                TAG,
+                "HD $lens: envelope ${envelope.length} chars over the guard — " +
+                    "re-encoding at ${PhotoUploadPlanner.HD_GUARD_QUALITY} (same resolution)"
+            )
+            val guarded = reencodeFullRes(
+                shot.originalBytes, shot.rotationDegrees, PhotoUploadPlanner.HD_GUARD_QUALITY
+            )?.let { encryptHdEnvelope(it) }
+            if (guarded == null || PhotoUploadPlanner.hdNeedsGuardReencode(guarded.length)) {
+                Log.w(TAG, "HD $lens: still over the R2 cap after the guard — the preview stays")
+                return
+            }
+            envelope = guarded
+        }
+        var put = MediaLaneClient.put(app, key, envelope, PhotoUploadPlanner.HD_PUT_A1_MS)
+        if (put.isFailure) {
+            // Honor a replacement capture between attempts (the R-4 rule).
+            if (!currentCoroutineContext().isActive) return
+            Log.w(
+                TAG,
+                "HD $lens: original-bytes upload failed (${put.exceptionOrNull()?.message}) — " +
+                    "quality-drop retry at the same resolution"
+            )
+            val reencoded = reencodeFullRes(
+                shot.originalBytes, shot.rotationDegrees, PhotoUploadPlanner.HD_A2_QUALITY
+            )?.let { encryptHdEnvelope(it) }
+            if (reencoded != null && reencoded.length < envelope.length) {
+                envelope = reencoded
+                put = MediaLaneClient.put(app, key, envelope, PhotoUploadPlanner.HD_PUT_A2_MS)
+            }
+        }
+        if (put.isFailure) {
+            Log.w(
+                TAG,
+                "HD $lens: R2 upload failed twice (${put.exceptionOrNull()?.message}) — " +
+                    "the owner keeps the preview"
+            )
+            return
+        }
+        val ref = app.firestoreRepository.updateSignalImageRefBounded(
+            signalId, field, key, PhotoUploadPlanner.HD_REF_WRITE_MS
+        )
+        if (ref.isSuccess) {
+            Log.i(TAG, "HD $lens: R2 copy + ref landed for $signalId")
+            return
+        }
+        Log.w(
+            TAG,
+            "HD $lens: direct ref write failed (${ref.exceptionOrNull()?.message}) — the bridge"
+        )
+        val bridged = runCatching {
+            app.firestoreRepository.updateSignalImageRefViaBridge(signalId, field, key)
+        }.getOrNull()
+        if (bridged?.isSuccess == true) {
+            Log.i(TAG, "HD $lens: ref landed via the bridge for $signalId")
+        } else {
+            Log.w(
+                TAG,
+                "HD $lens: ref write failed on both lanes — the R2 copy sits " +
+                    "orphaned until the 7-day TTL sweep (the preview stays)"
+            )
+        }
+    }
+
+    /** v1.23.83 — the HD envelope (enc3 of the raw bytes). Null = crypto
+     *  not ready / failure — the caller skips honestly. */
+    private suspend fun encryptHdEnvelope(bytes: ByteArray): String? =
+        runCatching {
+            PayloadCrypto.awaitRealKey()
+            PayloadCrypto.encryptToPayload(bytes)
+        }.onFailure { Log.w(TAG, "HD envelope encrypt failed: ${it.message}") }
+            .getOrNull()
+
+    /**
+     * v1.23.83 — the full-RESOLUTION re-encode (decode at native size,
+     * bake the capture-time rotation, compress at [quality]). Used by the
+     * R2 cap guard and the slow-link quality-drop retry — NEVER by the
+     * happy path (attempt 1 uploads the original bytes verbatim). The
+     * OOM catch is the honest boundary: a ~100 MP frame is ~400 MB of
+     * ARGB and some phones simply cannot hold it — null means "keep the
+     * preview", never a crash.
+     */
+    private fun reencodeFullRes(jpegBytes: ByteArray, rotationDegrees: Int, quality: Int): ByteArray? =
+        try {
+            val bmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return null
+            val upright = if (rotationDegrees % 360 != 0) {
+                val m = android.graphics.Matrix().apply {
+                    postRotate(rotationDegrees.toFloat())
+                }
+                val rotated = runCatching {
+                    Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                }.getOrNull()
+                if (rotated != null && rotated !== bmp) bmp.recycle()
+                rotated ?: bmp
+            } else bmp
+            val bos = ByteArrayOutputStream()
+            upright.compress(Bitmap.CompressFormat.JPEG, quality, bos)
+            upright.recycle()
+            bos.toByteArray()
+        } catch (oom: OutOfMemoryError) {
+            Log.e(TAG, "HD re-encode OOM — the preview stays", oom)
+            null
+        } catch (t: Throwable) {
+            Log.e(TAG, "HD re-encode failed", t)
+            null
+        }
+
     /** CameraX provider, or null when init times out (logged). */
     private suspend fun acquireProvider(): ProcessCameraProvider? =
         withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
@@ -900,25 +1094,46 @@ class CameraService : LifecycleService() {
             null
         }
 
-    /**
-     * v1.19.7: ONE lens, up to [attempts] tries with escalating settle
-     * delays (250 / 900 / 1600 ms — v1.23.68: attempt 1 dropped 400 ms ->
-     * 250 ms; the FIRST bind of a freshly-acquired provider faces no
-     * rebind race, and 150 ms comes straight off the owner-perceived
-     * front-photo latency on every snapshot. The rebind-protection delays
-     * for attempts 2-3 are untouched). Rebinding to the OTHER lens right
-     * after a shot is the flakiest moment of the whole pipeline — several
-     * HALs (Vivo / Oppo / Realme ...) fail the first rebind while the
-     * previous camera is still closing, and a single-attempt front shot
-     * meant the owner silently lost the front photo forever. Each retry
-     * waits longer for the HAL to settle before rebinding.
-     */
+/**
+ * v1.23.83 (the full-resolution photo round) — ONE lens's shot, BOTH
+ * payloads:
+ *  - [smallBase64]: the 1600 px / ~240 KB preview that rides the command
+ *    doc (the existing ladder, unchanged — instant display, old-app
+ *    compat, the 1 MiB doc budget);
+ *  - [originalBytes] + [rotationDegrees]: the camera's FULL-SENSOR JPEG
+ *    verbatim (what the owner actually asked for — a clear, full-
+ *    resolution photo). It uploads to the Worker's R2 media lane AFTER
+ *    the set completes and the doc only ever carries the ~60-char ref
+ *    key; the owner's watcher replaces the saved preview with this copy
+ *    when it lands.
+ */
+data class LensShot(
+    val smallBase64: String,
+    val originalBytes: ByteArray,
+    val rotationDegrees: Int,
+)
+
+/**
+ * v1.19.7: ONE lens, up to [attempts] tries with escalating settle
+ * delays (250 / 900 / 1600 ms — v1.23.68: attempt 1 dropped 400 ms ->
+ * 250 ms; the FIRST bind of a freshly-acquired provider faces no
+ * rebind race, and 150 ms comes straight off the owner-perceived
+ * front-photo latency on every snapshot. The rebind-protection delays
+ * for attempts 2-3 are untouched). Rebinding to the OTHER lens right
+ * after a shot is the flakiest moment of the whole pipeline — several
+ * HALs (Vivo / Oppo / Realme ...) fail the first rebind while the
+ * previous camera is still closing, and a single-attempt front shot
+ * meant the owner silently lost the front photo forever. Each retry
+ * waits longer for the HAL to settle before rebinding.
+ * v1.23.83: returns the [LensShot] pair — the small preview AND the
+ * original bytes (null when this lens never produced a shot).
+ */
     private suspend fun captureLensWithRetries(
         cameraProvider: ProcessCameraProvider,
         cameraSelector: CameraSelector,
         lens: String,
         attempts: Int,
-    ): String? {
+    ): LensShot? {
         val settleDelays = longArrayOf(250L, 900L, 1600L)
         // v1.23.19: if the owner has blocked this phone's camera, lift the
         // block for THIS owner-ordered capture and restore it right after —
@@ -950,14 +1165,17 @@ class CameraService : LifecycleService() {
     }
 
     /**
-     * Bind the given camera, take ONE picture, compress it well below the
-     * Firestore 1 MiB document limit, and return it as Base64.
+     * Bind the given camera, take ONE picture, and return BOTH payloads
+     * (v1.23.83): the doc-sized small preview AND the camera's original
+     * full-sensor JPEG (kept verbatim for the R2 HD lane — the owner's
+     * "clear chhobi dorkar" ask; no re-encode, no downscale, no memory
+     * cost — just the byte array the sensor produced).
      * Returns null when that particular shot fails (e.g. no front camera).
      */
     private suspend fun captureCompressed(
         cameraProvider: ProcessCameraProvider,
         cameraSelector: CameraSelector,
-    ): String? = suspendCancellableCoroutine { cont ->
+    ): LensShot? = suspendCancellableCoroutine { cont ->
         try {
             cameraProvider.unbindAll()
             val imageCapture = ImageCapture.Builder()
@@ -1025,7 +1243,11 @@ class CameraService : LifecycleService() {
                             val b64 = runCatching { compressToBase64(bytes, rotation) }
                                 .onFailure { Log.e(TAG, "Frame decode failed", it) }
                                 .getOrNull()
-                            if (cont.isActive) runCatching { cont.resumeWith(Result.success(b64)) }
+                            // v1.23.83: the small preview AND the original
+                            // bytes travel together — the preview feeds the
+                            // existing doc ladder, the original the HD lane.
+                            val shot = b64?.let { LensShot(it, bytes, rotation) }
+                            if (cont.isActive) runCatching { cont.resumeWith(Result.success(shot)) }
                         }
                     }
 

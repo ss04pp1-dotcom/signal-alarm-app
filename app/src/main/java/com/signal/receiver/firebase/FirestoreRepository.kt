@@ -1674,6 +1674,79 @@ class FirestoreRepository(
         )
     }
 
+    /**
+     * v1.23.83 (the full-resolution photo round) — THE HD REF WRITE. The
+     * full-resolution copy rides the Worker's R2 media lane under the key
+     * the kid built ([PhotoUploadPlanner.hdPhotoKey]); this writes the
+     * ~60-char KEY STRING onto the command doc so the owner's HD watcher
+     * can find it. Plain string (the key is did-namespaced metadata, not
+     * secret media — the payload itself sits in R2 as an enc3 envelope).
+     * Bounded like [updateSignalPhotoBounded] (the DA-1 discipline: the
+     * deadline converts to a TimeoutException the caller can classify).
+     */
+    suspend fun updateSignalImageRefBounded(
+        signalId: String,
+        field: String,
+        key: String,
+        budgetMs: Long = 20_000L,
+    ): Result<Unit> {
+        return try {
+            require(field == "frontImageRef" || field == "backImageRef") {
+                "updateSignalImageRefBounded: unexpected field '$field'"
+            }
+            withTimeoutOrNull(budgetMs) {
+                fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                    .update(field, key)
+                    .await()
+            }?.let { Result.success(Unit) }
+                ?: Result.failure(
+                    java.util.concurrent.TimeoutException(
+                        "image-ref write timed out (Firestore channel stalled?)"
+                    )
+                )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    /**
+     * v1.23.83 — one HD ref over the bridge (the ref-write twin of
+     * [updateSignalPhotoViaBridge]): a bridge-resident kid must not lose
+     * its HD copy's pointer just because the direct channel is dead. The
+     * worker's SIG_BRIDGE_STR accepts the ref fields at < 220 chars.
+     */
+    suspend fun updateSignalImageRefViaBridge(
+        signalId: String,
+        field: String,
+        key: String,
+    ): Result<Unit> {
+        require(field == "frontImageRef" || field == "backImageRef") {
+            "updateSignalImageRefViaBridge: unexpected field '$field'"
+        }
+        return SignalBridgeClient.writeSignal(
+            SignalApp.get(), signalId, mapOf(field to key),
+            SignalBridgeClient.PHOTO_CALL_TIMEOUT_MS,
+        )
+    }
+
+    /**
+     * v1.23.83 — the OWNER's HD watcher feed: emits the kid's HD ref keys
+     * as they land on the doc. Same [observeDoc] skeleton + value-dedup
+     * discipline as [observeSignalImages]; only emits once a ref actually
+     * exists (the previews' observer stays untouched — old apps and the
+     * preview path never see this flow).
+     */
+    fun observeSignalImageRefs(signalId: String): kotlinx.coroutines.flow.Flow<Map<String, String?>> =
+        observeDoc(signalDocRef(signalId)) { snapshot ->
+            val frontRef = snapshot.getString("frontImageRef")
+            val backRef = snapshot.getString("backImageRef")
+            if (frontRef != null || backRef != null) {
+                mapOf("frontRef" to frontRef, "backRef" to backRef)
+            } else null
+        }.distinctUntilChanged()
+
     fun observeSignalImages(signalId: String): kotlinx.coroutines.flow.Flow<Map<String, String?>> =
         // v1.22.5 (audit dedup): shared [observeDoc] skeleton; keeps the
         // old conditional emit (only when a photo actually landed).

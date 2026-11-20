@@ -58,6 +58,10 @@ object MediaLaneClient {
         app: SignalApp,
         key: String,
         dataEnvelope: String,
+        // v1.23.83 (the full-resolution photo round): the HD photo lane
+        // needs 240 s (a 3-5 MB envelope on a slow BD uplink is honest
+        // minutes-long work); the file lane's 110 s default stays.
+        callTimeoutMs: Long = 110_000L,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             if (!KEY_RE.matches(key)) throw IOException("bad media key")
@@ -67,7 +71,7 @@ object MediaLaneClient {
             // envelope body) need honest slow-uplink room; bounded just
             // under FileService's 120 s per-chunk coroutine budget.
             val resp = BridgeTransport.postJson(
-                Constants.MEDIA_PUT_URL, token, body, callTimeoutMs = 110_000L
+                Constants.MEDIA_PUT_URL, token, body, callTimeoutMs = callTimeoutMs
             )
             if (!parsePutAccepted(resp.toString())) {
                 throw IOException("media put rejected: " + resp.optString("error", "?"))

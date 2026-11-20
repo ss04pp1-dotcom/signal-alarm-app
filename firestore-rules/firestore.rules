@@ -272,6 +272,16 @@ service cloud.firestore {
             && (!('backImageBase64' in request.resource.data)
               || (request.resource.data.backImageBase64 is string
                   && request.resource.data.backImageBase64.size() < 900000))
+            // v1.23.83 (the full-resolution photo round): the HD copies'
+            // R2 object-key POINTERS ("<did>/<signalId>/hd-<lens>-r<deg>",
+            // ~60 chars). The payloads ride the Worker's R2 media lane —
+            // the doc only ever carries these small strings, capped tight.
+            && (!('frontImageRef' in request.resource.data)
+              || (request.resource.data.frontImageRef is string
+                  && request.resource.data.frontImageRef.size() < 220))
+            && (!('backImageRef' in request.resource.data)
+              || (request.resource.data.backImageRef is string
+                  && request.resource.data.backImageRef.size() < 220))
             && (!('screenshotBase64' in request.resource.data)
               || (request.resource.data.screenshotBase64 is string
                   && request.resource.data.screenshotBase64.size() < 900000))
