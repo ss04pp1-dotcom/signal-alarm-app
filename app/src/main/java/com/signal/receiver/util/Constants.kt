@@ -100,6 +100,23 @@ object Constants {
     // AlarmService.acquireWakeLock so the auto-stop Handler always fires
     // while the CPU is held.
     const val ALARM_AUTO_STOP_MS = 5 * 60 * 1000L        // 5 min
+    // v1.23.80 (field report "emni i ektu por por alarm baje"): the
+    // STALE-RING window. An alarm/both command older than this NEVER rings.
+    // WHY: an alarm doc the target phone did not pick up stays non-terminal
+    // ("sent"/"pushed") for its whole 24 h SIGNAL_TTL, and the delivery
+    // safety nets (the 15-min heartbeat catch-up, listener attach sweeps,
+    // the post-signal sweeps, the always-on sig-bridge pending poll) are
+    // built to keep serving it — so the siren fired LONG after the owner
+    // pressed the button (hours-late one-shot rings on a stalled channel),
+    // and when the delivered-mark itself failed BOTH lanes (dead Firestore
+    // channel + a refused/limited bridge write — the same broken-session
+    // disease behind the "full network but the relay refused the upload"
+    // report) the SAME doc re-rang every ~30-45 min for up to 24 h as each
+    // DEDUP_WINDOW_MS expired. 10 minutes is exactly where the owner's own
+    // screen gives up (the observeStatus watchdog, v1.23.47 F-32) — a ring
+    // past that point is ALWAYS unwanted; if the phone is still missing the
+    // owner simply presses the button again (a fresh doc, a fresh window).
+    const val ALARM_RING_FRESH_MS = 10 * 60 * 1000L       // 10 min
     // v1.23.42 (owner request "stop button kete gele alarm o bondho hoye
     // jabe"): the KID stop-UI relaunch cadence. While the siren rings,
     // AlarmService re-launches the full-screen stop screen every 2 s if

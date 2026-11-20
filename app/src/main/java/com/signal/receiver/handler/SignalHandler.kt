@@ -29,7 +29,29 @@ import com.signal.receiver.notification.NotificationHelper
 import com.signal.receiver.storage.ProcessedSignalsStore
 import com.signal.receiver.storage.SignalHistoryStore
 import com.signal.receiver.usage.UsageReporter
+import com.signal.receiver.util.Constants
+import com.signal.receiver.util.SignalClock
 import com.signal.receiver.util.safeStartActivity
+
+/**
+ * v1.23.80 (field report "emni i ektu por por alarm baje") — the pure
+ * STALE-RING verdict behind the alarm branch's guard (JVM-tested in
+ * StaleRingVerdictTest, the catchUpGateDecision pattern). True = the
+ * alarm/both command is too old to ring: older than
+ * [Constants.ALARM_RING_FRESH_MS] measured skew-safe on
+ * [SignalClock.nowMs] − signal.createdAt (the same basis
+ * SignalsListener.isExpiredSkewSafe uses for the 24 h TTL).
+ *
+ * The 10-minute window is exactly where the owner's own screen gives up
+ * (the observeStatus watchdog, v1.23.47 F-32): a siren past that point is
+ * ALWAYS unwanted — it is either a late pickup of an alarm the owner
+ * stopped waiting for, or the re-ring of a doc whose delivered-mark failed
+ * both lanes. See Constants.ALARM_RING_FRESH_MS for the full disease.
+ */
+internal fun staleRingVerdict(
+    ageMs: Long,
+    freshMs: Long = Constants.ALARM_RING_FRESH_MS,
+): Boolean = ageMs > freshMs
 
 /**
  * Central dispatcher for incoming signals. All paths converge here:
@@ -1607,6 +1629,38 @@ object SignalHandler {
             }
 
             SignalType.alarm, SignalType.both -> {
+                // v1.23.80 (field report "emni i ektu por por alarm baje"):
+                // THE STALE-RING GUARD. An alarm doc nobody picked up (frozen
+                // process, the stalled BD-NAT channel, ROM-throttled FCM)
+                // stays non-terminal for its whole 24 h TTL while the
+                // delivery safety nets keep serving it — so this branch used
+                // to ring LONG after the owner pressed the button, and when
+                // the delivered-mark failed both lanes (dead Firestore
+                // channel + refused bridge write) the SAME doc re-rang every
+                // ~30-45 min as each dedupe window expired. Past the 10-min
+                // window the owner's own screen has already given up
+                // (observeStatus watchdog) — skip the siren, keep the message
+                // half of a BOTH, and fall to the tail's delivered ladder so
+                // the honest terminal lands and the re-serving stops.
+                val alarmAgeMs = SignalClock.nowMs() - signal.createdAt
+                if (staleRingVerdict(alarmAgeMs)) {
+                    Log.i(
+                        TAG,
+                        "Alarm signal ${signal.signalId} arrived ${alarmAgeMs / 1000}s old — " +
+                            "past the ${Constants.ALARM_RING_FRESH_MS / 60_000L}-min ring " +
+                            "window; NOT ringing (stale)"
+                    )
+                    if (signal.type == SignalType.both) {
+                        // The message half of a stale BOTH is still worth a
+                        // quiet notification; only the siren half expired.
+                        runCatching { notification.showMessageNotification(signal) }
+                            .onFailure {
+                                Log.w(TAG, "stale BOTH message notification failed: ${it.message}")
+                            }
+                    }
+                    // The tail below marks delivered (3-attempt ladder +
+                    // presence-tick park) — deliberately NOT skipped.
+                } else {
                 // v1.22.14 CANCEL-GUARD (the race the owner hit): the owner
                 // can press STOP REMOTE ALARM (or the identify-ring's 6 s
                 // auto-stop fires) BEFORE a frozen phone picked the ALARM
@@ -1662,6 +1716,7 @@ object SignalHandler {
                 }
                 // The AlarmService builds the foreground notification with the
                 // full-screen intent — no need to post a separate one.
+                } // v1.23.80: end of the fresh-alarm (ringing) else-block
             }
 
             // v1.23.33 (audit M-52): an unknown SignalType used to fall

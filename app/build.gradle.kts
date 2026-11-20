@@ -1641,8 +1641,19 @@ android {
         //      OLD combined "too slow or the relay refused" banner, which
         //      guessed between a network problem and a relay problem and
         //      named neither.
-        versionCode = 197
-        versionName = "1.23.79"
+        // v1.23.80 (field report "emni i ektu por por alarm baje"): the
+        // STALE-RING GUARD — an alarm/both command older than 10 min (the
+        // owner's own give-up point) never rings again. Kills both field
+        // shapes: the hours-late one-shot ring of a never-picked-up doc on
+        // a stalled channel, and the ~30-45 min re-ring LOOP of a doc whose
+        // delivered-mark failed both lanes (dead Firestore channel + a
+        // refused bridge write — the same broken-session disease as the
+        // "full network but the relay refused the upload" report). A stale
+        // BOTH still shows its message notification; the hardened delivered
+        // ladder lands the terminal that stops the safety nets re-serving
+        // the doc. JVM-locked in StaleRingVerdictTest.
+        versionCode = 198
+        versionName = "1.23.80"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
