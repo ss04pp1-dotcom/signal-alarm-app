@@ -82,6 +82,23 @@ class PhotoFailureTextTest {
         assertTrue(t.contains("storage write failed"))
     }
 
+    // v1.23.81 (the quota round): the 2026-11-20 field state — the free
+    // Firebase daily quota was dead (every read 429'd, proven live with
+    // wrangler tail) and the banner finally names the real cause, the real
+    // reset time, and the real permanent fix instead of "wait a few
+    // minutes" (a daily quota does not heal in minutes).
+    @Test
+    fun `the quota refusal names the daily quota and its reset`() {
+        val t = photoFailureText("photo_upload_failed_quota")
+        assertTrue(t.contains("daily quota"))
+        assertTrue(t.contains("midnight US Pacific"))
+        assertTrue(t.contains("billing"))
+        val s = screenshotFailureText("screenshot_upload_refused_quota")
+        assertTrue(s.contains("daily quota"))
+        assertTrue(s.contains("midnight US Pacific"))
+        assertTrue(s.contains("billing"))
+    }
+
     @Test
     fun `the empty refusal names the app bug`() {
         val t = photoFailureText("photo_upload_failed_empty")

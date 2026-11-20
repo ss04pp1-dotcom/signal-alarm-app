@@ -200,6 +200,14 @@ class PhotoUploadPlannerTest {
             "bad_payload",
             PhotoUploadPlanner.refusalToken("Invalid JSON body")
         )
+        // v1.23.81 (the quota round): the Worker's honest daily-quota
+        // verdict — proven live on 2026-11-20 (every Firestore read 429'd
+        // on a perfect network; the uploads died inside the Worker's
+        // read-first step).
+        assertEquals(
+            "quota",
+            PhotoUploadPlanner.refusalToken("quota_exhausted")
+        )
     }
 
     @Test
@@ -215,10 +223,14 @@ class PhotoUploadPlannerTest {
         // retry cannot change the answer — it just burns a budget slot
         // and an owner-side wait. v1.23.79: empty joins (a schema-empty
         // write is a client bug — the same empty write cannot succeed).
+        // v1.23.81: quota joins (the daily quota refuses everything
+        // until the Pacific-midnight reset — a retry inside the window
+        // is doomed).
         assertFalse(PhotoUploadPlanner.retryAfterRefusal("rate_limited"))
         assertFalse(PhotoUploadPlanner.retryAfterRefusal("gone"))
         assertFalse(PhotoUploadPlanner.retryAfterRefusal("too_large"))
         assertFalse(PhotoUploadPlanner.retryAfterRefusal("empty"))
+        assertFalse(PhotoUploadPlanner.retryAfterRefusal("quota"))
     }
 
     @Test

@@ -131,6 +131,38 @@ object SignalBridgeClient {
     )
 
     /**
+     * v1.23.81 (the quota round) — one pending-poll OUTCOME, unblurred.
+     * The old `List<PendingSignal>?` folded THREE states into one null: a
+     * successful empty poll, a REFUSED poll (the Worker answered — rate
+     * limit, or the 2026-11-20 field disease: Firestore's free daily quota
+     * answering 429 "Quota exceeded." to every read), and a link failure.
+     * The always-on poller then kept its 15 s cadence against a database
+     * that was refusing every read — hundreds of doomed calls an hour, for
+     * hours. The sealed result lets the poller react to each state
+     * honestly:
+     *
+     *  [Served]   — the poll succeeded. [newestAtMs] is the watermark to
+     *               carry next (the newest doc createdAt this poll saw; 0
+     *               when the Worker did not report one); passing it as the
+     *               next poll's [fetchPending] `since` lets the Worker
+     *               answer "nothing new" with a 1-doc probe instead of a
+     *               50-doc page (the single biggest free-quota saver).
+     *  [Refused]  — the Worker ANSWERED and said no (rate_limited /
+     *               quota_exhausted / …); the poller backs off.
+     *  [LinkFailed] — no HTTP answer at all; the old null semantics.
+     */
+    sealed class PendingPollResult {
+        data class Served(
+            val signals: List<PendingSignal>,
+            val newestAtMs: Long,
+        ) : PendingPollResult()
+
+        data class Refused(val error: String) : PendingPollResult()
+
+        data object LinkFailed : PendingPollResult()
+    }
+
+    /**
      * v1.23.59 (RT-D): the gate against a hot loop — catchUp's bridge
      * fallback fires at most this often per process regardless of how
      * many wake paths stack up (the Worker's own per-did rate limit is
@@ -233,34 +265,62 @@ object SignalBridgeClient {
     /**
      * One poll of the kid's pending commands through the Worker — the
      * D3 lane catchUp falls back to when its page-0 direct query times
-     * out. Null = the poll itself failed (network / auth / shape / rate
-     * gate) — the caller then behaves exactly like the old catch-up
-     * failure. An EMPTY list is a SUCCESSFUL empty poll.
+     * out, and the always-on poller's every beat. [LinkFailed]/[Refused]
+     * are the poll failing (network / auth / shape / rate / quota gate) —
+     * the caller then behaves exactly like the old null. A SUCCESSFUL
+     * empty poll is [Served] with an empty list.
      * v1.23.64: [force] bypasses the 60 s politeness gate — reserved for
      * the degraded-channel fast poll (SignalsListener), which still
      * stamps the gate so an unforced poll right after stays polite.
+     * v1.23.81 (the quota round): [since] is the caller's newest-seen
+     * doc createdAt watermark (epoch ms; 0 = the old full pull — every
+     * older Worker ignores the field and every older behavior is kept).
+     * A NEW Worker answers a watermark that already covers the newest
+     * doc with an EMPTY list after a 1-doc probe instead of the 50-doc
+     * page — the always-on poller's read bill drops from up to
+     * 50 reads / 15 s to 1 read / 15 s, the difference between the free
+     * plan's 50K daily quota dying by morning (the 2026-11-20 field
+     * state) and surviving the day. The result is the unblurred
+     * [PendingPollResult]: Served (with the watermark to carry next) /
+     * Refused (the Worker said no — back off) / LinkFailed.
      */
     suspend fun fetchPending(
         app: SignalApp,
         deviceId: String,
         force: Boolean = false,
-    ): List<PendingSignal>? =
+        since: Long = 0L,
+    ): PendingPollResult =
         withContext(Dispatchers.IO) {
             runCatching {
                 val now = System.currentTimeMillis()
                 if (!force && now - lastPendingPollAt.get() < PENDING_POLL_MIN_GAP_MS) {
                     Log.i(TAG, "pending poll skipped — rate gate")
-                    return@runCatching null
+                    return@runCatching PendingPollResult.LinkFailed
                 }
-                val token = currentIdToken() ?: return@runCatching null
+                val token = currentIdToken() ?: return@runCatching PendingPollResult.LinkFailed
                 val body = JSONObject().put("deviceId", deviceId)
+                if (since > 0L) body.put("since", since)
                 val resp = BridgeTransport.postJson(Constants.SIG_BRIDGE_PENDING_URL, token, body)
-                if (!resp.optBoolean("ok", false)) return@runCatching null
-                lastPendingPollAt.set(now)
-                parsePendingList(resp.toString(), System.currentTimeMillis())
+                if (resp.optBoolean("ok", false)) {
+                    val signals = parsePendingList(resp.toString(), System.currentTimeMillis())
+                        ?: return@runCatching PendingPollResult.LinkFailed
+                    // The watermark the next poll should carry: the
+                    // Worker's newestAt when it reports one (it is the max
+                    // createdAt the poll saw), else the newest row's own
+                    // createdAt (older Workers), else keep what we had.
+                    val fromRows = signals.maxOfOrNull { it.createdAtMs } ?: 0L
+                    val newestAt = maxOf(resp.optLong("newestAt", 0L), fromRows, since)
+                    lastPendingPollAt.set(now)
+                    PendingPollResult.Served(signals, newestAt)
+                } else {
+                    val err = resp.optString("error", "")
+                    lastPendingPollAt.set(now)
+                    if (err.isNotBlank()) PendingPollResult.Refused(err)
+                    else PendingPollResult.LinkFailed
+                }
             }.getOrElse {
                 Log.w(TAG, "pending poll failed: ${it.message}")
-                null
+                PendingPollResult.LinkFailed
             }
         }
 

@@ -66,6 +66,18 @@ internal fun photoFailureText(reason: String?): String = when (reason) {
         "Photos were taken on the receiver phone but the relay hit a " +
             "problem on its own side (its storage write failed). This is " +
             "usually brief — wait a few minutes and try again."
+    // v1.23.81 (the quota round): the relay's honest daily-quota verdict —
+    // the free Firebase plan's 50K daily reads ran out (the 2026-11-20
+    // field state, proven live with wrangler tail: every read 429'd on a
+    // perfect network). The banner finally names the REAL cause and the
+    // REAL fix instead of "wait a few minutes" (a daily quota does not
+    // heal in minutes; it resets at midnight US Pacific).
+    "photo_upload_failed_quota" ->
+        "Photos were taken on the receiver phone but the relay's free " +
+            "Firebase daily quota ran out — nothing can be stored until it " +
+            "resets (midnight US Pacific). This app version uses far less " +
+            "quota, so tomorrow should last all day; a permanent fix is " +
+            "enabling billing on the Firebase project."
     "photo_upload_failed_empty" ->
         "Photos were taken on the receiver phone but the relay refused " +
             "the upload — the app on that phone sent an empty write (an " +
@@ -159,6 +171,15 @@ internal fun screenshotFailureText(reason: String?): String = when (reason) {
         "The receiver captured the frame but the relay hit a problem on its " +
             "own side (its storage write failed). This is usually brief — " +
             "wait a few minutes and try again."
+    // v1.23.81 (the quota round): the screenshot lane's twin of the photo
+    // banner above — the free Firebase daily quota ran out (the
+    // 2026-11-20 field state this whole round fixes).
+    "screenshot_upload_refused_quota" ->
+        "The receiver captured the frame but the relay's free Firebase " +
+            "daily quota ran out — nothing can be stored until it resets " +
+            "(midnight US Pacific). This app version uses far less quota, " +
+            "so tomorrow should last all day; a permanent fix is enabling " +
+            "billing on the Firebase project."
     "screenshot_upload_refused_empty" ->
         "The receiver captured the frame but the relay refused the upload — " +
             "the app on that phone sent an empty write (an app bug this " +

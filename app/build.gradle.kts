@@ -1652,8 +1652,35 @@ android {
         // BOTH still shows its message notification; the hardened delivered
         // ladder lands the terminal that stops the safety nets re-serving
         // the doc. JVM-locked in StaleRingVerdictTest.
-        versionCode = 198
-        versionName = "1.23.80"
+        // v1.23.81 (field report "Screenshot Snapshot 2 tar i upload
+        // problem", proven LIVE with wrangler tail on the production
+        // Worker): the ROOT CAUSE of the upload failures — and of the
+        // delivered-mark failures behind the re-ring disease, and of the
+        // owner's read ladders hammering — was ONE thing: the free
+        // Firebase plan's 50K DAILY READ quota was exhausted, so EVERY
+        // Firestore op through the Worker answered 429 "Quota exceeded."
+        // while the banners blamed slow networks and storage hiccups.
+        // THE QUOTA ROUND, both ends:
+        //   Worker — every fs-backed lane answers a Firestore 429 with the
+        //   honest 429 {error:'quota_exhausted'} instead of a generic 500;
+        //   the pending poll gains a `since` watermark: a poll whose
+        //   watermark covers the newest doc is answered from a LIMIT-1
+        //   probe (1 read instead of up to 50) — the always-on 15 s poll
+        //   was the single biggest burner (up to 5,760 50-doc pulls/day).
+        //   App — the poller carries the watermark, backs off 5 min on a
+        //   quota refusal (and 1 min on other refusals) instead of
+        //   hammering a dead database every 15 s, the fallback LISTENER
+        //   gets a 15-doc window (every re-attach used to re-read the
+        //   day's WHOLE doc set) plus a flapping backoff (30 s -> 3 min),
+        //   the catch-up pages shrink 50 -> 15 docs, and the photo/
+        //   screenshot ladders treat quota as deterministic (no doomed
+        //   retries) and the owner's banner finally says the truth: the
+        //   daily quota ran out, it resets at midnight US Pacific, and
+        //   the permanent fix is billing on the Firebase project.
+        // Tests: sig-bridge +4 (probe idle/full, compat, quota map),
+        // read-bridge +1 (quota map), planner +2, banner +1.
+        versionCode = 199
+        versionName = "1.23.81"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

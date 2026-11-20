@@ -136,6 +136,15 @@ object PhotoUploadPlanner {
         // deterministic) and "Invalid JSON body" (a transport-corrupted
         // body — deterministic from this side's view).
         workerError.contains("internal_error") -> "worker_error"
+        // v1.23.81 (the quota round): the Worker's HONEST quota verdict —
+        // Firestore's free daily quota answered 429 "Quota exceeded." to
+        // every read on 2026-11-20 (proven live with wrangler tail), the
+        // photo/screenshot uploads died inside the Worker's read-first
+        // step while the banner said "its storage write failed — wait a
+        // few minutes" (a lie for a DAILY quota). Deterministic: retries
+        // cannot help until the Pacific-midnight reset, so the ladder
+        // skips them and the owner's banner says what actually happened.
+        workerError.contains("quota_exhausted") -> "quota"
         workerError.contains("nothing_to_write") -> "empty"
         workerError.contains("Invalid JSON") -> "bad_payload"
         else -> null
@@ -160,6 +169,10 @@ object PhotoUploadPlanner {
      */
     fun retryAfterRefusal(token: String?): Boolean = when (token) {
         "rate_limited", "gone", "too_large", "empty" -> false
+        // v1.23.81: quota joins the deterministic set — the database
+        // refuses every read until its daily reset; a retry inside the
+        // same window is a doomed budget slot + a wasted owner-side wait.
+        "quota" -> false
         else -> true
     }
 

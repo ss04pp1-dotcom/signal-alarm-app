@@ -53,6 +53,9 @@ const ownerToken = () =>
 
 // --- in-memory Firestore (REST-wrapped values, like the real REST API)
 const store = new Map();
+// v1.23.81: quota simulation — the exact 429 the production database
+// served on 2026-11-20 (proven live with wrangler tail).
+let quotaMode = false;
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
@@ -61,6 +64,9 @@ globalThis.fetch = async (url, init = {}) => {
   }
   if (u.startsWith('https://oauth2.googleapis.com/token')) {
     return mkJson({ access_token: 'mock-token', expires_in: 3600 });
+  }
+  if (quotaMode && u.includes('firestore.googleapis.com')) {
+    return mkJson({ error: { code: 429, message: 'Quota exceeded.', status: 'RESOURCE_EXHAUSTED' } }, 429);
   }
   if (u.includes('firestore.googleapis.com') && u.includes('/documents/') && (init.method || 'GET') === 'GET') {
     const path = u.split('/documents/')[1].split('?')[0];
@@ -314,6 +320,23 @@ store.set('devices/dev_mine', {
     rAnon.status === 403 && rStranger.status === 403 && bAnon.error &&
       bAnon.error.includes('owner'),
     `${rAnon.status}/${rStranger.status} ${JSON.stringify(bAnon)}`
+  );
+}
+
+// --- v1.23.81 (the quota round): the honest verdict on a dead database ---
+// With Firestore answering the exact 429 the production database served on
+// 2026-11-20, the owner's read lane answers 429 quota_exhausted (the app
+// can then say the truth — "the daily free quota ran out" — instead of a
+// generic relay failure, and stop hammering).
+{
+  quotaMode = true;
+  const r = await post('/api/read-bridge/get', ownerToken(), { path: 'signals/sig_own' });
+  const b = await r.json();
+  quotaMode = false;
+  check(
+    'Firestore 429 -> 429 quota_exhausted (v1.23.81)',
+    r.status === 429 && b.error === 'quota_exhausted',
+    `status=${r.status} body=${JSON.stringify(b)}`
   );
 }
 

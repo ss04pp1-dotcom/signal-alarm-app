@@ -143,6 +143,69 @@ object SignalsListener {
     private const val EMPTY_POLL_BACKOFF_AFTER = 5
 
     /**
+     * v1.23.81 (the quota round): when the Worker REFUSES the pending
+     * poll with quota_exhausted (Firestore's free daily quota is dead —
+     * the 2026-11-20 field state, proven live: every read 429'd while the
+     * phones sat on a perfect network), hammering it every 15 s is pure
+     * waste — the answer cannot change until the Pacific-midnight reset.
+     * The poller backs off to this cadence until a poll succeeds again;
+     * FCM (the primary command lane) is unaffected, so command latency
+     * only degrades for the FCM-lost fallback class.
+     */
+    private const val QUOTA_POLL_BACKOFF_MS = 5 * 60_000L
+
+    /**
+     * v1.23.81 (the quota round): other REFUSALS (rate_limited windows,
+     * transient Worker 5xx) back off to this — longer than a settle
+     * retry, far shorter than the quota verdict.
+     */
+    private const val REFUSED_POLL_BACKOFF_MS = 60_000L
+
+    /**
+     * v1.23.81 (the quota round): the since-gated poll carries the
+     * watermark (newest doc createdAt seen) and the Worker answers
+     * "nothing new" with a 1-doc probe instead of the 50-doc page. A
+     * forced FULL pull at least this often is the safety net for what the
+     * watermark cannot express: two docs created in the same millisecond
+     * (the probe's newest == the watermark hides the second), or a doc
+     * that landed while the app was mid-poll. 10 min: 144 full pulls/day
+     * worst case instead of 5,760 — and each only pays for docs that
+     * actually exist.
+     */
+    private const val FULL_PULL_EVERY_MS = 10 * 60_000L
+
+    /**
+     * v1.23.81 (the quota round): the fallback LISTENER's window — the
+     * live tail only needs the NEWEST docs (missed older ones are the
+     * one-shot catch-up's job, and the ProcessedSignalsStore + terminal
+     * filters make anything older a re-read the quota still pays for).
+     * The listener had NO limit at all: every re-attach's initial
+     * snapshot re-read the day's WHOLE doc set (Firestore bills the reads
+     * even though the app skips the snapshot as history) — on the
+     * BD-NAT phone's flapping channel that was one of the two burners
+     * that killed the free plan's 50K daily reads. 15 newest docs covers
+     * every realistic in-flight burst.
+     */
+    private const val LISTEN_WINDOW_LIMIT = 15L
+
+    /**
+     * v1.23.81 (the quota round): the non-denied re-attach BASE. A
+     * flapping watch stream (the BD-NAT class) re-attaching every 30 s
+     * pays a fresh initial snapshot + an attach-sweep catch-up EVERY
+     * cycle — see [LISTEN_WINDOW_LIMIT] for the bill. The degraded
+     * phone's command latency is covered by the 15 s bridge poll (that
+     * is its entire job), so the listener's re-attach on a QUICK drop
+     * (the listener lived < [HEALTHY_LISTEN_MS]) now steps 30 s -> 45 s
+     * -> 67 s -> ... -> [REATTACH_BACKOFF_MAX_MS]; a healthy attach
+     * resets it.
+     */
+    private const val REATTACH_BACKOFF_MAX_MS = 3 * 60_000L
+
+    /** v1.23.81: an attach that survives this long is "healthy" — it
+     *  resets the flapping backoff ladder in [runLoop]. */
+    private const val HEALTHY_LISTEN_MS = 60_000L
+
+    /**
      * v1.19.14 (audit L2): an UNLINKED phone's signals query is refused
      * by the locked rules, so the old fixed 30 s reattach burned a denied
      * query twice a minute for as long as the phone sat pending. On
@@ -247,6 +310,18 @@ object SignalsListener {
 
         val fs = FirebaseFirestore.getInstance()
         var deniedDelay = REATTACH_DELAY_MS
+        // v1.23.81 (the quota round): the FLAPPING backoff. A watch stream
+        // that dies every few seconds (the BD-NAT class) used to re-attach
+        // every 30 s and pay a fresh initial snapshot + an attach-sweep
+        // catch-up EVERY cycle — one of the two burners that killed the
+        // free plan's 50K daily reads (see [LISTEN_WINDOW_LIMIT]). On a
+        // QUICK drop (the listener lived < [HEALTHY_LISTEN_MS]) the wait
+        // now steps by x1.5 up to [REATTACH_BACKOFF_MAX_MS]; a healthy
+        // attach resets it. Command latency on a degraded phone is the
+        // 15 s bridge poll's job — the listener is the SECOND net, and a
+        // slower second net is the honest price of fitting the free tier.
+        var flapDelay = REATTACH_DELAY_MS
+        var attachedAt = 0L
         while (true) {
             val dead = CompletableDeferred<Boolean>()
             var firstSnapshot = true
@@ -255,6 +330,16 @@ object SignalsListener {
             val registration: ListenerRegistration = fs
                 .collection(Constants.FS_COLLECTION_SIGNALS)
                 .whereEqualTo(Constants.FS_FIELD_TARGET_DEVICE_ID, deviceId)
+                // v1.23.81 (the quota round): the fallback listener's
+                // window. It had NO limit — every re-attach's initial
+                // snapshot re-read the day's WHOLE doc set (billed reads
+                // the app then skipped as history). The live tail only
+                // needs the NEWEST docs; anything older is the one-shot
+                // catch-up's job. Same indexed shape as the catch-up
+                // query (targetDeviceId EQUAL + orderBy createdAt) — no
+                // new index.
+                .orderBy(Constants.FS_FIELD_CREATED_AT, Query.Direction.DESCENDING)
+                .limit(LISTEN_WINDOW_LIMIT)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         // v1.19.14: PERMISSION_DENIED (unlinked phone under
@@ -275,6 +360,7 @@ object SignalsListener {
                         // Existing docs are history — never replay them.
                         firstSnapshot = false
                         attached = true
+                        attachedAt = System.currentTimeMillis()
                         Log.i(TAG, "Signals fallback listener attached")
                         // v1.22.16: the fresh attach's own sweep. A signal
                         // written while this listener was DETACHED (network
@@ -305,12 +391,21 @@ object SignalsListener {
             dead.await()
             registration.remove()
             if (attached) deniedDelay = REATTACH_DELAY_MS // healthy — reset
+            val livedMs = if (attached) System.currentTimeMillis() - attachedAt else 0L
             val waitMs = if (denied) {
                 val w = deniedDelay
                 deniedDelay = (deniedDelay * 2).coerceAtMost(DENIED_BACKOFF_MAX_MS)
                 w
-            } else {
+            } else if (attached && livedMs >= HEALTHY_LISTEN_MS) {
+                // A healthy run — reset the flapping ladder.
+                flapDelay = REATTACH_DELAY_MS
                 REATTACH_DELAY_MS
+            } else {
+                // A quick drop (or a drop before the first snapshot):
+                // step the flapping ladder (30 s -> 45 s -> 67 s -> ... -> cap).
+                val w = flapDelay
+                flapDelay = ((flapDelay * 3) / 2).coerceAtMost(REATTACH_BACKOFF_MAX_MS)
+                w
             }
             // 1 s granularity so poke() (the phone just linked) can cut the
             // wait short at any point; the flag is consumed here so one
@@ -401,6 +496,14 @@ object SignalsListener {
     }
 
     private suspend fun runDegradedWatch(app: SignalApp) {
+        // v1.23.81 (the quota round): the poller's watermark — the newest
+        // doc createdAt a Served poll saw. Carried as the next poll's
+        // `since` so a NEW Worker answers "nothing new" with a 1-doc probe
+        // instead of the 50-doc page (the free plan's 50K daily reads were
+        // dying on exactly those re-reads). 0 = full pull (process start,
+        // or the periodic FULL_PULL_EVERY_MS safety net).
+        var pendingSinceMs = 0L
+        var lastFullPullAt = 0L
         while (true) {
             val degraded = com.signal.receiver.util.BridgeTelemetry
                 .stalledRecently(DEGRADED_WINDOW_MS)
@@ -414,44 +517,87 @@ object SignalsListener {
                 delay(DEGRADED_POLL_IDLE_MS)
                 continue
             }
+            // v1.23.81: periodically drop the watermark and take one FULL
+            // pull — the safety net for same-millisecond doc bursts the
+            // probe's newest-vs-watermark comparison cannot see.
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastFullPullAt >= FULL_PULL_EVERY_MS) {
+                lastFullPullAt = nowMs
+                pendingSinceMs = 0L
+            }
             if (degraded || com.signal.receiver.util.AppMode.KID) {
+                var refusalBackoffMs = 0L
                 runCatching {
-                    val pending = withTimeoutOrNull(12_000L) {
-                        SignalBridgeClient.fetchPending(app, deviceId, force = true)
-                    }
-                    if (pending != null && pending.isNotEmpty()) {
-                        // v1.23.77 (deep-audit A-1): real work just arrived
-                        // — reset the idle backoff ladder so follow-up polls
-                        // (the owner often sends bursts) stay at 45 s.
-                        emptyPollStreak = 0
-                        Log.i(
-                            TAG,
-                            "pending poll served ${pending.size} command(s) " +
-                                "for $deviceId " +
-                                (if (degraded) "(degraded fast poll)" else "(always-on slow poll)")
+                    val outcome = withTimeoutOrNull(12_000L) {
+                        SignalBridgeClient.fetchPending(
+                            app, deviceId, force = true, since = pendingSinceMs,
                         )
-                        for (p in pending) {
-                            dispatchFromCatchUp(
-                                app, p.signalId,
-                                mapOf(
-                                    Constants.FS_FIELD_TYPE to p.type,
-                                    "title" to p.title,
-                                    "message" to p.message,
-                                    "senderName" to p.senderName,
-                                    Constants.FS_FIELD_CREATED_AT to p.createdAtMs,
-                                ),
-                                p.status,
+                    }
+                    when (outcome) {
+                        is SignalBridgeClient.PendingPollResult.Served -> {
+                            pendingSinceMs = outcome.newestAtMs
+                            if (outcome.signals.isNotEmpty()) {
+                                // v1.23.77 (deep-audit A-1): real work just
+                                // arrived — reset the idle backoff ladder so
+                                // follow-up polls (the owner often sends
+                                // bursts) stay at 45 s.
+                                emptyPollStreak = 0
+                                Log.i(
+                                    TAG,
+                                    "pending poll served ${outcome.signals.size} " +
+                                        "command(s) for $deviceId " +
+                                        (if (degraded) "(degraded fast poll)" else "(always-on slow poll)")
+                                )
+                                for (p in outcome.signals) {
+                                    dispatchFromCatchUp(
+                                        app, p.signalId,
+                                        mapOf(
+                                            Constants.FS_FIELD_TYPE to p.type,
+                                            "title" to p.title,
+                                            "message" to p.message,
+                                            "senderName" to p.senderName,
+                                            Constants.FS_FIELD_CREATED_AT to p.createdAtMs,
+                                        ),
+                                        p.status,
+                                    )
+                                }
+                            } else {
+                                // v1.23.77: an EMPTY poll steps the idle
+                                // backoff ladder (healthy lane only).
+                                emptyPollStreak++
+                            }
+                        }
+                        is SignalBridgeClient.PendingPollResult.Refused -> {
+                            // v1.23.81 (the quota round): the Worker
+                            // ANSWERED and said no. quota_exhausted means
+                            // the database refuses every read until the
+                            // Pacific-midnight reset — back off HARD (the
+                            // old code folded this into null and kept the
+                            // 15 s cadence, hundreds of doomed calls an
+                            // hour). Other refusals (rate windows) back
+                            // off one minute.
+                            refusalBackoffMs = if (
+                                outcome.error.contains("quota_exhausted")
+                            ) QUOTA_POLL_BACKOFF_MS else REFUSED_POLL_BACKOFF_MS
+                            Log.w(
+                                TAG,
+                                "pending poll REFUSED (${outcome.error}) — backing off " +
+                                    "${refusalBackoffMs / 1000}s"
                             )
                         }
-                    } else {
-                        // v1.23.77 (deep-audit A-1): an EMPTY poll (null —
-                        // the 12 s timeout or a quiet network — or an empty
-                        // list) steps the backoff ladder; a FAILED poll
-                        // (exception, handled below) counts neither way.
-                        emptyPollStreak++
+                        else -> {
+                            // LinkFailed / the 12 s timeout — a quiet or
+                            // slow network; v1.23.77 counts it as an empty
+                            // beat on the idle ladder only.
+                            emptyPollStreak++
+                        }
                     }
                 }.onFailure {
                     Log.w(TAG, "pending poll failed: ${it.message}")
+                }
+                if (refusalBackoffMs > 0L) {
+                    delay(refusalBackoffMs)
+                    continue
                 }
             }
             // v1.23.77 (deep-audit A-1): the degraded lane keeps its EXACT
@@ -639,20 +785,30 @@ object SignalsListener {
                     // gRPC stream. Success (even an EMPTY list) counts as
                     // a successful run — the throttle slot stays consumed.
                     // Failure falls through to the old reset-and-return.
+                    // v1.23.81: the poll returns the unblurred
+                    // [SignalBridgeClient.PendingPollResult] — only a
+                    // SERVED poll (empty or not) counts as the successful
+                    // run; a REFUSAL (the Worker said no — quota dead,
+                    // rate window) is a failure exactly like a link death,
+                    // so the throttle slots reset and the next wake
+                    // retries. The catch-up always takes the FULL pull
+                    // (since=0): it exists to recover MISSED commands, and
+                    // it runs on wakes, not on a cadence.
                     val viaBridge = runCatching {
                         withTimeoutOrNull(12_000L) {
-                            SignalBridgeClient.fetchPending(app, deviceId)
+                            SignalBridgeClient.fetchPending(app, deviceId, force = true)
                         }
                     }.getOrNull()
-                    if (viaBridge != null) {
-                        if (viaBridge.isNotEmpty()) {
+                    val served = viaBridge as? SignalBridgeClient.PendingPollResult.Served
+                    if (served != null) {
+                        if (served.signals.isNotEmpty()) {
                             Log.i(
                                 TAG,
                                 "Catch-up page-0 timed out — bridge poll served " +
-                                    "${viaBridge.size} command(s) for $deviceId"
+                                    "${served.signals.size} command(s) for $deviceId"
                             )
                         }
-                        for (p in viaBridge) {
+                        for (p in served.signals) {
                             dispatchFromCatchUp(
                                 app, p.signalId,
                                 mapOf(

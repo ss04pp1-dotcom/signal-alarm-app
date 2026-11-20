@@ -664,6 +664,67 @@ async function fsDeleteDoc(projectId, token, path) {
 }
 
 // ---------------------------------------------------------------------------
+// v1.23.81 (the 2026-11-20 "Screenshot Snapshot 2 tar i upload problem"
+// field round) — THE QUOTA-EXHAUSTED VERDICT.
+//
+// THE FIELD STATE (proven live with wrangler tail on the production Worker,
+// 2026-11-20 04:09-04:20 UTC): EVERY Firestore operation the Worker attempted
+// answered 429 RESOURCE_EXHAUSTED "Quota exceeded." — sig-bridge/pending
+// queries, read-bridge/get document reads, sig-bridge/write's read-then-patch
+// — while the phones sat on a "perfect network". The GCP project has NO
+// billing account (documented in the cron header above), so Firestore rides
+// the free Spark plan: 50K document READS per day, project-wide. The kid
+// phone's always-on safety nets burn that budget by themselves:
+//
+//   * the degraded-channel 15 s pending poll — up to 50 docs returned per
+//     pull (the query has no status filter), 5,760 polls/day at the
+//     permanent-degraded cadence the BD-NAT phone lives in;
+//   * the fallback LISTENER with NO limit() — every re-attach's initial
+//     snapshot re-reads the whole day's doc set (Firestore bills the reads
+//     even though the app skips the snapshot as history), and a flapping
+//     channel re-attaches every ~30 s;
+//   * the attach sweeps / heartbeat catch-ups riding the same 50-doc query.
+//
+// Once the daily read quota dies, EVERYTHING the field reported for days
+// falls out: photo/screenshot uploads die inside the Worker's fsGetDoc (the
+// write handler reads the doc first), delivered marks fail both lanes (the
+// 2026-11-20 alarm re-ring disease), the owner's read-bridge rescue ladders
+// hammer 429s, and commands survive only because FCM carries the full
+// payload out-of-band. The old error mapping folded all of this into
+// internal_error 500 — the app then told the owner "the relay's storage
+// write failed … wait a few minutes", which for a DAILY quota is a lie: it
+// heals at the quota reset (midnight US Pacific), not in minutes.
+//
+// THE MAP: a Firestore 429 (the fs helpers embed " 429 " + the body, which
+// carries RESOURCE_EXHAUSTED / "Quota exceeded.") now answers as its own
+// verdict — 429 { error: 'quota_exhausted' } — on every lane below, so the
+// app can (a) back its polling off hard instead of hammering a dead quota,
+// (b) skip doomed capture retries, and (c) tell the owner the truth. The
+// read-amplification itself is cut app-side (the since-gated pending poll
+// below + the listener/catch-up limits in SignalsListener) so the budget
+// survives the day.
+// ---------------------------------------------------------------------------
+function fsQuotaExceeded(error) {
+  const m = String((error && error.message) || '');
+  return (
+    m.includes(' 429 ') ||
+    m.includes('RESOURCE_EXHAUSTED') ||
+    m.includes('Quota exceeded')
+  );
+}
+
+/** The honest catch-body for every fs-backed lane: quota → its own verdict,
+ * anything else → the opaque internal_error the lane always answered. */
+function fsErrorJson(error, lane) {
+  if (fsQuotaExceeded(error)) {
+    console.error(lane + ' error: Firestore daily quota exhausted (free plan) — reads refused until the Pacific-midnight reset');
+    return json({ error: 'quota_exhausted' }, 429);
+  }
+  console.error(lane + ' error:', error && error.message);
+  return json({ error: 'internal_error' }, 500);
+}
+
+// ---------------------------------------------------------------------------
 // v1.19.2 CRON — TTL cleanup (moved from Firebase Functions; billing-free)
 // ---------------------------------------------------------------------------
 // The GCP project has NO billing account (no card), so Firebase Functions
@@ -1821,10 +1882,10 @@ async function handlePairRegister(request, env) {
     await fsPatchFields(pid, token, path, fields);
     return json({ success: true }, 200);
   } catch (error) {
-    console.error('pair/register error:', error && error.message);
     // v1.23.33 (audit L-76): opaque 500 — the old body echoed the upstream
     // Firestore error (project id and all) to an anonymous caller.
-    return json({ error: 'internal_error' }, 500);
+    // v1.23.81: a Firestore 429 still maps honestly (quota_exhausted).
+    return fsErrorJson(error, 'pair/register');
   }
 }
 
@@ -2181,10 +2242,10 @@ async function handlePairToken(request, env, ctx) {
     console.log('pair/token: minted kid token for', deviceId, '(uid', id.uid + ')');
     return json({ token: jwt }, 200);
   } catch (error) {
-    console.error('pair/token error:', error && error.message);
     // v1.23.33 (audit L-76): opaque 500 — the mint path used to leak the
     // upstream Firestore/FCM error text (project id included).
-    return json({ error: 'internal_error' }, 500);
+    // v1.23.81: a Firestore 429 still maps honestly (quota_exhausted).
+    return fsErrorJson(error, 'pair/token');
   }
 }
 
@@ -2373,9 +2434,9 @@ async function handleKey(request, env, ctx) {
     const k = await getOrCreateMediaKey(pid, token, did);
     return json(k, 200);
   } catch (error) {
-    console.error('key error:', error && error.message);
     // v1.23.33 (audit L-76): opaque 500 (no upstream Firestore detail).
-    return json({ error: 'internal_error' }, 500);
+    // v1.23.81: a Firestore 429 still maps honestly (quota_exhausted).
+    return fsErrorJson(error, 'key');
   }
 }
 
@@ -2494,9 +2555,9 @@ async function handlePairPoll(request, env) {
     }
     return json({ signalId: best.id, payload: best.payload, serve: serves }, 200);
   } catch (error) {
-    console.error('pair/poll error:', error && error.message);
     // v1.23.33 (audit L-76): opaque 500 (no upstream Firestore detail).
-    return json({ error: 'internal_error' }, 500);
+    // v1.23.81: a Firestore 429 still maps honestly (quota_exhausted).
+    return fsErrorJson(error, 'pair/poll');
   }
 }
 
@@ -2576,9 +2637,9 @@ async function handlePairReport(request, env) {
     console.log('pair/report:', deviceId, '->', code);
     return json({ success: true, reason: code }, 200);
   } catch (error) {
-    console.error('pair/report error:', error && error.message);
     // v1.23.33 (audit L-76): opaque 500 (no upstream detail).
-    return json({ error: 'internal_error' }, 500);
+    // v1.23.81: a Firestore 429 still maps honestly (quota_exhausted).
+    return fsErrorJson(error, 'pair/report');
   }
 }
 
@@ -2709,8 +2770,7 @@ async function handleRtBridgeSession(request, env) {
       200
     );
   } catch (error) {
-    console.error('rt-bridge/session error:', error && error.message);
-    return json({ error: 'internal_error' }, 500);
+    return fsErrorJson(error, 'rt-bridge/session');
   }
 }
 
@@ -2866,8 +2926,7 @@ async function handleRtBridgeWrite(request, env) {
     await fsPatchFields(pid, token, 'rt_sessions/' + encodeURIComponent(sessionId), wrapped);
     return json({ ok: true }, 200);
   } catch (error) {
-    console.error('rt-bridge/write error:', error && error.message);
-    return json({ error: 'internal_error' }, 500);
+    return fsErrorJson(error, 'rt-bridge/write');
   }
 }
 
@@ -3077,8 +3136,7 @@ async function handleRecBridgeWrite(request, env) {
 
     return json({ error: 'unknown_op' }, 400);
   } catch (error) {
-    console.error('rec-bridge/write error:', error && error.message);
-    return json({ error: 'internal_error' }, 500);
+    return fsErrorJson(error, 'rec-bridge/write');
   }
 }
 
@@ -3270,8 +3328,7 @@ async function handleSigBridgeWrite(request, env) {
     await fsPatchFields(pid, token, path, wrapped);
     return json({ ok: true }, 200);
   } catch (error) {
-    console.error('sig-bridge/write error:', error && error.message);
-    return json({ error: 'internal_error' }, 500);
+    return fsErrorJson(error, 'sig-bridge/write');
   }
 }
 
@@ -3311,7 +3368,7 @@ async function handleSigBridgePending(request, env) {
     // targetDeviceId + orderBy createdAt DESC (the app has run this query
     // since v1.4.0, so the index exists). Newest first, one page of 50 —
     // the same CATCHUP_QUERY_LIMIT the app uses.
-    const rows = await fsRunQuery(pid, token, {
+    const pendingQuery = (limit) => ({
       from: [{ collectionId: 'signals' }],
       where: {
         compositeFilter: {
@@ -3328,8 +3385,36 @@ async function handleSigBridgePending(request, env) {
         },
       },
       orderBy: [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }],
-      limit: 50,
+      limit,
     });
+    // v1.23.81 (the quota round) — THE SINCE-GATE. The always-on poller
+    // (v1.23.68, 15 s on the BD-NAT phone) pays for EVERY doc this query
+    // returns — up to 50 reads per pull, 5,760 pulls/day, the single
+    // biggest burner of the free plan's 50K daily reads (the disease this
+    // whole round fixes). When the caller passes its newest-seen createdAt
+    // watermark (`since`, epoch ms — 0 or absent = the old full pull, so
+    // every older app keeps working unchanged), a LIMIT-1 probe reads just
+    // the newest row: nothing newer than the watermark -> EMPTY answer at
+    // 1 read instead of 50. The full pull only runs when a command doc
+    // actually landed. The probe rides the SAME indexed query shape (no
+    // new index), and the app forces a periodic since=0 full pull as the
+    // same-millisecond-burst safety net (see SignalsListener).
+    const sinceMs = Number(body && body.since);
+    const gated = Number.isFinite(sinceMs) && sinceMs > 0;
+    let newestMs = 0;
+    if (gated) {
+      const probe = await fsRunQuery(pid, token, pendingQuery(1));
+      const f0 = probe.length ? probe[0].fields || {} : {};
+      const c0 = f0.createdAt;
+      newestMs =
+        typeof c0 === 'string' ? Date.parse(c0) || 0 :
+        (c0 && typeof c0.toISOString === 'function') ?
+          Date.parse(c0.toISOString()) || 0 : 0;
+      if (!probe.length || newestMs <= sinceMs) {
+        return json({ ok: true, signals: [], newestAt: newestMs }, 200);
+      }
+    }
+    const rows = await fsRunQuery(pid, token, pendingQuery(50));
     // ONLY dispatch-relevant fields are echoed — the app's SignalsListener
     // parse() consumes exactly these; payload fields (screenshots, photos,
     // audio, reports) are never returned to the kid through this lane.
@@ -3340,6 +3425,8 @@ async function handleSigBridgePending(request, env) {
         typeof f.createdAt === 'string' ? f.createdAt :
         (f.createdAt && typeof f.createdAt.toISOString === 'function') ?
           f.createdAt.toISOString() : null;
+      const rowMs = createdAt ? Date.parse(createdAt) || 0 : 0;
+      if (rowMs > newestMs) newestMs = rowMs;
       signals.push({
         signalId: row.id,
         type: typeof f.type === 'string' ? f.type : '',
@@ -3350,10 +3437,12 @@ async function handleSigBridgePending(request, env) {
         status: typeof f.status === 'string' ? f.status : null,
       });
     }
-    return json({ ok: true, signals }, 200);
+    // newestAt: the watermark the poller should carry next — the newest
+    // createdAt this poll saw (0 when the did has no docs at all), so an
+    // EMPTY answer still advances the caller's clock.
+    return json({ ok: true, signals, newestAt: newestMs }, 200);
   } catch (error) {
-    console.error('sig-bridge/pending error:', error && error.message);
-    return json({ error: 'internal_error' }, 500);
+    return fsErrorJson(error, 'sig-bridge/pending');
   }
 }
 
@@ -3507,8 +3596,7 @@ async function handleDevBridgeWrite(request, env) {
     await fsPatchFields(pid, token, path, fields);
     return json({ ok: true }, 200);
   } catch (error) {
-    console.error('dev-bridge/write error:', error && error.message);
-    return json({ error: 'internal_error' }, 500);
+    return fsErrorJson(error, 'dev-bridge/write');
   }
 }
 
@@ -3681,8 +3769,7 @@ async function handleLiveBridgeWrite(request, env) {
     }
     return json({ ok: true }, 200);
   } catch (error) {
-    console.error('live-bridge/write error:', error && error.message);
-    return json({ error: 'internal_error' }, 500);
+    return fsErrorJson(error, 'live-bridge/write');
   }
 }
 
@@ -3832,8 +3919,7 @@ async function handleReadBridgeGet(request, env) {
     if (isKid && docId !== verdict.did) return json({ error: 'not_found' }, 404);
     return json({ ok: true, doc: readBridgePick(doc, READ_BRIDGE_DEVICE_FIELDS) }, 200);
   } catch (error) {
-    console.error('read-bridge/get error:', error && error.message);
-    return json({ error: 'internal_error' }, 500);
+    return fsErrorJson(error, 'read-bridge/get');
   }
 }
 
@@ -4476,11 +4562,14 @@ export default {
 
       return json({ success: true }, 200);
     } catch (error) {
-      console.error('Error:', error && error.message);
       // v1.23.33 (audit L-76): opaque 500 — the old body could echo
       // upstream Firestore/FCM error text (project id included) to the
       // caller. The full detail stays in the worker log.
-      return json({ error: 'internal_error' }, 500);
+      // v1.23.81: a Firestore 429 still maps honestly (quota_exhausted)
+      // — the owner's app learns the send died on the daily quota, not a
+      // generic relay failure, and stops burning the Vercel fallback on
+      // the same dead database.
+      return fsErrorJson(error, 'send');
     }
   },
 };

@@ -54,6 +54,13 @@ const plainToken = () => mintToken({ sub: 'owner-uid', user_id: 'owner-uid' });
 
 // --- in-memory Firestore (REST-wrapped values, like the real REST API)
 const store = new Map();
+// v1.23.81: QUOTA SIMULATION — flip this to make every Firestore op answer
+// the exact 429 RESOURCE_EXHAUSTED body the production database served on
+// 2026-11-20 (proven live with wrangler tail).
+let quotaMode = false;
+// v1.23.81: records the last runQuery limit (the since-gate's limit-1
+// probe must never pay for the full 50-doc page).
+let lastQueryLimit = null;
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
@@ -63,8 +70,12 @@ globalThis.fetch = async (url, init = {}) => {
   if (u.startsWith('https://oauth2.googleapis.com/token')) {
     return mkJson({ access_token: 'mock-token', expires_in: 3600 });
   }
+  if (quotaMode && u.includes('firestore.googleapis.com')) {
+    return mkJson({ error: { code: 429, message: 'Quota exceeded.', status: 'RESOURCE_EXHAUSTED' } }, 429);
+  }
   if (u.includes('firestore.googleapis.com') && u.endsWith(':runQuery')) {
     const q = JSON.parse(init.body).structuredQuery;
+    lastQueryLimit = q.limit || 50;
     // Naive but faithful: equality on targetDeviceId, orderBy createdAt
     // DESC, limit — the exact query the handler builds.
     const eq = q.where.compositeFilter.filters[0].fieldFilter;
@@ -707,6 +718,126 @@ store.set('signals/sig_split', {
     'dev-bridge lane unaffected by full sig-bridge lanes',
     rHeart.status === 200,
     `heart=${rHeart.status}`
+  );
+}
+
+// ============ v1.23.81 — the quota round ====================================
+// The 2026-11-20 field disease, proven live with wrangler tail: the free
+// plan's daily READ quota died and EVERY Firestore op answered 429 — the
+// photo/screenshot uploads were dying INSIDE the write handler's fsGetDoc
+// while the app told the owner "the relay's storage write failed". These
+// tests pin both halves of the cure: the honest quota_exhausted verdict and
+// the since-gated cheap poll.
+
+store.set('devices/dev_quota', {
+  deviceId: { stringValue: 'dev_quota' },
+  deviceName: { stringValue: 'Quota Test Phone' },
+  fcmToken: { stringValue: 'quota-token' },
+  pairAnonUid: { stringValue: 'uid-dev_quota' },
+  accountLinked: { booleanValue: true },
+  lastSeen: { timestampValue: '2026-11-20T03:00:00.000Z' },
+});
+const T_OLD = Date.parse('2026-11-20T03:00:00.000Z');
+const T_NEW = Date.parse('2026-11-20T04:00:00.000Z');
+store.set('signals/sig_q_old', {
+  targetDeviceId: { stringValue: 'dev_quota' },
+  type: { stringValue: 'screenshot' },
+  title: { stringValue: 'Old' },
+  message: { stringValue: '' },
+  senderName: { stringValue: 'Owner' },
+  createdAt: { timestampValue: '2026-11-20T03:00:00.000Z' },
+  status: { stringValue: 'pushed' },
+});
+store.set('signals/sig_q_new', {
+  targetDeviceId: { stringValue: 'dev_quota' },
+  type: { stringValue: 'snapshot' },
+  title: { stringValue: 'New' },
+  message: { stringValue: '' },
+  senderName: { stringValue: 'Owner' },
+  createdAt: { timestampValue: '2026-11-20T04:00:00.000Z' },
+  status: { stringValue: 'sent' },
+});
+
+// 30. THE SINCE-GATE IDLE PROBE: a poll whose watermark already covers the
+//     newest doc answers EMPTY after a LIMIT-1 query (1 read, not 50) and
+//     still advances the caller's watermark via newestAt.
+{
+  lastQueryLimit = null;
+  const r = await post('/api/sig-bridge/pending', kidToken('dev_quota'), {
+    deviceId: 'dev_quota',
+    since: T_NEW,
+  });
+  const b = await r.json();
+  check(
+    'since >= newest -> empty answer at a limit-1 probe + newestAt',
+    r.status === 200 &&
+      Array.isArray(b.signals) && b.signals.length === 0 &&
+      b.newestAt === T_NEW &&
+      lastQueryLimit === 1,
+    `status=${r.status} n=${b.signals && b.signals.length} newestAt=${b.newestAt} limit=${lastQueryLimit}`
+  );
+}
+
+// 31. THE SINCE-GATE CATCHES A NEW DOC: a watermark older than the newest
+//     doc runs the FULL pull (limit 50) and returns the new command.
+{
+  lastQueryLimit = null;
+  const r = await post('/api/sig-bridge/pending', kidToken('dev_quota'), {
+    deviceId: 'dev_quota',
+    since: T_OLD,
+  });
+  const b = await r.json();
+  const ids = (b.signals || []).map((s) => s.signalId);
+  check(
+    'since < newest -> full pull returns the new doc',
+    r.status === 200 &&
+      ids.includes('sig_q_new') &&
+      ids.includes('sig_q_old') &&
+      b.newestAt === T_NEW &&
+      lastQueryLimit === 50,
+    `status=${r.status} ids=${ids.join(',')} newestAt=${b.newestAt} limit=${lastQueryLimit}`
+  );
+}
+
+// 32. BACKWARD COMPAT: no since (the old app) keeps the exact old behavior
+//     — a full pull every time.
+{
+  lastQueryLimit = null;
+  const r = await post('/api/sig-bridge/pending', kidToken('dev_quota'), {
+    deviceId: 'dev_quota',
+  });
+  const b = await r.json();
+  check(
+    'no since -> unchanged full pull (old app compatibility)',
+    r.status === 200 && (b.signals || []).length === 2 && lastQueryLimit === 50,
+    `status=${r.status} n=${b.signals && b.signals.length} limit=${lastQueryLimit}`
+  );
+}
+
+// 33. THE HONEST QUOTA VERDICT: with Firestore answering the exact 429 the
+//     production database served, BOTH the pending poll and the RESULT
+//     WRITE (the photo/screenshot lane — the write dies inside its
+//     read-first step) answer 429 quota_exhausted, never a generic
+//     internal_error 500.
+{
+  quotaMode = true;
+  const rPoll = await post('/api/sig-bridge/pending', kidToken('dev_quota'), {
+    deviceId: 'dev_quota',
+    since: T_NEW,
+  });
+  const bPoll = await rPoll.json();
+  const rWrite = await post('/api/sig-bridge/write', kidToken('dev_quota'), {
+    signalId: 'sig_q_new',
+    screenshotBase64: 'enc3:AAECAwQFBgcICQ==',
+    status: 'delivered',
+  });
+  const bWrite = await rWrite.json();
+  quotaMode = false;
+  check(
+    'Firestore 429 -> honest 429 quota_exhausted on poll AND write',
+    rPoll.status === 429 && bPoll.error === 'quota_exhausted' &&
+      rWrite.status === 429 && bWrite.error === 'quota_exhausted',
+    `poll=${rPoll.status}/${bPoll.error} write=${rWrite.status}/${bWrite.error}`
   );
 }
 

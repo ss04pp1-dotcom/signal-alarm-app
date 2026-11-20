@@ -99,11 +99,18 @@ object Presence {
      * ceilings and the nudge ladder's rounds.
      */
     const val POST_SIGNAL_SWEEP_DELAY_MS = 10_000L
-    /** Newest-N fetched PER PAGE by the catch-up query (v1.22.14: 15 → 50).
-     *  Same indexed query shape as the History screen (targetDeviceId +
-     *  createdAt DESC) — no new index. One failed realtime session's
-     *  wake-retry storm is ~8 non-terminal docs; the old 15-doc single
-     *  window lost older undelivered commands to two such storms. The
-     *  listener now pages up to 3 × 50 (150 docs, 24 h TTL-bounded). */
-    const val CATCHUP_QUERY_LIMIT = 50L
+    /** Newest-N fetched PER PAGE by the catch-up query (v1.22.14: 15 → 50;
+     *  v1.23.81: 50 → 15). Same indexed query shape as the History screen
+     *  (targetDeviceId + createdAt DESC) — no new index. One failed realtime
+     *  session's wake-retry storm is ~8 non-terminal docs; the v1.22.14 bug
+     *  (lost commands) was the SINGLE 15-doc window, and catch-up PAGES now
+     *  (3 × 15 = 45) — still triple the two-storm worst case. The cut is the
+     *  2026-11-20 quota round: Firestore's free plan allows 50K document
+     *  reads/day PROJECT-WIDE, and this catch-up rides EVERY wake (heartbeat
+     *  ~15 min, every listener re-attach sweep, every post-signal sweep) —
+     *  at 50 docs a page a single flapping day burned the whole budget on
+     *  re-reading already-processed docs (the query has no status filter;
+     *  the client-side dedupe happens AFTER the reads are billed). 15 keeps
+     *  the safety net while tripling the headroom. */
+    const val CATCHUP_QUERY_LIMIT = 15L
 }
