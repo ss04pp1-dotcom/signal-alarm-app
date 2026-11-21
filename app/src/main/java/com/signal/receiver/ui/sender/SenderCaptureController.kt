@@ -833,12 +833,20 @@ internal class SenderCaptureController(
                 finish(missingPhotoNote(null, null), error = false, wipe = true)
                 return@launch
             }
+            // v1.23.93: total silence — before the generic guess, read the
+            // target's heartbeat. A STALE lastSeen means the phone was
+            // already frozen/dead before the photo command — the exact
+            // "gol meler por sob bondho" cascade the owner field-reported
+            // (photo fail -> audio fail -> screenshot fail -> total
+            // blackout, cleared only by the reinstall's process restart).
+            val liveness = silenceLivenessLine()
             finish(
                 "No photos arrived — the phone stayed silent through " +
-                    "${FileTransfer.NUDGE_MAX_SENDS} wake pushes. It may be offline or " +
-                    "force-closed, or its battery manager is freezing it " +
-                    "(Huawei/EMUI: Battery → App launch → this app → Manage manually, " +
-                    "all three toggles on). Try again.",
+                    "${FileTransfer.NUDGE_MAX_SENDS} wake pushes. " +
+                    (liveness ?: "It may be offline or force-closed, or its " +
+                        "battery manager is freezing it (Huawei/EMUI: Battery → " +
+                        "App launch → this app → Manage manually, all three " +
+                        "toggles on). Try again."),
                 error = true, wipe = false,
             )
         }
@@ -1088,6 +1096,31 @@ internal class SenderCaptureController(
             "saved photos automatically (a slow internet on that phone can take a few minutes)."
     } else {
         ""
+    }
+
+    /**
+     * v1.23.93 (the "gol meler por sob bondho" round) — the LIVENESS LINE
+     * for a TOTAL-silence verdict. Before finalizing "the phone stayed
+     * silent", read the target's lastSeen heartbeat (bounded direct peek,
+     * then the read-bridge — the same shape the connection check uses) and
+     * let [silenceLivenessSuffix] turn a STALE heartbeat into the precise
+     * diagnosis: the phone was already dead BEFORE the command, so opening
+     * the app there (or fixing its battery settings) is the cure — not
+     * another retry. A fresh heartbeat returns null and the caller keeps
+     * its existing generic verdict (a live phone with a dead capture lane
+     * is a different class).
+     */
+    private suspend fun silenceLivenessLine(): String? {
+        val target = readState().targetDeviceId
+        if (target.isBlank()) return null
+        val doc = runCatching {
+            kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                app.firestoreRepository.peekDeviceStatus(target)
+            } ?: com.signal.receiver.firebase.ReadBridgeClient
+                .getDevice(app, target)
+        }.getOrNull() ?: return null
+        val lastSeen = (doc["lastSeen"] as? Number)?.toLong() ?: return null
+        return silenceLivenessSuffix(lastSeen, System.currentTimeMillis())
     }
 
     /** Send the remote SCREENSHOT command and watch for the result. */
@@ -1365,12 +1398,16 @@ internal class SenderCaptureController(
                     return@launch
                 }
             }
+            // v1.23.93: same liveness read as the photo verdict above — a
+            // stale heartbeat gets the precise frozen-phone diagnosis.
+            val liveness = silenceLivenessLine()
             finish(
                 "No screenshot arrived — the phone stayed silent through " +
-                    "${FileTransfer.NUDGE_MAX_SENDS} wake pushes. It may be offline or " +
-                    "force-closed, or its battery manager is freezing it " +
-                    "(Huawei/EMUI: Battery → App launch → this app → Manage manually, " +
-                    "all three toggles on). Try again.",
+                    "${FileTransfer.NUDGE_MAX_SENDS} wake pushes. " +
+                    (liveness ?: "It may be offline or force-closed, or its " +
+                        "battery manager is freezing it (Huawei/EMUI: Battery → " +
+                        "App launch → this app → Manage manually, all three " +
+                        "toggles on). Try again."),
                 error = true, wipe = false,
             )
         }
@@ -1542,12 +1579,16 @@ internal class SenderCaptureController(
                     return@launch
                 }
             }
+            // v1.23.93: same liveness read as the photo/screenshot
+            // verdicts — a stale heartbeat gets the precise diagnosis.
+            val liveness = silenceLivenessLine()
             finish(
                 "No audio arrived — the phone stayed silent through " +
-                    "${FileTransfer.NUDGE_MAX_SENDS} wake pushes. It may be offline or " +
-                    "force-closed, or its battery manager is freezing it " +
-                    "(Huawei/EMUI: Battery → App launch → this app → Manage manually, " +
-                    "all three toggles on). Try again.",
+                    "${FileTransfer.NUDGE_MAX_SENDS} wake pushes. " +
+                    (liveness ?: "It may be offline or force-closed, or its " +
+                        "battery manager is freezing it (Huawei/EMUI: Battery → " +
+                        "App launch → this app → Manage manually, all three " +
+                        "toggles on). Try again."),
                 error = true,
             )
         }

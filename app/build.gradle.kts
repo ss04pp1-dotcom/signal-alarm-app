@@ -1976,8 +1976,8 @@ android {
         // Tests: MapPlaceLabelsTest (+9: parse kinds/positions, unnamed
         // skip, dedupe-nearest, caps+order, valid-empty, non-overpass
         // null, cell rounding, query shape, haversine sanity).
-        versionCode = 210
-        versionName = "1.23.92"
+        versionCode = 211
+        versionName = "1.23.93"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -281,6 +281,62 @@ internal fun friendlyLiveFailure(reason: String): String = when (reason) {
     else -> reason.ifBlank { "unknown reason" }
 }
 
+// =============================================================================
+// v1.23.93 (the "gol meler por sob bondho" round) — the TOTAL-SILENCE
+// LIVENESS suffix. The owner's 2026-11-21 field report: everything ran
+// smooth, then after one messy incident the screenshot still arrived but
+// the photo did not, then the audio did not, then even the screenshot
+// stopped — a progressive cascade where each later command failed more,
+// ending in a total blackout that only an app reinstall (a process
+// restart + physically opening the app on that phone) cleared.
+//
+// That cascade is the kid phone's OS progressively freezing the app
+// (EMUI-class battery management) or the process dying with FCM unable
+// to cold-wake it — NOT a per-feature bug. The tell: the kid's LAST
+// HEARTBEAT goes stale BEFORE the first failing command. When a capture
+// verdict is total silence, reading that heartbeat age turns the
+// generic guess ("may be offline or force-closed") into the precise
+// diagnosis the owner actually needs: "the phone was already dead
+// before your command — opening the app there revives it; the battery
+// settings stop it recurring".
+// =============================================================================
+
+/** One missed ~15-min heartbeat can be a quiet network moment; two or
+ *  more (25 min) means the phone is genuinely unreachable — the app is
+ *  frozen/killed, not merely between beats. */
+internal const val SILENCE_STALE_AFTER_MIN = 25L
+
+/**
+ * PURE — the liveness suffix for a total-silence capture verdict, given
+ * the target's lastSeen heartbeat stamp. Returns null when the
+ * heartbeat is fresh (age < [SILENCE_STALE_AFTER_MIN]), unknown
+ * (null/zero) or unreadable (backwards clock) — in those cases the
+ * caller keeps its existing generic verdict text, because a FRESH
+ * heartbeat with a silent capture is a different failure class
+ * (command reached a live phone; the capture/upload lane died).
+ */
+internal fun silenceLivenessSuffix(lastSeenMs: Long?, nowMs: Long): String? {
+    if (lastSeenMs == null || lastSeenMs <= 0L) return null
+    val ageMin = (nowMs - lastSeenMs) / 60_000L
+    // Backwards clock (manual clock change, NTP snap): unreadable —
+    // say nothing rather than a wrong age.
+    if (ageMin < 0L) return null
+    if (ageMin < SILENCE_STALE_AFTER_MIN) return null
+    val ageLine = when {
+        ageMin < 60L -> "$ageMin minutes"
+        ageMin < 24 * 60L -> "${ageMin / 60} h ${ageMin % 60} min"
+        else -> "over a day (${ageMin / (24 * 60)} d)"
+    }
+    return "That phone's last heartbeat was $ageLine ago — BEFORE this " +
+        "command was even sent: the app on that phone is completely frozen " +
+        "or killed (its phone's battery manager did it, not the network). " +
+        "Opening the app once on that phone revives it immediately — that " +
+        "is also why a reinstall/update appeared to fix it last time. To " +
+        "stop it recurring, on that phone: Battery → App launch → this " +
+        "app → Manage manually → all three toggles ON (Huawei/EMUI), or " +
+        "'Unrestricted' battery on other brands."
+}
+
 /** Wire base64 (no line wraps) — the chunk-wire format. */
 internal fun toPlainBase64(bytes: ByteArray): String =
     android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
