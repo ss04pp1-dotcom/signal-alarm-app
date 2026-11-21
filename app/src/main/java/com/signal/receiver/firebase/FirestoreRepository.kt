@@ -417,6 +417,10 @@ class FirestoreRepository(
                     }
                     ?.toMap()
                     ?.takeIf { it.isNotEmpty() },
+                // v1.23.93 PERMISSION WATCHDOG: the last flip alert this
+                // phone stamped ("" keys = recovered). Nulls = old build.
+                permAlertKeys = doc.getString("permAlertKeys"),
+                permAlertAtMs = (doc.get("permAlertAtMs") as? Long),
                 // v1.9.0 phone status (absent on old versions).
                 batteryPct = (doc.get("batt") as? Long)?.toInt()
                     ?: (doc.get("batt") as? Int),
@@ -652,6 +656,12 @@ class FirestoreRepository(
             // write LANDED, so the channel is alive again — clear the
             // consecutive-stall streak the kick below arms on.
             com.signal.receiver.util.BridgeTelemetry.noteHeartbeatDirectSuccess()
+            // v1.23.93 PERMISSION WATCHDOG: the device doc (including any
+            // permAlert fields from THIS pass) is now durable on the
+            // server — consume the pass (persist the reported map) so a
+            // later failed write can never re-fire or swallow this alert.
+            com.signal.receiver.permission.PermissionWatchdog
+                .commitLast(context, device.deviceId)
         } catch (direct: Exception) {
             // v1.23.61 (audit idea 3 — the self-heal ARM half): a TIMEOUT
             // here (vs. a fast permission error — the rules' honest 403)
@@ -772,6 +782,18 @@ class FirestoreRepository(
             withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) { doc.get().await() }
         }.getOrNull()
         val existingCreatedAt = existing?.takeIf { it.exists() }?.getTimestamp("createdAt")
+        // v1.23.93 PERMISSION WATCHDOG: the full grant snapshot + the
+        // flip alert fields. beginPass reads every grant, diffs against
+        // the last COMMITTED report (local prefs) and produces the doc's
+        // `perm` map + permAlertKeys/permAlertAtMs (the alert fields ride
+        // ONLY on a flip or a recovery, so the owner dedupes on a fresh
+        // atMs). The pass is committed (locally persisted) by
+        // registerDevice / registerViaRepo AFTER the write lands — a
+        // failed write leaves the old report in prefs and the next
+        // heartbeat re-detects the flip (an alert can never be swallowed
+        // by a dead network).
+        val permPass = com.signal.receiver.permission.PermissionWatchdog
+            .beginPass(context, device.deviceId)
         val data = mutableMapOf<String, Any?>(
             "deviceId" to device.deviceId,
             "deviceName" to device.deviceName,
@@ -782,11 +804,12 @@ class FirestoreRepository(
             // Which flavor registered this device ("full" = owner phone,
             // "kid" = sold device) — lets the sender UI tell them apart.
             "appType" to AppMode.APP_TYPE,
-            // v1.8.0 PERMISSION HEALTH: refreshed with every registration AND
-            // heartbeat. The owner's phone shows which grants went missing on
-            // a protected phone without touching it — OEM ROMs silently reset
-            // these after updates.
-            "perm" to permissionHealth(),
+            // v1.8.0 PERMISSION HEALTH -> v1.23.93 the FULL watchdog map
+            // (camera / mic / location / storage / phone state / dnd /
+            // write-settings / local-network / fullscreen joined the old
+            // overlay/battery/usage/accessibility/exact-alarms set).
+            // Refreshed with every registration AND heartbeat.
+            "perm" to permPass.map,
             // v1.9.0 PHONE STATUS (merged with every heartbeat):
             //   batt = battery %, chg = charging,
             //   net = wifi|mobile|none, wifi = SSID ("" when not readable).
@@ -810,6 +833,10 @@ class FirestoreRepository(
             // lane. merge() keeps the last value when absent.
             "btel" to com.signal.receiver.util.BridgeTelemetry.snapshot(),
         )
+        // v1.23.93 PERMISSION WATCHDOG: the flip alert fields — present
+        // ONLY on the pass that detected a flip or a recovery (empty map
+        // on a steady state, so merge() keeps the doc's last event).
+        data.putAll(permPass.alertFields)
         // v1.23.33 (audit M-07): a FAILED read (rule-denied under the
         // locked rules) used to fall into "field absent" and stamp
         // createdAt=now — every heartbeat from a read-denied-but-writable
@@ -834,41 +861,14 @@ class FirestoreRepository(
     }
 
     /**
-     * Local-only checks (no permission prompts of any kind) for the grants
-     * that keep this app reachable + capture-capable. Written into the device
-     * doc so the owner's picker can flag a protected phone whose grants were
-     * silently revoked — before "it stopped working" becomes a mystery.
+     * v1.8.0 permissionHealth() — RETIRED in v1.23.93. Its map moved to
+     * [com.signal.receiver.permission.PermissionWatchdog.fullMap] (the
+     * same keys, same flavor rule, extended with every capture-lane
+     * grant), because the watchdog needs the SAME snapshot to diff flips
+     * against the last committed report. One reader, one writer, one
+     * vocabulary — the owner's label and the alert notification can never
+     * drift apart again.
      */
-    private fun permissionHealth(): Map<String, Boolean> {
-        val pm = com.signal.receiver.permission.PermissionManager(context)
-        // v1.22.6 (stealth): the kid build OMITS the "notifications" key on
-        // purpose — it never holds POST_NOTIFICATIONS, and publishing false
-        // would raise a permanent "Notifications off" chip on the owner's
-        // device row. The sender-side label treats an absent key as
-        // "not applicable" (see permHealthLabel).
-        return buildMap {
-            if (!com.signal.receiver.util.AppMode.KID) {
-                put("notifications", pm.hasNotificationPermission())
-            }
-            put("overlay", pm.hasOverlayPermission())
-            put("battery", pm.isBatteryOptimizationExempt())
-            put("usage", pm.isUsageAccessGranted())
-            put("accessibility", pm.isScreenshotServiceEnabled())
-            put("exactAlarms", pm.canScheduleExactAlarms())
-            // v1.23.20 POWER & KEEP-ALIVE: Data Saver restriction — a phone
-            // whose saver is ON (and the app not whitelisted) blocks the
-            // Firestore signal listener on metered networks; the owner sees
-            // "Data saver on" in the picker instead of a mystery "phone
-            // went offline". Absent key on old builds = not applicable.
-            put("dataSaver", pm.isDataSaverExempt())
-            put("deviceAdmin", pm.isDeviceAdminEnabled())
-            // v1.9.0: the two new kid-side monitoring grants — so the owner
-            // sees from a distance when the notification listener or the
-            // calls/SMS read permission went missing on that phone.
-            put("notifListener", pm.isNotificationListenerEnabled())
-            put("callsSms", pm.hasCallSmsPermissions())
-        }
-    }
 
     /**
      * v1.23.46 (full-project audit F-04): the SET NEW UNLOCK PIN command,

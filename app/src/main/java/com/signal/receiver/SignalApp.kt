@@ -480,6 +480,29 @@ class SignalApp : Application(), Configuration.Provider {
                 if (it is kotlinx.coroutines.CancellationException) throw it
                 Log.w(TAG, "Signal catch-up skipped: ${it.message}")
             }
+        // v1.23.93 PERMISSION WATCHDOG (owner flavor): the background half
+        // of "kono permission off hole jeno Notification day owner ke" —
+        // a protected phone's heartbeat stamps permAlertKeys/permAlertAtMs
+        // into its device doc the moment a grant flips OFF, and the owner
+        // phone scans the fleet on ITS OWN ~15-min tick so the
+        // notification fires even when the owner's app was dead at
+        // kid-write time (WorkManager + the exact alarm wake this very
+        // tick). The live UI path (SenderViewModel.applyDevices) covers
+        // the app-open case; this covers the pocket case. Fully isolated:
+        // any failure inside is swallowed, exactly like the kid-side
+        // ensures below.
+        if (!com.signal.receiver.util.AppMode.KID) {
+            kotlinx.coroutines.withTimeoutOrNull(20_000L) {
+                runCatching {
+                    val fleet = firestoreRepository.getDevices().getOrDefault(emptyList())
+                    com.signal.receiver.permission.PermissionAlertNotifier
+                        .checkAndNotify(this@SignalApp, fleet)
+                }.onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    Log.w(TAG, "permission-alert scan deferred: ${it.message}")
+                }
+            }
+        }
         // v1.23.0 AUTOMATIC CALL RECORDER (kid flavor): the every-wake-path
         // ensure — sync the flag from the owner's callRecOn device-doc field
         // (covers a toggle signal missed while offline), (un)register the

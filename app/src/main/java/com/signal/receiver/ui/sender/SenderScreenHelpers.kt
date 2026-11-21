@@ -165,6 +165,36 @@ internal fun permHealthLabel(device: DeviceInfo): String? {
         if (p["accessibility"] == false) add("Accessibility")
         if (p["usage"] == false) add("Usage access")
         if (p["exactAlarms"] == false) add("Exact alarms")
+        // v1.23.93 PERMISSION WATCHDOG keys — the capture-lane grants that
+        // joined the report (names from PermissionWatchdog.HUMAN_NAMES so
+        // the label and the alert notification speak identically).
+        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_CAMERA] == false)
+            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
+                com.signal.receiver.permission.PermissionWatchdog.KEY_CAMERA))
+        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_MICROPHONE] == false)
+            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
+                com.signal.receiver.permission.PermissionWatchdog.KEY_MICROPHONE))
+        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_LOCATION] == false)
+            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
+                com.signal.receiver.permission.PermissionWatchdog.KEY_LOCATION))
+        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_STORAGE] == false)
+            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
+                com.signal.receiver.permission.PermissionWatchdog.KEY_STORAGE))
+        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_PHONE_STATE] == false)
+            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
+                com.signal.receiver.permission.PermissionWatchdog.KEY_PHONE_STATE))
+        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_DND] == false)
+            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
+                com.signal.receiver.permission.PermissionWatchdog.KEY_DND))
+        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_WRITE_SETTINGS] == false)
+            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
+                com.signal.receiver.permission.PermissionWatchdog.KEY_WRITE_SETTINGS))
+        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_LOCAL_NETWORK] == false)
+            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
+                com.signal.receiver.permission.PermissionWatchdog.KEY_LOCAL_NETWORK))
+        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_FULLSCREEN] == false)
+            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
+                com.signal.receiver.permission.PermissionWatchdog.KEY_FULLSCREEN))
         // v1.23.20: absent key (old build) = not applicable, same pattern
         // as "notifications" — only a PRESENT false is a genuine flag.
         if (p["dataSaver"] == false) add("Data saver on")

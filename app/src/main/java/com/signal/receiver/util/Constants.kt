@@ -28,6 +28,13 @@ object Constants {
     const val NID_ALARM_FOREGROUND = 0x7001
     const val NID_TEST_NOTIFICATION = 0x7002
     const val NID_PERMISSION_ALERT = 0x7003   // permission-revoked warning
+    // v1.23.93 PERMISSION WATCHDOG: the owner-side "a permission turned
+    // OFF on a protected phone" notification + its recovery twin. Fixed
+    // IDs above the message range ceiling (0x6FF9, see NotificationHelper
+    // baseNid) — one live alert + one live recovery per phone is the
+    // intended shape (a newer alert replaces the older one's shade entry).
+    const val NID_KID_PERM_ALERT = 0x7004
+    const val NID_KID_PERM_RECOVERED = 0x7005
     // --- Intent actions (internal broadcast + service control) ---
     const val ACTION_START_ALARM = "com.signal.receiver.action.START_ALARM"
     const val ACTION_STOP_ALARM = "com.signal.receiver.action.STOP_ALARM"

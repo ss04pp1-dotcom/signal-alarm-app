@@ -220,6 +220,68 @@ class NotificationHelper(
         notifySafe(Constants.NID_PERMISSION_ALERT, n)
     }
 
+    /**
+     * v1.23.93 PERMISSION WATCHDOG (owner request: "kono permission off
+     * hole jeno Notification day owner ke"): a protected phone's heartbeat
+     * detected a grant flipping OFF and stamped it into its device doc —
+     * tell the owner NOW, with the human names of exactly what went off.
+     * Owner build only (the kid build never holds POST_NOTIFICATIONS and
+     * must never notify about anything).
+     */
+    fun showKidPermissionAlert(deviceName: String, missingHuman: List<String>) {
+        if (AppMode.KID) return
+        if (!hasPostPermission()) return
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context, 0, openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val list = missingHuman.joinToString(", ")
+        val text = "On $deviceName these permissions turned OFF: $list. " +
+            "Open the app on that phone and turn them back on."
+        val n = NotificationCompat.Builder(context, Constants.CHANNEL_MESSAGE)
+            .setSmallIcon(R.drawable.ic_error_circle)
+            .setContentTitle("⚠ Permission turned OFF on $deviceName")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ERROR)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        notifySafe(Constants.NID_KID_PERM_ALERT, n)
+    }
+
+    /**
+     * v1.23.93 PERMISSION WATCHDOG: every key of the last alert is back ON
+     * on the protected phone — the calmer companion notification so the
+     * owner knows the phone healed itself (or the holder re-granted).
+     */
+    fun showKidPermissionRecovered(deviceName: String) {
+        if (AppMode.KID) return
+        if (!hasPostPermission()) return
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context, 0, openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val text = "All previously-missing permissions are back ON on $deviceName."
+        val n = NotificationCompat.Builder(context, Constants.CHANNEL_MESSAGE)
+            .setSmallIcon(R.drawable.ic_check_circle)
+            .setContentTitle("✓ Permissions back ON on $deviceName")
+            .setContentText(text)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        notifySafe(Constants.NID_KID_PERM_RECOVERED, n)
+    }
+
     private fun hasPostPermission(): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==

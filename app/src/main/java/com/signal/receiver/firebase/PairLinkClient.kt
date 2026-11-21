@@ -121,6 +121,15 @@ object PairLinkClient {
                 val ok = resp.optBoolean("success", false)
                 if (ok) {
                     Log.i(TAG, "pair register ok (${fields["deviceId"]})")
+                    // v1.23.93 PERMISSION WATCHDOG: the registration (with
+                    // any permAlert fields from the current pass) landed
+                    // through the worker lane — consume the pass so the
+                    // flip is never re-reported or swallowed. No-op when
+                    // no beginPass ran for this device (other callers).
+                    (fields["deviceId"] as? String)?.let { did ->
+                        com.signal.receiver.permission.PermissionWatchdog
+                            .commitLast(app, did)
+                    }
                 } else {
                     Log.w(TAG, "pair register rejected: ${resp.optString("error", "?")}")
                 }

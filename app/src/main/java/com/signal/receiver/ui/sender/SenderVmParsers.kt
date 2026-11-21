@@ -25,6 +25,16 @@ internal fun photoFailureText(reason: String?): String = when (reason) {
     "camera_capture_failed" ->
         "Photos failed — the camera did not deliver a frame on the receiver " +
             "phone. Try again."
+    // v1.23.93 (the v1.23.92 round): the camera SUBSYSTEM never started —
+    // ProcessCameraProvider.getInstance() timed out (a stuck ROM camera
+    // service / HAL, often after a live session displaced). Different
+    // repair from a lens problem: usually clears by itself in a minute
+    // or with a reboot of that phone.
+    "camera_init_timeout" ->
+        "Photos failed — the camera system on the receiver phone did not " +
+            "start in time (a temporary phone OS hiccup, usually after a " +
+            "video session). Try again in a minute; if it keeps failing, " +
+            "restart that phone."
     "photo_upload_failed" ->
         // v1.23.74: this reason now means the relay/connection REFUSED the
         // upload quickly (a kid on v1.23.73- or older still writes it for
@@ -255,6 +265,12 @@ internal fun friendlyLiveFailure(reason: String): String = when (reason) {
         "That phone is too old for screen capture (needs Android 11)."
     "live_video_camera_init_failed" ->
         "The camera could not start on that phone (in use by another app?)."
+    // v1.23.93 (the v1.23.92 round): the live lane's provider-init twin —
+    // same honest verdict, stream wording.
+    "camera_init_timeout", "live_video_camera_init_timeout" ->
+        "The camera system on that phone did not start in time (a temporary " +
+            "OS hiccup). Try again in a minute; if it keeps failing, restart " +
+            "that phone."
     "live_video_capture_failed" ->
         "The camera stopped delivering frames on that phone — in use by another app, or frozen."
     "live_video_upload_failed", "live_audio_upload_failed", "live_screen_upload_failed" ->

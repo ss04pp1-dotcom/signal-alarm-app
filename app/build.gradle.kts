@@ -1976,8 +1976,26 @@ android {
         // Tests: MapPlaceLabelsTest (+9: parse kinds/positions, unnamed
         // skip, dedupe-nearest, caps+order, valid-empty, non-overpass
         // null, cell rounding, query shape, haversine sanity).
-        versionCode = 211
-        versionName = "1.23.93"
+        // v1.23.94 (versionCode 212) — the PERMISSION WATCHDOG round
+        // (owner request "kono permission off hole jeno Notification day
+        // owner ke"). The kid phone's every-heartbeat perm report is now
+        // the FULL grant map (camera/mic/location/storage/phone-state/
+        // dnd/write-settings/local-network/fullscreen joined the old
+        // set), diffed against the last COMMITTED report — a grant
+        // flipping OFF stamps permAlertKeys/permAlertAtMs into the
+        // device doc (rides the existing heartbeat write; the rules
+        // already allow the field set), and the OWNER phone scans the
+        // fleet on its own tick + every device-list load, posting a
+        // heads-up notification naming exactly what turned off (and the
+        // calmer "back ON" twin on recovery). Commit-after-write
+        // discipline: a failed write leaves the old report in prefs so
+        // the flip is re-detected, never swallowed. Integrated on the
+        // v1.23.93 total-silence-liveness base: the round was first cut
+        // against v1.23.80 with the v1.23.92 camera settle work
+        // re-applied by hand — that re-application is dropped here, the
+        // native v1.23.92/93 camera code already carries it.
+        versionCode = 212
+        versionName = "1.23.94"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

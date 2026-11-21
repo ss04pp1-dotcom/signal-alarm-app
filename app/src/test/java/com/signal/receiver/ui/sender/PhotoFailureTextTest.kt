@@ -1,5 +1,6 @@
 package com.signal.receiver.ui.sender
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -121,5 +122,25 @@ class PhotoFailureTextTest {
         // still land on the generic snapshot-failure line, never crash
         val t = photoFailureText("front_upload_failed_rate_limited")
         assertTrue(t.contains("Snapshot failed"))
+    }
+
+    // v1.23.93 (re-applied from the v1.23.92 round): the honest
+    // camera-subsystem verdict — ProcessCameraProvider.getInstance()
+    // timing out is NOT a lens problem.
+
+    @Test
+    fun `camera_init_timeout says the camera SYSTEM did not start`() {
+        val t = photoFailureText("camera_init_timeout")
+        assertTrue(t.contains("camera system"))
+        assertTrue(t.contains("did not start in time"))
+        // and it must be clearly distinct from the lens-failure text
+        assertFalse(t.contains("did not deliver a frame"))
+    }
+
+    @Test
+    fun `camera_init_timeout live twin renders the stream wording`() {
+        val t = friendlyLiveFailure("camera_init_timeout")
+        assertTrue(t.contains("did not start in time"))
+        assertFalse(t.contains("camera_init_timeout")) // no raw token leak
     }
 }

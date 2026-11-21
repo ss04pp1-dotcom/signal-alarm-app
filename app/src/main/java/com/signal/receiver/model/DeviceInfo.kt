@@ -44,6 +44,16 @@ data class DeviceInfo(
      */
     val perm: Map<String, Boolean>? = null,
     /**
+     * v1.23.93 PERMISSION WATCHDOG: the keys that flipped true -> false on
+     * that phone at [permAlertAtMs] ("camera,microphone"; "" = recovered —
+     * every key of the previous alert is back ON). Written by the kid's
+     * heartbeat ONLY on a flip or a recovery (merge keeps the last value
+     * between), so a fresh atMs is always a NEW event. Nulls = that phone
+     * runs an older app version that does not report alerts.
+     */
+    val permAlertKeys: String? = null,
+    val permAlertAtMs: Long? = null,
+    /**
      * v1.9.0 phone status (refreshed with every heartbeat): battery percent,
      * charging flag, network kind ("wifi" | "mobile" | "none") and the WiFi
      * name when readable. Nulls = older app version on that phone.

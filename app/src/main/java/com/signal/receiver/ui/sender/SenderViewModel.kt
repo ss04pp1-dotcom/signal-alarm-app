@@ -214,6 +214,13 @@ init {
 
     private fun applyDevices(devs: List<DeviceInfo>) {
         val now = System.currentTimeMillis()
+        // v1.23.93 PERMISSION WATCHDOG: the LIVE half of the owner-side
+        // alert scan — every device-list load/refresh passes through here,
+        // so a permission flip stamped by a kid phone's heartbeat notifies
+        // the owner the moment the app is open (the background half rides
+        // the owner's own presence tick). Deduped inside, never throws.
+        com.signal.receiver.permission.PermissionAlertNotifier
+            .checkAndNotify(app, devs)
         val sorted = devs.sortedByDescending { it.lastSeen }
         // v1.23.77 (deep-audit D-1 atomicity): this used to be a plain
         // read-modify-write (`val next = _ui.value.copy(...)` … `_ui.value =
