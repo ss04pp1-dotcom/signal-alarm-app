@@ -190,21 +190,28 @@ jobs:
             echo "Release $TAG created with APKs."
           fi
 
-      # Secondary path (downloads page). Non-fatal — the Release above is
-      # the primary channel.
-      - name: Upload Full APK
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        continue-on-error: true
-        with:
-          name: signal-alarm-full-apk
-          path: app/build/outputs/apk/full/release/*.apk
-
-      - name: Upload Kid APK
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        continue-on-error: true
-        with:
-          name: signal-alarm-kid-apk
-          path: app/build/outputs/apk/kid/release/*.apk
+      # v1.23.90 billing fix: storage hygiene — the 500 MB free storage
+      # quota was blown by ~10 GB of piled-up artifacts + old release
+      # APKs (every run left ~90 MB of artifacts, ~100 releases each held
+      # ~73 MB of APKs); the storage overage charge failed on the card
+      # and Actions got blocked repo-wide. The artifact "secondary path"
+      # steps are GONE — the GitHub Release above is the only delivery
+      # channel — and this step keeps only the newest 3 releases' APKs so
+      # the quota can never fill up again.
+      - name: Prune old release APKs (keep newest 3)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          OLD=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq 'map(select(.published_at != null)) | sort_by(.published_at) | reverse | .[3:] | .[].id')
+          for RID in $OLD; do
+            gh api "repos/$GITHUB_REPOSITORY/releases/$RID/assets" --jq '.[].id' \
+              | while read -r AID; do
+                  gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$AID" || true
+                done
+          done
+          echo "Old release APK assets pruned (newest 3 releases kept)."
 
       - name: Summary
         run: |
