@@ -429,4 +429,27 @@ object PhotoUploadPlanner {
             .distinct()
             .sortedDescending()
     }
+
+    /**
+     * v1.23.92 (the "network full but photo never arrived" field fix) —
+     * the settle delay before re-binding the camera HAL after a just-stopped
+     * live video / realtime camera session, SCALED BY MANUFACTURER. The prior
+     * flat 1_200L raced the HAL teardown on Huawei/Xiaomi ROMs and silently
+     * dropped the front photo's first bind attempt — exactly the field
+     * report's signature (screenshot lane unaffected because it never
+     * touches the camera HAL).
+     *
+     * PURE: the [manufacturer] / [brand] parameters are passed from
+     * Build.MANUFACTURER / Build.BRAND so the boundary logic (Huawei/Honor,
+     * Xiaomi/Redmi/Poco, the 1.2 s default) is pinned by the JVM suite.
+     */
+    fun liveCameraSettleMs(manufacturer: String?, brand: String?): Long {
+        val mfr = (manufacturer ?: "").lowercase()
+        val b = (brand ?: "").lowercase()
+        return when {
+            "huawei" in mfr || "honor" in mfr || "harmony" in b -> 3_000L
+            "xiaomi" in mfr || "redmi" in b || "poco" in b -> 2_500L
+            else -> 1_200L
+        }
+    }
 }

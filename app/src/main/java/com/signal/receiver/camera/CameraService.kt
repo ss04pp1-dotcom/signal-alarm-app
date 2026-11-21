@@ -95,6 +95,22 @@ class CameraService : LifecycleService() {
          *  starts. */
         private const val CAPTURE_WAKELOCK_MS = 480_000L
 
+        // v1.23.92 (the "network full but photo never arrived" field fix):
+        // the prior settle was a flat 1_200L for ANY live/RT camera session
+        // that had just been told to step aside. On EMUI/HarmonyOS/Xiaomi
+        // MIUI the camera HAL takes 2-3 s to actually release after
+        // Camera2's unbind callback returns, so the immediate rebind races
+        // the HAL teardown and the front lens returns null on its FIRST
+        // attempt (the second attempt, 900 ms later, usually wins — but the
+        // field report was "photo never arrived" because on a cold-started
+        // app the SECOND attempt also raced the system service bind). The
+        // settle now scales with the manufacturer's known teardown time:
+        // EMUI/HarmonyOS = 3.0 s, Xiaomi/MIUI = 2.5 s, others stay at 1.2 s.
+        // The screenshot lane is unaffected (it does not touch the camera).
+        private fun liveCameraSettleMs(): Long =
+            PhotoUploadPlanner.liveCameraSettleMs(
+                android.os.Build.MANUFACTURER, android.os.Build.BRAND
+            )
         // v1.23.68 (the 2026-11-17 "83 s wait" field report): 330 K -> 240 K.
         // The raw cap is the ONLY knob the kid's uplink time scales with —
         // a ~330 K photo rides the wire as a ~440 K enc3 envelope, and on
@@ -309,7 +325,14 @@ class CameraService : LifecycleService() {
         opsEnter()
         captureJob = lifecycleScope.launch {
             try {
-                captureAndUpload(signalId, settleMs = if (hadLiveVideo || hadRtCamera) 1_200L else 0L)
+                // v1.23.92: the settle scales with the camera HAL teardown
+                // time of the manufacturer (EMUI/HarmonyOS = 3.0 s, Xiaomi/
+                // MIUI = 2.5 s, others 1.2 s) — the flat 1.2 s used to race
+                // the HAL teardown on Huawei/Xiaomi phones and silently drop
+                // the front photo's first bind (the field "network full but
+                // photo never arrived" report).
+                val settle = if (hadLiveVideo || hadRtCamera) liveCameraSettleMs() else 0L
+                captureAndUpload(signalId, settleMs = settle)
             } finally {
                 captureActive.value = false
                 opsLeave()
@@ -352,9 +375,30 @@ class CameraService : LifecycleService() {
             // lens it is — keeps the 3-attempt / 400-900-1600 ms protection
             // (that duty simply moved from the front lens to the back).
             provider = acquireProvider()
-            var front = provider?.let {
-                captureLensWithRetries(it, CameraSelector.DEFAULT_FRONT_CAMERA, "front", attempts = 2)
+            // v1.23.92: distinguish the silent failure modes the owner's
+            // "network full but photo never arrived" report named. A null
+            // provider is NOT a generic "camera_capture_failed" — it is
+            // specifically CameraX init timing out (the cold-start FCM
+            // push class where the system bind never returns), which the
+            // owner's banner should report honestly so the diagnosis is
+            // visible instead of masquerading as a camera permission issue.
+            if (provider == null) {
+                Log.e(
+                    TAG,
+                    "CameraX provider init timed out — reporting " +
+                        "camera_init_timeout (the screenshot lane is " +
+                        "unaffected; it does not use ProcessCameraProvider)"
+                )
+                markFailedResilient(app, signalId, "camera_init_timeout")
+                return
             }
+            // v1.23.92: provider is non-null here (the guard above returns);
+            // smart-cast via !! so captureLensWithRetries gets a definite
+            // non-null ProcessCameraProvider (was provider?.let { ... },
+            // which is no longer needed after the early-return guard).
+            var front = captureLensWithRetries(
+                provider!!, CameraSelector.DEFAULT_FRONT_CAMERA, "front", attempts = 2
+            )
             // The front photo's upload starts the moment it exists — the
             // owner's app shows photos progressively (v1.19.7), and the
             // back ladder below can legitimately take ~30 s on a stubborn
@@ -381,9 +425,9 @@ class CameraService : LifecycleService() {
                     }
                 }
             }
-            var back = provider?.let {
-                captureLensWithRetries(it, CameraSelector.DEFAULT_BACK_CAMERA, "back", attempts = 3)
-            }
+            var back = captureLensWithRetries(
+                provider!!, CameraSelector.DEFAULT_BACK_CAMERA, "back", attempts = 3
+            )
 
             // ---- Layer 2: dim-wake retry when EITHER lens is missing.
             // v1.19.6 and earlier required BOTH to be null — a lone
