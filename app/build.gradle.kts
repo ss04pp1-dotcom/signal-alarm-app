@@ -1950,8 +1950,34 @@ android {
         //   FLIP label only.
         // Tests: LiveViewMirrorPolicyTest (+4: front, back, blank, unknown
         // lens labels — all un-mirrored, the regression pin).
-        versionCode = 208
-        versionName = "1.23.90"
+        // v1.23.91 (versionCode 209) — the "map er upore jaygar/rastar name
+        // + er beshi zoom hoy na" round:
+        //   1. ON-MAP PLACE/ROAD LABELS (the real ask — "map er upore je
+        //      bivinno jaygar name lekha thake... oitar kotha bolsilam"):
+        //      no free tile layer carries names for Bangladesh (verified
+        //      2026-11-21: Esri reference labels/roads = 0 ink pixels
+        //      rural AND Dhaka; OSM raster street tiles blank at the rural
+        //      field tile), so the names now come from OSM DATA — Overpass
+        //      queries named villages/towns + named trunk/primary/
+        //      secondary/tertiary roads within 2.5 km of the live point
+        //      (MapPlaceLabels: 3 mirrors, ~1.1 km cell cache, 60 s
+        //      throttle, cancellation-safe throttle arming, honest null)
+        //      and the map draws them as always-on text labels ON the
+        //      satellite photo (Marker.setTextIcon; green pills for
+        //      places, gray for roads, <=7+2, nearest-first, deduped).
+        //   2. ONE MORE ZOOM RUNG (18 -> 19): rung 18 stays the deepest
+        //      REAL Esri imagery for Bangladesh; rung 19 is an over-zoom
+        //      served by a custom provider chain (cache, archives,
+        //      DOWNLOADER, MapTileApproximater) — the approximater crops +
+        //      upscales the real z18 parent tile (fetching it first when
+        //      uncached), and the source max stays 18 so the z19
+        //      "Map data not yet available" placeholder rung can never be
+        //      reached. A "2x ENLARGED" badge explains the softness.
+        // Tests: MapPlaceLabelsTest (+9: parse kinds/positions, unnamed
+        // skip, dedupe-nearest, caps+order, valid-empty, non-overpass
+        // null, cell rounding, query shape, haversine sanity).
+        versionCode = 209
+        versionName = "1.23.91"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
