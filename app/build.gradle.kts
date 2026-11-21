@@ -1935,8 +1935,23 @@ android {
         //      stops at the deepest REAL imagery.
         // Tests: PlaceNameResolverTest (+8: place hierarchy, trim, null,
         // cache-cell rounding).
-        versionCode = 207
-        versionName = "1.23.89"
+        // v1.23.90 (versionCode 208) — the "realtime dan-bam ulta" round:
+        //   The live view's FRONT-lens selfie mirror flipped the owner's
+        //   whole scene left-right (field report 2026-11-21: "realtime
+        //   shoho shob jaygay dan bam ulta — dan ke bam dekhay bam ke dan").
+        //   The owner is a REMOTE viewer, never the selfie subject: the
+        //   kid's stock Camera2Capturer sends RAW un-mirrored frames for
+        //   BOTH lenses (WebRTC never mirrors on the wire — the selfie
+        //   preview is a LOCAL-renderer convention). The renderer mirror is
+        //   now false everywhere (small card + fullscreen big view, factory
+        //   + update), routed through the new LiveViewMirrorPolicy — the
+        //   true photo-like frame, the same orientation as the un-mirrored
+        //   HD photos the same cameras produce. cameraSide now drives the
+        //   FLIP label only.
+        // Tests: LiveViewMirrorPolicyTest (+4: front, back, blank, unknown
+        // lens labels — all un-mirrored, the regression pin).
+        versionCode = 208
+        versionName = "1.23.90"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

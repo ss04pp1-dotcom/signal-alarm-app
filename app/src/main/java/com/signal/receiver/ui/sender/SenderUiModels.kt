@@ -85,7 +85,8 @@ data class RtUiState(
     /** Camera video track (rendered through SurfaceViewRenderer). */
     val videoTrack: VideoTrack? = null,
     /** v1.20.0: which lens the kid streams ("front"/"back"; "" = not a
-     *  camera session). Drives the renderer mirror + the FLIP label. */
+     *  camera session). v1.23.90: drives the FLIP label only — the
+     *  renderer mirror is gone ([LiveViewMirrorPolicy]). */
     val cameraSide: String = "",
     /** v1.20.0: a camswap request is in flight (FLIP button disabled). */
     val flipPending: Boolean = false,
@@ -470,4 +471,31 @@ data class RtFramePayload(
     override fun equals(other: Any?): Boolean =
         other is RtFramePayload && other.seq == seq && other.bytes?.size == bytes?.size
     override fun hashCode(): Int = seq * 31 + (bytes?.size ?: 0)
+}
+
+/**
+ * =============================================================================
+ * v1.23.90: the live-view MIRROR POLICY — the owner is a REMOTE viewer of
+ * the kid's camera, never the selfie subject.
+ *
+ * History: v1.9.0 un-mirrored the BACK lens only ("mirroring it would flip
+ * text and signage left-right") but kept the SELFIE mirror for the front
+ * lens ("like a selfie call"). That was the wrong mental model: the kid's
+ * stock Camera2Capturer sends RAW un-mirrored frames for BOTH lenses
+ * (WebRTC never mirrors on the wire — the selfie preview is a LOCAL
+ * renderer convention), so mirroring the front lens flipped the owner's
+ * whole scene left-right. Field report (2026-11-21): "realtime shoho shob
+ * jaygay dan bam ulta — dan ke bam dekhay bam ke dan".
+ *
+ * The invariant: [mirrorFor] returns false for EVERY lens — the owner sees
+ * the TRUE photo-like frame, the same orientation as the un-mirrored HD
+ * photos the same cameras already produce. If a future change wants a
+ * mirror back, it must change this policy (and its test) deliberately —
+ * never a renderer call site.
+ * =============================================================================
+ */
+object LiveViewMirrorPolicy {
+    /** The renderer mirror for a live camera session — always the true
+     *  (un-flipped) frame, whatever [cameraSide] the kid streams. */
+    fun mirrorFor(cameraSide: String): Boolean = false
 }

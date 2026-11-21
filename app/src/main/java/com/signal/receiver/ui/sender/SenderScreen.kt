@@ -639,9 +639,13 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
                 if (track == null || eglCtx == null) bigView = false
             }
             if (track != null && eglCtx != null) {
-                val mirror = state.rt.cameraSide.ifBlank {
-                    if (state.rt.kind == RealtimeService.KIND_BACK_CAMERA) "back" else "front"
-                } == "front"
+                // v1.23.90: NEVER mirror — the owner is a REMOTE viewer, not
+                // the selfie subject. The kid's Camera2Capturer sends raw
+                // un-mirrored frames for BOTH lenses (WebRTC never mirrors
+                // on the wire), so the old front-lens selfie mirror flipped
+                // the whole scene left-right ("dan ke bam dekhay bam ke dan").
+                // Full history: LiveViewMirrorPolicy.
+                val mirror = LiveViewMirrorPolicy.mirrorFor(state.rt.cameraSide)
                 val bigRenderer = remember { mutableStateOf<SurfaceViewRenderer?>(null) }
                 // v1.23.57 (full audit S-5): the track this fullscreen
                 // renderer is currently sunk to — the small card's
@@ -1784,15 +1788,19 @@ private fun LiveViewTab(
                                     sinkTrack.value = null
                                 }
                             }
-                            // v1.9.0: the BACK camera is a real-world view —
-                            // mirroring it (the selfie default) would flip text
-                            // and signage left-right. Front modes keep the mirror.
-                            // v1.20.0: the mirror now follows the LIVE lens, not
-                            // the kind — a voice+camera session flipped to the
-                            // back lens mid-session must un-mirror immediately.
-                            val mirror = state.rt.cameraSide.ifBlank {
-                                if (state.rt.kind == RealtimeService.KIND_BACK_CAMERA) "back" else "front"
-                            } == "front"
+                            // v1.9.0 un-mirrored the back lens only; v1.20.0
+                            // made the mirror follow the live lens — but kept
+                            // the SELFIE mirror for front, flipping the
+                            // owner's view left-right (field report
+                            // 2026-11-21: "dan ke bam dekhay bam ke dan").
+                            // v1.23.90: the mirror is GONE — the owner is a
+                            // REMOTE viewer and the kid's Camera2Capturer
+                            // sends raw un-mirrored frames for BOTH lenses
+                            // (WebRTC never mirrors on the wire). The true
+                            // photo-like frame — the same orientation as the
+                            // HD photos — is what both lenses now show.
+                            // Full history: LiveViewMirrorPolicy.
+                            val mirror = LiveViewMirrorPolicy.mirrorFor(state.rt.cameraSide)
                             // v1.22.19 CROP BADGE: the kid's ";fov=" verdict
                             // rides ON the video itself — "FULL AREA ✓"
                             // (green) when the whole sensor is streaming,
@@ -1839,10 +1847,10 @@ private fun LiveViewTab(
                                             runCatching { track.addSink(renderer) }
                                             sinkTrack.value = track
                                         }
-                                        // v1.20.0: a mid-session FLIP to the back
-                                        // lens un-mirrors the live view (real-world
-                                        // text stays readable); back to front
-                                        // re-mirrors it like a selfie call.
+                                        // v1.23.90: mirror is always false —
+                                        // re-asserted on every update so a
+                                        // mid-session lens swap can never
+                                        // resurrect the old selfie flip.
                                         runCatching { renderer.setMirror(mirror) }
                                     },
                                     // v1.21.10 "পুরো এড়িয়া": match the streamed
