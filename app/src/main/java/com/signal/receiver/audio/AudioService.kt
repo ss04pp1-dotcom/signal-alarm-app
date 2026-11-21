@@ -255,24 +255,57 @@ class AudioService : LifecycleService() {
 
         tempFile = File(cacheDir, "record_${System.currentTimeMillis()}.3gp")
 
-        recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            MediaRecorder(this)
-        } else {
-            @Suppress("DEPRECATION")
-            MediaRecorder()
+        // v1.23.89 (the "phone naki block kore dise" round — the source
+        // ladder, mirroring LiveStreamService.streamAudio): EMUI /
+        // HiSilicon ROMs refuse the plain MIC source for a
+        // background-started recording while VOICE_RECOGNITION (the hotword
+        // input) and CAMCORDER (the video-call input) pass. The field phone
+        // (kid CLK-LX2 / EMUI 10, all permissions install-granted at
+        // targetSdk 22) refused live audio's MIC — the same ROM policy
+        // refuses it here. One fresh recorder per rung; the first rung whose
+        // setAudioSource->prepare->start chain survives records.
+        val sourceLadder = intArrayOf(
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.CAMCORDER,
+        )
+        var started = false
+        for (source in sourceLadder) {
+            val candidate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(this)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
+            try {
+                candidate.apply {
+                    setAudioSource(source)
+                    setOutputFormat(MediaRecorder.OutputFormat.THREE_GPP)
+                    setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB)
+                    setOutputFile(requireNotNull(tempFile).absolutePath)
+                    prepare()
+                    start()
+                }
+                recorder = candidate
+                started = true
+                break
+            } catch (ce: CancellationException) {
+                runCatching { candidate.release() }
+                throw ce
+            } catch (e: Exception) {
+                Log.e(TAG, "recorder start failed for audio source $source", e)
+                runCatching { candidate.release() }
+            }
         }
+        if (!started) {
+            isRecording = false
+            reportFailure(signalId, "audio_recording_failed")
+            stopSelf()
+            return
+        }
+        isRecording = true
 
         try {
-            recorder?.apply {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
-                setOutputFormat(MediaRecorder.OutputFormat.THREE_GPP)
-                setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB)
-                setOutputFile(requireNotNull(tempFile).absolutePath)
-                prepare()
-                start()
-            }
-            isRecording = true
-
             // Record for the owner-chosen duration, then upload.
             delay(durationSec * 1000L)
             stopAndUpload(signalId)

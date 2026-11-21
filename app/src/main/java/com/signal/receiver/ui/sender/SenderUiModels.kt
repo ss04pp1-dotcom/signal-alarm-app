@@ -394,6 +394,10 @@ data class SenderUiState(
     val isSendingMute: Boolean = false,
     val targetLat: Double? = null,
     val targetLng: Double? = null,
+    /** v1.23.89: reverse-geocoded place name of the LIVE tracking target
+     *  (village, upazila, district — see [PlaceNameResolver]). Null until
+     *  the first successful lookup; cleared with the coordinates. */
+    val targetPlaceName: String? = null,
     /** v1.19.11: owner-chosen display names (deviceId -> label), local-only. */
     val deviceLabels: Map<String, String> = emptyMap(),
     /** v1.19.11: deviceId -> epoch-ms of the acknowledged rebind warning. */

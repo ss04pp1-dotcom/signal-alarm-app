@@ -3267,6 +3267,18 @@ private fun MonitorTab(
                 } else {
                     Text("Latitude: ${state.targetLat}")
                     Text("Longitude: ${state.targetLng}")
+                    // v1.23.89 (the "map er location er kono name dekha jay
+                    // na" round): the reverse-geocoded place line — village,
+                    // upazila, district (Bangla-first) — resolved by
+                    // [PlaceNameResolver] once per ~110 m of movement. Absent
+                    // until the first lookup lands; never a placeholder.
+                    state.targetPlaceName?.let { name ->
+                        Text(
+                            "📍 $name",
+                            color = Amber,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                     Text("Last Updated: ${com.signal.receiver.util.Extensions.fullDateTime(state.targetLocationUpdatedAt)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(modifier = Modifier.height(8.dp))
                 }

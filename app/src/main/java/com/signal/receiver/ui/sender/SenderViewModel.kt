@@ -860,6 +860,7 @@ init {
                     notifEntries = emptyList(),
                     targetLat = null,
                     targetLng = null,
+                    targetPlaceName = null,
                     targetLocationUpdatedAt = 0L,
                     files = FileBrowserUiState(),
                     fileDownload = FileDownloadUiState(),

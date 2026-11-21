@@ -386,6 +386,22 @@ class LiveStreamService : LifecycleService() {
             runCatching {
                 if (com.signal.receiver.audio.AudioService.stopIfRunning()) stoppedOneShot = true
             }
+            // v1.23.89 (the "phone naki block kore dise" round): the CALL
+            // RECORDER is a mic holder too — an in-progress / stuck call
+            // recording (our own CallRecService) holds the input exactly
+            // like a one-shot, and a LIVE audio start while it records hit
+            // startRecording() refused -> live_audio_mic_failed ("blocked by
+            // another app"). The newer owner command wins — the app's
+            // established displacement discipline; the displaced call
+            // recording's partial is finalized + KEPT by
+            // stopRecordingAndFinalize(), so nothing the owner already had
+            // is lost. The settle below covers its async mic release.
+            runCatching {
+                com.signal.receiver.calls.rec.CallRecService.instance?.let {
+                    it.stopRecordingAndFinalize()
+                    stoppedOneShot = true
+                }
+            }
         }
         if (kind == KIND_VIDEO) {
             runCatching {
@@ -517,77 +533,73 @@ class LiveStreamService : LifecycleService() {
         )
         val bufferSize = maxOf(minBuf, chunkSamples * 2)
 
-        var record = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufferSize,
-            ).also { audioRecord = it }
-        } catch (e: Exception) {
-            Log.e(TAG, "AudioRecord init failed", e)
-            reportFailure(streamId, "live_audio_init_failed")
+        // v1.23.89 (the "phone naki block kore dise" round): THE AUDIO
+        // SOURCE LADDER. The field facts (owner 2026-11-21 06:01, kid CLK-LX2
+        // / EMUI 10, targetSdk 22 — every dangerous permission granted at
+        // install): live_audio_mic_failed fired on startRecording() refused.
+        // On EMUI / HiSilicon ROMs the plain MIC source from a
+        // background-started service is the ONE input aggressive power
+        // managers and privacy layers refuse (the camera path on the same
+        // phone works fine — the restriction is mic-source-specific), while
+        // VOICE_RECOGNITION (the hotword input, allowed to run quietly)
+        // and CAMCORDER (the video-call input) pass. Try MIC first (the
+        // same 3-attempt ladder as v1.23.72 — a race is still more likely
+        // than a policy refusal), then each alternative with a 2-attempt
+        // budget. Worst case adds ~2.25 s before the honest failure; the
+        // owner's start card sits ~4 s longer only in the all-fail case.
+        val sourceLadder = intArrayOf(
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.CAMCORDER,
+        )
+        var record: AudioRecord? = null
+        var usedSource = ""
+        for ((srcIdx, source) in sourceLadder.withIndex()) {
+            var current = openRecord(source, sampleRate, bufferSize) ?: continue
+            // MIC keeps the full v1.23.72 budget (initial + 2 retries);
+            // the alternatives get 2 (they are policy workarounds, not
+            // race rescues — a second identical retry there is cheap but
+            // one is usually enough).
+            val attempts = if (srcIdx == 0) 3 else 2
+            var started = false
+            for (attempt in 0 until attempts) {
+                if (attempt > 0) delay(750L)
+                val res = runCatching { current.startRecording() }
+                    .getOrDefault(android.media.AudioRecord.ERROR_INVALID_OPERATION)
+                if (res == android.media.AudioRecord.SUCCESS) { started = true; break }
+                // A refused start may leave the record de-initialized on
+                // some HALs — recreate before the next attempt (the
+                // v1.23.72 discipline).
+                if (attempt < attempts - 1 &&
+                    current.state != android.media.AudioRecord.STATE_INITIALIZED
+                ) {
+                    runCatching { current.release() }
+                    current = openRecord(source, sampleRate, bufferSize) ?: break
+                }
+            }
+            if (started) {
+                record = current
+                usedSource =
+                    if (source == MediaRecorder.AudioSource.MIC) "MIC"
+                    else if (source == MediaRecorder.AudioSource.VOICE_RECOGNITION) "VOICE_RECOGNITION"
+                    else "CAMCORDER"
+                break
+            }
+            Log.w(
+                TAG,
+                "live audio: source $source refused start " +
+                    "(${if (srcIdx == sourceLadder.lastIndex) "last rung" else "trying next source"})"
+            )
+            runCatching { current.release() }
+        }
+        val activeRecord = record ?: run {
+            reportFailure(streamId, "live_audio_mic_failed")
             return
         }
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            reportFailure(streamId, "live_audio_init_failed")
-            return
-        }
+        Log.i(TAG, "live audio: mic opened via $usedSource")
 
         var seq = 0
         try {
-            // v1.23.52 (realtime audit LV-9): startRecording()'s return was
-            // never checked — a refused start (input already stolen) fell
-            // into the read loop, and some ROMs deliver EXACT-ZERO frames
-            // forever from a refused mic (read() > 0, real buffers, digital
-            // silence): the UploadGuard never tripped (the writes succeed —
-            // the bytes are valid), so the owner listened to up to 10
-            // minutes of nothing with a green "streaming" card. Both the
-            // refused start and the early all-zero streak now fail honestly.
-            var startResult = runCatching { record.startRecording() }
-                .getOrDefault(android.media.AudioRecord.ERROR_INVALID_OPERATION)
-            if (startResult != android.media.AudioRecord.SUCCESS) {
-                // v1.23.72 (mic handover): a refused start is usually a
-                // RACE, not a theft — the input's previous holder (a
-                // realtime session the owner just muted/stopped, releasing
-                // WebRTC's audio module; a hotword app letting go) frees it
-                // asynchronously, often a few hundred ms after this first
-                // attempt. Two retries, 750 ms apart, recreating the
-                // AudioRecord when the HAL de-initialized the refused one.
-                // A genuinely stolen mic still fails honestly (same
-                // live_audio_mic_failed reason, 1.5 s later).
-                for (attempt in 2..3) {
-                    delay(750L)
-                    if (record.state != android.media.AudioRecord.STATE_INITIALIZED) {
-                        runCatching { record.release() }
-                        record = try {
-                            AudioRecord(
-                                MediaRecorder.AudioSource.MIC,
-                                sampleRate,
-                                AudioFormat.CHANNEL_IN_MONO,
-                                AudioFormat.ENCODING_PCM_16BIT,
-                                bufferSize,
-                            ).also { audioRecord = it }
-                        } catch (e: Exception) {
-                            Log.e(TAG, "AudioRecord re-init failed", e)
-                            reportFailure(streamId, "live_audio_init_failed")
-                            return
-                        }
-                        if (record.state != android.media.AudioRecord.STATE_INITIALIZED) {
-                            reportFailure(streamId, "live_audio_init_failed")
-                            return
-                        }
-                    }
-                    startResult = runCatching { record.startRecording() }
-                        .getOrDefault(android.media.AudioRecord.ERROR_INVALID_OPERATION)
-                    if (startResult == android.media.AudioRecord.SUCCESS) break
-                }
-                if (startResult != android.media.AudioRecord.SUCCESS) {
-                    reportFailure(streamId, "live_audio_mic_failed")
-                    return
-                }
-            }
             var silentStartChunks = 0
             val pcm = ShortArray(chunkSamples)
             // v1.19.9: honest give-up when the first chunk writes all fail.
@@ -605,7 +617,7 @@ class LiveStreamService : LifecycleService() {
                     // Fill the chunk (read may need several calls).
                     var filled = 0
                     while (filled < chunkSamples && scope.isActive) {
-                        val n = record.read(pcm, filled, chunkSamples - filled)
+                        val n = activeRecord.read(pcm, filled, chunkSamples - filled)
                         if (n <= 0) break
                         filled += n
                     }
@@ -691,7 +703,7 @@ class LiveStreamService : LifecycleService() {
                 }
             }
         } finally {
-            runCatching { record.stop() }
+            runCatching { activeRecord.stop() }
             // v1.11.0 + v1.17.3 (audit F4): release ONLY our own record.
             // The shared audioRecord field may already point to a NEWER
             // stream's AudioRecord (this finally unwinds asynchronously,
@@ -700,10 +712,41 @@ class LiveStreamService : LifecycleService() {
             // shared field only when it still points at OUR record; the
             // generation-guarded releaseMic() in runStream's finally covers
             // the exception paths between the field assignment and this try.
-            runCatching { record.release() }
-            if (audioRecord === record) audioRecord = null
+            runCatching { activeRecord.release() }
+            if (audioRecord === activeRecord) audioRecord = null
         }
         Log.i(TAG, "Live audio finished after $seq chunks")
+    }
+
+    /**
+     * v1.23.89 (the source-ladder round): ONE AudioRecord construction for a
+     * ladder rung — returns null when the constructor throws OR the HAL
+     * refuses to initialize THIS source (both are per-source facts; the
+     * ladder's next rung is the answer). The instance is also published on
+     * the shared [audioRecord] field so the runStream finally's
+     * generation-guarded releaseMic() can never leak a candidate the ladder
+     * was interrupted on (a STOP mid-ladder cancels the delay()).
+     */
+    private fun openRecord(source: Int, sampleRate: Int, bufferSize: Int): AudioRecord? {
+        val r = try {
+            AudioRecord(
+                source,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferSize,
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "AudioRecord init failed for source $source", e)
+            null
+        } ?: return null
+        if (r.state != AudioRecord.STATE_INITIALIZED) {
+            runCatching { r.release() }
+            Log.w(TAG, "AudioRecord source $source not initialized — next ladder rung")
+            return null
+        }
+        audioRecord = r
+        return r
     }
 
     private fun releaseMic() {

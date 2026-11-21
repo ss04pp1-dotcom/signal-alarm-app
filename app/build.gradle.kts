@@ -1915,8 +1915,28 @@ android {
         //      itself, not just the ROM, keeps it for device owners).
         // Tests: SenderVmDecodersTest (+2: stillDecodeSampleSize table
         // incl. the old 2048 trap, the locked-PIN honest text).
-        versionCode = 206
-        versionName = "1.23.88"
+        // v1.23.89 (versionCode 207) — the "live audio mic block + map er
+        // name / Map data not yet available" round:
+        //   1. LIVE audio source ladder (MIC -> VOICE_RECOGNITION ->
+        //      CAMCORDER): EMUI/HiSilicon ROMs refuse the plain MIC source
+        //      for a background-started stream (field: kid CLK-LX2 / EMUI 10,
+        //      2026-11-21 06:01, live_audio_mic_failed while the camera path
+        //      on the same phone works) — the hotword and camcorder inputs
+        //      pass the same policy. Same ladder in the one-shot AudioService.
+        //   2. LIVE audio now also displaces a running CALL RECORDING (our
+        //      own CallRecService was an undisplaced mic holder); the partial
+        //      call recording is finalized + kept, the newer command wins.
+        //   3. The tracking card's place-name line: OpenStreetMap reverse
+        //      geocode (village, upazila, district — Bangla-first), cached
+        //      per ~110 m cell and throttled to one lookup / 15 s.
+        //   4. Map zoom cap 19 -> 18: Esri World Imagery serves the
+        //      "Map data not yet available" PLACEHOLDER tile at z19 across
+        //      Bangladesh (verified rural + Dhaka) — the pinch gesture now
+        //      stops at the deepest REAL imagery.
+        // Tests: PlaceNameResolverTest (+8: place hierarchy, trim, null,
+        // cache-cell rounding).
+        versionCode = 207
+        versionName = "1.23.89"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -19,8 +19,16 @@ object EsriWorldImagery : OnlineTileSourceBase(
     // scraped Google's unofficial mt1.google.com endpoint — a ToS violation
     // that breaks without warning when Google throttles it. Esri World
     // Imagery is the standard free satellite tileset for osmdroid.
+    // v1.23.89: the max zoom drops 19 -> 18 — verified from the field
+    // (2026-11-21): in Bangladesh Esri's z19 requests return the
+    // "Map data not yet available" PLACEHOLDER tile (a valid 256x256 JPEG
+    // with that text — the server's own "no imagery here" answer, so
+    // osmdroid cannot tell it from real imagery and shows it). z18 is the
+    // deepest REAL imagery in both rural (Ullapara) and metro (Dhaka)
+    // probes; the view-level cap below keeps the pinch gesture from ever
+    // reaching the placeholder rung.
     "EsriWorldImagery",
-    0, 19, 256, "",
+    0, 18, 256, "",
     arrayOf(
         "https://server.arcgisonline.com/ArcGIS/rest/services/" +
             "World_Imagery/MapServer/tile/{z}/{y}/{x}"
@@ -81,6 +89,11 @@ fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
             MapView(ctx).apply {
                 setTileSource(EsriWorldImagery)
                 setMultiTouchControls(true)
+                // v1.23.89: the view-level mirror of the source cap above —
+                // zoom gestures stop at 18, the deepest REAL Esri imagery in
+                // Bangladesh; one more pinch used to paint the whole map
+                // with "Map data not yet available" placeholders.
+                setMaxZoomLevel(18.0)
                 controller.setZoom(17.0)
                 // One marker, added once; update{} moves it. tag hands it
                 // over without remember-held view state.

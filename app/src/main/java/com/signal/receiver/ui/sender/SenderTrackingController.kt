@@ -90,6 +90,7 @@ internal class SenderTrackingController(
             trackingActive = false,
             targetLat = null,
             targetLng = null,
+            targetPlaceName = null,
             targetLocationUpdatedAt = 0L,
         ) }
         scope.launch {
@@ -249,11 +250,38 @@ internal class SenderTrackingController(
                     }
                 }
                 app.firestoreRepository.getDeviceLocation(target).collect { loc ->
+                    val lat = loc["lat"] as? Double
+                    val lng = loc["lng"] as? Double
                     updateState { it.copy(
-                        targetLat = loc["lat"] as? Double,
-                        targetLng = loc["lng"] as? Double,
+                        targetLat = lat,
+                        targetLng = lng,
                         targetLocationUpdatedAt = (loc["updatedAt"] as? Long) ?: 0L
                     ) }
+                    // v1.23.89 (the "map er location er kono name dekha jay
+                    // na" round): the PLACE-NAME line. Resolve OFF the
+                    // collector (a slow geocode must never stall the GPS
+                    // flow) and only apply when the target is still roughly
+                    // where we asked about — a stale name against a moved
+                    // marker is worse than none. [PlaceNameResolver] caches
+                    // per ~110 m cell and throttles the network to 15 s, so
+                    // a live session costs a handful of lookups total.
+                    if (lat != null && lng != null) {
+                        scope.launch {
+                            val name = runCatching {
+                                PlaceNameResolver.resolve(lat, lng)
+                            }.getOrNull() ?: return@launch
+                            val cur = readState()
+                            if (!cur.trackingActive) return@launch
+                            val curLat = cur.targetLat ?: return@launch
+                            val curLng = cur.targetLng ?: return@launch
+                            // ~0.01 deg ≈ 1.1 km — the phone jumped cells
+                            // while we looked it up; the next point retries.
+                            if (kotlin.math.abs(curLat - lat) > 0.01 ||
+                                kotlin.math.abs(curLng - lng) > 0.01
+                            ) return@launch
+                            updateState { it.copy(targetPlaceName = name) }
+                        }
+                    }
                 }
             }.onFailure { t ->
                 trackingDeviceId = null
@@ -280,7 +308,7 @@ internal class SenderTrackingController(
             trackingDeviceId = null
             trackingJob?.cancel()
             trackingJob = null
-            updateState { it.copy(trackingActive = false, targetLat = null, targetLng = null) }
+            updateState { it.copy(trackingActive = false, targetLat = null, targetLng = null, targetPlaceName = null) }
             return
         }
         scope.launch {
@@ -299,7 +327,7 @@ internal class SenderTrackingController(
                 trackingJob = null
                 updateState { it.copy(
                     sending = false, trackingActive = false,
-                    targetLat = null, targetLng = null,
+                    targetLat = null, targetLng = null, targetPlaceName = null,
                     resultText = "Tracking stopped — the other phone ends its GPS session.",
                 ) }
             }.onFailure { t ->
