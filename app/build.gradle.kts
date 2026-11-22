@@ -2073,8 +2073,23 @@ android {
         //   to tell which copy you were zooming — the 1:1 sharpness test
         //   needs that context. The pill swallows its own taps so it never
         //   closes the viewer, and the card hint now mentions it.
-        versionCode = 216
-        versionName = "1.23.98"
+        // v1.23.99 (field report "phone akai lock hosse bar bar"): the
+        //   STALE-LOCK GUARD — the lock_now twin of v1.23.80's stale-ring
+        //   round. A lock_now command older than 10 min (the owner's own
+        //   give-up point, the observeLockResult ceiling) never locks: a
+        //   lock_now doc whose delivered-mark failed both lanes stays
+        //   non-terminal for its whole 24 h TTL while the safety nets keep
+        //   re-serving it, and since lockNow() is the one command that
+        //   runs NO foreground service (instant, then the screen darkens
+        //   and the process loses priority), its terminal write is the
+        //   likeliest to die with the process — every ~30-45 min the next
+        //   catch-up re-dispatched the SAME doc and the phone locked BY
+        //   ITSELF, mid-use, for up to 24 h. A stale doc now falls to the
+        //   hardened delivered ladder so the honest terminal lands and the
+        //   re-serving stops; the owner's 10-min give-up text no longer
+        //   promises a late lock. JVM-locked in StaleLockVerdictTest.
+        versionCode = 217
+        versionName = "1.23.99"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

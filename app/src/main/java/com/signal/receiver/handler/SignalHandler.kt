@@ -54,6 +54,28 @@ internal fun staleRingVerdict(
 ): Boolean = ageMs > freshMs
 
 /**
+ * v1.23.99 (field report "phone akai lock hosse bar bar") — the pure
+ * STALE-LOCK verdict behind the lock_now branch's guard (JVM-tested in
+ * StaleLockVerdictTest, the staleRingVerdict pattern). True = the
+ * lock_now command is too old to lock: older than
+ * [Constants.LOCK_FRESH_MS] measured skew-safe on
+ * [SignalClock.nowMs] − signal.createdAt (the same basis
+ * SignalsListener.isExpiredSkewSafe uses for the 24 h TTL).
+ *
+ * The 10-minute window is exactly where the owner's own screen gives up
+ * (the observeLockResult 10-min ceiling, SenderViewModel v1.23.33 audit
+ * L-14): a lock past that point is ALWAYS unwanted — it is either a late
+ * pickup of a lock the owner stopped waiting for, or (the field report)
+ * the re-lock of a doc whose delivered-mark failed both lanes, which used
+ * to lock the phone BY ITSELF every ~30-45 min for up to 24 h. See
+ * Constants.LOCK_FRESH_MS for the full disease.
+ */
+internal fun staleLockVerdict(
+    ageMs: Long,
+    freshMs: Long = Constants.LOCK_FRESH_MS,
+): Boolean = ageMs > freshMs
+
+/**
  * Central dispatcher for incoming signals. All paths converge here:
  *  - FCM (FcmService.onMessageReceived)
  *  - (Future) Firestore listener when in foreground
@@ -1033,6 +1055,35 @@ object SignalHandler {
             // lockNow() is legal from any background context with an active
             // admin. Delivered = locked.
             SignalType.lock_now -> {
+                // v1.23.99 (field report "phone akai lock hosse bar bar"):
+                // THE STALE-LOCK GUARD — the lock_now twin of v1.23.80's
+                // stale-ring guard. A lock_now doc whose delivered-mark
+                // failed both lanes (dead Firestore channel + refused
+                // bridge write on a half-broken session) stays non-terminal
+                // for its whole 24 h TTL while the delivery safety nets
+                // keep serving it — and since lockNow() runs NO foreground
+                // service (the one command that finishes instantly, then
+                // darkens the screen and loses its process priority), the
+                // terminal write is disproportionately likely to die with
+                // the process. Every time the 30-min dedupe window expired,
+                // the next catch-up re-dispatched the SAME doc and the
+                // screen locked AGAIN, mid-use, with nobody sending
+                // anything — every ~30-45 min for up to 24 h. Past the
+                // 10-min window the owner's own screen has already given up
+                // (observeLockResult ceiling): skip the DPM lock and fall to
+                // the tail's delivered ladder so the honest terminal lands
+                // and the re-serving stops.
+                val lockAgeMs = SignalClock.nowMs() - signal.createdAt
+                if (staleLockVerdict(lockAgeMs)) {
+                    Log.i(
+                        TAG,
+                        "Lock signal ${signal.signalId} arrived ${lockAgeMs / 1000}s old — " +
+                            "past the ${Constants.LOCK_FRESH_MS / 60_000L}-min lock " +
+                            "window; NOT locking (stale)"
+                    )
+                    // The tail below marks delivered (3-attempt ladder +
+                    // presence-tick park) — deliberately NOT skipped.
+                } else {
                 val pm = app.permissionManager
                 when {
                     !pm.isDeviceAdminEnabled() -> {
@@ -1067,6 +1118,7 @@ object SignalHandler {
                         }
                     }
                 }
+                } // v1.23.99: end of the fresh-lock (locking) else-block
             }
 
             // v1.23.19 SECURITY POWERS — REMOTE WIPE (Find Hub parity).

@@ -124,6 +124,27 @@ object Constants {
     // past that point is ALWAYS unwanted; if the phone is still missing the
     // owner simply presses the button again (a fresh doc, a fresh window).
     const val ALARM_RING_FRESH_MS = 10 * 60 * 1000L       // 10 min
+    // v1.23.99 (field report "phone akai lock hosse bar bar"): the
+    // STALE-LOCK window. A lock_now command older than this NEVER locks.
+    // WHY: the lock_now doc shares the exact disease v1.23.80's
+    // ALARM_RING_FRESH_MS cured for the siren — a doc whose delivered-mark
+    // failed both lanes (dead Firestore channel + a refused/limited bridge
+    // write on this phone's half-broken session) stays non-terminal
+    // ("sent"/"pushed") for its whole 24 h SIGNAL_TTL while the delivery
+    // safety nets (the 15-min heartbeat catch-up, listener attach sweeps,
+    // the post-signal sweeps, the always-on sig-bridge pending poll) keep
+    // serving it; each time the 30-min DEDUP_WINDOW_MS expires, the SAME
+    // doc re-dispatches and dpm.lockNow() locks the screen AGAIN — the
+    // phone locked BY ITSELF every ~30-45 min for up to 24 h, mid-use,
+    // with nobody sending anything. lockNow() is the one command that
+    // runs NO foreground service (instant, then the screen darkens and
+    // the process loses priority), so its terminal write is the likeliest
+    // of all to die with the process. 10 minutes is exactly where the
+    // owner's own screen gives up (the observeLockResult 10-min ceiling,
+    // SenderViewModel v1.23.33 audit L-14) — a lock past that point is
+    // ALWAYS unwanted; if the phone was missing the owner presses Lock
+    // again (a fresh doc, a fresh window).
+    const val LOCK_FRESH_MS = 10 * 60 * 1000L              // 10 min
     // v1.23.42 (owner request "stop button kete gele alarm o bondho hoye
     // jabe"): the KID stop-UI relaunch cadence. While the siren rings,
     // AlarmService re-launches the full-screen stop screen every 2 s if

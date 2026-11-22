@@ -2162,7 +2162,14 @@ init {
             if (resultBarStillWaiting()) {
                 _ui.update { it.copy(
                     sending = false, isSendingLock = false,
-                    resultText = "Lock command sent earlier got no answer for 10 min — it stays queued and applies when the phone returns.",
+                    // v1.23.99: the kid-side STALE-LOCK GUARD (SignalHandler,
+                    // Constants.LOCK_FRESH_MS) never locks a doc older than
+                    // 10 min — the old "stays queued and applies when the
+                    // phone returns" promise is gone (it was the re-lock
+                    // loop: the same stuck doc locking the phone by itself
+                    // every ~30-45 min). Honest text: press again for a
+                    // fresh window.
+                    resultText = "Lock command sent earlier got no answer for 10 min — the phone was unreachable. Press Lock again when it is back.",
                 ) }
             }
             gate.cancel()
