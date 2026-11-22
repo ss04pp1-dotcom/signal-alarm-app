@@ -45,6 +45,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -416,6 +417,17 @@ private const val STILL_DECODE_MAX_DIM = 1280
  * the field report read the HD copies as "still so small"). The viewer
  * bitmap decodes ASYNC from the same payload (produceState, cancellable,
  * never on main) and falls back to the card bitmap while it arrives.
+ *
+ * v1.23.96 (the "standard ar HD photo er moddhe kono parthokkho pai na"
+ * round): the 1:1 button. The v1.23.87 viewer still opened FIT-TO-SCREEN
+ * — a 4608 px HD photo and its 1600 px preview look IDENTICAL at fit
+ * scale; the difference only exists past ~3x pinch, and the field never
+ * pinched that far. The 1:1 button jumps to TRUE PIXEL SCALE (one
+ * photo pixel = one screen pixel) in one tap: the standard copy turns
+ * visibly soft, the HD copy stays sharp — the difference the owner was
+ * told to expect, finally one tap away. FIT goes back. The pinch clamp
+ * rises 6x -> 8x so native scale on a small screen (4608/720 = 6.4x)
+ * stays reachable.
  */
 @Composable
 internal fun ZoomablePhotoImage(
@@ -439,6 +451,9 @@ internal fun ZoomablePhotoImage(
             var scale by remember { mutableFloatStateOf(1f) }
             var offsetX by remember { mutableFloatStateOf(0f) }
             var offsetY by remember { mutableFloatStateOf(0f) }
+            // v1.23.96: the drawn size of the gesture box, for the 1:1
+            // scale math below (bitmap pixels per screen pixel).
+            var boxSizePx by remember { mutableStateOf(androidx.compose.ui.unit.IntSize(1, 1)) }
             // The hi-detail decode — same payload, higher ceiling, off the
             // main thread, cancelled automatically when the dialog closes.
             val hiRes by produceState(initialValue = cardBitmap, key1 = base64) {
@@ -450,9 +465,10 @@ internal fun ZoomablePhotoImage(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black)
+                    .onSizeChanged { boxSizePx = it }
                     .pointerInput(Unit) {
                         detectTransformGestures { _, pan, zoom, _ ->
-                            scale = (scale * zoom).coerceIn(1f, 6f)
+                            scale = (scale * zoom).coerceIn(1f, 8f)
                             // Panning only bites once zoomed in (scale 1 =
                             // the photo fills the screen edge to edge).
                             if (scale > 1f) {
@@ -480,6 +496,55 @@ internal fun ZoomablePhotoImage(
                                 translationY = offsetY,
                             ),
                     )
+                }
+                // v1.23.96: the 1:1 / FIT row. 1:1 = one bitmap pixel per
+                // screen pixel: scale 1 / fitScale, and fitScale is
+                // min(boxW/bmpW, boxH/bmpH) — so native scale is
+                // max(bmpW/boxW, bmpH/boxH). Buttons consume their own
+                // taps, so they never close the viewer.
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp),
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
+                ) {
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            val b = hiRes ?: return@Button
+                            val w = boxSizePx.width.coerceAtLeast(1)
+                            val h = boxSizePx.height.coerceAtLeast(1)
+                            val native = maxOf(
+                                b.width.toFloat() / w,
+                                b.height.toFloat() / h,
+                            )
+                            scale = native.coerceIn(1f, 8f)
+                            offsetX = 0f
+                            offsetY = 0f
+                        },
+                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                            containerColor = Color(0xCC1B5E20)
+                        ),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 12.dp, vertical = 4.dp
+                        ),
+                    ) {
+                        Text("1:1", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            scale = 1f
+                            offsetX = 0f
+                            offsetY = 0f
+                        },
+                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                            containerColor = Color(0x99000000)
+                        ),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 12.dp, vertical = 4.dp
+                        ),
+                    ) {
+                        Text("FIT", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }

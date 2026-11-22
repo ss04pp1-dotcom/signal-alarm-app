@@ -140,4 +140,114 @@ class MapPlaceLabelsTest {
         val d = MapPlaceLabels.distanceM(24.0, 89.0, 25.0, 89.0)
         assertTrue("was $d", d in 110_000.0..112_000.0)
     }
+
+    // -------------------------------------------------------------------------
+    // v1.23.96: the Nominatim FAST tier (parseNominatim) — the measured
+    // field answer for the rural point is e.g.
+    // {"name":"কাজীপুর","address":{"town":"কাজীপুর","county":"কাজীপুর উপজেলা", ...}}
+    // -------------------------------------------------------------------------
+
+    private fun nominatim(name: String? = null, address: String? = null, display: String? = null): String {
+        val n = when {
+            name != null -> "\"name\":\"$name\""
+            else -> "\"name\":\"\""
+        }
+        val a = when {
+            address != null -> ",\"address\":$address"
+            else -> ""
+        }
+        val d = when {
+            display != null -> ",\"display_name\":\"$display\""
+            else -> ""
+        }
+        return "{$n$a$d}"
+    }
+
+    @Test
+    fun `nominatim town and county ride on ONE place label`() {
+        val labels = MapPlaceLabels.parseNominatim(
+            nominatim(
+                name = "কাজীপুর",
+                address = """{"town":"কাজীপুর","county":"কাজীপুর উপজেলা","state":"রাজশাহী বিভাগ"}""",
+            ),
+            lat, lng,
+        )!!
+        assertEquals(1, labels.size)
+        assertEquals("কাজীপুর · কাজীপুর উপজেলা", labels[0].name)
+        assertEquals(MapPlaceLabels.MapPlaceLabel.Kind.PLACE, labels[0].kind)
+        assertEquals(lat, labels[0].lat, 1e-9)
+        assertEquals(lng, labels[0].lng, 1e-9)
+    }
+
+    @Test
+    fun `nominatim without county keeps the bare village name`() {
+        val labels = MapPlaceLabels.parseNominatim(
+            nominatim(
+                name = "বড়হর",
+                address = """{"village":"বড়হর"}""",
+            ),
+            lat, lng,
+        )!!
+        assertEquals(listOf("বড়হর"), labels.map { it.name })
+    }
+
+    @Test
+    fun `nominatim most local key wins over broader ones`() {
+        // village + town + city all present -> the village is the label.
+        val labels = MapPlaceLabels.parseNominatim(
+            nominatim(
+                name = "সিরাজগঞ্জ",
+                address = """{"city":"সিরাজগঞ্জ","town":"কাজীপুর","village":"ছোটহর"}""",
+            ),
+            lat, lng,
+        )!!
+        assertEquals("ছোটহর", labels[0].name)
+    }
+
+    @Test
+    fun `nominatim duplicate county and place do not double the name`() {
+        val labels = MapPlaceLabels.parseNominatim(
+            nominatim(
+                name = "কাজীপুর",
+                address = """{"town":"কাজীপুর","county":"কাজীপুর"}""",
+            ),
+            lat, lng,
+        )!!
+        assertEquals("কাজীপুর", labels[0].name)
+    }
+
+    @Test
+    fun `nominatim road is the fallback when no place exists`() {
+        val labels = MapPlaceLabels.parseNominatim(
+            nominatim(
+                name = "",
+                address = """{"road":"ঢাকা-রংপুর মহাসড়ক"}""",
+            ),
+            lat, lng,
+        )!!
+        assertEquals(1, labels.size)
+        assertEquals("ঢাকা-রংপুর মহাসড়ক", labels[0].name)
+        assertEquals(MapPlaceLabels.MapPlaceLabel.Kind.ROAD, labels[0].kind)
+    }
+
+    @Test
+    fun `nominatim display_name first segment is the last resort`() {
+        val labels = MapPlaceLabels.parseNominatim(
+            nominatim(display = "কাজীপুর, সিরাজগঞ্জ জেলা, বাংলাদেশ"),
+            lat, lng,
+        )!!
+        assertEquals("কাজীপুর", labels[0].name)
+    }
+
+    @Test
+    fun `a body with no name at all is a valid empty answer`() {
+        val labels = MapPlaceLabels.parseNominatim("{}", lat, lng)!!
+        assertTrue(labels.isEmpty())
+    }
+
+    @Test
+    fun `a non-nominatim body returns null - keep the previous labels`() {
+        assertNull(MapPlaceLabels.parseNominatim("<html>blocked</html>", lat, lng))
+        assertNull(MapPlaceLabels.parseNominatim("not json at all", lat, lng))
+    }
 }

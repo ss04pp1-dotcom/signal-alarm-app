@@ -1994,8 +1994,43 @@ android {
         // against v1.23.80 with the v1.23.92 camera settle work
         // re-applied by hand — that re-application is dropped here, the
         // native v1.23.92/93 camera code already carries it.
-        versionCode = 212
-        versionName = "1.23.94"
+        // v1.23.95 (versionCode 213, local build) — the map-label LOADING
+        // chip + a 4-attempt/65 s retry ladder in LiveSatelliteMap (never
+        // committed; reconstructed from the shipped DEX for this round's
+        // base). The chip could read as stuck-forever when every Overpass
+        // attempt timed out — replaced below.
+        // v1.23.96 (versionCode 214) — the "map er name sudhu loading e
+        // ase + standard/HD photo same lage" round:
+        //   1. MAP LABELS, TWO-TIER (the field truth, measured 2026-11-22:
+        //      the Overpass mirrors now need 25-30+ s for a rural query —
+        //      the 8 s read timeout never stood a chance, so the rich
+        //      label ladder failed on EVERY field attempt and the v1.23.95
+        //      LOADING chip read as stuck forever):
+        //      stage 1 — Nominatim reverse (GET, ~0.5 s measured from the
+        //      field region, accept-language=bn,en) draws the LOCAL AREA
+        //      NAME ("কাজীপুর · কাজীপুর উপজেলা") on the map within a
+        //      second (MapPlaceLabels.resolveAreaName + parseNominatim);
+        //      stage 2 — the rich Overpass set (villages + roads) retries
+        //      behind it (2 mirrors per call, rotating cursor, 10 s
+        //      timeout, 20 s gaps x3) and replaces the fast label when it
+        //      lands. The chip finally sits in try/finally (a cancelled
+        //      ladder can no longer strand LOADING), and after both tiers
+        //      fail every attempt it says the honest gray AREA NAMES
+        //      UNAVAILABLE instead of a fake eternal loading.
+        //   2. THE 1:1 PHOTO BUTTON (the field report "standard ar HD
+        //      photo er moddhe kono parthokkho pai na"): the full-screen
+        //      viewer opened FIT-TO-SCREEN, where a 4608 px HD copy and
+        //      its 1600 px preview are pixel-identical — the difference
+        //      only exists past ~3x pinch. The viewer now carries a 1:1
+        //      button that jumps to TRUE PIXEL SCALE in one tap (standard
+        //      turns visibly soft, HD stays sharp) and FIT to go back;
+        //      the pinch clamp rises 6x -> 8x so native scale stays
+        //      reachable on small screens.
+        // Tests: MapPlaceLabelsTest (+8: Nominatim town+county merge, bare
+        // village, most-local-key priority, dup county, road fallback,
+        // display_name last resort, valid-empty, non-nominatim null).
+        versionCode = 214
+        versionName = "1.23.96"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

@@ -1039,8 +1039,13 @@ private fun LiveViewTab(
                 // had no way to know a tap opens the HD detail. The video
                 // card has carried this exact hint since v1.22.18; the photo
                 // card now does too.
+                // v1.23.96: the hint now names the 1:1 button — the field
+                // report "standard ar HD photo ekdom same lage" was the
+                // fit-to-screen viewer hiding the difference (see
+                // ZoomablePhotoImage).
                 Text(
-                    "Tap any photo for FULL-SCREEN — pinch to zoom into the HD detail.",
+                    "Tap any photo for FULL-SCREEN — pinch to zoom, or press 1:1 " +
+                        "to see every pixel of the HD copy.",
                     style = MaterialTheme.typography.bodySmall,
                     color = Amber,
                 )

@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.delay
 import org.osmdroid.config.Configuration
 import org.osmdroid.events.MapListener
 import org.osmdroid.events.ScrollEvent
@@ -158,15 +159,55 @@ fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
     // are drawn as always-on text labels ON the imagery. Keyed on the
     // ~1.1 km CELL, not the raw point — a live GPS stream must not restart
     // (and cancel) the lookup every few seconds.
+    //
+    // v1.23.96 (the "map er name sudhu loading e ase" round): TWO-TIER
+    // load. The v1.23.95 chip honestly said LOADING while its 4-attempt
+    // Overpass ladder ran — but the Overpass mirrors now need 25-30+ s
+    // for a rural query (measured 2026-11-22), so EVERY attempt timed
+    // out and the chip read as stuck-forever. Now:
+    //   stage 1 — Nominatim area name (fast, ~0.5 s) draws IMMEDIATELY;
+    //   stage 2 — the rich Overpass set retries behind it (20 s gaps)
+    //     and REPLACES the fast label when it lands.
+    // The chip shows LOADING only while a tier is genuinely running
+    // (labels still empty), and an honest gray AREA NAMES UNAVAILABLE
+    // chip when BOTH tiers failed — never a fake eternal loading. The
+    // whole ladder sits in try/finally: an effect cancelled mid-ladder
+    // (cell change / leaving the card) can no longer strand the chip at
+    // LOADING (the v1.23.95 bug).
     val labelCell = remember(lat, lng) { MapPlaceLabels.cellKey(lat, lng) }
     val labels = remember { mutableStateOf<List<MapPlaceLabels.MapPlaceLabel>>(emptyList()) }
+    val labelsLoading = remember { mutableStateOf(false) }
+    val labelsFailed = remember { mutableStateOf(false) }
     val drawnLabels = remember { mutableStateOf<List<MapPlaceLabels.MapPlaceLabel>?>(null) }
     val drawnLabelMarkers = remember { ArrayList<Marker>() }
     LaunchedEffect(labelCell) {
-        // resolve() caches per cell; null (throttle/offline/mirrors down)
-        // keeps the previous labels — they sit at their own coordinates,
-        // so stale ones are merely off-screen, never wrong on-screen.
-        MapPlaceLabels.resolve(lat, lng)?.let { labels.value = it }
+        labelsLoading.value = true
+        labelsFailed.value = false
+        try {
+            // Stage 1: the fast area name — usually lands in under a
+            // second and the owner sees WHERE the phone is immediately.
+            MapPlaceLabels.resolveAreaName(lat, lng)?.let { fast ->
+                if (labels.value.isEmpty()) labels.value = fast
+            }
+            // Stage 2: the rich set (villages + roads). Null (throttle /
+            // offline / mirrors down) keeps the fast label; the ladder
+            // retries a few times before giving up honestly.
+            var attempt = 0
+            while (attempt < 3) {
+                val rich = MapPlaceLabels.resolve(lat, lng)
+                if (rich != null) {
+                    labels.value = rich
+                    break
+                }
+                attempt++
+                if (attempt < 3) delay(20_000)
+            }
+        } finally {
+            // Cancellation-safe: a cell change mid-ladder resets the
+            // chip before the next ladder re-arms it.
+            labelsLoading.value = false
+        }
+        if (labels.value.isEmpty()) labelsFailed.value = true
     }
 
     // v1.23.91: the live view zoom (for the "2x ENLARGED" honesty badge
@@ -294,6 +335,38 @@ fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
                     .align(Alignment.TopEnd)
                     .padding(6.dp)
                     .background(Color(0xCC000000), androidx.compose.foundation.shape.RoundedCornerShape(6.dp))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+        }
+
+        // v1.23.95→v1.23.96: the label-ladder status chip. LOADING only
+        // while a tier is ACTUALLY running and nothing is drawn yet
+        // (with the Nominatim fast tier this is ~1 s); the gray
+        // UNAVAILABLE verdict replaces it only after both tiers failed
+        // every attempt — the honest answer instead of an eternal
+        // "loading" that made the field read the feature as broken.
+        if (labelsLoading.value && labels.value.isEmpty()) {
+            Text(
+                "LOADING AREA NAMES…",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .background(Color(0xCC1B5E20), androidx.compose.foundation.shape.RoundedCornerShape(6.dp))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+        } else if (labelsFailed.value && labels.value.isEmpty()) {
+            Text(
+                "AREA NAMES UNAVAILABLE",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .background(Color(0xCC616161), androidx.compose.foundation.shape.RoundedCornerShape(6.dp))
                     .padding(horizontal = 8.dp, vertical = 3.dp),
             )
         }
