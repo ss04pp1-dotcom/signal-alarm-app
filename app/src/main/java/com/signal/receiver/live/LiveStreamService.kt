@@ -11,7 +11,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioFormat
 import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
@@ -526,41 +525,39 @@ class LiveStreamService : LifecycleService() {
      */
     @SuppressLint("MissingPermission") // checked in onStartCommand
     private suspend fun streamAudio(streamId: String, myGen: Int, scope: CoroutineScope) {
-        val sampleRate = 8000
-        val chunkSamples = sampleRate * LiveStream.LIVE_AUDIO_CHUNK_SEC
-        val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
-        )
-        val bufferSize = maxOf(minBuf, chunkSamples * 2)
-
-        // v1.23.89 (the "phone naki block kore dise" round): THE AUDIO
-        // SOURCE LADDER. The field facts (owner 2026-11-21 06:01, kid CLK-LX2
-        // / EMUI 10, targetSdk 22 — every dangerous permission granted at
-        // install): live_audio_mic_failed fired on startRecording() refused.
-        // On EMUI / HiSilicon ROMs the plain MIC source from a
-        // background-started service is the ONE input aggressive power
-        // managers and privacy layers refuse (the camera path on the same
-        // phone works fine — the restriction is mic-source-specific), while
-        // VOICE_RECOGNITION (the hotword input, allowed to run quietly)
-        // and CAMCORDER (the video-call input) pass. Try MIC first (the
-        // same 3-attempt ladder as v1.23.72 — a race is still more likely
-        // than a policy refusal), then each alternative with a 2-attempt
-        // budget. Worst case adds ~2.25 s before the honest failure; the
-        // owner's start card sits ~4 s longer only in the all-fail case.
-        val sourceLadder = intArrayOf(
-            MediaRecorder.AudioSource.MIC,
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.CAMCORDER,
-        )
+        // v1.23.97 (the "live audio to kono vabei kaj korse na" round):
+        // the (source x RATE) ladder — see LiveAudioLadder's header for the
+        // field facts. The v1.23.89 ladder changed the SOURCE but every
+        // rung still opened at 8000 Hz; the refusing phone (V2556,
+        // 2026-11-22) says no to a raw 8 kHz background capture no matter
+        // the source, while its WebRTC audio (native 16/48 kHz) and its
+        // MediaRecorder ambient capture both work — so every rung now
+        // carries its own rate and the wire still folds to 8 kHz
+        // (LiveAudioLadder.decimateToWire).
         var record: AudioRecord? = null
-        var usedSource = ""
-        for ((srcIdx, source) in sourceLadder.withIndex()) {
-            var current = openRecord(source, sampleRate, bufferSize) ?: continue
-            // MIC keeps the full v1.23.72 budget (initial + 2 retries);
-            // the alternatives get 2 (they are policy workarounds, not
-            // race rescues — a second identical retry there is cheap but
-            // one is usually enough).
-            val attempts = if (srcIdx == 0) 3 else 2
+        var activeRate = LiveAudioLadder.WIRE_RATE
+        var usedRung = ""
+        var validatedFirst: ShortArray? = null
+        for ((rungIdx, rung) in LiveAudioLadder.LADDER.withIndex()) {
+            if (!scope.isActive) return
+            val rungSamples = rung.rate * LiveStream.LIVE_AUDIO_CHUNK_SEC
+            val minBuf = AudioRecord.getMinBufferSize(
+                rung.rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBuf <= 0) {
+                // ERROR_BAD_VALUE: this rate is not offered by this HAL at
+                // all — skip the rung instantly instead of a refused open.
+                Log.w(TAG, "live audio: ${rung.label} unsupported on this HAL — next rung")
+                continue
+            }
+            val rungBuffer = maxOf(minBuf, rungSamples * 2)
+            var current = openRecord(rung.source, rung.rate, rungBuffer) ?: continue
+            // Rung 0 (the historical default) keeps the full v1.23.72 race
+            // budget — a displaced holder freeing the input is still more
+            // likely than a policy refusal THERE. The policy rungs get one
+            // attempt each: racing through more rungs, each with its own
+            // rate, beats waiting on one that already said no.
+            val attempts = if (rungIdx == 0) 3 else 1
             var started = false
             for (attempt in 0 until attempts) {
                 if (attempt > 0) delay(750L)
@@ -574,36 +571,82 @@ class LiveStreamService : LifecycleService() {
                     current.state != android.media.AudioRecord.STATE_INITIALIZED
                 ) {
                     runCatching { current.release() }
-                    current = openRecord(source, sampleRate, bufferSize) ?: break
+                    if (audioRecord === current) audioRecord = null
+                    current = openRecord(rung.source, rung.rate, rungBuffer) ?: break
                 }
             }
-            if (started) {
-                record = current
-                usedSource =
-                    if (source == MediaRecorder.AudioSource.MIC) "MIC"
-                    else if (source == MediaRecorder.AudioSource.VOICE_RECOGNITION) "VOICE_RECOGNITION"
-                    else "CAMCORDER"
-                break
+            if (!started) {
+                Log.w(
+                    TAG,
+                    "live audio: ${rung.label} refused start " +
+                        "(${if (LiveAudioLadder.isLastRung(rungIdx)) "last rung" else "next rung"})"
+                )
+                runCatching { current.release() }
+                if (audioRecord === current) audioRecord = null
+                continue
             }
-            Log.w(
-                TAG,
-                "live audio: source $source refused start " +
-                    "(${if (srcIdx == sourceLadder.lastIndex) "last rung" else "trying next source"})"
-            )
-            runCatching { current.release() }
+            // v1.23.97: FIRST-CHUNK VALIDATION — "started" is not
+            // "producing": a rung that delivers no frames (stolen input)
+            // or EXACT digital silence (a privacy-zeroed input — the
+            // Android-14 while-in-use shape) cannot win on this rung; only
+            // a rung with real audio graduates. The LAST rung's silence is
+            // accepted so the LV-9 muted guard below can report the honest
+            // live_audio_mic_muted. Up to two transient empty reads are
+            // tolerated 250 ms apart — a HAL resume hiccup is not a dead
+            // mic.
+            val probe = ShortArray(rungSamples)
+            var filled = 0
+            var emptyReads = 0
+            while (filled < rungSamples && scope.isActive) {
+                val n = current.read(probe, filled, rungSamples - filled)
+                if (n > 0) { filled += n; emptyReads = 0 }
+                else if (++emptyReads >= 3) break
+                else delay(250L)
+            }
+            if (!scope.isActive) {
+                runCatching { current.release() }
+                if (audioRecord === current) audioRecord = null
+                return
+            }
+            if (filled <= 0) {
+                Log.w(
+                    TAG,
+                    "live audio: ${rung.label} produced no frames " +
+                        "(${if (LiveAudioLadder.isLastRung(rungIdx)) "last rung" else "next rung"})"
+                )
+                runCatching { current.release() }
+                if (audioRecord === current) audioRecord = null
+                continue
+            }
+            val silentProbe = LiveAudioLadder.isAllZero(probe, filled)
+            if (silentProbe && !LiveAudioLadder.isLastRung(rungIdx)) {
+                Log.w(TAG, "live audio: ${rung.label} delivered digital silence — next rung")
+                runCatching { current.release() }
+                if (audioRecord === current) audioRecord = null
+                continue
+            }
+            record = current
+            activeRate = rung.rate
+            usedRung = rung.label
+            validatedFirst = probe.copyOf(filled)
+            break
         }
         val activeRecord = record ?: run {
             reportFailure(streamId, "live_audio_mic_failed")
             return
         }
-        Log.i(TAG, "live audio: mic opened via $usedSource")
+        Log.i(TAG, "live audio: mic opened via $usedRung (wire 8000 Hz)")
 
+        val chunkSamples = activeRate * LiveStream.LIVE_AUDIO_CHUNK_SEC
         var seq = 0
         try {
             var silentStartChunks = 0
-            val pcm = ShortArray(chunkSamples)
             // v1.19.9: honest give-up when the first chunk writes all fail.
             val uploadGuard = UploadGuard()
+            // v1.23.97: the ladder's validated first chunk rides as chunk
+            // 0 — the seconds it already carries are real audio, not a
+            // re-listen; the fill loop starts at chunk 1.
+            var pendingFirst: ShortArray? = validatedFirst
             coroutineScope {
                 val inFlight = Semaphore(3) // uploads never block the mic
                 while (scope.isActive && seq < LiveStream.LIVE_AUDIO_MAX_CHUNKS) {
@@ -614,31 +657,47 @@ class LiveStreamService : LifecycleService() {
                         reportFailure(streamId, "live_audio_upload_failed")
                         break
                     }
-                    // Fill the chunk (read may need several calls).
-                    var filled = 0
-                    while (filled < chunkSamples && scope.isActive) {
-                        val n = activeRecord.read(pcm, filled, chunkSamples - filled)
-                        if (n <= 0) break
-                        filled += n
-                    }
-                    if (filled <= 0) {
-                        // v1.17.3 (audit F2): read() delivered NOTHING — the
-                        // mic died (input stolen by another app, ROM killed
-                        // audio input). This used to break SILENTLY: the
-                        // owner's LIVE card waited for chunks that never
-                        // arrived. An honest failure instead — seq==0 means
-                        // the mic never produced anything at all. The
-                        // isActive guard keeps a mid-chunk STOP signal from
-                        // being misreported as a mic failure (a cancelled
-                        // scope also exits the fill loop with filled==0).
-                        if (scope.isActive) {
-                            reportFailure(
-                                streamId,
-                                if (seq == 0) "live_audio_mic_failed"
-                                else "live_audio_stopped_early"
-                            )
+                    // Take the pre-validated chunk 0, or fill a fresh one
+                    // (read may need several calls). v1.23.97: up to two
+                    // TRANSIENT empty reads are tolerated 250 ms apart
+                    // before the chunk is declared dead — some HALs hiccup
+                    // a single empty read at a resume and the old instant
+                    // break turned that into a premature stopped_early.
+                    val chunk: ShortArray
+                    val pre = pendingFirst
+                    if (pre != null) {
+                        pendingFirst = null
+                        chunk = pre
+                    } else {
+                        val pcm = ShortArray(chunkSamples)
+                        var filled = 0
+                        var emptyReads = 0
+                        while (filled < chunkSamples && scope.isActive) {
+                            val n = activeRecord.read(pcm, filled, chunkSamples - filled)
+                            if (n > 0) { filled += n; emptyReads = 0 }
+                            else if (++emptyReads >= 3) break
+                            else delay(250L)
                         }
-                        break
+                        if (filled <= 0) {
+                            // v1.17.3 (audit F2): read() delivered NOTHING — the
+                            // mic died (input stolen by another app, ROM killed
+                            // audio input). This used to break SILENTLY: the
+                            // owner's LIVE card waited for chunks that never
+                            // arrived. An honest failure instead — seq==0 means
+                            // the mic never produced anything at all. The
+                            // isActive guard keeps a mid-chunk STOP signal from
+                            // being misreported as a mic failure (a cancelled
+                            // scope also exits the fill loop with filled==0).
+                            if (scope.isActive) {
+                                reportFailure(
+                                    streamId,
+                                    if (seq == 0) "live_audio_mic_failed"
+                                    else "live_audio_stopped_early"
+                                )
+                            }
+                            break
+                        }
+                        chunk = pcm.copyOf(filled)
                     }
 
                     // v1.23.52 (realtime audit LV-9): exact digital silence
@@ -649,11 +708,7 @@ class LiveStreamService : LifecycleService() {
                     // the mic is not really capturing. Fail honestly instead
                     // of streaming silence to the cap.
                     if (seq < 4) {
-                        var anyNonZero = false
-                        for (s in 0 until filled) {
-                            if (pcm[s].toInt() != 0) { anyNonZero = true; break }
-                        }
-                        if (anyNonZero) {
+                        if (!LiveAudioLadder.isAllZero(chunk, chunk.size)) {
                             silentStartChunks = 0
                         } else if (++silentStartChunks >= 4) {
                             reportFailure(streamId, "live_audio_mic_muted")
@@ -661,8 +716,13 @@ class LiveStreamService : LifecycleService() {
                         }
                     }
 
+                    // v1.23.97: fold the capture down to the 8 kHz wire
+                    // rate — chunk sizes and uplink cost stay exactly what
+                    // they always were, whatever rate the ladder had to
+                    // open the mic at.
+                    val (wirePcm, wireRate) = LiveAudioLadder.decimateToWire(chunk, activeRate)
                     val b64 = Base64.encodeToString(
-                        wavBytes(pcm.copyOf(filled), sampleRate), Base64.DEFAULT
+                        wavBytes(wirePcm, wireRate), Base64.DEFAULT
                     )
                     val mySeq = seq
                     // v1.22.23: tick the sweep's zero-data delete count at

@@ -2029,8 +2029,42 @@ android {
         // Tests: MapPlaceLabelsTest (+8: Nominatim town+county merge, bare
         // village, most-local-key priority, dup county, road fallback,
         // display_name last resort, valid-empty, non-nominatim null).
-        versionCode = 214
-        versionName = "1.23.96"
+        // v1.23.97 (versionCode 215) — the "live audio to kono vabei kaj
+        // korse na / shudhu bole je microphone blocked" round:
+        //   THE (SOURCE x RATE) LADDER. Field facts (owner 2026-11-22
+        //   11:40, kid V2556): LIVE audio failed live_audio_mic_failed on
+        //   every attempt, while on the SAME phone the one-shot ambient
+        //   recording (MediaRecorder/AMR_NB) worked AND realtime WebRTC
+        //   audio produced sound. The v1.23.89 fix ladder-ed the audio
+        //   SOURCE (MIC -> VOICE_RECOGNITION -> CAMCORDER) but every rung
+        //   still opened at 8000 Hz — and raw 8 kHz background capture is
+        //   exactly what several budget HALs (MediaTek/Unisoc/EMUI, the
+        //   kid-phone class) refuse; WebRTC opens at the native voice rate
+        //   (16/48 kHz, VOICE_COMMUNICATION) and MediaRecorder negotiates
+        //   its own profile, which is why both worked. Every rung now
+        //   carries its own rate: MIC@8000 (default, keeps the v1.23.72
+        //   3-attempt race budget) -> MIC@16000 (the native-rate rescue)
+        //   -> VOICE_RECOGNITION@8k/16k -> CAMCORDER@8k/16k ->
+        //   VOICE_COMMUNICATION@16000 (the WebRTC-proven class) ->
+        //   MIC@48000 (media profile, last resort). A rung whose rate the
+        //   HAL does not offer (getMinBufferSize <= 0) is skipped
+        //   instantly. FIRST-CHUNK VALIDATION: a rung that starts but
+        //   delivers no frames, or EXACT digital silence (the
+        //   Android-14 while-in-use zero-fill shape), falls through to
+        //   the next rung instead of failing the whole stream — only the
+        //   LAST rung's silence becomes the honest live_audio_mic_muted.
+        //   Up to two transient empty reads are tolerated (250 ms apart)
+        //   at every read: a HAL resume hiccup is not a dead mic. THE
+        //   WIRE NEVER CHANGES: captures above 8 kHz are folded back down
+        //   on-device (box-average decimation, LiveAudioLadder) so chunk
+        //   sizes, uplink cost and owner-side playback stay byte-identical
+        //   for mixed-version pairs. Tests: LiveAudioLadderTest (+8:
+        //   ladder order/completeness, rate multiples, 16k halving, 48k
+        //   six-folding, averaging not truncation, 8k identity, 44.1k
+        //   pass-through arm, all-zero detector incl. partial scans,
+        //   isLastRung).
+        versionCode = 215
+        versionName = "1.23.97"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
