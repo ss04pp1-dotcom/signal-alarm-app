@@ -2063,8 +2063,18 @@ android {
         //   six-folding, averaging not truncation, 8k identity, 44.1k
         //   pass-through arm, all-zero detector incl. partial scans,
         //   isLastRung).
-        versionCode = 215
-        versionName = "1.23.97"
+        // v1.23.98 (the "sobi r niche HD lekha thake na, kintu dhokar age
+        //   thake" round): the full-screen photo viewer (v1.23.96's 1:1/FIT
+        //   zoom) now carries the photo's quality line INSIDE the viewer —
+        //   a bottom pill under the photo: green "HD COPY 4608×3456 • 3.7 MB"
+        //   or gray "STANDARD 1600×1200 • 240.0 KB". The Snapshots card
+        //   already printed that line under every photo BEFORE you tapped
+        //   in; the field report: once inside the viewer there was no way
+        //   to tell which copy you were zooming — the 1:1 sharpness test
+        //   needs that context. The pill swallows its own taps so it never
+        //   closes the viewer, and the card hint now mentions it.
+        versionCode = 216
+        versionName = "1.23.98"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

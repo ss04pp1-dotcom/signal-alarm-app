@@ -1045,7 +1045,8 @@ private fun LiveViewTab(
                 // ZoomablePhotoImage).
                 Text(
                     "Tap any photo for FULL-SCREEN — pinch to zoom, or press 1:1 " +
-                        "to see every pixel of the HD copy.",
+                        "to see every pixel of the HD copy. The pill under the photo " +
+                        "tells you which copy it is (green = HD).",
                     style = MaterialTheme.typography.bodySmall,
                     color = Amber,
                 )
@@ -1070,6 +1071,7 @@ private fun LiveViewTab(
                         cardBitmap = bitmap,
                         base64 = state.frontImageBase64,
                         contentDescription = "Front Camera",
+                        meta = state.frontPhotoMeta,
                     )
                 }
 
@@ -1089,6 +1091,7 @@ private fun LiveViewTab(
                         cardBitmap = bitmap,
                         base64 = state.backImageBase64,
                         contentDescription = "Back Camera",
+                        meta = state.backPhotoMeta,
                     )
                 }
             }

@@ -45,6 +45,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -428,12 +429,22 @@ private const val STILL_DECODE_MAX_DIM = 1280
  * told to expect, finally one tap away. FIT goes back. The pinch clamp
  * rises 6x -> 8x so native scale on a small screen (4608/720 = 6.4x)
  * stays reachable.
+ *
+ * v1.23.98 (the "sobi r niche HD lekha thake na, kintu dhokar age
+ * thake" round): the honest size/quality line the Snapshots card
+ * prints under every photo (before you tap in) now rides INSIDE the
+ * viewer too — a bottom pill, green "HD COPY" or gray "STANDARD"
+ * plus dimensions/size, so at 1:1 the owner knows WITHOUT backing out
+ * whether this lens holds the sharp copy (stay and read detail) or the
+ * 1600 px preview (go pull the HD copy instead). The pill swallows its
+ * own taps, so leaning on it never closes the viewer.
  */
 @Composable
 internal fun ZoomablePhotoImage(
     cardBitmap: android.graphics.Bitmap?,
     base64: String?,
     contentDescription: String,
+    meta: PhotoMeta? = null,
 ) {
     var viewerOpen by remember { mutableStateOf(false) }
     if (cardBitmap != null) {
@@ -544,6 +555,37 @@ internal fun ZoomablePhotoImage(
                         ),
                     ) {
                         Text("FIT", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                }
+                // v1.23.98: the bottom quality pill — the same honest line
+                // the Snapshots card prints under the photo BEFORE you tap
+                // in, now inside the viewer where the zooming happens. Green
+                // = the HD copy (stays sharp at 1:1), dark = the 1600 px
+                // standard preview (goes soft at 1:1). It swallows its own
+                // taps, so touching it never closes the viewer.
+                meta?.let { m ->
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 18.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(if (m.isHd) Color(0xCC1B5E20) else Color(0x99000000))
+                            .clickable { /* swallow taps — the pill must not close the viewer */ }
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (m.isHd) "HD COPY" else "STANDARD",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            "${m.width}×${m.height} • ${m.sizeText()}",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
                     }
                 }
             }
