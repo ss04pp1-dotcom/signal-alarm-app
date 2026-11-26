@@ -2339,15 +2339,38 @@ class RealtimeService : LifecycleService() {
                 // the lock when IT is a control session — so we release
                 // whenever the new owner is not.
                 val newOwnerIsControl = runningKind == KIND_CONTROL
-                if (currentSessionId == sessionId || !newOwnerIsControl) {
-                    controlDimAwake.value = false
-                    // v1.23.77 (deep-audit B-7): the release rides the same
-                    // monitor as the taker — it can no longer interleave
-                    // mid-take and orphan a freshly-acquired lock.
-                    synchronized(controlLockGuard) {
+                // Audit round (high, rtservice#10): the ownership check now
+                // runs INSIDE the same [controlLockGuard] critical section as
+                // the release. The old check-then-act read currentSessionId
+                // OUTSIDE any lock: an old control session's finally could
+                // read a still-matching id, then lose the CPU while a NEW
+                // control session started (fresh id, controlDimAwake=true, a
+                // fresh controlDimWakeLock taken under this same guard), and
+                // only THEN continue — clearing the NEW session's
+                // controlDimAwake flag and releasing + nulling the NEW
+                // session's lock. The D2 renewer can never re-take a nulled
+                // field, so the display died mid-drive and injected gestures
+                // fell blind (the B-7 fix made the release atomic but left
+                // the CHECK outside). With the check under the guard there
+                // are exactly two interleavings: the new session's
+                // currentSessionId write already happened (check fails,
+                // nothing is touched) or it has not (no new session exists
+                // yet, so releasing the OLD lock is correct and the new
+                // session's takeControlDisplayLock runs under this same
+                // guard right after).
+                val shouldRelease = synchronized(controlLockGuard) {
+                    val mine = currentSessionId == sessionId || !newOwnerIsControl
+                    if (mine) {
+                        controlDimAwake.value = false
+                        // v1.23.77 (deep-audit B-7): the release rides the same
+                        // monitor as the taker — it can no longer interleave
+                        // mid-take and orphan a freshly-acquired lock.
                         runCatching { controlDimWakeLock?.takeIf { it.isHeld }?.release() }
                         controlDimWakeLock = null
                     }
+                    mine
+                }
+                if (shouldRelease) {
                     // v1.23.64: the dim CHOICE resets with the session —
                     // the next session starts at the owner-ruled normal
                     // brightness, never inheriting this one's DIM.
