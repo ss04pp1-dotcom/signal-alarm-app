@@ -2029,6 +2029,36 @@ async function handlePairRegister(request, env) {
       }
       console.log('pair/register: unlinked doc re-registered by a different session', deviceId);
       rebind = true;
+    } else if (existing && !existing.pairAnonUid && existing.accountLinked !== true) {
+      // Audit round (high, backend#16): THE LEGACY-DOC GAP. A doc with NO
+      // pairAnonUid and not linked (written by pre-pairing-channel app
+      // versions, or by the direct-Firestore register lane — the v1.22.9
+      // note says they exist in production) skipped BOTH gates above: a
+      // different anonymous session rebound it INSTANTLY with no cooldown
+      // and no rebindAt marker, so the owner never even got the advisory
+      // card while the attacker's linkPublicKey captured the next LINK
+      // ACCOUNT ciphertext.
+      //
+      // Same temporal gates as the unlinked branch, EXCEPT deliberately
+      // NO young-doc refusal: a legacy doc carries NO session marker to
+      // match a same-session caller against, and the TRUE holder keeps
+      // lastSeen fresh through its direct heartbeat — refusing "recently
+      // stamped" legacy docs would brick the holder's own self-heal
+      // rebind forever. Cooldown + the rebindAt card (owner visibility)
+      // are the maximum prevention that cannot brick a live phone.
+      const envCooldownL = Number(env.PAIR_PENDING_REBIND_COOLDOWN_MS);
+      const rebindCooldownMsL = Number.isFinite(envCooldownL)
+        ? envCooldownL
+        : PAIR_PENDING_REBIND_COOLDOWN_MS;
+      const lastRebindMsL = Date.parse(existing.rebindAt || '');
+      if (Number.isFinite(lastRebindMsL) && Date.now() - lastRebindMsL < rebindCooldownMsL) {
+        return json({ error: 'device_rebind_cooldown' }, 409);
+      }
+      console.log(
+        'pair/register: LEGACY no-pairAnonUid doc re-registered by a different session',
+        deviceId
+      );
+      rebind = true;
     }
     const nowIso = new Date().toISOString();
 

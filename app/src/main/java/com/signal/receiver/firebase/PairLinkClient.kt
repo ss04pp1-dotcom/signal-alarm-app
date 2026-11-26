@@ -73,8 +73,24 @@ object PairLinkClient {
      *  per 45-55 s when the apply keeps failing for a non-transient reason. */
     private const val FAILED_SERVE_BACKOFF_MS = 5 * 60_000L
 
+    /** Audit round (high, bridges#6): after the Worker REJECTS a register
+     *  (takeover gates: device_pending_recently / device_rebind_cooldown /
+     *  device_linked*), the unconditional pair_not_registered heal used to
+     *  re-POST every 45-55 s poll pass — pure quota burn on a verdict that
+     *  cannot change inside the window. Skip the auto-heal for this long
+     *  after a rejection (success clears it). Matches the poller's own
+     *  REGISTER_EVERY_MS cadence. */
+    private const val HEAL_BACKOFF_MS = 10 * 60_000L
+
     @Volatile private var lastFailedSignalId: String? = null
     @Volatile private var lastFailedAt = 0L
+
+    /** Audit round (high, bridges#6): 0 = no outstanding rejection. */
+    @Volatile private var lastRegisterRejectionAt = 0L
+
+    /** True when the auto-heal may fire (no fresh Worker rejection). */
+    private fun healAllowed(): Boolean =
+        System.currentTimeMillis() - lastRegisterRejectionAt >= HEAL_BACKOFF_MS
 
     /** Never double-poll: FCM fast path, the 45 s loop and the SignalHandler
      *  fallback can all race after one account_link message. */
@@ -120,6 +136,7 @@ object PairLinkClient {
                 val resp = postJson(Constants.PAIR_REGISTER_URL, token, body)
                 val ok = resp.optBoolean("success", false)
                 if (ok) {
+                    lastRegisterRejectionAt = 0L
                     Log.i(TAG, "pair register ok (${fields["deviceId"]})")
                     // v1.23.93 PERMISSION WATCHDOG: the registration (with
                     // any permAlert fields from the current pass) landed
@@ -131,6 +148,11 @@ object PairLinkClient {
                             .commitLast(app, did)
                     }
                 } else {
+                    // Audit round (high, bridges#6): a Worker REJECTION arms
+                    // the heal backoff (see [healAllowed]) — the poller's
+                    // auto-heal stops hammering a verdict that is temporal
+                    // by design (cooldown / young-doc windows).
+                    lastRegisterRejectionAt = System.currentTimeMillis()
                     Log.w(TAG, "pair register rejected: ${resp.optString("error", "?")}")
                 }
                 ok
@@ -186,7 +208,16 @@ object PairLinkClient {
                 // one call recovers every stuck state.
                 if (resp.optString("error") == "pair_not_registered") {
                     Log.w(TAG, "pair poll: binding stale — re-registering now")
-                    runCatching { registerViaRepo(app) }
+                    // Audit round (high, bridges#6): gated heal — a fresh
+                    // Worker rejection (takeover gates) backs this off for
+                    // HEAL_BACKOFF_MS instead of re-POSTing every 45-55 s
+                    // pass; the poller's 10-min register cadence still
+                    // retries regardless.
+                    if (healAllowed()) {
+                        runCatching { registerViaRepo(app) }
+                    } else {
+                        Log.i(TAG, "pair poll: heal skipped (register rejected recently)")
+                    }
                 }
                 val signalId = resp.optString("signalId", "")
                 val payload = resp.optString("payload", "")
@@ -225,7 +256,11 @@ object PairLinkClient {
             // OUR key immediately so the owner's NEXT send encrypts to the
             // key this phone can actually open. Harmless for sign-in-type
             // failures (register is idempotent + rate-limit friendly).
-            runCatching { registerViaRepo(app) }
+            // Audit round (high, bridges#6): gated by the same rejection
+            // backoff — a 409'd register would not have landed anyway.
+            if (healAllowed()) {
+                runCatching { registerViaRepo(app) }
+            }
             // v1.22.6 (link diagnostics): tell the Worker WHY the apply
             // failed. The worker stamps status=failed + reason onto the
             // signal doc (service-account write — this anonymous session
