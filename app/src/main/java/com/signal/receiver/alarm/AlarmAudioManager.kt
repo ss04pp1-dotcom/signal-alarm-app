@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.core.content.getSystemService
+import java.util.concurrent.atomic.AtomicInteger
 import com.signal.receiver.R
 import com.signal.receiver.util.Constants
 
@@ -67,7 +68,15 @@ class AlarmAudioManager(
     // exact audit shape). Every start()/stop() now bumps this counter;
     // a player that comes out of prepare() belonging to an older
     // generation self-releases and is never published to the field.
-    @Volatile private var generation = 0
+    //
+    // Audit round (high, alarm#2): the counter is now an AtomicInteger.
+    // It used to be a @Volatile var with `++` — a non-atomic
+    // read-modify-write shared between the IO coroutine (start) and the
+    // main thread (stop). A lost update let a superseded prepare() pass
+    // the post-prepare generation check, publish a MediaPlayer the
+    // service no longer owned, and the siren kept ringing after the
+    // owner's STOP. incrementAndGet() closes the window.
+    private val generation = AtomicInteger(0)
 
     // v1.23.12 (audit 16): the fallback tone RE-TRIGGER. ToneGenerator's
     // startTone plays AT MOST one tone — the old fallback fired a single
@@ -114,7 +123,7 @@ class AlarmAudioManager(
             // v1.23.46 (audit F-11): THIS ladder's generation, read by
             // playWith after its blocking prepare(): a stop() or a newer
             // start() that lands mid-prepare supersedes the player.
-            myGen = ++generation
+            myGen = generation.incrementAndGet()
             applyAlarmStreamVolume(volumePercent, myGen)
             // v1.22.25 (audit 1.6): a stale/deleted custom ringtone URI used
             // to fall STRAIGHT to the 30 s ToneGenerator beep — the system
@@ -151,7 +160,7 @@ class AlarmAudioManager(
             // volume — the racing stop() ran before our save+force, so its
             // stopInternal() had nothing to put back; without this the alarm
             // stream stayed stuck at MAX until some future alarm cycle.
-            if (myGen != generation) {
+            if (myGen != generation.get()) {
                 restoreVolumeIfMine(myGen)
                 return
             }
@@ -160,7 +169,7 @@ class AlarmAudioManager(
             Log.e(TAG, "start() failed: ${t.message}")
             // v1.23.46 (audit F-11): only the CURRENT generation may fire
             // the fallback tone — a stop() or newer start() owns the world.
-            if (myGen != 0 && myGen == generation) {
+            if (myGen != 0 && myGen == generation.get()) {
                 fallbackTone()
             } else if (myGen != 0) {
                 // v1.23.57 (full audit A-3): same forced-volume restore for
@@ -180,8 +189,8 @@ class AlarmAudioManager(
     private fun stopInternal() {
         running = false
         // v1.23.46 (audit F-11): invalidate every in-flight prepare() —
-        // see [generation].
-        generation++
+        // see [generation]. (AtomicInteger — see the note on the field.)
+        generation.incrementAndGet()
         cancelToneRepeat()
         runCatching { player?.stop() }
         runCatching { player?.release() }
@@ -292,7 +301,7 @@ class AlarmAudioManager(
             // unconditional fallbackTone() then resurrected an orphaned
             // ~1 s beep loop on STREAM_ALARM that nothing could ever stop.
             // A superseded/stopped player only self-releases.
-            if (myGen == generation && running) fallbackTone()
+            if (myGen == generation.get() && running) fallbackTone()
             true
         }
         mp.setAudioAttributes(attrs)
@@ -301,7 +310,7 @@ class AlarmAudioManager(
         mp.setVolume(1f, 1f)
         mp.prepare()
         mp.start()
-        if (myGen != generation) {
+        if (myGen != generation.get()) {
             // Superseded while preparing — release quietly; the caller's
             // own generation check stops the candidate ladder and the
             // fallback tone.
