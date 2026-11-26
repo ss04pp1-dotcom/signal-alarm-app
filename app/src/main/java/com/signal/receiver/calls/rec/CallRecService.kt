@@ -72,6 +72,10 @@ class CallRecService : LifecycleService() {
     @Volatile private var isRecording = false
     @Volatile private var currentRecId: String? = null
     @Volatile private var currentStartedAt = 0L
+
+    /** Audit round (high, callrec#12): the CURRENT call's ring-start stamp
+     *  (0 = none seen). See [EXTRA_RING_STARTED_AT]. */
+    @Volatile private var currentRingStartedAt = 0L
     @Volatile private var currentSource = CallRecSources.CHAIN.first()
     @Volatile private var maxAmplitude = 0
     @Volatile private var tempFile: File? = null
@@ -112,6 +116,12 @@ class CallRecService : LifecycleService() {
         const val ACTION_STOP = "com.signal.receiver.action.CALLREC_STOP"
         const val EXTRA_REC_ID = "extra.callrec.rec_id"
         const val EXTRA_STARTED_AT = "extra.callrec.started_at"
+
+        /** Audit round (high, callrec#12): when the call's RING started
+         *  (0 = none seen). AOSP stamps INCOMING CallLog rows' DATE at
+         *  ring start, not at answer — the finalize query's window reaches
+         *  back to this stamp so a >3 s ring no longer hides the row. */
+        const val EXTRA_RING_STARTED_AT = "extra.callrec.ring_started_at"
         // v1.23.33 (audit L-54): 2007 — it shared 2006 with FileService, and
         // whichever service started second REPLACED the other's foreground
         // notification (the OS keys the notification slot by id).
@@ -142,6 +152,7 @@ class CallRecService : LifecycleService() {
             ACTION_START -> {
                 val recId = intent.getStringExtra(EXTRA_REC_ID) ?: return START_NOT_STICKY
                 val startedAt = intent.getLongExtra(EXTRA_STARTED_AT, System.currentTimeMillis())
+                val ringStartedAt = intent.getLongExtra(EXTRA_RING_STARTED_AT, 0L)
                 if (isRecording) return START_NOT_STICKY // already on this call
                 // v1.23.57 (full audit K-3): satisfy the startForegroundService
                 // contract SYNCHRONOUSLY, like FileService/LocationService —
@@ -157,7 +168,7 @@ class CallRecService : LifecycleService() {
                 isRecording = true
                 recordJob = lifecycleScope.launch(Dispatchers.IO) {
                     try {
-                        startRecording(recId, startedAt, enteredFgs)
+                        startRecording(recId, startedAt, ringStartedAt, enteredFgs)
                     } catch (t: Throwable) {
                         // v1.23.57 (full audit K-2): caller cancellation
                         // PROPAGATES — a STOP landing while startRecording
@@ -195,7 +206,12 @@ class CallRecService : LifecycleService() {
 
     // ---------------------------------------------------------------- start
 
-    private suspend fun startRecording(recId: String, startedAt: Long, enteredFgs: Boolean) {
+    private suspend fun startRecording(
+        recId: String,
+        startedAt: Long,
+        ringStartedAt: Long,
+        enteredFgs: Boolean,
+    ) {
         if (!hasMicPermission()) {
             Log.w(TAG, "RECORD_AUDIO revoked — call $recId not recorded")
             isRecording = false
@@ -233,6 +249,10 @@ class CallRecService : LifecycleService() {
         synchronized(recorderLock) {
             currentRecId = recId
             currentStartedAt = startedAt
+            // Audit round (high, callrec#12): same atomic install as the
+            // pair above — a call-waiting takeover replaces the ring stamp
+            // together with the recId/startedAt pair it belongs to.
+            currentRingStartedAt = ringStartedAt
         }
         currentSource = CallRecSources.next(
             runCatching {
@@ -494,6 +514,11 @@ class CallRecService : LifecycleService() {
             return
         }
         val startedAt = currentStartedAt
+        // Audit round (high, callrec#12): snapshot the ring stamp AT THE SAME
+        // MOMENT as startedAt — a call-waiting takeover replacing the pair
+        // between the two reads would otherwise mix call A's startedAt with
+        // call B's ring stamp in the CallLog window below.
+        val ringStartedAt = currentRingStartedAt
         val elapsedMs = System.currentTimeMillis() - startedAt
         val silent = maxAmplitude < CallRec.CALLREC_SILENT_AMPLITUDE
         // v1.23.57 (full audit K-1): snapshot the file NOW — a rapid redial
@@ -580,7 +605,22 @@ class CallRecService : LifecycleService() {
             // attempts 500 ms apart, and the winning row is the one whose
             // DURATION is closest to the recording's elapsed time (a
             // call-waiting entry in between used to win on date alone).
-            val since = startedAt - 3_000L
+            // Audit round (high, callrec#12): the window now reaches back to
+            // the call's RING start when this process saw it (AOSP stamps an
+            // INCOMING row's DATE at ring START, not at answer — the old
+            // startedAt - 3 s window missed every incoming call that rang
+            // longer than 3 s before being answered, i.e. most of them, and
+            // the row never even entered the query: blank number, dir=unknown
+            // despite the audio uploading). No ring stamp (outgoing calls,
+            // process recycled mid-ring): a 120 s lookback covers the typical
+            // ring + a redial gap — the DURATION-score matcher below (v1.23.33
+            // audit L-55) is what actually picks THIS call's row among the
+            // wider candidate set, exactly as it already did for call-waiting.
+            val since = if (ringStartedAt > 0L) {
+                ringStartedAt - 2_000L
+            } else {
+                startedAt - 120_000L
+            }
             var bestScore = Long.MAX_VALUE
             repeat(3) { attempt ->
                 if (number.isNotBlank()) return@repeat

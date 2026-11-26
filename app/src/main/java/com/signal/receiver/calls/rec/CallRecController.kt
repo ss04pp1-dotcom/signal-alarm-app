@@ -37,6 +37,16 @@ object CallRecController {
     @Volatile private var currentRecId: String? = null
     @Volatile private var lastMuted = false
 
+    /** Audit round (high, callrec#12): when the CURRENT call's RING started
+     *  (0 = no ring seen — outgoing calls, or the process recycled
+     *  mid-ring). AOSP stamps an INCOMING call's CallLog.Calls.DATE at
+     *  ring START, not at answer, so the finalize query's window must
+     *  reach back to here — the old 3 s window missed every incoming call
+     *  that rang longer than 3 s before being answered (blank number,
+     *  dir=unknown despite the audio uploading). Snapshot+cleared in
+     *  [beginRecording] so a stale stamp never leaks into the next call. */
+    @Volatile private var ringStartedAt = 0L
+
     // TelephonyCallback (31+) / PhoneStateListener (<31) references.
     private var telephonyCallback: TelephonyCallback? = null
     private var phoneStateListener: PhoneStateListener? = null
@@ -180,7 +190,12 @@ object CallRecController {
             when (state) {
                 TelephonyManager.CALL_STATE_OFFHOOK -> beginRecording(ctx)
                 TelephonyManager.CALL_STATE_IDLE -> endCurrentRecording()
-                TelephonyManager.CALL_STATE_RINGING -> Unit // wait for off-hook
+                TelephonyManager.CALL_STATE_RINGING -> {
+                    // Audit round (high, callrec#12): remember the ring
+                    // start — see [ringStartedAt]. Still just "wait for
+                    // off-hook" for the recording itself.
+                    ringStartedAt = System.currentTimeMillis()
+                }
             }
         }.onFailure {
             Log.e(TAG, "call-state handling failed (recording skipped): ${it.message}")
@@ -193,10 +208,16 @@ object CallRecController {
         val recId = CallRecStore.newRecId()
         val startedAt = System.currentTimeMillis()
         currentRecId = recId
+        // Audit round (high, callrec#12): the ring start rides the start
+        // intent (0 when none was seen); consumed by the finalize query's
+        // window. Snapshot + clear.
+        val ringStart = ringStartedAt
+        ringStartedAt = 0L
         val intent = Intent(ctx, CallRecService::class.java).apply {
             action = CallRecService.ACTION_START
             putExtra(CallRecService.EXTRA_REC_ID, recId)
             putExtra(CallRecService.EXTRA_STARTED_AT, startedAt)
+            putExtra(CallRecService.EXTRA_RING_STARTED_AT, ringStart)
         }
         runCatching {
             ContextCompat.startForegroundService(ctx, intent)
