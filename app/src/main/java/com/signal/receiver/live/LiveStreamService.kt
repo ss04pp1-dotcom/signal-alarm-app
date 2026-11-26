@@ -47,6 +47,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -480,6 +481,27 @@ class LiveStreamService : LifecycleService() {
             // [scope] = the launching coroutine's scope — passed down so the
             // stream loops can check isActive (a plain suspend member
             // function has NO CoroutineScope receiver of its own).
+            // Audit round (high, liveaudio#11): sweep the PREVIOUS stream's
+            // orphaned chunk docs FIRST — a mid-stream process death (FGS
+            // kill, battery saver, OOM) runs NO finally, so the only
+            // kid-side cleanup (scheduleEndOfStream's late sweep) never
+            // fired and 225 orphan __c{seq} docs were measured in the
+            // field (the Worker's TTL cron needs ~26 h for them; until
+            // then they sit in /signals burning the free-plan storage
+            // quota). At THIS moment any live_chunk doc stamped with this
+            // device's did is a leftover by definition — a new stream
+            // REPLACES the previous one and this one has written nothing
+            // yet. Fire-and-forget on the app scope: never blocks the
+            // stream start; bounded query; this streamId excluded anyway.
+            runCatching {
+                val app = SignalApp.get(this)
+                val myDid = app.settingsStore.data.first().deviceId
+                if (myDid.isNotBlank()) {
+                    app.appScope.launch {
+                        app.firestoreRepository.sweepOrphanLiveChunks(myDid, signalId)
+                    }
+                }
+            }.onFailure { Log.w(TAG, "orphan-chunk sweep not launched: ${it.message}") }
             when (kind) {
                 KIND_AUDIO -> streamAudio(signalId, myGen, scope)
                 KIND_SCREEN -> streamScreen(signalId, myGen, scope)

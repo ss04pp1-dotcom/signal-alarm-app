@@ -2452,6 +2452,53 @@ class FirestoreRepository(
         }.onFailure { Log.w("FirestoreRepository", "deleteAllLiveChunks failed: ${it.message}") }
     }
 
+    /**
+     * Audit round (high, liveaudio#11): kid-side ORPHAN-chunk sweep for
+     * streams that died with the process. The only kid-side cleanup used to
+     * be runStream's finally (scheduleEndOfStream -> deleteAllLiveChunks) —
+     * a mid-stream process death (FGS kill, battery saver, OOM) runs NO
+     * finally, and 225 orphan __c{seq} docs were measured in the field.
+     * The Worker's TTL cron eventually collects them (createdAt tier,
+     * ~26 h), but until then the docs — several carrying full base64
+     * payloads — sit in /signals burning the free-plan storage quota.
+     *
+     * Runs at the START of every new stream (see LiveStreamService.runStream):
+     * at that moment any live_chunk doc stamped with THIS device's did is a
+     * leftover by definition (a new stream REPLACES the previous one, and
+     * the new stream has written nothing yet). Equality-only query
+     * (did + type) — the same auto-merged single-field indexes the
+     * deleteAllLiveChunks query path relies on, no composite index needed;
+     * the kid-aware rules pass because the did equality proves the caller
+     * stays inside its own chunk docs. Bounded to [limit] docs so a
+     * pathological pile cannot stall anything; the next stream's sweep (and
+     * the 26 h cron) get the rest.
+     */
+    suspend fun sweepOrphanLiveChunks(
+        myDid: String,
+        excludeStreamId: String? = null,
+        limit: Long = 200L,
+    ) {
+        if (myDid.isBlank()) return
+        runCatching {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                .whereEqualTo("did", myDid)
+                .whereEqualTo("type", "live_chunk")
+                .limit(limit)
+                .get()
+                .await()
+                .documents
+                .forEach { doc ->
+                    // Belt-and-suspenders: never touch the CURRENT stream's
+                    // own chunks (nothing has been written yet, but a racing
+                    // first chunk is theoretically in flight).
+                    if (excludeStreamId != null &&
+                        doc.id.startsWith("${excludeStreamId}__c")
+                    ) return@forEach
+                    runCatching { doc.reference.delete().await() }
+                }
+        }.onFailure { Log.w("FirestoreRepository", "sweepOrphanLiveChunks failed: ${it.message}") }
+    }
+
     /** Owner-side privacy: delete every stored audio recording for this
      *  target BEFORE a new recording is requested, so only the LATEST audio
      *  ever exists in Firestore ("record → send → keep nothing" flow).
