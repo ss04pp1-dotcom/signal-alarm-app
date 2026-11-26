@@ -234,6 +234,13 @@ object SignalBridgeClient {
         senderName: String?,
         ttlMs: Long,
         callTimeoutMs: Long = 15_000L,
+        // Audit round (high, fbcore#5): the client-supplied id — the Worker
+        // has honored body.signalId since v1.23.82. Sending it makes the
+        // one-call lane and the legacy direct-write fallback share ONE id,
+        // so a timeout that raced a committed Worker send lands a
+        // duplicate-id doc the kid dedupes instead of a second live
+        // one-shot command.
+        signalId: String? = null,
     ): PutSignalResult = withContext(Dispatchers.IO) {
         runCatching {
             val token = currentIdToken() ?: return@runCatching PutSignalResult.LinkFailed
@@ -244,6 +251,7 @@ object SignalBridgeClient {
                 .put("targetDeviceId", targetDeviceId)
                 .put("ttlMs", ttlMs)
             if (!senderName.isNullOrBlank()) body.put("senderName", senderName)
+            if (!signalId.isNullOrBlank()) body.put("signalId", signalId)
             val resp = BridgeTransport.postJson(Constants.SIGNAL_PUT_URL, token, body, callTimeoutMs)
             parsePutResponse(resp.toString())
         }.getOrElse {

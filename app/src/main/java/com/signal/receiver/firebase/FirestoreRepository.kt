@@ -966,9 +966,20 @@ class FirestoreRepository(
         // below (a black-holed *.workers.dev fails in well under a second —
         // DNS/TLS — exactly like the old primary trigger's 3 s bound).
         val sender = senderName ?: auth.currentUser?.displayName ?: "owner"
+        // Audit round (high, fbcore#5): ONE id for BOTH lanes. The id is
+        // generated up front and sent with /api/signal/put (the Worker has
+        // accepted a client signalId since v1.23.82). On the 6 s timeout
+        // the Worker may STILL have committed the D1 row + the FCM push —
+        // the legacy fallback below then writes the direct Firestore doc
+        // with the SAME id, so the kid's per-signalId dedupe collapses the
+        // two deliveries. The old code generated a FRESH id for the
+        // fallback, the kid received two different-id commands, and every
+        // one-shot command (alarm, screenshot, PIN) ran TWICE.
+        val signalId = fs.collection(Constants.FS_COLLECTION_SIGNALS).document().id
         val putOutcome = runCatching {
             SignalBridgeClient.putSignal(
                 app = SignalApp.get(),
+                signalId = signalId,
                 type = type.name.lowercase(),
                 title = title.take(Constants.MAX_TITLE_LENGTH),
                 message = message.take(Constants.MAX_MESSAGE_LENGTH),
@@ -979,7 +990,11 @@ class FirestoreRepository(
             )
         }.getOrNull()
         if (putOutcome is SignalBridgeClient.PutSignalResult.Ok) {
-            val signalId = putOutcome.signalId
+            // The Worker echoes the id it actually used — normally OUR
+            // client-supplied one; an older deployed Worker that ignored
+            // it gets to keep its own (the direct doc then matches the
+            // push, whichever id that is).
+            val okId = putOutcome.signalId
             if (!putOutcome.mirrored) {
                 // The Worker landed the D1 row but could NOT mirror the doc
                 // to Firestore (a quota-dead day, an FS hiccup): write it
@@ -988,7 +1003,7 @@ class FirestoreRepository(
                 // still see it. A failure here throws — the honest verdict
                 // for a send that reached only the new phone generation.
                 writeSignalDoc(
-                    signalId, uid,
+                    okId, uid,
                     title.take(Constants.MAX_TITLE_LENGTH),
                     message.take(Constants.MAX_MESSAGE_LENGTH),
                     type, targetDeviceId, sender, ttlMs,
@@ -1000,19 +1015,22 @@ class FirestoreRepository(
                 // exactly the old chain.
                 runCatching {
                     SignalApp.get().appScope.launch {
-                        triggerPushBackend(Constants.DEFAULT_BACKEND_URL, signalId)
+                        triggerPushBackend(Constants.DEFAULT_BACKEND_URL, okId)
                     }
                 }.onFailure {
                     Log.w("FirestoreRepository", "Backup backend trigger not launched", it)
                 }
-                triggerPushBackend(Constants.PUSH_PRIMARY_URL, signalId)
+                triggerPushBackend(Constants.PUSH_PRIMARY_URL, okId)
             }
-            return@runCatching signalId
+            return@runCatching okId
         }
         // Refused / LinkFailed -> the unchanged legacy path (the exact
-        // v1.23.81 flow: direct Firestore write + both push backends).
+        // v1.23.81 flow: direct Firestore write + both push backends) —
+        // but with the SAME signalId as the one-call attempt (see the
+        // audit fbcore#5 note above): a timeout that raced a committed
+        // Worker send now lands a duplicate-id doc the kid dedupes,
+        // not a second live command.
 
-        val signalId = fs.collection(Constants.FS_COLLECTION_SIGNALS).document().id
         val writeRes = writeSignalDoc(
             signalId, uid,
             title.take(Constants.MAX_TITLE_LENGTH),
