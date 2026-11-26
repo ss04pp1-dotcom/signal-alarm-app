@@ -39,6 +39,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.signal.receiver.SignalApp
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * v1.18.0 (audit S1/S2) — one-time ACCOUNT setup.
@@ -132,19 +133,42 @@ fun AccountScreen(onDone: () -> Unit) {
                 busy = true
                 error = null
                 scope.launch {
-                    app.authGate.signInOrCreate(email, password)
-                        .onSuccess {
-                            // Instant effect: re-register this device doc under
-                            // the account uid + refresh presence (the heartbeat
-                            // would do it within ~15 min anyway).
-                            runCatching { app.presenceTick() }
+                    // Audit round (high, shell#15): the await is BOUNDED now.
+                    // FirebaseAuthGate.signInOrCreate has no internal timeout
+                    // (verified), and on the app's own documented weak/captive
+                    // networks a silent hang left the owner on a dead spinner
+                    // with no cancel path — busy stayed true forever. 45 s is
+                    // generous for the auth round-trip (2-5 s typical); the
+                    // honest error hands control back.
+                    val outcome = withTimeoutOrNull(45_000L) {
+                        app.authGate.signInOrCreate(email, password)
+                    }
+                    when {
+                        outcome == null -> {
+                            busy = false
+                            error = "Sign-in is taking too long — check your " +
+                                "connection and try again."
+                        }
+                        outcome.isSuccess -> {
+                            // Instant effect FIRST: the owner IS signed in —
+                            // let them through immediately. The device-doc
+                            // re-registration + presence refresh (startupChain
+                            // + heartbeat, 30-60 s+ on a slow network) rides
+                            // the app scope in the background; the heartbeat
+                            // would do it within ~15 min anyway. The old code
+                            // awaited presenceTick() BEFORE un-busying, so a
+                            // SUCCESSFUL sign-in still showed an inert spinner
+                            // for a minute and mid-flow app kills were routine.
+                            app.appScope.launch { runCatching { app.presenceTick() } }
                             busy = false
                             onDone()
                         }
-                        .onFailure { t ->
+                        else -> {
                             busy = false
-                            error = t.message ?: "Sign-in failed — check your connection."
+                            error = outcome.exceptionOrNull()?.message
+                                ?: "Sign-in failed — check your connection."
                         }
+                    }
                 }
             },
             enabled = !busy && email.isNotBlank() && password.length >= 6,
