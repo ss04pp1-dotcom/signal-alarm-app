@@ -306,6 +306,12 @@ class FileService : LifecycleService() {
         // v1.23.62 (RT-H): the lane picks BOTH the chunk size and the file
         // ceiling — the R2 lane has no Firestore 1 MB doc cap to honor.
         // (Long on BOTH branches — the Firestore const is an Int.)
+        //
+        // Audit round (high, spine#3): bounded key wait BEFORE the first
+        // chunk encrypts — a fresh install whose /api/key has not answered
+        // yet used to write every chunk as legacy enc1 (static APK key =
+        // obfuscation only). One wait covers the whole chunk ladder.
+        PayloadCrypto.awaitRealKey()
         val chunkBytes: Long = if (useR2Lane) FileTransfer.R2_FILE_CHUNK_BYTES
             else FileTransfer.FILE_DOWNLOAD_CHUNK_BYTES.toLong()
         val maxBytes = if (useR2Lane) FileTransfer.R2_FILE_MAX_BYTES

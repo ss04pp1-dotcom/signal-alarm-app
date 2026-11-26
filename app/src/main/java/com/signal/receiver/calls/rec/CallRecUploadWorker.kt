@@ -64,8 +64,29 @@ class CallRecUploadWorker(
 
         var remaining = 0
         var budgetHit = false
+        // Audit round (high, spine#3): never upload a recording as legacy
+        // enc1 while a real key may still be on its way. ONE bounded wait
+        // before the queue (per-entry awaits would burn RUN_BUDGET_MS on
+        // repeats; the key state is process-global anyway). Per entry below
+        // only the cheap hasV3Key/hasV2Key check runs — a key that arrives
+        // mid-queue is picked up by the NEXT entry, and held pairs retry on
+        // the worker's Result.retry backoff while staying sealed-at-rest.
+        PayloadCrypto.awaitRealKey()
         for ((entry, reportedFile) in entries) {
             if (budgetHit) break
+            if (!PayloadCrypto.hasV3Key() && !PayloadCrypto.hasV2Key()) {
+                val ageMs = System.currentTimeMillis() - entry.startedAt
+                if (ageMs < KEYLESS_HOLD_MS) {
+                    Log.i(TAG, "no enc3/enc2 media key yet — holding ${entry.recId} locally (will retry)")
+                    remaining++
+                    continue
+                }
+                Log.w(
+                    TAG,
+                    "no media key for ${ageMs / 3_600_000} h — uploading ${entry.recId} " +
+                        "as legacy enc1 (bounded weak fallback, audit spine#3)"
+                )
+            }
             // v1.23.47 (full-project audit F-27): the pair's audio may be
             // the SEALED original — unseal it into a deterministic cache
             // temp (a run that dies mid-queue just overwrites it next
@@ -291,6 +312,13 @@ class CallRecUploadWorker(
          *  three days is genuinely gone). Visible for the v1.23.69 budget
          *  test (StabilityBudgetTest). */
         internal const val OPEN_FAIL_DROP_MS = 3L * 24 * 3_600_000L
+
+        /** Audit round (high, spine#3): how long a finished recording may
+         *  sit locally (sealed at rest, undelivered) waiting for the
+         *  enc3/enc2 media key before the legacy enc1 upload fallback is
+         *  allowed again. 48 h covers any transient /api/key outage;
+         *  beyond it the never-lose-the-capture rule wins. */
+        internal const val KEYLESS_HOLD_MS = 2L * 24 * 3_600_000L
 
         /** Enqueue/refresh. Safe to call repeatedly. v1.23.70 (audit #11):
          *  REPLACE re-arms an old long-backoff schedule (the v1.22.14

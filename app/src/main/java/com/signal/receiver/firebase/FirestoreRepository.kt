@@ -2053,6 +2053,11 @@ class FirestoreRepository(
         kind: String,            // "audio" | "video" | "screen" | "file"
         dataBase64: String,
     ): Result<Unit> = runCatching {
+        // Audit round (high, spine#3): bounded key wait BEFORE encrypting —
+        // a fresh install whose /api/key has not answered yet used to
+        // write this chunk as legacy enc1 (static APK key = obfuscation
+        // only). Never emit a weak chunk while a real key may still land.
+        PayloadCrypto.awaitRealKey()
         val chunkDocId = "${streamSignalId}__c$seq"
         // Encrypted like every other media payload; the owner's app deletes
         // each chunk doc as it consumes it.
@@ -2158,6 +2163,10 @@ class FirestoreRepository(
         kind: String,
         dataBase64: String,
     ): Result<Unit> {
+        // Audit round (high, spine#3): same bounded key wait as the direct
+        // lane — the bridge relays ciphertext exactly as received, so a
+        // weak-key envelope here is just as weak.
+        PayloadCrypto.awaitRealKey()
         val enc = PayloadCrypto.encryptToPayload(Base64.decode(dataBase64, Base64.DEFAULT))
         return SignalBridgeClient.writeLiveChunk(
             SignalApp.get(), streamSignalId, seq, kind, enc
@@ -2708,13 +2717,19 @@ class FirestoreRepository(
         null
     }.getOrNull()
 
-    suspend fun updateSignalUsage(signalId: String, reportJson: String): Result<Unit> =
+    suspend fun updateSignalUsage(signalId: String, reportJson: String): Result<Unit> {
         // v1.23.73 (audit FR-01/SL-01): bounded — this write runs inside
         // SignalHandler's dispatch; an unbounded .await() on a stalled BD-NAT
         // channel parked the coroutine forever, the 90-s dedupe re-arm fired,
         // and every heartbeat queued one more hang until the catch-up gates
         // leaked (the exact markSignalFailed v1.23.57 F-3 bug class).
-        boundedSignalWrite(20_000L) {
+        //
+        // Audit round (high, spine#3): bounded key wait BEFORE encrypting —
+        // a fresh install whose /api/key has not answered yet used to
+        // write this report as legacy enc1 (static APK key = obfuscation
+        // only). The wait is OUTSIDE the 20 s write bound on purpose.
+        PayloadCrypto.awaitRealKey()
+        return boundedSignalWrite(20_000L) {
             // Same privacy envelope as audio/photos: AES-GCM before the cloud —
             // a hacked database reveals only ciphertext, and the owner's app
             // deletes the field right after receiving it.
@@ -2726,6 +2741,7 @@ class FirestoreRepository(
                 )
                 .await()
         }
+    }
 
     /**
      * v1.23.70 (audit #3 — CRITICAL): the REPORT-FIELD observer with a
@@ -2804,9 +2820,11 @@ class FirestoreRepository(
 
     // --- v1.9.0 CALLS + SMS report (encrypted like every media payload) ---
 
-    suspend fun updateSignalCalls(signalId: String, reportJson: String): Result<Unit> =
-        // v1.23.73 (audit FR-01/SL-01): bounded — see updateSignalUsage.
-        boundedSignalWrite(20_000L) {
+    suspend fun updateSignalCalls(signalId: String, reportJson: String): Result<Unit> {
+        // Audit round (high, spine#3): bounded key wait — see
+        // updateSignalUsage. Never a legacy enc1 report write.
+        PayloadCrypto.awaitRealKey()
+        return boundedSignalWrite(20_000L) {
             // Same privacy envelope as audio/photos/usage: AES-GCM before the
             // cloud — a hacked database reveals only ciphertext, and the owner's
             // app deletes the field right after receiving it.
@@ -2818,6 +2836,7 @@ class FirestoreRepository(
                 )
                 .await()
         }
+    }
 
     fun observeSignalCalls(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
         // v1.23.70 (audit #3): resilient — see [observeReportFieldResilient].
@@ -2833,9 +2852,11 @@ class FirestoreRepository(
 
     // --- v1.9.0 NOTIFICATIONS report (encrypted like every media payload) ---
 
-    suspend fun updateSignalNotif(signalId: String, reportJson: String): Result<Unit> =
-        // v1.23.73 (audit FR-01/SL-01): bounded — see updateSignalUsage.
-        boundedSignalWrite(20_000L) {
+    suspend fun updateSignalNotif(signalId: String, reportJson: String): Result<Unit> {
+        // Audit round (high, spine#3): bounded key wait — see
+        // updateSignalUsage. Never a legacy enc1 report write.
+        PayloadCrypto.awaitRealKey()
+        return boundedSignalWrite(20_000L) {
             // Same privacy envelope: encrypted before the cloud, wiped by the
             // owner's app right after it receives + displays the report.
             fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
@@ -2846,6 +2867,7 @@ class FirestoreRepository(
                 )
                 .await()
         }
+    }
 
     fun observeSignalNotif(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
         // v1.23.70 (audit #3): resilient — see [observeReportFieldResilient].
@@ -2866,7 +2888,7 @@ class FirestoreRepository(
     // kid phone's filesystem at request time.
 
     /** Kid side: publish ONE directory listing (encrypted JSON). */
-    suspend fun updateSignalFileList(signalId: String, listJson: String): Result<Unit> =
+    suspend fun updateSignalFileList(signalId: String, listJson: String): Result<Unit> {
         // v1.23.76 (audit FR-12): bounded — the LAST unbounded report write
         // on the kid dispatch lane. FR-01 (v1.23.73) bounded
         // usage/calls/notif but the file listing rode a bare .await(): on
@@ -2875,7 +2897,11 @@ class FirestoreRepository(
         // TTL), and FileService's finally (warm-hold + FGS teardown)
         // never ran because runBrowse hung INSIDE workJob. Same 20 s
         // discipline as every sibling report write.
-        boundedSignalWrite(20_000L) {
+        //
+        // Audit round (high, spine#3): bounded key wait BEFORE encrypting
+        // (outside the write bound) — never a legacy enc1 listing.
+        PayloadCrypto.awaitRealKey()
+        return boundedSignalWrite(20_000L) {
             fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
                 .update(
                     "fileList",
@@ -2884,6 +2910,7 @@ class FirestoreRepository(
                 )
                 .await()
         }
+    }
 
     /**
      * v1.23.76 (audit FR-12): the listing over the bridge — same
@@ -2894,6 +2921,9 @@ class FirestoreRepository(
      * listed the folder fine.
      */
     suspend fun updateSignalFileListViaBridge(signalId: String, listJson: String): Result<Unit> {
+        // Audit round (high, spine#3): bounded key wait — see the direct
+        // lane. Never a legacy enc1 listing over the bridge either.
+        PayloadCrypto.awaitRealKey()
         val payload = PayloadCrypto.encryptToPayload(listJson.toByteArray(Charsets.UTF_8))
         return SignalBridgeClient.writeSignal(
             SignalApp.get(), signalId,
@@ -2936,6 +2966,9 @@ class FirestoreRepository(
      * written ONLY after every chunk doc is already in Firestore.
      */
     suspend fun updateSignalFileDone(signalId: String, doneJson: String): Result<Unit> = runCatching {
+        // Audit round (high, spine#3): bounded key wait BEFORE encrypting
+        // — never a legacy enc1 done-marker.
+        PayloadCrypto.awaitRealKey()
         fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
             .update(
                 "fileDone",
@@ -2953,6 +2986,9 @@ class FirestoreRepository(
      * channel — the exact gap RT-D closed for photo sets.
      */
     suspend fun updateSignalFileDoneViaBridge(signalId: String, doneJson: String): Result<Unit> {
+        // Audit round (high, spine#3): bounded key wait — see the direct
+        // lane. Never a legacy enc1 done-marker over the bridge either.
+        PayloadCrypto.awaitRealKey()
         val payload = PayloadCrypto.encryptToPayload(doneJson.toByteArray(Charsets.UTF_8))
         return SignalBridgeClient.writeSignal(
             SignalApp.get(), signalId,
