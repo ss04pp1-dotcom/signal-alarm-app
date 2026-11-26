@@ -14,6 +14,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -79,6 +81,28 @@ object BridgeTransport {
         // NAT stalls past it and the ladder gets its honest failure.
         .writeTimeout(30, TimeUnit.SECONDS)
         .callTimeout(DEFAULT_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        // Audit round (high, spine#4): every Worker response carries
+        // Cloudflare's Date header — a healthy infrastructure clock, for
+        // free, on every lane that shares this transport. Feeding it to
+        // SignalClock anchors the skew-safe "now" even on phones whose
+        // FCM is dead (the exact class the stale-ring/stale-lock guards
+        // judge); without an anchor those guards fall back to the local
+        // wall clock and a >10 min skewed clock silently skips FRESH
+        // commands as "stale". Fire-and-forget; a missing/unparseable
+        // header is ignored.
+        .addInterceptor { chain ->
+            val resp = chain.proceed(chain.request())
+            runCatching {
+                resp.header("Date")?.let { dateStr ->
+                    ZonedDateTime.parse(dateStr, DateTimeFormatter.RFC_1123_DATE_TIME)
+                }?.let { z ->
+                    com.signal.receiver.util.SignalClock.onServerTime(
+                        z.toInstant().toEpochMilli()
+                    )
+                }
+            }
+            resp
+        }
         .build()
         .also { baseClient = it }
 

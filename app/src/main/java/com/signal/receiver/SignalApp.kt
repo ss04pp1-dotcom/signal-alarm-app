@@ -139,6 +139,22 @@ class SignalApp : Application(), Configuration.Provider {
             )
         }.onFailure { Log.w(TAG, "stall-stamp persistence deferred: ${it.message}") }
 
+        // Audit round (high, spine#4): restore the persisted clock-skew
+        // offset BEFORE anything can run a stale-ring/stale-lock verdict.
+        // On a phone with dead FCM (the exact class those guards judge)
+        // SignalClock used to start un-anchored and fall back to the local
+        // wall clock — a clock >10 min ahead made every fresh alarm/lock
+        // look stale and the command was skipped permanently. The restored
+        // offset keeps the guard's age math honest from the first millisecond;
+        // the hook below keeps the persisted value fresh on every live
+        // server sample (FCM sentTime, Worker Date header).
+        runCatching {
+            com.signal.receiver.util.SignalClockPersistence.restore(this)
+            com.signal.receiver.util.SignalClock.onAnchorUpdated = { offsetMs ->
+                com.signal.receiver.util.SignalClockPersistence.persistIfChanged(this, offsetMs)
+            }
+        }.onFailure { Log.w(TAG, "signal-clock persistence deferred: ${it.message}") }
+
         // v1.21.0: Firebase App Check — silent Play Integrity attestation on
         // release builds (permissive debug factory on debug builds so local
         // dev keeps working). Installed BEFORE anything else touches Firebase.
