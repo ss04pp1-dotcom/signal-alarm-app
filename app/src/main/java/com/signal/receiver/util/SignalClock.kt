@@ -35,6 +35,12 @@ package com.signal.receiver.util
  */
 object SignalClock {
 
+    /** Audit round (high, spine#4): a live sample this far BEHIND a
+     *  RESTORED estimate means the persisted offset went stale (the phone's
+     *  clock was fixed since it was written) — the live sample is adopted.
+     *  Smaller gaps are treated as Doze-delayed pushes and ignored. */
+    private const val RESTORED_DROP_GAP_MS = 30 * 60_000L
+
     /** Newest server/infrastructure clock sample (epoch ms); 0 = none yet. */
     @Volatile private var anchorServerMs: Long = 0L
 
@@ -72,16 +78,28 @@ object SignalClock {
         val current = anchorServerMs
         if (current > 0L && serverMs < current) {
             // Audit round (high, spine#4): a live sample BEHIND a RESTORED
-            // estimate is one of two things — a push that sat in Doze (its
-            // sentTime is old) or a persisted offset that went stale (the
-            // clock got fixed since it was written). Either way the
-            // estimate must not win: DROP it and stay un-anchored; the next
-            // fresh live sample re-anchors cleanly. (Against a LIVE anchor
-            // the original SNR-5 ignore still applies.)
+            // estimate is one of two things, split by gap size —
+            //  • gap < [RESTORED_DROP_GAP_MS]: a push that sat in Doze; its
+            //    sentTime is minutes old. Keep the estimate (it is probably
+            //    right) and ignore the sample — the SNR-5 rule unchanged.
+            //  • gap >= RESTORED_DROP_GAP_MS: the persisted offset went
+            //    STALE (the phone's clock was fixed since it was written) —
+            //    the live sample is the truth; ADOPT it. (The first version
+            //    of this fix DROPPED the estimate on any backward sample,
+            //    which left the clock un-anchored — the NEXT stale sample
+            //    then anchored freely at a wrong time and dragged nowMs
+            //    backward, the exact SNR-5 disease. Adoption bounds the
+            //    damage of a very delayed push to one sample too: the next
+            //    fresh push re-anchors forward.)
+            // Against a LIVE anchor the original SNR-5 ignore always applies.
             if (anchorIsRestored) {
-                anchorServerMs = 0L
-                anchorNanos = 0L
-                anchorIsRestored = false
+                val extrapolated = current + (System.nanoTime() - anchorNanos) / 1_000_000L
+                if (extrapolated - serverMs >= RESTORED_DROP_GAP_MS) {
+                    anchorServerMs = serverMs
+                    anchorNanos = System.nanoTime()
+                    anchorIsRestored = false
+                    onAnchorUpdated?.invoke(anchoredOffsetMs())
+                }
             }
             return
         }
@@ -129,8 +147,9 @@ object SignalClock {
      *  offset at process start, BEFORE any live server sample exists.
      *  Clock skew on these phones is a stable wrong offset (auto-time
      *  off, dead RTC), so the last known offset stays meaningful across
-     *  boots. Never overrides a live anchor; any live sample supersedes
-     *  the restored estimate (see [onServerTime]). */
+     *  boots. Never overrides a live anchor; a live sample supersedes the
+     *  restored estimate — forward immediately, backward only when the
+     *  gap says the offset went stale (see [onServerTime]). */
     fun onOffsetRestored(offsetMs: Long) {
         if (offsetMs == 0L) return
         if (anchorServerMs > 0L) return // a live anchor always wins

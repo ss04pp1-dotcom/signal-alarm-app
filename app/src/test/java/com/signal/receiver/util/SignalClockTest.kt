@@ -117,15 +117,31 @@ class SignalClockTest {
     }
 
     @Test
-    fun `a live backward sample DROPS a restored estimate (stale offset or Doze push)`() {
-        SignalClock.onOffsetRestored(15 * 60_000L)
-        // A live sample an hour behind the restored extrapolation.
-        SignalClock.onServerTime(System.currentTimeMillis() - 3_600_000L)
+    fun `a slightly-delayed live sample does not disturb a restored estimate (Doze push)`() {
+        // Audit round (high, spine#4): gap < RESTORED_DROP_GAP_MS -> the
+        // restored estimate stays (the sample is a Doze-delayed push).
+        SignalClock.onOffsetRestored(60_000L)
+        SignalClock.onServerTime(System.currentTimeMillis() - 30_000L) // 1.5 min behind
         val before = System.currentTimeMillis()
         val now = SignalClock.nowMs()
         assertTrue(
-            "the restored estimate must be dropped (plain local clock now), was $now",
-            now in before..System.currentTimeMillis() + 5_000L,
+            "the restored +60 s estimate must still rule, was $now",
+            now in before + 60_000L - 5_000L..before + 60_000L + 5_000L,
+        )
+    }
+
+    @Test
+    fun `a live sample far behind a STALE restored estimate ADOPTS it (clock was fixed)`() {
+        // Audit round (high, spine#4): gap >= RESTORED_DROP_GAP_MS -> the
+        // persisted offset went stale (the phone's clock was fixed since it
+        // was written); the live sample is the truth and is adopted.
+        SignalClock.onOffsetRestored(2 * 3_600_000L) // +2 h stale offset
+        val t = System.currentTimeMillis()
+        SignalClock.onServerTime(t) // 2 h behind the estimate -> adopt
+        Thread.sleep(20L)
+        assertTrue(
+            "the live sample must win over the stale estimate, was ${SignalClock.nowMs()}",
+            SignalClock.nowMs() in t..t + 5_000L,
         )
     }
 
@@ -147,9 +163,15 @@ class SignalClockTest {
         SignalClock.onAnchorUpdated = { fired++ }
         SignalClock.onOffsetRestored(60_000L)
         assertTrue("restore must NOT fire the hook", fired == 0)
+        // 60 s behind the restored extrapolation: small gap -> Doze-shaped,
+        // ignored, no fire.
         SignalClock.onServerTime(System.currentTimeMillis())
-        assertTrue("a live sample must fire the hook", fired == 1)
-        SignalClock.onServerTime(System.currentTimeMillis() - 60_000L) // ignored
+        assertTrue("a Doze-delayed sample against a restored estimate must not fire", fired == 0)
+        // FORWARD live sample anchors and fires.
+        SignalClock.onServerTime(System.currentTimeMillis() + 3_600_000L)
+        assertTrue("a live anchor must fire the hook", fired == 1)
+        // Backward against a LIVE anchor: SNR-5 ignore, no fire.
+        SignalClock.onServerTime(System.currentTimeMillis() - 60_000L)
         assertTrue("an ignored sample must not fire the hook", fired == 1)
     }
 }
