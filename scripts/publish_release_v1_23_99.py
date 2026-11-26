@@ -33,11 +33,32 @@ BODY = (
 )
 
 def main():
-    token = subprocess.check_output(["git", "remote", "get-url", "origin"], text=True, cwd=PROJ)
-    m = re.search(r"https://([^@]+)@", token)
-    if not m:
-        sys.exit("no token in remote URL")
-    tok = m.group(1)
+    # Audit round (high, build#17): the token is NO LONGER scraped out of the
+    # git remote URL. That copy sits in PLAINTEXT in .git/config, and it used
+    # to ride into every exception/traceback of this script (and any shared
+    # screen showing the remote) — a live credential leak. Precedence:
+    # GH_TOKEN / GITHUB_TOKEN / GITHUB_PAT env vars, then `gh auth token`
+    # (the CLI's configured credential store). Missing token = loud exit.
+    tok = ""
+    for var in ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_PAT"):
+        v = os.environ.get(var)
+        if v and v.strip():
+            tok = v.strip()
+            break
+    if not tok:
+        try:
+            tok = subprocess.check_output(
+                ["gh", "auth", "token"], text=True, stderr=subprocess.DEVNULL
+            ).strip()
+        except Exception:
+            tok = ""
+    if not tok:
+        sys.exit(
+            "No GitHub token. Set GH_TOKEN (or GITHUB_TOKEN) or run 'gh auth login'.\n"
+            "The token is deliberately NOT read from the git remote URL anymore:\n"
+            "that copy lives in plaintext .git/config and leaked into tracebacks\n"
+            "and shared screens (audit build#17)."
+        )
     api = f"https://api.github.com/repos/{REPO}/releases"
 
     # release by tag (create if missing)
