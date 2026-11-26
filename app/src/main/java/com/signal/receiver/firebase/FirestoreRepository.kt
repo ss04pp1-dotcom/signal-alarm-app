@@ -936,6 +936,14 @@ class FirestoreRepository(
         // sendSetPinSignal's legacy plaintext branch overrides it (15 min)
         // to bound how long a readable secret sits in the doc.
         ttlMs: Long = Constants.SIGNAL_TTL_MS,
+        // Audit round (high, senderui#14): optional CLIENT-SUPPLIED id for
+        // cold-wake re-sends — every push of one logical command then
+        // carries the SAME id, the kid's per-signalId dedupe collapses the
+        // deliveries (the old shape minted a FRESH id per push: a frozen
+        // kid woke to THREE different-id commands and executed the
+        // one-shot up to three times). Null (every other caller) keeps
+        // the generated id.
+        clientSignalId: String? = null,
     ): Result<String> = runCatching {
         val uid = auth.currentUser?.uid
             ?: error("Cannot send signal: not signed in")
@@ -975,7 +983,10 @@ class FirestoreRepository(
         // two deliveries. The old code generated a FRESH id for the
         // fallback, the kid received two different-id commands, and every
         // one-shot command (alarm, screenshot, PIN) ran TWICE.
-        val signalId = fs.collection(Constants.FS_COLLECTION_SIGNALS).document().id
+        // Audit round (high, senderui#14): a CALLER-supplied id (the
+        // cold-wake loops) wins over the generated one — see the parameter.
+        val signalId = clientSignalId
+            ?: fs.collection(Constants.FS_COLLECTION_SIGNALS).document().id
         val putOutcome = runCatching {
             SignalBridgeClient.putSignal(
                 app = SignalApp.get(),

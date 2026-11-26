@@ -122,6 +122,16 @@ internal class SenderFileManager(
             var sentAny = false
             // v1.13.0 COLD-WAKE: a frozen kid phone can hold the first push
             // for minutes; re-send (light budget) while nobody answered.
+            // Audit round (high, senderui#14): every push of the loop now
+            // carries ONE id — the kid's per-signalId dedupe collapses the
+            // deliveries, so a frozen kid that wakes to all three pushes
+            // executes the browse ONCE (each push used to mint a FRESH id:
+            // three different-id commands, three listings, three observer
+            // sets on the owner side). The collector attaches on the FIRST
+            // success only — the id never changes, so one observer set is
+            // the whole story.
+            val wakeId = "fb_" + java.util.UUID.randomUUID().toString().replace("-", "")
+            var listingWatched = false
             for (push in 1..FileTransfer.FILES_WAKE_MAX_PUSHES) {
                 if (!isActive) return@launch
                 val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
@@ -130,6 +140,7 @@ internal class SenderFileManager(
                         message = wirePath,
                         type = SignalType.file_browse,
                         targetDeviceId = readState().targetDeviceId,
+                        clientSignalId = wakeId,
                     )
                 } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
@@ -145,7 +156,10 @@ internal class SenderFileManager(
                                     "${FileTransfer.FILES_WAKE_MAX_PUSHES} sent…",
                         ),
                     ) }
-                    observeFileListing(signalId, gate)
+                    if (!listingWatched) {
+                        listingWatched = true
+                        observeFileListing(wakeId, gate)
+                    }
                 }.onFailure { t ->
                     if (!sentAny) {
                         updateState { it.copy(
@@ -335,6 +349,17 @@ internal class SenderFileManager(
             // re-send the download command while the phone has not picked
             // any of them up (fresh pushes land ~2 s after the process
             // wakes; the kid's file service is idempotent per signal doc).
+            // Audit round (high, senderui#14): every push carries ONE id —
+            // the kid's per-signalId dedupe collapses the deliveries, so a
+            // frozen kid that wakes to all three pushes uploads the file
+            // ONCE. The old shape minted a FRESH id per push: three
+            // different-id commands, a TRIPLE upload of the same file
+            // (triple kid-side mobile data), bytesReceived inflated across
+            // three collector sets, and the failed uploads' chunk docs left
+            // in the cloud. The collector attaches on the FIRST success
+            // only — the id never changes.
+            val wakeId = "fd_" + java.util.UUID.randomUUID().toString().replace("-", "")
+            var chunksCollected = false
             for (push in 1..FileTransfer.FILES_WAKE_MAX_PUSHES) {
                 if (!isActive) return@launch
                 val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
@@ -343,6 +368,7 @@ internal class SenderFileManager(
                         message = wirePath,
                         type = SignalType.file_download,
                         targetDeviceId = kidDid,
+                        clientSignalId = wakeId,
                     )
                 } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
@@ -357,7 +383,10 @@ internal class SenderFileManager(
                                     "${FileTransfer.FILES_WAKE_MAX_PUSHES} sent…",
                         ),
                     ) }
-                    collectFileChunks(signalId, gate, useR2Lane, kidDid)
+                    if (!chunksCollected) {
+                        chunksCollected = true
+                        collectFileChunks(wakeId, gate, useR2Lane, kidDid)
+                    }
                 }.onFailure { t ->
                     if (!sentAny) {
                         updateState { it.copy(
@@ -701,6 +730,12 @@ internal class SenderFileManager(
                 ),
             ) }
             var sentAny = false
+            // Audit round (high, senderui#14): same ONE-id cold-wake as
+            // download/browse — every push carries [wakeId], the kid's
+            // dedupe collapses the deliveries, and the peek collector
+            // attaches once.
+            val wakeId = "fp_" + java.util.UUID.randomUUID().toString().replace("-", "")
+            var peekCollected = false
             for (push in 1..FileTransfer.FILES_WAKE_MAX_PUSHES) {
                 if (!isActive) return@launch
                 val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
@@ -709,6 +744,7 @@ internal class SenderFileManager(
                         message = if (scrub) "${entry.path}|pos=$posMs" else entry.path,
                         type = SignalType.file_peek,
                         targetDeviceId = readState().targetDeviceId,
+                        clientSignalId = wakeId,
                     )
                 } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
 
@@ -723,7 +759,10 @@ internal class SenderFileManager(
                                     "${FileTransfer.FILES_WAKE_MAX_PUSHES} sent…",
                         ),
                     ) }
-                    collectPeekChunks(signalId, gate)
+                    if (!peekCollected) {
+                        peekCollected = true
+                        collectPeekChunks(wakeId, gate)
+                    }
                 }.onFailure { t ->
                     if (!sentAny) {
                         updateState { it.copy(
