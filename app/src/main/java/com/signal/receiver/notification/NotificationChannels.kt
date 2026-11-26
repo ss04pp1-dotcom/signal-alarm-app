@@ -50,7 +50,14 @@ class NotificationChannels(private val context: Context) {
             enableVibration(true)
             vibrationPattern = longArrayOf(0, 500, 200, 500)
             lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
-            setBypassDnd(true)
+            // CRITICAL fix (audit round, alarm area): setBypassDnd() is API 28+
+            // (Android 9/P). minSdk is 26, so on Android 8.0/8.1 the unguarded
+            // call throws NoSuchMethodError from SignalApp.onCreate on EVERY
+            // launch — the app never opens. Guard it; on 8.x the channel still
+            // exists with IMPORTANCE_HIGH, it just honors the DND policy.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                setBypassDnd(true)
+            }
             // Force the alarm stream — this is the KEY choice that decouples
             // alarm volume from media volume as much as Android permits.
             val attrs = AudioAttributes.Builder()
