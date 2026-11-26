@@ -179,6 +179,15 @@ object PermissionWatchdog {
         put(KEY_EXACT_ALARMS, pm.canScheduleExactAlarms())
         put(KEY_DATA_SAVER, pm.isDataSaverExempt())
         put(KEY_DEVICE_ADMIN, pm.isDeviceAdminEnabled())
+        // Audit round (high, monitor#13): the periodic pass doubles as the
+        // listener's SELF-HEAL cadence — when the grant exists but the live
+        // connection is down (or never happened this process), ask the
+        // system to re-bind (rate-limited inside; no-op when healthy).
+        runCatching {
+            if (pm.isNotificationListenerGrantedInSettings()) {
+                pm.requestNotificationListenerRebind()
+            }
+        }
         put(KEY_NOTIF_LISTENER, pm.isNotificationListenerEnabled())
         put(KEY_CALLS_SMS, pm.hasCallSmsPermissions())
         put(KEY_DND, pm.hasDndAccess())

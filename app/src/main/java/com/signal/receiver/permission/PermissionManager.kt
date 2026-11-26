@@ -560,8 +560,14 @@ class PermissionManager(private val context: Context) {
      * is granted "Notification access" in system special-access settings.
      * Granted once by hand on the phone itself (the OS shows its own
      * confirmation dialog — we never prompt or bypass).
+     *
+     * Audit round (high, monitor#13): this is now the SETTINGS-ONLY check
+     * (the raw grant). The LIVE check is [isNotificationListenerEnabled] —
+     * the settings string stays "enabled" even while the OS has silently
+     * UNBOUND the listener, which used to make every consumer believe the
+     * notification capture lane was alive when it was dead indefinitely.
      */
-    fun isNotificationListenerEnabled(): Boolean = try {
+    fun isNotificationListenerGrantedInSettings(): Boolean = try {
         val raw = Settings.Secure.getString(
             context.contentResolver,
             "enabled_notification_listeners"
@@ -575,6 +581,33 @@ class PermissionManager(private val context: Context) {
         }
     } catch (t: Throwable) {
         false
+    }
+
+    /**
+     * Audit round (high, monitor#13): the HONEST verdict — granted in
+     * settings AND not known-disconnected. [KidNotificationListener.connected]
+     * is null until a service instance existed in this process (fresh
+     * process); null falls back to the settings string (the old behavior),
+     * an explicit false (onListenerDisconnected fired — app update, ROM
+     * task-killer, crash, toggle glitch) reports NOT enabled even though
+     * the settings string still says granted, so the PermissionWatchdog
+     * map and the owner's screen finally reflect a dead capture lane.
+     */
+    fun isNotificationListenerEnabled(): Boolean {
+        val live = com.signal.receiver.notification.KidNotificationListener.connected
+        if (live == false) return false
+        return isNotificationListenerGrantedInSettings()
+    }
+
+    /** Audit round (high, monitor#13): ask the system to re-bind the
+     *  (granted but disconnected) notification listener. Rate-limited
+     *  inside the listener's companion (10 min); no-op when healthy.
+     *  Called from the periodic permission pass. */
+    fun requestNotificationListenerRebind() {
+        runCatching {
+            com.signal.receiver.notification.KidNotificationListener
+                .requestRebindIfStalled(context.applicationContext)
+        }
     }
 
     /** Opens the system "Notification access" special-access screen. */

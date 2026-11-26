@@ -1,6 +1,7 @@
 package com.signal.receiver.notification
 
 import android.app.Notification
+import android.content.ComponentName
 import android.content.Context
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
@@ -38,6 +39,67 @@ class KidNotificationListener : NotificationListenerService() {
     /** Single background writer — onNotificationPosted runs on the main thread. */
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "notif-buffer-io") }
 
+    // ------------------------------------------------------------------
+    // Audit round (high, monitor#13): LIVE CONNECTION STATE + SELF-HEAL.
+    //
+    // The OS silently UNBINDS a notification listener in several real
+    // situations (app update, ROM task-killer, a crash in this process,
+    // a settings toggle glitch) — and the special-access settings string
+    // stays "enabled" the whole time, so the old code (which only read
+    // that string) kept reporting notifListener=true while the ENTIRE
+    // notification signal lane was dead, indefinitely, until the holder
+    // manually re-toggled Notification access. [connected] is the live
+    // truth (null = no service instance was created in this process yet
+    // — e.g. the process just started — callers then fall back to the
+    // settings string). onListenerDisconnected fires a rate-limited
+    // requestRebind() (API 24+) so the binding heals itself; the periodic
+    // permission pass re-requests while the stall persists.
+    // ------------------------------------------------------------------
+    companion object {
+        private const val TAG = "KidNotifListener"
+
+        /** null = no instance this process; true/false = last live state. */
+        @Volatile var connected: Boolean? = null
+
+        /** requestRebind is quota-managed by the system — at most one ask
+         *  per REBIND_MIN_GAP_MS. */
+        private const val REBIND_MIN_GAP_MS = 10 * 60_000L
+        @Volatile private var lastRebindRequestAt = 0L
+
+        /** Best-effort self-heal: ask the system to re-bind the listener.
+         *  Rate-limited; safe to call from any periodic pass. */
+        fun requestRebindIfStalled(context: Context) {
+            val state = connected
+            if (state == true) return
+            val now = System.currentTimeMillis()
+            if (now - lastRebindRequestAt < REBIND_MIN_GAP_MS) return
+            lastRebindRequestAt = now
+            Log.w(TAG, "notification listener not connected (state=$state) — requesting rebind")
+            runCatching {
+                requestRebind(
+                    ComponentName(context, KidNotificationListener::class.java)
+                )
+            }.onFailure { Log.w(TAG, "rebind request failed: ${it.message}") }
+        }
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        connected = true
+        Log.i(TAG, "notification listener CONNECTED — capture live")
+    }
+
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        connected = false
+        Log.e(
+            TAG,
+            "notification listener DISCONNECTED by the OS — capture is DOWN; " +
+                "requesting rebind (holder may need to re-toggle Notification access)"
+        )
+        requestRebindIfStalled(applicationContext)
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
         // Never record our own notifications (foreground-service notices,
@@ -69,6 +131,13 @@ class KidNotificationListener : NotificationListenerService() {
         // one encrypted atomic write at most.
         runCatching { Buffer.flushNow(applicationContext) }
         io.shutdown()
+        // Audit round (high, monitor#13): onDestroy here does NOT mean the
+        // binding is gone for good (the system may recreate the service),
+        // but never leave `connected = true` behind a dead instance — the
+        // next onListenerConnected re-affirms; a fresh process starts at
+        // null (unknown) and the permission pass rebinds if the OS stays
+        // silent.
+        connected = null
         super.onDestroy()
     }
 
