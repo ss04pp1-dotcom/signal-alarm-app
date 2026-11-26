@@ -281,6 +281,21 @@ class RealtimeClient(private val context: Context) {
     // sendControl reads it against executor-side dispose).
     @Volatile private var controlChannel: DataChannel? = null
 
+    /** Audit round (high, rtclient#7/#8): the native-lifecycle lock.
+     *  Main-thread callers (sendControl / flipCamera / toggleWideView /
+     *  sendPing / setRemoteAudioMuted) capture-and-call the @Volatile
+     *  pc/dataChannel/controlChannel/track fields under this lock, and the
+     *  disposal sections (teardown's executor turn + the relay-retry
+     *  rebuild's old-pc swap) clear/null the fields FIRST and dispose the
+     *  captured locals under the SAME lock. Without it, a capture that
+     *  landed between a dispose and the field-null held a reference into
+     *  freed native memory — a use-after-free window @Volatile narrowed
+     *  but never closed, and a SIGSEGV no runCatching can catch. The
+     *  locked sections are microseconds (state()/send()/setEnabled) and
+     *  the executor is single-threaded, so there is no deadlock and no
+     *  meaningful contention. */
+    private val nativeAccessLock = Any()
+
     /** v1.7.5 FIX: superseded in v1.14.0 by the [answeredOffer] check — set
      *  SYNCHRONOUSLY in the collector before any pc exists, so a duplicate
      *  snapshot of the SAME offer can never build twice, while a genuinely
@@ -1138,13 +1153,31 @@ class RealtimeClient(private val context: Context) {
                 // retry's own CONNECTED (or its 35 s connect deadline) owns
                 // the rest of the window.
                 linkLossDeadline?.cancel()
-                pc?.let { old ->
-                    runCatching { old.close() }
-                    runCatching { old.dispose() }
+                // Audit round (high, rtclient#7 + #8): the old pc's swap
+                // now runs under [nativeAccessLock] AND clears the track
+                // collections BEFORE the dispose. Before: (a)
+                // remoteAudioTracks kept the dead pc's AudioTracks until
+                // the next FULL teardown, so setRemoteAudioMuted called
+                // setEnabled/setVolume on freed natives after any relay
+                // retry — a native crash on the very next mute toggle —
+                // and attachedTrackIds pinned every disposed identity per
+                // retry; (b) a main-thread sendControl/flipCamera that
+                // captured dataChannel just before this swap could call
+                // into the freed native mid-swap. The lock pairs with the
+                // callers' synchronized sections; the clears go FIRST so
+                // a concurrent muted-toggle iterator (snapshot-based on
+                // CopyOnWriteArrayList) never sees a disposed native.
+                synchronized(nativeAccessLock) {
+                    remoteAudioTracks.clear()
+                    attachedTrackIds.clear()
+                    pc?.let { old ->
+                        runCatching { old.close() }
+                        runCatching { old.dispose() }
+                    }
+                    pc = null
+                    dataChannel = null
+                    controlChannel = null
                 }
-                pc = null
-                dataChannel = null
-                controlChannel = null
                 // v1.15.0: counts are per-pc — a rebuild resets them so a
                 // failure diag describes the pc that actually died.
                 ownCandidates.clear()
@@ -1990,10 +2023,10 @@ class RealtimeClient(private val context: Context) {
      * the caller's timeout covers that honestly). Returns false when the
      * control channel is not open (not live yet).
      */
-    fun flipCamera(): Boolean {
+    fun flipCamera(): Boolean = synchronized(nativeAccessLock) {
         val dc = dataChannel ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
-        return runCatching {
+        runCatching {
             dc.send(
                 DataChannel.Buffer(
                     ByteBuffer.wrap("camswap".toByteArray(Charsets.UTF_8)),
@@ -2013,10 +2046,10 @@ class RealtimeClient(private val context: Context) {
      * the caller's timeout covers that honestly. Returns false when the
      * channel is not open (not live yet).
      */
-    fun toggleWideView(): Boolean {
+    fun toggleWideView(): Boolean = synchronized(nativeAccessLock) {
         val dc = dataChannel ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
-        return runCatching {
+        runCatching {
             dc.send(
                 DataChannel.Buffer(
                     ByteBuffer.wrap("camwide".toByteArray(Charsets.UTF_8)),
@@ -2033,7 +2066,7 @@ class RealtimeClient(private val context: Context) {
      * when the control channel is not open (not live yet) — the caller
      * surfaces that honestly instead of silently dropping the tap.
      */
-    fun sendControl(commandJson: String): Boolean {
+    fun sendControl(commandJson: String): Boolean = synchronized(nativeAccessLock) {
         val payload = (ControlProtocol.MSG_PREFIX + commandJson)
             .toByteArray(Charsets.UTF_8)
         // v1.22.1: prefer the RELIABLE "rtc" lane when open — a tap / PIN
@@ -2058,67 +2091,90 @@ class RealtimeClient(private val context: Context) {
         }.isSuccess
     }
 
+    // Audit round (high, rtclient#8): sendPing captures-and-calls under
+    // [nativeAccessLock] like every other main-thread native touch — the
+    // old bare capture could hold a reference across teardown's dispose.
+    //
+    // Audit round (high, rtclient#9): the CHECK's ping/pong used to be a
+    // SINGLE exchange on the kid's LOSSY rt lane (ordered=false,
+    // maxRetransmits=2 — RealtimeEngine.kt:697-701): one dropped ping OR
+    // pong (2-3% per-message loss in the field) produced a false "the path
+    // is half-open" verdict on ~5% of checks, and a dc.send() that returned
+    // false or threw skipped the 10 s pong watchdog entirely (runCatching
+    // swallowed the whole tail) — the check then hung "live" until the
+    // 10-minute cap with no verdict at all. The ping is now sent up to 3
+    // times (2.5 s apart) and the watchdog is armed REGARDLESS of any
+    // send outcome.
     private fun sendPing() {
-        val dc = dataChannel ?: return
-        if (dc.state() != DataChannel.State.OPEN) return
-        // v1.23.47 (full-project audit F-20): the pc generation THIS ping
-        // belongs to. The pong watchdog below used to deref the pc/
-        // dataChannel FIELDS after its 10 s delay — teardown() disposes the
-        // natives and nulls the fields inside one executor turn, and a
-        // watchdog resumed in the gap between pcLocal.dispose() and the
-        // field-null reached freed native memory (the audit's
-        // use-after-free window; teardown() bumps the epoch since this
-        // fix, so any post-teardown resumption stands down before touching
-        // a native). A relay-retry rebuild bumps it too — in that case the
-        // ping being guarded belongs to the DEAD pc and the new pc arms
-        // its own watchdog on its own DC-open.
-        val epochAtPing = pcEpoch.get()
-        runCatching {
-            dc.send(
-                DataChannel.Buffer(
-                    ByteBuffer.wrap(
-                        ("ping:" + SystemClock.elapsedRealtime()).toByteArray(Charsets.UTF_8)
-                    ),
-                    false,
-                )
-            )
-            // v1.18.0 (audit R1): the check's own pong timeout. The connection
-            // can be CONNECTED with the data channel open, yet the echo never
-            // comes back (a half-open relay path, a channel that opened but
-            // cannot deliver). Before this, a CHECK session could hang on
-            // "live" until the 10-minute cap with no verdict. 10 s covers the
-            // round-trip on any working path (measured: 40-300 ms typical,
-            // relay worst cases ~2 s) with a wide margin.
-            val sentAt = SystemClock.elapsedRealtime()
-            scope.launch {
-                delay(10_000L)
+        val epochAtPing = synchronized(nativeAccessLock) {
+            val dc = dataChannel ?: return
+            if (dc.state() != DataChannel.State.OPEN) return
+            // v1.23.47 (full-project audit F-20): the pc generation THIS ping
+            // belongs to. A watchdog resumed after teardown()/rebuild must
+            // stand down before touching a native (epoch bump).
+            pcEpoch.get()
+        }
+        scope.launch {
+            // Three attempts on the lossy lane: P(all three pings lost OR
+            // every pong lost) at 3% per-message loss is ~0.03% — the false
+            // half-open verdict is gone. Each attempt re-reads the field
+            // under the lock and re-checks the epoch (a rebuild mid-loop
+            // means the new pc arms its own watchdog on its own DC-open).
+            for (attempt in 1..3) {
                 if (stopped || gotRtt) return@launch
-                // v1.23.47 (audit F-20): our pc was disposed (teardown) or
-                // replaced (rebuild) while we waited — stand down WITHOUT
-                // touching any native object.
                 if (pcEpoch.get() != epochAtPing) return@launch
-                if (dataChannel?.state() != DataChannel.State.OPEN) return@launch
-                if (pc?.connectionState() != PeerConnection.PeerConnectionState.CONNECTED) return@launch
-                // v1.23.33 (audit L-04): the old "if (elapsed - sentAt <
-                // 10_000L) return@launch" here was unreachable — delay(10s)
-                // guarantees the elapsed time is >= 10 s — dead code, gone.
-                stopped = true
-                // v1.23.52 (RT-1): honest "failed" is terminal — see stop().
-                terminalDocStatus = "failed"
-                listener?.onPhase(
-                    "failed",
-                    "The connection came up but the round-trip echo never " +
-                        "returned — the path is half-open. Try again or use a " +
-                        "different network." + failureDiag()
-                )
-                val sid = sessionId
-                if (sid != null) {
-                    SignalApp.get(context).appScope.launch {
-                        runCatching { RealtimeSignaling.setStatus(sid, "failed") }
-                    }
+                val sent = synchronized(nativeAccessLock) {
+                    val d = dataChannel ?: return@launch
+                    d.state() == DataChannel.State.OPEN && runCatching {
+                        d.send(
+                            DataChannel.Buffer(
+                                ByteBuffer.wrap(
+                                    ("ping:" + SystemClock.elapsedRealtime())
+                                        .toByteArray(Charsets.UTF_8)
+                                ),
+                                false,
+                            )
+                        )
+                    }.getOrDefault(false)
                 }
-                teardown()
+                if (!sent) {
+                    Log.w(TAG, "CHECK ping send failed (attempt $attempt)")
+                }
+                delay(2_500L)
             }
+            // v1.18.0 (audit R1): the check's own pong timeout — armed now
+            // NO MATTER what the sends did (the old runCatching skipped the
+            // whole watchdog on a failed send). 3 x 2.5 s attempts + this
+            // 2.5 s tail = the same 10 s ceiling as before. The connection
+            // can be CONNECTED with the data channel open, yet the echo
+            // never comes back (a half-open relay path, a channel that
+            // opened but cannot deliver) — 10 s covers the round-trip on
+            // any working path (measured: 40-300 ms typical, relay worst
+            // cases ~2 s) with a wide margin.
+            delay(2_500L)
+            if (stopped || gotRtt) return@launch
+            // v1.23.47 (audit F-20): our pc was disposed (teardown) or
+            // replaced (rebuild) while we waited — stand down WITHOUT
+            // touching any native object.
+            if (pcEpoch.get() != epochAtPing) return@launch
+            if (dataChannel?.state() != DataChannel.State.OPEN) return@launch
+            if (pc?.connectionState() != PeerConnection.PeerConnectionState.CONNECTED) return@launch
+            stopped = true
+            // v1.23.52 (RT-1): honest "failed" is terminal — see stop().
+            terminalDocStatus = "failed"
+            listener?.onPhase(
+                "failed",
+                "The connection came up but the round-trip echo never " +
+                    "returned — the path is half-open. Try again or use a " +
+                    "different network." + failureDiag()
+            )
+            val sid = sessionId
+            if (sid != null) {
+                SignalApp.get(context).appScope.launch {
+                    runCatching { RealtimeSignaling.setStatus(sid, "failed") }
+                }
+            }
+            teardown()
         }
     }
 
@@ -2195,10 +2251,17 @@ class RealtimeClient(private val context: Context) {
      */
     fun setRemoteAudioMuted(muted: Boolean) {
         remoteMuted = muted
-        for (track in remoteAudioTracks) {
-            runCatching {
-                track.setEnabled(!muted)
-                track.setVolume(if (muted) 0.0 else 1.0)
+        // Audit round (high, rtclient#7): the toggle iterates under
+        // [nativeAccessLock] — a concurrent rebuild/teardown disposes
+        // tracks only after its own locked clear, so this loop can never
+        // reach a freed native (the pre-fix rebuild left exactly that
+        // crash on the first mute toggle after a relay retry).
+        synchronized(nativeAccessLock) {
+            for (track in remoteAudioTracks) {
+                runCatching {
+                    track.setEnabled(!muted)
+                    track.setVolume(if (muted) 0.0 else 1.0)
+                }
             }
         }
         Log.i(TAG, "remote audio ${if (muted) "MUTED" else "unmuted"} " +
@@ -2987,28 +3050,40 @@ class RealtimeClient(private val context: Context) {
             // poll, a UI state read) used to reach a DISPOSED native object
             // -> native crash at session end. The fields now go null with
             // the object instead of pointing at freed memory.
-            val pcLocal = pc
-            val ccLocal = controlChannel
-            val dcLocal = dataChannel
-            val vsLocal = videoSource
-            val shLocal = surfaceHelper
-            val facLocal = factory
-            val amLocal = audioModule
-            runCatching { ccLocal?.close() }
-            runCatching { dcLocal?.close() }
-            runCatching { pcLocal?.close() }
-            runCatching { pcLocal?.dispose() }
-            runCatching { vsLocal?.dispose() }
-            runCatching { shLocal?.dispose() }
-            runCatching { facLocal?.dispose() }
-            runCatching { amLocal?.release() }
-            controlChannel = null
-            dataChannel = null
-            pc = null
-            videoSource = null
-            surfaceHelper = null
-            factory = null
-            audioModule = null
+            //
+            // Audit round (high, rtclient#8): the fields now go null
+            // BEFORE the natives are disposed, and the whole capture-null-
+            // dispose sequence runs under [nativeAccessLock] — the
+            // main-thread callers (sendControl / flipCamera / toggleWideView
+            // / sendPing) capture-and-call under the same lock. The old
+            // dispose-then-null order left a main-thread capture holding a
+            // reference across the dispose: the exact use-after-free window
+            // (audit-13/F-20 class) that @Volatile could narrow but never
+            // close.
+            synchronized(nativeAccessLock) {
+                val pcLocal = pc
+                val ccLocal = controlChannel
+                val dcLocal = dataChannel
+                val vsLocal = videoSource
+                val shLocal = surfaceHelper
+                val facLocal = factory
+                val amLocal = audioModule
+                controlChannel = null
+                dataChannel = null
+                pc = null
+                videoSource = null
+                surfaceHelper = null
+                factory = null
+                audioModule = null
+                runCatching { ccLocal?.close() }
+                runCatching { dcLocal?.close() }
+                runCatching { pcLocal?.close() }
+                runCatching { pcLocal?.dispose() }
+                runCatching { vsLocal?.dispose() }
+                runCatching { shLocal?.dispose() }
+                runCatching { facLocal?.dispose() }
+                runCatching { amLocal?.release() }
+            }
             // v1.21.5 (audit N6): DELAY the shared EGL context release. The
             // UI's SurfaceViewRenderer was created with THIS eglContext and
             // is released at the NEXT recomposition — the old immediate
