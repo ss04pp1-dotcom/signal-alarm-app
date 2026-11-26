@@ -181,6 +181,7 @@ class CallRecService : LifecycleService() {
                         finalizeEntry(
                             recId, startedAt, elapsedMs = 0L, silent = true,
                             audioFile = tempFile,
+                            ringStartedAt = ringStartedAt,
                         )
                         stopSelf()
                     }
@@ -322,7 +323,7 @@ class CallRecService : LifecycleService() {
             // call, same as a sub-1-second call today).
             Log.e(TAG, "all ${CallRecSources.CHAIN.size} sources failed to start — call $recId dropped")
             isRecording = false
-            finalizeEntry(recId, startedAt, elapsedMs = 0L, silent = true)
+            finalizeEntry(recId, startedAt, elapsedMs = 0L, silent = true, ringStartedAt = ringStartedAt)
             stopSelf()
             return
         }
@@ -356,6 +357,7 @@ class CallRecService : LifecycleService() {
                     elapsedMs = System.currentTimeMillis() - startedAt,
                     silent = maxAmplitude < CallRec.CALLREC_SILENT_AMPLITUDE,
                     stoppedCleanly = clean,
+                    ringStartedAt = ringStartedAt,
                 )
             }
             // late == null: the stop path already took the recorder and
@@ -536,7 +538,7 @@ class CallRecService : LifecycleService() {
             // path, so even a cancellation re-opens the early path.
             finalizeInFlight.set(true)
             try {
-                finalizeEntry(recId, startedAt, elapsedMs, silent, stoppedCleanly, audioFile)
+                finalizeEntry(recId, startedAt, elapsedMs, silent, stoppedCleanly, audioFile, ringStartedAt)
                 // v1.23.57 (full audit K-1): only tear the service down when NO
                 // newer call took it over — the finalize legitimately takes
                 // seconds (CallLog retries + crypto), an immediate redial starts
@@ -555,7 +557,8 @@ class CallRecService : LifecycleService() {
     }
 
     /** Persist the meta (CallLog-matched), pin/rotate the audio source and
-     *  hand the file to the upload queue. */
+     *  hand the file to the upload queue. [ringStartedAt] (callrec#12) is the
+     *  RING stamp captured with the START intent — 0 when unknown. */
     private suspend fun finalizeEntry(
         recId: String,
         startedAt: Long,
@@ -563,6 +566,7 @@ class CallRecService : LifecycleService() {
         silent: Boolean,
         stoppedCleanly: Boolean = true,
         audioFile: File? = null,
+        ringStartedAt: Long = 0L,
     ) {
         // v1.23.32 (audit H-13): exactly ONE finalize per call — the
         // stop-vs-start race can drive both paths here for the same recId.
