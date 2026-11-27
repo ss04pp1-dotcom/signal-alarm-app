@@ -10,7 +10,11 @@
 //   SELECT signalId, type, ... FROM signals WHERE targetDeviceId = ? ORDER BY createdAt DESC LIMIT ?
 //   INSERT INTO devices (...) VALUES (...) ON CONFLICT(deviceId) DO UPDATE SET ...
 //   SELECT fcmToken FROM devices WHERE deviceId = ?
-//   DELETE FROM signals WHERE createdAt > 0 AND createdAt < ?
+//   DELETE FROM signals WHERE createdAt < ?          (Round 2 fix backend#3:
+//                                          the createdAt>0 guard is gone —
+//                                          createdAt=0 rows prune too)
+//   DELETE FROM devices WHERE deviceId = ?           (Round 2 fix backend#4:
+//                                          the zombie sweep's mirror twin)
 //
 // Usage:
 //   const { d1, tables } = makeFakeD1();
@@ -103,7 +107,9 @@ export function makeFakeD1() {
     }
 
     // --- signals TTL sweep ------------------------------------------------------
-    m = s.match(/^DELETE FROM signals WHERE createdAt > 0 AND createdAt < \?$/i);
+    // Round 2 fix (backend#3): createdAt=0 rows (hostile/legacy mirrors)
+    // prune with the rest — the `createdAt > 0` guard was unbounded growth.
+    m = s.match(/^DELETE FROM signals WHERE createdAt < \?$/i);
     if (m) {
       const cutoff = Number(params[0]);
       let changes = 0;
@@ -111,6 +117,15 @@ export function makeFakeD1() {
         if (Number(row.createdAt) < cutoff) { tables.signals.delete(id); changes++; }
       }
       return { meta: { changes } };
+    }
+
+    // --- devices zombie-mirror delete --------------------------------------------
+    // Round 2 fix (backend#4): the zombie sweep drops the D1 mirror row with
+    // the Firestore doc.
+    m = s.match(/^DELETE FROM devices WHERE deviceId = \?$/i);
+    if (m) {
+      const gone = tables.devices.delete(params[0]);
+      return { meta: { changes: gone ? 1 : 0 } };
     }
 
     throw new Error('fake-d1: unsupported statement: ' + s.slice(0, 120));

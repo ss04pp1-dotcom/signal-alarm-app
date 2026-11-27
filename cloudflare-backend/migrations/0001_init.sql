@@ -39,6 +39,15 @@ CREATE TABLE IF NOT EXISTS signals (
 CREATE INDEX IF NOT EXISTS idx_signals_target_created
   ON signals(targetDeviceId, createdAt DESC);
 
+-- Round 2 fix (backend#3): the TTL cron's sweep DELETE (createdAt < cutoff)
+-- is a createdAt-ONLY predicate — the composite (targetDeviceId, createdAt)
+-- index above cannot serve it, so the sweep full-scanned the signals table
+-- every 30 min (on the free D1 tier that reads every row, every run, as the
+-- inbox grows). Leading-column index on createdAt serves the sweep.
+-- Safe to replay (IF NOT EXISTS), like every statement in this file.
+CREATE INDEX IF NOT EXISTS idx_signals_created
+  ON signals(createdAt);
+
 -- The push-token mirror. /api/signal/put reads the token from HERE first
 -- (one D1 read, zero Firestore) and only falls to the Firestore devices doc
 -- on a miss/stale-UNREGISTERED — the send path can no longer die on the

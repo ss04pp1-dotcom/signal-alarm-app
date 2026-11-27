@@ -180,9 +180,11 @@ export default async function handler(req, res) {
   }
   if (initError || !db || !messaging) {
     console.error('send.js init:', initError);
-    return res
-      .status(500)
-      .json({ error: 'backend_not_configured: ' + (initError || 'firebase-admin not initialized') });
+    // Round 2 fix (backend#9): the v1.23.76 health.js doctrine — initError
+    // can carry the JSON.parse detail of a broken FIREBASE_SERVICE_ACCOUNT,
+    // and this branch answers BEFORE the auth gate (i.e. to anyone). The
+    // honest reason stays in the server log; the caller gets the class.
+    return res.status(500).json({ error: 'backend_not_configured' });
   }
 
   const { signalId } = req.body || {};

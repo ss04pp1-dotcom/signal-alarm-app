@@ -375,7 +375,17 @@ let kvDeadLogged = false;
  *  throw straight out of allowRequest and 500 EVERY route that rate-limits,
  *  turning a best-effort limiter into a hard full outage. Rate limiting is
  *  best-effort by design: on a KV failure we now FAIL OPEN (log + allow)
- *  and keep serving; the per-isolate in-memory bucket below still applies. */
+ *  and keep serving; the per-isolate in-memory bucket below still applies.
+ *
+ *  Round 2 fix (backend#6): the fixed window admitted a 2x BURST at the
+ *  window boundary — a client could spend its whole budget in the last
+ *  seconds of window N and a fresh whole budget in the first seconds of
+ *  N+1. The check now also reads the PREVIOUS window's counter and weighs
+ *  it by its remaining overlap (1 -> 0 across the current window), the
+ *  standard sliding-window-over-fixed-windows approximation: right after
+ *  the boundary the previous budget still counts (almost) in full, and it
+ *  decays linearly as the window advances. The previous window's key is
+ *  still inside its 2-window TTL, so the read is cheap and consistent. */
 async function kvAllowRequest(env, key, limit, windowMs) {
   const kv = env && env.RATE_LIMIT_KV;
   if (!kv) return true;
@@ -384,7 +394,13 @@ async function kvAllowRequest(env, key, limit, windowMs) {
     const windowNo = Math.floor(now / windowMs);
     const kvKey = 'rl:' + key + ':' + windowNo;
     const current = parseInt((await kv.get(kvKey)) || '0', 10);
-    if (current >= limit) return false;
+    const intoWindow = now - windowNo * windowMs; // 0 .. windowMs-1
+    const prevWeight = 1 - intoWindow / windowMs; // 1 -> 0 across the window
+    const prev = parseInt(
+      (await kv.get('rl:' + key + ':' + (windowNo - 1))) || '0',
+      10
+    );
+    if (current + prev * prevWeight >= limit) return false;
     // KV TTL minimum is 60 s; expire the counter one full window after it closes.
     const ttl = Math.max(60, Math.ceil((windowMs * 2) / 1000));
     await kv.put(kvKey, String(current + 1), { expirationTtl: ttl });
@@ -897,6 +913,23 @@ async function d1GetDeviceToken(env, deviceId) {
   }
 }
 
+/** Round 2 fix (backend#4): drop a device row from the D1 mirror — the
+ *  zombie sweep's Firestore-doc twin. Without this the mirror row (and its
+ *  dead fcmToken, which /api/signal/put reads FIRST) outlived the doc
+ *  forever. Never throws. */
+async function d1DeleteDevice(env, deviceId) {
+  try {
+    await env.SIGNAL_DB
+      .prepare('DELETE FROM devices WHERE deviceId = ?')
+      .bind(deviceId)
+      .run();
+    return true;
+  } catch (e) {
+    console.warn('d1DeleteDevice failed:', e && e.message);
+    return false;
+  }
+}
+
 /** Map an unwrapped Firestore signal doc (fsGetDoc's product) to the D1
  *  inbox meta row — the /api/send mirror path (old-owner apps write
  *  Firestore directly; mirroring their signals keeps the kid's D1 pending
@@ -918,11 +951,21 @@ function d1SignalMetaFromDoc(signalId, doc) {
 }
 
 /** The TTL cron's D1 half: delete inbox rows older than the cutoff.
- *  Never throws. */
+ *  Never throws.
+ *  Round 2 fix (backend#3): the old `createdAt > 0 AND` guard exempted
+ *  every row mirrored from a createdAt-less (hostile/legacy) Firestore doc
+ *  from /api/send — such rows outlived their 26 h retention FOREVER
+ *  (unbounded inbox growth; the same docs' FS twins are swept by the
+ *  tiers below). createdAt=0 means "age unknown"; the mirror row is
+ *  best-effort metadata (honest rows always carry a real stamp), so
+ *  pruning it with the rest is safe. The DELETE is also index-served now
+ *  — see idx_signals_created in migrations/0001_init.sql (the composite
+ *  (targetDeviceId, createdAt) index cannot serve a createdAt-only
+ *  predicate, so the sweep used to full-scan the table every 30 min). */
 async function d1SweepSignals(env, cutoffMs) {
   try {
     const res = await env.SIGNAL_DB
-      .prepare('DELETE FROM signals WHERE createdAt > 0 AND createdAt < ?')
+      .prepare('DELETE FROM signals WHERE createdAt < ?')
       .bind(cutoffMs)
       .run();
     return (res && res.meta && res.meta.changes) || 0;
@@ -1042,7 +1085,7 @@ async function ttlSweep(env) {
   try {
     // v1.23.61 (audit DA-6): the zombie-device sweep — see
     // [zombieDeviceSweep] for the full rationale.
-    zombiesDeleted = await zombieDeviceSweep(pid, token, now);
+    zombiesDeleted = await zombieDeviceSweep(pid, token, now, env);
   } catch (e) {
     console.warn('zombie device sweep failed:', e && e.message);
   }
@@ -1099,7 +1142,7 @@ async function ttlSweep(env) {
 const TTL_ZOMBIE_DEVICE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const TTL_ZOMBIE_BATCH = 50;
 
-async function zombieDeviceSweep(pid, token, now) {
+async function zombieDeviceSweep(pid, token, now, env) {
   // Single-field auto-indexed query (the same discipline as the TTL
   // sweep — no composite index): devices with lastSeen < cutoff.
   const cutoffIso = new Date(now - TTL_ZOMBIE_DEVICE_MS).toISOString();
@@ -1124,6 +1167,11 @@ async function zombieDeviceSweep(pid, token, now) {
       if (await fsDeleteDoc(pid, token, 'devices/' + encodeURIComponent(r.id))) {
         deleted++;
         console.warn('zombie sweep: removed 30-day-stale tokenless kid device doc', r.id);
+        // Round 2 fix (backend#4): the D1 devices mirror row outlived the
+        // doc — and /api/signal/put + /api/send read the mirror FIRST, so
+        // the swept zombie's (dead) fcmToken kept being served to the push
+        // lane forever. Drop the mirror row with the doc.
+        if (d1Available(env)) await d1DeleteDevice(env, r.id);
       }
     } catch (e) {
       console.warn('zombie delete ' + r.id + ' failed:', e && e.message);
@@ -1587,11 +1635,20 @@ async function handleTurn(request, env) {
       }
     );
   } catch (e) {
-    return json({ error: 'turn_generate_failed: ' + (e && e.message) }, 502);
+    // Round 2 fix (backend#8): the L-76 doctrine the Firestore lanes got
+    // in v1.23.33 — the upstream fetch error text (URLs, transport detail)
+    // used to ride straight to the caller. The detail goes to the log; the
+    // caller gets the same opaque class as every other lane.
+    console.error('turn generate failed:', e && e.message);
+    return json({ error: 'turn_generate_failed' }, 502);
   }
   if (!res.ok) {
     const text = (await res.text()).slice(0, 200);
-    return json({ error: 'turn_generate_failed: ' + res.status + ' ' + text }, 502);
+    // Round 2 fix (backend#8): same doctrine on the non-2xx body — the
+    // Cloudflare API error text (account/credential detail) stays in the
+    // log, never in the response.
+    console.error('turn generate failed:', res.status, text);
+    return json({ error: 'turn_generate_failed' }, 502);
   }
   let data;
   try {
@@ -2498,7 +2555,11 @@ async function handlePairToken(request, env, ctx) {
     if (ctx && typeof ctx.waitUntil === 'function') {
       ctx.waitUntil(stampP);
     }
-    console.log('pair/token: minted kid token for', deviceId, '(uid', id.uid + ')');
+    // Round 2 fix (backend#7): the mint log used to print the caller's uid
+    // too — the account uid IS the devices docs' pairAnonUid binding value,
+    // and request logs must carry identifiers no further than the operation
+    // needs (the deviceId names the minted pair unambiguously).
+    console.log('pair/token: minted kid token for', deviceId);
     return json({ token: jwt }, 200);
   } catch (error) {
     // v1.23.33 (audit L-76): opaque 500 — the mint path used to leak the
@@ -4563,6 +4624,46 @@ const MEDIA_WINDOW_MS = 5 * 60 * 1000;
 const MEDIA_KEY_RE = /^[A-Za-z0-9_/.-]{1,200}$/;
 const MEDIA_MAX_BODY_CHARS = 25 * 1000 * 1000; // ~18.7 MB binary as base64
 const MEDIA_R2_TTL_MS = 7 * 24 * 60 * 60 * 1000; // cron sweep horizon
+// Round 2 fix (backend#1): PER-DEVICE STORAGE QUOTA. The 30/5-min put rate
+// limit alone let one hostile paired kid park ~160 GB/day of junk chunks in
+// the bucket (30 x ~18.7 MB every 5 min; nothing is swept before 7 days).
+// A put that would push the caller's did namespace past EITHER cap is
+// refused. Honest traffic sits orders of magnitude below both: HD photo
+// copies (~3-5 MB, a handful per command) + 8 MB file chunks, deleted by
+// the owner on read and by the 7-day cron sweep.
+const MEDIA_DEVICE_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB pending per did
+const MEDIA_DEVICE_MAX_OBJECTS = 5000; // and at most this many pending objects
+const MEDIA_LIST_PAGE = 1000; // R2 list() page ceiling
+
+/** Round 2 fix (backend#1): true when the did's R2 namespace already holds
+ *  >= MEDIA_DEVICE_MAX_OBJECTS pending objects, or would exceed
+ *  MEDIA_DEVICE_MAX_BYTES once [incomingBytes] lands. Bounded prefix list
+ *  (at most MEDIA_DEVICE_MAX_OBJECTS entries examined) — one extra R2 list
+ *  op per put, cheap next to the put itself. */
+async function mediaNamespaceOverQuota(bucket, did, incomingBytes) {
+  let bytes = 0;
+  let count = 0;
+  let cursor;
+  // Enough pages to examine MEDIA_DEVICE_MAX_OBJECTS entries (+1 guards a
+  // short final page); the count check below fires first at the object cap.
+  const maxPages = Math.ceil(MEDIA_DEVICE_MAX_OBJECTS / MEDIA_LIST_PAGE) + 1;
+  for (let page = 0; page < maxPages; page++) {
+    const listing = await bucket.list(
+      cursor
+        ? { prefix: did + '/', limit: MEDIA_LIST_PAGE, cursor }
+        : { prefix: did + '/', limit: MEDIA_LIST_PAGE }
+    );
+    for (const obj of listing.objects || []) {
+      bytes += Number(obj.size) || 0;
+      count++;
+    }
+    if (bytes + incomingBytes > MEDIA_DEVICE_MAX_BYTES) return true;
+    if (count >= MEDIA_DEVICE_MAX_OBJECTS) return true;
+    if (!listing.truncated || !listing.cursor) return false;
+    cursor = listing.cursor;
+  }
+  return false; // page budget exhausted without hitting either cap
+}
 
 function mediaR2(env) {
   return env && env.MEDIA_R2 ? env.MEDIA_R2 : null;
@@ -4586,6 +4687,17 @@ async function handleMediaPut(request, env) {
   if (!(await allowRequest(env, 'mediaput/' + verdict.did, MEDIA_PUT_LIMIT, MEDIA_WINDOW_MS))) {
     return json({ error: 'rate_limited' }, 429);
   }
+  // Round 2 fix (backend#5): cheap Content-Length pre-check BEFORE the JSON
+  // parse. The 25M-char data cap used to fire only AFTER request.json() had
+  // already parsed the whole body — a hostile paired kid could force the
+  // isolate to chew a ~100 MB JSON just to get a 400. The honest body is the
+  // data envelope (ASCII, never JSON-escaped) plus a few hundred wrapper
+  // chars, so anything fatter than the cap + slack is rejected unread.
+  // (Chunked bodies without Content-Length fall through to the data cap.)
+  const contentLen = Number(request.headers.get('content-length') || '0');
+  if (contentLen > MEDIA_MAX_BODY_CHARS + 4096) {
+    return json({ error: 'body_too_large' }, 413);
+  }
   let body;
   try {
     body = await request.json();
@@ -4603,6 +4715,19 @@ async function handleMediaPut(request, env) {
   }
   if (typeof data !== 'string' || data.length === 0 || data.length >= MEDIA_MAX_BODY_CHARS) {
     return json({ error: 'bad_field: data' }, 400);
+  }
+  // Round 2 fix (backend#1): the per-device storage quota gate (see
+  // [mediaNamespaceOverQuota]). 429, not 403: this is a budget, and the
+  // client's retry ladder treats it like rate limiting — the owner freeing
+  // space (or the 7-day sweep) re-opens the lane without any app change.
+  try {
+    if (await mediaNamespaceOverQuota(bucket, verdict.did, data.length)) {
+      return json({ error: 'device_media_quota' }, 429);
+    }
+  } catch (e) {
+    // Best-effort by the KV/R2 doctrine: a listing error must not 500 the
+    // lane — the per-did rate limit + the 7-day sweep still bound abuse.
+    console.warn('media/put: quota list failed, allowing —', e && e.message);
   }
   try {
     // Fast path: an existing key answers the honest 409 with ONE R2 op
@@ -4738,23 +4863,35 @@ async function handleMediaDelete(request, env) {
 }
 
 /** v1.23.61 (idea 5): the R2 TTL pass the 30-min cron runs — R2 has no
- *  native expiry, so this lists up to 100 objects and deletes the ones
- *  older than [MEDIA_R2_TTL_MS]. No-op when the binding is absent. */
+ *  native expiry, so this lists objects and deletes the ones older than
+ *  [MEDIA_R2_TTL_MS]. No-op when the binding is absent.
+ *  Round 2 fix (backend#2): the pass now CURSOR-PAGINATES (bounded at 1000
+ *  objects per run). The old single list({limit:100}) returns the first 100
+ *  keys in LEXICOGRAPHIC order — with more than 100 objects in the bucket,
+ *  every key sorted after that page was never seen by the sweep, so the
+ *  7-day TTL was unenforceable exactly when the bucket grew (junk outlived
+ *  its retention forever). 10 pages x 100 keeps one pass inside the cron's
+ *  CPU budget; the next 30-min run continues where this one stopped. */
 async function mediaR2Sweep(env) {
   const bucket = mediaR2(env);
   if (!bucket) return 0;
-  const listing = await bucket.list({ limit: 100 });
   const cutoff = Date.now() - MEDIA_R2_TTL_MS;
   let deleted = 0;
-  for (const obj of listing.objects || []) {
-    const uploaded = obj.uploaded ? Date.parse(obj.uploaded) : NaN;
-    if (!Number.isFinite(uploaded) || uploaded >= cutoff) continue;
-    try {
-      await bucket.delete(obj.key);
-      deleted++;
-    } catch (e) {
-      console.warn('media r2 sweep delete failed:', obj.key, e && e.message);
+  let cursor;
+  for (let page = 0; page < 10; page++) {
+    const listing = await bucket.list(cursor ? { limit: 100, cursor } : { limit: 100 });
+    for (const obj of listing.objects || []) {
+      const uploaded = obj.uploaded ? Date.parse(obj.uploaded) : NaN;
+      if (!Number.isFinite(uploaded) || uploaded >= cutoff) continue;
+      try {
+        await bucket.delete(obj.key);
+        deleted++;
+      } catch (e) {
+        console.warn('media r2 sweep delete failed:', obj.key, e && e.message);
+      }
     }
+    if (!listing.truncated || !listing.cursor) break;
+    cursor = listing.cursor;
   }
   if (deleted) console.log('media r2 sweep: ' + deleted + ' object(s) removed (7-day TTL)');
   return deleted;

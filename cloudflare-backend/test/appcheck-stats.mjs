@@ -194,5 +194,34 @@ const check = (name, ok, detail = '') => {
   check('non-owner email -> 403', res.status === 403, 'got ' + res.status);
 }
 
+// 6. Round 2 fix (backend#6): the KV fixed-window BOUNDARY BURST. This is
+//    the only suite with a mocked RATE_LIMIT_KV, so the limiter is probed
+//    here: a caller that burned its whole per-identity budget in the
+//    PREVIOUS window used to get a fresh full budget the instant the window
+//    rolled over (2x burst within seconds across the boundary — the old
+//    check read ONLY the current window's counter). The weighted
+//    previous-window check must keep it blocked. The seeded previous count
+//    is computed from the live clock so the assertion is deterministic at
+//    any point inside the window.
+{
+  const WINDOW_MS = 5 * 60 * 1000;
+  const READ_BRIDGE_LIMIT = 120;
+  const now = Date.now();
+  const winNo = Math.floor(now / WINDOW_MS);
+  const intoWindow = now - winNo * WINDOW_MS;
+  const prevWeight = Math.max(1 - intoWindow / WINDOW_MS, 0.01);
+  // Enough previous-window usage that the weighted sum stays at the limit
+  // at THIS moment (the old code would have allowed the request outright).
+  const prevCount = String(Math.ceil(READ_BRIDGE_LIMIT / prevWeight));
+  kvData.set('rl:readbridge/dev_burst:' + (winNo - 1), prevCount);
+  kvData.set('rl:readbridge/dev_burst:' + winNo, '0');
+  const res = await post('/api/read-bridge/get', kidToken('dev_burst'), { path: 'signals/none' });
+  check(
+    'previous window at budget -> still 429 after the rollover (no boundary burst)',
+    res.status === 429,
+    'got ' + res.status
+  );
+}
+
 console.log(failures === 0 ? '\nALL APPCHECK-STATS TESTS PASS' : `\n${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);

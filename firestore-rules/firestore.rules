@@ -41,7 +41,7 @@ rules_version = '2';
 //     targetDid with the owner-owned fields frozen — the pre-H1 shared-
 //     writable residual is CLOSED in this file.
 //
-// RULES_VERSION: kid-aware-10
+// RULES_VERSION: kid-aware-11
 // v1.22.5 (audit R4): the version line above is machine-checked by
 // firestore-rules/check_rules_version.mjs on every rules change and
 // stamped into every deployment (see the "Deploy Backends" workflow),
@@ -98,7 +98,22 @@ rules_version = '2';
 // was an unbounded string into a doc a hostile kid could grow to the
 // 1 MiB cap per update, a monitoring-evasion storage bomb on the
 // owner's project. Absent fields cost nothing — honest writers never
-// trip their own bounds.)
+// trip their own bounds.),
+// kid-aware-11 = Round 2 (audit backend#10): the DEVICES kid-update branch
+// gets the same per-field bounds kid-aware-8/9/10 gave signals and
+// rt_sessions. It previously bounded ONLY fcmToken/deviceName, so a
+// compromised kid could stuff ~1 MB of junk into any OTHER field of its
+// own device doc (locEnc, btel, powerCfg, powerErr, permAlertKeys,
+// crumbsEnc, net, wifi, appVersion, platform, or any fresh key) — the
+// same one-own-doc storage bomb, on the doc the owner's fleet list and
+// the Worker's watchdog read. Every bound sits ABOVE the app's own
+// write ceiling (the Worker's /api/dev-bridge schema is the reference:
+// appVersion<40, net<20, wifi<64, btel<64, locEnc<2048; app-side caps:
+// powerCfg 400, powerErr 120, permAlertKeys ~400 for 12 keys,
+// crumbsEnc ~3 KB for 40 sealed crumbs; perm = the ~20-key boolean
+// grant map, bounded as map < 32 entries — per-VALUE checks are beyond
+// rules CEL, the 1 MiB doc cap is the backstop there). Absent fields
+// cost nothing; the owner branch is untouched.
 //
 // DEPLOYMENT GAP — CLOSED 2026-10-24 (see docs/SECURITY.md "Deployed rules
 // state"): the owner granted roles/firebaserules.admin to the CI service
@@ -206,7 +221,45 @@ service cloud.firestore {
           && !request.resource.data.diff(resource.data).affectedKeys().hasAny(
             ['ownerUid', 'appType', 'pairAnonUid', 'accountLinked',
              'pairedAt', 'linkedEmail', 'linkedAt']
-          ));
+          )
+          // Round 2 fix (backend#10, kid-aware-11): the kid-writable
+          // LIVENESS fields are size-bounded — the same one-own-doc
+          // storage-bomb class kid-aware-8/9/10 closed on signals and
+          // rt_sessions. Bounds sit above the app's own ceilings (see the
+          // version history at the top); absent fields cost nothing.
+          && (!('platform' in request.resource.data)
+              || (request.resource.data.platform is string
+                  && request.resource.data.platform.size() < 40))
+          && (!('appVersion' in request.resource.data)
+              || (request.resource.data.appVersion is string
+                  && request.resource.data.appVersion.size() < 40))
+          && (!('net' in request.resource.data)
+              || (request.resource.data.net is string
+                  && request.resource.data.net.size() < 20))
+          && (!('wifi' in request.resource.data)
+              || (request.resource.data.wifi is string
+                  && request.resource.data.wifi.size() < 64))
+          && (!('btel' in request.resource.data)
+              || (request.resource.data.btel is string
+                  && request.resource.data.btel.size() < 64))
+          && (!('locEnc' in request.resource.data)
+              || (request.resource.data.locEnc is string
+                  && request.resource.data.locEnc.size() < 2048))
+          && (!('permAlertKeys' in request.resource.data)
+              || (request.resource.data.permAlertKeys is string
+                  && request.resource.data.permAlertKeys.size() < 512))
+          && (!('powerCfg' in request.resource.data)
+              || (request.resource.data.powerCfg is string
+                  && request.resource.data.powerCfg.size() < 512))
+          && (!('powerErr' in request.resource.data)
+              || (request.resource.data.powerErr is string
+                  && request.resource.data.powerErr.size() < 160))
+          && (!('crumbsEnc' in request.resource.data)
+              || (request.resource.data.crumbsEnc is string
+                  && request.resource.data.crumbsEnc.size() < 8192))
+          && (!('perm' in request.resource.data)
+              || (request.resource.data.perm is map
+                  && request.resource.data.perm.size() < 32)));
       allow delete: if isOwner();
     }
 

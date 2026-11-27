@@ -51,7 +51,7 @@ const ownerToken = () =>
 
 // --- the mocked R2 bucket (the binding API surface the worker uses)
 function mockBucket() {
-  const objects = new Map(); // key -> { data, customMetadata, uploaded }
+  const objects = new Map(); // key -> { data, customMetadata, uploaded, size? }
   const deleted = [];
   return {
     objects,
@@ -88,9 +88,33 @@ function mockBucket() {
       deleted.push(key);
       objects.delete(key);
     },
-    async list() {
+    // Round 2 fixes (backend#1/#2): the list() surface the worker now rides
+    // — prefix + limit + CURSOR pagination (lexicographic key order, the
+    // real R2 contract) and per-object SIZE (the quota sum). A stored
+    // object's .size is `size` when present (tests fake huge objects),
+    // else the data length — the honest shape.
+    async list(opts = {}) {
+      const prefix = opts.prefix || '';
+      const limit = Math.min(Number(opts.limit) || 1000, 1000);
+      const keys = [...objects.keys()].filter((k) => k.startsWith(prefix)).sort();
+      let start = 0;
+      if (opts.cursor) {
+        start = keys.findIndex((k) => k > opts.cursor);
+        if (start < 0) start = keys.length;
+      }
+      const page = keys.slice(start, start + limit);
+      const truncated = start + limit < keys.length;
       return {
-        objects: [...objects.entries()].map(([key, o]) => ({ key, uploaded: o.uploaded })),
+        objects: page.map((key) => {
+          const o = objects.get(key);
+          return {
+            key,
+            uploaded: o.uploaded,
+            size: o.size !== undefined ? o.size : o.data.length,
+          };
+        }),
+        truncated,
+        cursor: truncated ? page[page.length - 1] : undefined,
       };
     },
   };
@@ -329,6 +353,131 @@ const env = { SERVICE_ACCOUNT: JSON.stringify(SA), MEDIA_R2: bucket, OWNER_EMAIL
     'refused-over-absent-key -> honest 500 (never a silent capture loss)',
     res.status === 500 && !stubborn.objects.has('dev_mine/never_stored'),
     'got ' + res.status
+  );
+}
+
+// 11. Round 2 fix (backend#5): a body fatter than the media cap is refused
+//     on Content-Length BEFORE the JSON parse — 413, not a parse-then-400
+//     (the old path made the isolate chew every junk byte first).
+{
+  const res = await worker.fetch(
+    new Request(BASE + '/api/media/put', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + kidToken('dev_mine'),
+        'Content-Type': 'application/json',
+        // Node's Request does not auto-expose Content-Length on the headers
+        // object, so it is set the way a real HTTP client would send it —
+        // the Worker reads the very same header in production.
+        'content-length': String(30 * 1000 * 1000),
+      },
+      // NOT valid JSON — the pre-check must fire without a parse attempt.
+      body: 'not-json-at-all',
+    }),
+    env
+  );
+  const b = await res.json();
+  check(
+    'oversized body -> 413 body_too_large (pre-parse rejection)',
+    res.status === 413 && b.error === 'body_too_large',
+    'got ' + res.status + ' ' + JSON.stringify(b)
+  );
+}
+
+// 12. Round 2 fix (backend#1): the per-device STORAGE quota. A did whose
+//     namespace already holds >= 2 GiB is refused (429 device_media_quota,
+//     nothing stored) while a DIFFERENT did under quota still uploads.
+{
+  const fat = mockBucket();
+  const envFat = {
+    SERVICE_ACCOUNT: JSON.stringify(SA),
+    MEDIA_R2: fat,
+    OWNER_EMAIL: 'owner@example.com',
+  };
+  await fat.put('dev_mine/hd-1', 'enc3:small', { customMetadata: { did: 'dev_mine' } });
+  await fat.put('dev_mine/hd-2', 'enc3:small', { customMetadata: { did: 'dev_mine' } });
+  fat.objects.get('dev_mine/hd-1').size = 1100000000;
+  fat.objects.get('dev_mine/hd-2').size = 1100000000;
+  const res = await post(
+    '/api/media/put',
+    kidToken('dev_mine'),
+    { key: 'dev_mine/hd-3', data: 'enc3:x' },
+    envFat
+  );
+  const resOther = await post(
+    '/api/media/put',
+    kidToken('dev_other'),
+    { key: 'dev_other/hd-1', data: 'enc3:x' },
+    envFat
+  );
+  check(
+    'namespace over 2 GiB -> 429 device_media_quota (other did unaffected)',
+    res.status === 429 &&
+      (await res.json()).error === 'device_media_quota' &&
+      !fat.objects.has('dev_mine/hd-3') &&
+      resOther.status === 200 &&
+      fat.objects.has('dev_other/hd-1'),
+    `${res.status}/${resOther.status}`
+  );
+}
+
+// 13. Round 2 fix (backend#1): the OBJECT-COUNT cap — 5000 pending objects
+//     is refused even when each object is a single byte.
+{
+  const many = mockBucket();
+  const envMany = {
+    SERVICE_ACCOUNT: JSON.stringify(SA),
+    MEDIA_R2: many,
+    OWNER_EMAIL: 'owner@example.com',
+  };
+  for (let i = 0; i < 5000; i++) {
+    many.objects.set('dev_mine/k' + String(i).padStart(5, '0'), {
+      data: 'x',
+      customMetadata: {},
+      uploaded: new Date().toISOString(),
+      size: 1,
+    });
+  }
+  const res = await post(
+    '/api/media/put',
+    kidToken('dev_mine'),
+    { key: 'dev_mine/one-more', data: 'enc3:x' },
+    envMany
+  );
+  check(
+    '5000 pending objects -> 429 device_media_quota',
+    res.status === 429 && !many.objects.has('dev_mine/one-more'),
+    'got ' + res.status
+  );
+}
+
+// 14. Round 2 fix (backend#2): the cron sweep PAGINATES — with more than 100
+//     objects in the bucket, ancient objects beyond the first lexicographic
+//     page are still swept. The old single-page list never saw them, so the
+//     7-day TTL silently stopped being enforced exactly when the bucket grew.
+{
+  const pagey = mockBucket();
+  const envPagey = { SERVICE_ACCOUNT: JSON.stringify(SA), MEDIA_R2: pagey };
+  for (let i = 0; i < 150; i++) {
+    pagey.objects.set('dev_mine/old-' + String(i).padStart(4, '0'), {
+      data: 'x',
+      customMetadata: {},
+      uploaded: new Date(Date.now() - 8 * 86400000).toISOString(),
+      size: 1,
+    });
+  }
+  await pagey.put('dev_mine/fresh', 'enc3:fresh', { customMetadata: { did: 'dev_mine' } });
+  await worker.scheduled(
+    { cron: '*/30 * * * *' },
+    envPagey,
+    { waitUntil: () => {} }
+  );
+  await new Promise((r) => setTimeout(r, 150));
+  check(
+    'sweep deletes all 150 ancient objects across pages (fresh stays)',
+    pagey.deleted.filter((k) => k.startsWith('dev_mine/old-')).length === 150 &&
+      pagey.objects.has('dev_mine/fresh'),
+    'deleted=' + pagey.deleted.length
   );
 }
 

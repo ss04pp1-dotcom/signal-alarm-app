@@ -10,6 +10,7 @@
 // The mock answers [] for it (no future-stamped docs here), so the
 // expectation gains exactly that one query: 5 total.
 import worker from '../src/worker.js';
+import { makeFakeD1 } from './helpers/d1.mjs';
 
 const SA = {
   project_id: 'mock-project',
@@ -105,9 +106,42 @@ const END = '-----END PRIVATE KEY-----';
 SA.private_key = BEGIN + '\n' + btoa(b64).replace(/(.{64})/g, '$1\n') + '\n' + END + '\n';
 
 let waitUntilError = null;
+// Round 2 fixes (backend#3/backend#4): the D1 half of the SAME cron pass.
+// (a) inbox rows mirrored from createdAt-less (hostile/legacy) Firestore
+//     docs carry createdAt=0 — the old sweep's `createdAt > 0` guard let
+//     them outlive their 26 h retention forever; they must prune now.
+// (b) the zombie sweep deletes the Firestore device doc — it must drop
+//     the D1 devices MIRROR row too (/api/signal/put reads it FIRST, so
+//     the swept zombie's dead fcmToken kept being served forever).
+const { d1, tables } = makeFakeD1();
+const nowMs = Date.now();
+tables.signals.set('d1_old', {
+  signalId: 'd1_old', targetDeviceId: 'dev_kid1', type: 'message',
+  title: '', message: '', senderName: null, status: 'sent',
+  createdAt: nowMs - 30 * 3600 * 1000, updatedAt: nowMs - 30 * 3600 * 1000,
+  expiresAt: null,
+});
+tables.signals.set('d1_zero', {
+  signalId: 'd1_zero', targetDeviceId: 'dev_kid1', type: 'message',
+  title: '', message: '', senderName: null, status: 'sent',
+  createdAt: 0, updatedAt: 0, expiresAt: null,
+});
+tables.signals.set('d1_fresh', {
+  signalId: 'd1_fresh', targetDeviceId: 'dev_kid1', type: 'message',
+  title: '', message: '', senderName: null, status: 'sent',
+  createdAt: nowMs, updatedAt: nowMs, expiresAt: null,
+});
+tables.devices.set('zombie_kid', {
+  deviceId: 'zombie_kid', fcmToken: '', appType: 'kid',
+  deviceName: 'Z', ownerUid: null, updatedAt: 0,
+});
+tables.devices.set('tokened_kid', {
+  deviceId: 'tokened_kid', fcmToken: 'still-registered', appType: 'kid',
+  deviceName: 'T', ownerUid: null, updatedAt: 0,
+});
 await worker.scheduled(
   { cron: '*/30 * * * *' },
-  { SERVICE_ACCOUNT: JSON.stringify(SA) },
+  { SERVICE_ACCOUNT: JSON.stringify(SA), SIGNAL_DB: d1 },
   {
     waitUntil: (p) => {
       p.catch((e) => {
@@ -140,9 +174,22 @@ const ok =
   deletes.some((d) => d.url.includes('/rt_sessions/rt_sessions-1')) &&
   deletes.some((d) => d.url.includes('/devices/zombie_kid')) &&
   !deletes.some((d) => d.url.includes('/devices/tokened_kid')) &&
-  !deletes.some((d) => d.url.includes('/devices/owner_full'));
+  !deletes.some((d) => d.url.includes('/devices/owner_full')) &&
+  // Round 2 (backend#3): the aged row AND the createdAt=0 row prune; the
+  // fresh row survives.
+  !tables.signals.has('d1_old') &&
+  !tables.signals.has('d1_zero') &&
+  tables.signals.has('d1_fresh') &&
+  // Round 2 (backend#4): the zombie's D1 mirror row drops with its doc;
+  // the still-registered device keeps its mirror row.
+  !tables.devices.has('zombie_kid') &&
+  tables.devices.has('tokened_kid');
 
 console.error('report: ' + JSON.stringify(report));
+console.error(
+  'd1 after pass: signals=' + [...tables.signals.keys()].join(',') +
+    ' devices=' + [...tables.devices.keys()].join(',')
+);
 if (waitUntilError) console.error('waitUntil error: ' + (waitUntilError && waitUntilError.message));
 
 if (!ok) {
@@ -152,7 +199,9 @@ if (!ok) {
       'the v1.23.75 BE-04 watchdog devices/lastSeen FUTURE-clock probe + ' +
       'the v1.23.61 DA-6 zombie devices/lastSeen sweep), 3 deletes ' +
       '(signals/signals-1 + rt_sessions/rt_sessions-1 + the 30-day ' +
-      'kid zombie — but NOT the tokened kid and NOT the full-flavor owner doc)'
+      'kid zombie — but NOT the tokened kid and NOT the full-flavor owner doc)' +
+      ', and the D1 half: d1_old + d1_zero pruned (d1_fresh stays), the ' +
+      'zombie_kid mirror row dropped (tokened_kid stays)'
   );
   process.exit(1);
 }
