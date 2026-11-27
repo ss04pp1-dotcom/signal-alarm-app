@@ -2088,8 +2088,23 @@ android {
         //   hardened delivered ladder so the honest terminal lands and the
         //   re-serving stops; the owner's 10-min give-up text no longer
         //   promises a late lock. JVM-locked in StaleLockVerdictTest.
-        versionCode = 217
-        versionName = "1.23.99"
+        // =====================================================================
+        // v1.24.00 (versionCode 218) — ROUND 2: THE FULL-CLEANUP ROUND.
+        //   Fixes the remaining Medium+Low findings of the full project
+        //   audit (round 1 shipped the Critical+High). Headlines: silent
+        //   alarm-FGS channel (no more double siren), Doze-safe snooze
+        //   STOP window, stream-volume restore discipline, atomic
+        //   Downloads writes (pre-Q), KeyUnavailable Keystore tri-state
+        //   (transient blips no longer delete sealed recordings),
+        //   R2-media per-device quota + D1 pruning + paginated TTL sweep
+        //   on the Worker, kid-aware-11 Firestore rules, realtime
+        //   nativesFreed guards + SCTP-open timeout + stale-callback
+        //   fencing, self-healing poll backoff, per-area race/leak/doc
+        //   cleanup across all 17 audited areas. Full before/after in the
+        //   round-2 fix report.
+        // =====================================================================
+        versionCode = 218
+        versionName = "1.24.00"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
