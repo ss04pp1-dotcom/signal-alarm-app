@@ -511,8 +511,20 @@ class SignalApp : Application(), Configuration.Provider {
             kotlinx.coroutines.withTimeoutOrNull(20_000L) {
                 runCatching {
                     val fleet = firestoreRepository.getDevices().getOrDefault(emptyList())
-                    com.signal.receiver.permission.PermissionAlertNotifier
-                        .checkAndNotify(this@SignalApp, fleet)
+                    // Round 2 fix (shell#17, wave-1 alarm handoff): the scan
+                    // tail is the one BLOCKING stretch this tick owns —
+                    // checkAndNotify does a prefs first-load read + notification
+                    // binder round, invisible to the 20 s ceiling when it ran
+                    // inline on the caller's thread. runInterruptible moves it
+                    // to IO and registers the interrupt; the ms-scale ops are
+                    // interrupt-blind and still finish (harmless — dedupe-
+                    // stamped, idempotent). The getDevices half above is
+                    // await-based and internally 8 s-bounded, so it was always
+                    // cancellable here.
+                    kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
+                        com.signal.receiver.permission.PermissionAlertNotifier
+                            .checkAndNotify(this@SignalApp, fleet)
+                    }
                 }.onFailure {
                     if (it is kotlinx.coroutines.CancellationException) throw it
                     Log.w(TAG, "permission-alert scan deferred: ${it.message}")
@@ -526,6 +538,17 @@ class SignalApp : Application(), Configuration.Provider {
         // and report the honest queue depth + ROM-mute diagnostic into the
         // device doc. Fully isolated: any failure inside is swallowed and
         // can never affect the monitoring stack sharing this tick.
+        // Round 2 fix (shell#18, wave-1 alarm handoff — documented): the
+        // ensure ceilings below (20 s / 15 s / 10 s) are SOFT —
+        // withTimeoutOrNull cancels only at SUSPENSION points. The
+        // Firestore/network halves inside each ensure are await-based
+        // (cancellable, individually 8 s-bounded); the LOCAL blocking
+        // stretches (CallRecStore's dir sweep + prefs, AudioManager /
+        // DPM / Settings.System binder writes) are interrupt-blind and can
+        // outlive their ceiling — moving those onto runInterruptible is the
+        // callee areas' call, not the shell's. Hard bounds that always hold:
+        // the alarm/worker drivers' 55 s whole-tick ceiling and the tick
+        // wake lock's own expiry.
         if (com.signal.receiver.util.AppMode.KID && s.deviceId.isNotBlank()) {
             kotlinx.coroutines.withTimeoutOrNull(20_000L) {
                 runCatching {

@@ -92,7 +92,11 @@ object PayloadCrypto {
         serverKeys[keyId] = ServerKey(keyId, SecretKeySpec(rawKey, "AES"))
     }
 
-    fun hasServerKey(keyId: String): Boolean = serverKeys.containsKey(keyId)
+    // Round 2 fix (spine#9): hasServerKey() REMOVED — zero callers repo-wide
+    // after MediaKeyStore's v1.23.33 revalidation moved to primaryKeyId().
+    // (The legacyKey/enc1/enc2 decode branches below are NOT touched — their
+    // DO-NOT-REMOVE contract until count-legacy-payloads.js reports zero
+    // stands.)
 
     /** True when this phone can ENCRYPT with the v1.21.0 generation. */
     fun hasV3Key(): Boolean = primaryServerKey != null

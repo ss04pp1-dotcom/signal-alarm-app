@@ -107,7 +107,15 @@ object SecurityAdmin {
      * "password_rejected" (a real policy/quality refusal). A PIN the
      * device's active password policy rejects (or a ROM refusal) reports
      * "password_rejected" — the owner tries a different one.
+     *
+     * Round 2 fix (control#6): @Suppress("DEPRECATION") is DELIBERATE —
+     * verified against the SDK 37 platform jar: resetPassword(String, int)
+     * is deprecated there, but the replacement (resetPasswordWithToken)
+     * needs a reset-password token that only a device/profile owner can
+     * provision; for this app's PLAIN admin the deprecated call is the
+     * only path, and it still works (deprecated ≠ removed).
      */
+    @Suppress("DEPRECATION")
     fun setUnlockPassword(context: Context, pin: String): String? {
         val dpm = dpm(context) ?: return "password_rejected"
         if (!isAdminActive(context)) return "device_admin_missing"

@@ -283,6 +283,15 @@ class UnlockReplayViewModel(
                         if (phase != "connecting") phoneAnswered.set(true)
                         if (phase == "live") liveSignal.complete(true)
                         if (phase == "failed" || phase == "stopped") liveSignal.complete(false)
+                        // Round 2 fix (control#2): phases from a client this
+                        // VM no longer owns are dropped — in a stop→start gap
+                        // the OLD client's late "stopped"/"failed" callback
+                        // used to overwrite the NEW session's connecting
+                        // state (stale UI, and a confused owner could stack
+                        // a second live client on top). The liveSignal
+                        // bookkeeping above stays unguarded: the awaiting
+                        // coroutine of THAT session still needs its answer.
+                        if (rtClient !== client) return
                         _ui.update { cur ->
                             when (phase) {
                                 "live" -> cur.copy(
@@ -347,8 +356,12 @@ class UnlockReplayViewModel(
                             "or deeply asleep. Try again.",
                     )
                 }
-                client.stop(byOwner = true)
+                // Round 2 fix (control#2): retire the client BEFORE
+                // stopping it — its own teardown phase then always finds a
+                // non-current rtClient and can never clobber the failed
+                // state written just above.
                 if (rtClient === client) rtClient = null
+                client.stop(byOwner = true)
                 return@launch
             }
 
@@ -377,8 +390,11 @@ class UnlockReplayViewModel(
                                 "replay.",
                         )
                     }
-                    client.stop(byOwner = true)
+                    // Round 2 fix (control#2): retire-then-stop — see the
+                    // not-live branch above (the failed state must survive
+                    // this client's own teardown phase).
                     if (rtClient === client) rtClient = null
+                    client.stop(byOwner = true)
                     return@launch
                 }
             }
@@ -555,6 +571,12 @@ class UnlockReplayViewModel(
                         if (phase != "connecting") phoneAnswered.set(true)
                         if (phase == "live") liveSignal.complete(true)
                         if (phase == "failed" || phase == "stopped") liveSignal.complete(false)
+                        // Round 2 fix (control#2): phases from a superseded
+                        // client are dropped — a stop→start gap used to let
+                        // the OLD client's teardown callback overwrite the
+                        // NEW session's state. The pullDone "go quiet" branch
+                        // below stays for the flow's OWN ordered stop.
+                        if (rtClient !== client) return
                         _ui.update { cur ->
                             when (phase) {
                                 "live" -> cur.copy(
@@ -605,10 +627,18 @@ class UnlockReplayViewModel(
 
                     override fun onUnlockTotal(count: Int) {
                         // v1.23.52 (UG-6): the kid's pre-stream trail count.
+                        // Round 2 fix (control#2): a superseded client does
+                        // not speak for the live session's loss verdict.
+                        if (rtClient !== client) return
                         pullExpectedTotal = count
                     }
 
                     override fun onUnlockRecords(gesture: UnlockGesture) {
+                        // Round 2 fix (control#2): a trail arriving from a
+                        // superseded client belongs to a session that already
+                        // ended — importing it here would tag it with THIS
+                        // pull's frozen target after its verdict was written.
+                        if (rtClient !== client) return
                         // One COMPLETE trail. Skip ids we already hold (a
                         // re-pull after new recordings is a cheap delta);
                         // first writer wins on a duplicate gid.
@@ -648,8 +678,11 @@ class UnlockReplayViewModel(
                             "or deeply asleep. Try again.",
                     )
                 }
-                client.stop(byOwner = true)
+                // Round 2 fix (control#2): retire-then-stop — see the replay
+                // flow's not-live branch (the failed state written above
+                // must survive this client's own teardown phase).
                 if (rtClient === client) rtClient = null
+                client.stop(byOwner = true)
                 return@launch
             }
 
@@ -694,8 +727,12 @@ class UnlockReplayViewModel(
                     "complete — some were lost in transit. PULL AGAIN to fetch the rest."
             } else ""
             pullDone.set(true)
-            client.stop(byOwner = true)
+            // Round 2 fix (control#2): retire-then-stop — the teardown phase
+            // always finds a non-current rtClient and can never clobber the
+            // verdict this block is about to write (the pullDone "go quiet"
+            // branch stays as a belt-and-braces for the ordered-stop flow).
             if (rtClient === client) rtClient = null
+            client.stop(byOwner = true)
             when {
                 !sent -> _ui.update {
                     it.copy(
@@ -750,8 +787,13 @@ class UnlockReplayViewModel(
         // with the UI still "live").
         pendingAcks.values.forEach { it.complete("cancelled") }
         pendingAcks.clear()
-        rtClient?.stop(byOwner = true)
+        // Round 2 fix (control#2): retire the client BEFORE stopping it, so
+        // its own teardown phase can never race back into the listener and
+        // clobber the state written here (the listener drops phases from a
+        // non-current client).
+        val c = rtClient
         rtClient = null
+        c?.stop(byOwner = true)
         liveRtSessionId = null
         // v1.23.57 (full audit U-1): the frozen target dies with its session —
         // the next replay or pull re-freezes its own.
@@ -769,8 +811,10 @@ class UnlockReplayViewModel(
     override fun onCleared() {
         // byOwner=true so the KID tears down NOW (display lock-back included)
         // instead of burning its 10-minute cap with the screen lit.
-        rtClient?.stop(byOwner = true)
+        // Round 2 fix (control#2): retire-then-stop — see stopSession.
+        val c = rtClient
         rtClient = null
+        c?.stop(byOwner = true)
         liveRtSessionId = null
         super.onCleared()
     }

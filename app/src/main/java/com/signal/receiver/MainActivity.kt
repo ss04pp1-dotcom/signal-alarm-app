@@ -17,6 +17,7 @@ import androidx.lifecycle.lifecycleScope
 import com.signal.receiver.ui.nav.AppNavHost
 import com.signal.receiver.ui.theme.SignalReceiverTheme
 import com.signal.receiver.util.AppMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -71,7 +72,14 @@ class MainActivity : ComponentActivity() {
         maybePromptForRevokedPermissions()
         // App visible = device alive. Refresh presence so the owner's Sender
         // screen status stays honest. Silently skipped when offline.
-        lifecycleScope.launch {
+        // Round 2 fix (shell#16): the tick rides Dispatchers.IO now — the
+        // full tick's local halves (kid ensures' dir sweeps + prefs +
+        // AudioManager/DPM/Settings binder writes, the owner permission
+        // scan's prefs first-load) used to run on THIS Main-dispatched
+        // coroutine at every resume — the exact caller class fbcore#14 had
+        // to work around inside FcmTokenRegistrar. Matches every other
+        // driver (alarm = IO, worker = Default, FCM = IO, sweep = IO).
+        lifecycleScope.launch(Dispatchers.IO) {
             runCatching { SignalApp.get(this@MainActivity).presenceTick() }
         }
     }

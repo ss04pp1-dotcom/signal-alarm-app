@@ -239,7 +239,19 @@ object AdminPowers {
      * every entry is still attempted (a failing key never blocks the
      * rest — the same one-failure-doesn't-stop-the-chain discipline as
      * the camera-block ensure).
+     *
+     * Round 2 fix (control#6): @Suppress("DEPRECATION") is DELIBERATE —
+     * verified against the SDK 37 platform jar: setPasswordQuality /
+     * setPasswordMinimumLength / setAutoTimeRequired (and the
+     * KEYGUARD_DISABLE_REMOTE_INPUT flag) are deprecated there, but they
+     * remain the ONLY plain-(non-owner) device-admin APIs for these
+     * powers: the replacements (setRequiredPasswordComplexity,
+     * resetPasswordWithToken) are device/profile-owner only and would
+     * throw SecurityException for this app's plain admin. The deprecated
+     * setters still function (deprecated ≠ removed) and every call stays
+     * runCatching-wrapped with an honest refusal reason.
      */
+    @Suppress("DEPRECATION")
     fun applyAll(context: Context, cfg: Map<String, Long>): String? {
         if (cfg.isEmpty()) return null
         var firstFailure: String? = null

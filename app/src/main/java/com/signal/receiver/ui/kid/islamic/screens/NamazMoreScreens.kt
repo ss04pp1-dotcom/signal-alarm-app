@@ -34,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -391,7 +392,10 @@ private fun MoreRow(
 /** Global search across surah names, duas and hadith. */
 @Composable
 fun SearchScreen(onOpenSurah: (Int) -> Unit, onBack: (() -> Unit)? = null) {
-    var query by remember { mutableStateOf("") }
+    // Round 2 fix (kidui#4): typed search text was lost on rotation — the
+    // Quran list keeps its query rememberSaveable; the global search now
+    // does too (same pattern, no behavior change beyond keeping the text).
+    var query by rememberSaveable { mutableStateOf("") }
     // v1.23.33 (audit L-41 + L-38, CI compile fix): the 3-source scan is
     // keyed to the query (it used to re-run on EVERY recomposition) and is
     // computed HERE in composable scope — the LazyColumn block below is a

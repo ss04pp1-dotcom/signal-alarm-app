@@ -33,6 +33,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,7 +71,10 @@ fun DhikrScreen(onBack: (() -> Unit)? = null) {
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
 
-    var selected by remember { mutableIntStateOf(0) }
+    // Round 2 fix (kidui#2): the chosen dhikr mode sat in a bare remember —
+    // a rotation mid-session threw the holder back to the first chip while
+    // the persisted count stayed on the old mode. Saveable, like the count.
+    var selected by rememberSaveable { mutableIntStateOf(0) }
     val mode = dhikrModes[selected]
 
     // Saved count for the active mode (plus the lifetime total).
@@ -279,7 +283,9 @@ private fun DhikrChip(text: String, selected: Boolean, onClick: () -> Unit) {
 /** Hadith tab: searchable list. */
 @Composable
 fun HadithScreen(onBack: (() -> Unit)? = null) {
-    var query by remember { mutableStateOf("") }
+    // Round 2 fix (kidui#3): typed search text was lost on rotation; the
+    // Quran list screen already keeps its query saveable — same treatment.
+    var query by rememberSaveable { mutableStateOf("") }
     val list = remember(query) {
         if (query.isBlank()) hadithList
         else hadithList.filter {

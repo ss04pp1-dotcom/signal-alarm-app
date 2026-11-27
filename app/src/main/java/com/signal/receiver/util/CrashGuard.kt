@@ -153,8 +153,12 @@ object CrashGuard {
                 .append(" (").append(BuildConfig.VERSION_CODE)
                 .append(") flavor=").append(BuildConfig.FLAVOR).append('\n')
             sb.append("android: SDK ").append(Build.VERSION.SDK_INT)
-                .append(" ").append(Build.MANUFACTURER ?: "?")
-                .append(" ").append(Build.MODEL ?: "?").append('\n')
+                // Round 2 fix (spine#6): Build.MANUFACTURER / Build.MODEL are
+                // non-null platform Strings — the old `?: "?"` elvis twins
+                // were dead code (the same L-72 class round 1 fixed in
+                // SettingsStore); ifBlank covers the only real edge.
+                .append(' ').append(Build.MANUFACTURER.ifBlank { "?" })
+                .append(' ').append(Build.MODEL.ifBlank { "?" }).append('\n')
             sb.append("process uptime: ")
                 .append(millisToClock(SystemClock.uptimeMillis())).append('\n')
             sb.append("survived: ").append(survived).append('\n')

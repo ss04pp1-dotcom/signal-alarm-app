@@ -185,19 +185,44 @@ class ScreenControlViewModel(
         // ON THE MAIN THREAD with NO catching — an IOException here was an
         // uncaught crash in the feature's PRIMARY action. Async on IO now;
         // the honest message only claims the save when it happened.
+        // Round 2 fix (control#4): the buffer used to be dropped BEFORE the
+        // write ran, so a FAILED save destroyed the only copy of the trail
+        // while the message said "try again" — impossible. On failure the
+        // steps are restored and recording RESUMES (unless a fresh
+        // recording started meanwhile), so ■ STOP REC → SAVE retries with
+        // the same trail. recordBuf stays main-confined: the restore runs
+        // on the VM's main dispatcher after the withContext hop.
         recordBuf.clear()
-        viewModelScope.launch(Dispatchers.IO) {
-            val ok = runCatching { UnlockGestureStore.save(app, gesture) }.isSuccess
-            _ui.update {
-                it.copy(
-                    recording = false, recordStepCount = 0,
-                    lastAction = if (ok) {
-                        "Saved \"${gesture.name}\" (${gesture.steps.size} steps) — " +
-                            "replay it from Unlock Replay."
-                    } else {
-                        "Could NOT save \"${gesture.name}\" (storage problem) — try again."
-                    },
-                )
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { UnlockGestureStore.save(app, gesture) }.isSuccess
+            }
+            if (ok) {
+                _ui.update {
+                    it.copy(
+                        recording = false, recordStepCount = 0,
+                        lastAction = "Saved \"${gesture.name}\" (${gesture.steps.size} steps) — " +
+                            "replay it from Unlock Replay.",
+                    )
+                }
+            } else if (!_ui.value.recording && recordBuf.isEmpty()) {
+                recordBuf.addAll(gesture.steps)
+                recordLastAtMs = System.currentTimeMillis()
+                _ui.update {
+                    it.copy(
+                        recording = true, recordStepCount = recordBuf.size,
+                        lastAction = "Could NOT save \"${gesture.name}\" (storage problem) — " +
+                            "recording RESUMED with your ${gesture.steps.size} step(s); " +
+                            "press ■ STOP REC and SAVE to retry.",
+                    )
+                }
+            } else {
+                _ui.update {
+                    it.copy(
+                        lastAction = "Could NOT save \"${gesture.name}\" (storage problem) — " +
+                            "that trail was lost (a new recording is already running).",
+                    )
+                }
             }
         }
         return true
@@ -230,6 +255,12 @@ class ScreenControlViewModel(
     /** Append one landed command to the recording (called on send success). */
     private fun recordStep(build: (dtMs: Long) -> RecordedStep) {
         if (!_ui.value.recording) return
+        // Round 2 fix (control#3): the buffer is capped at the store's own
+        // ceiling LIVE, not only at save time — an owner who leaves REC on
+        // through a long session used to grow recordBuf without bound, and
+        // the save dialog's "N recorded step(s)" promised steps the save
+        // then silently truncated to MAX_STEPS anyway.
+        if (recordBuf.size >= UnlockGestureStore.MAX_STEPS) return
         val now = System.currentTimeMillis()
         val dt = (now - recordLastAtMs).coerceIn(40L, UnlockGestureStore.MAX_DT_MS)
         recordLastAtMs = now
@@ -344,6 +375,14 @@ class ScreenControlViewModel(
                 listener = object : RealtimeClient.Listener {
                     override fun onPhase(phase: String, message: String) {
                         if (phase != "connecting") phoneAnswered.set(true)
+                        // Round 2 fix (control#2): phases from a client this
+                        // VM no longer owns are dropped — in a stop→start gap
+                        // the OLD client's late "stopped"/"failed" callback
+                        // used to overwrite the NEW session's connecting
+                        // state (stale "Session ended" UI over a live wake
+                        // loop, and a confused owner could stack a second
+                        // client on top of the still-connecting one).
+                        if (rtClient !== client) return
                         _ui.update { cur ->
                             when (phase) {
                                 "live" -> cur.copy(
@@ -405,6 +444,9 @@ class ScreenControlViewModel(
 
                     override fun onUnlockTotal(count: Int) {
                         // v1.23.52 (UG-6): the kid's pre-stream trail count.
+                        // Round 2 fix (control#2): a superseded client does
+                        // not speak for the live session's loss verdict.
+                        if (rtClient !== client) return
                         pullExpectedTotal = count
                     }
 
@@ -432,6 +474,11 @@ class ScreenControlViewModel(
                     }
 
                     override fun onUnlockRecords(gesture: UnlockGesture) {
+                        // Round 2 fix (control#2): a trail arriving from a
+                        // superseded client belongs to a session that already
+                        // ended — importing it here would tag it with THIS
+                        // session's frozen target (the CT-2 mis-tag race).
+                        if (rtClient !== client) return
                         // v1.23.28 IN-SESSION PULL: one COMPLETE trail the
                         // other phone just streamed. Import it tagged with
                         // the phone it came from (the GUIDE overlay and the
@@ -479,8 +526,13 @@ class ScreenControlViewModel(
         // read (the replay loop counts it as "superseded still landed").
         pendingAcks.values.forEach { it.complete("cancelled") }
         pendingAcks.clear()
-        rtClient?.stop(byOwner = true)
+        // Round 2 fix (control#2): retire the client BEFORE stopping it, so
+        // its own teardown phase can never race back into the listener and
+        // clobber the state written here (the listener drops phases from a
+        // non-current client).
+        val c = rtClient
         rtClient = null
+        c?.stop(byOwner = true)
         liveRtSessionId = null
         _ui.update {
             it.copy(
@@ -494,8 +546,10 @@ class ScreenControlViewModel(
         // Audit A pattern: byOwner=true writes status=stop so the KID tears
         // down NOW (display lock-back included) instead of burning its
         // 10-minute cap with the screen lit.
-        rtClient?.stop(byOwner = true)
+        // Round 2 fix (control#2): retire-then-stop — see stopControl.
+        val c = rtClient
         rtClient = null
+        c?.stop(byOwner = true)
         super.onCleared()
     }
 
@@ -545,8 +599,31 @@ class ScreenControlViewModel(
         }
     }
 
+    /**
+     * Round 2 fix (control#1): while a PULL UNLOCK / AUTO-UNLOCK job is
+     * typing over this session, every owner INPUT command is refused. The
+     * control protocol CANCELS the in-flight gesture the moment a newer
+     * command arrives, so a mid-replay tap chopped the replayed pattern
+     * stroke in half and landed garbage on the keyguard (a burned
+     * wrong-attempt) while the job ground on for seconds — the owner's
+     * finger was effectively dead for that whole window. Display-only
+     * commands (DIM / LIGHT) and END SESSION stay available; the honest
+     * abort for a stuck replay is END SESSION, not a competing tap.
+     */
+    private fun replayJobOwnsInput(): Boolean {
+        if (!_ui.value.pulling) return false
+        _ui.update {
+            it.copy(
+                lastAction = "Replay in progress — your input is paused until it " +
+                    "finishes (END SESSION aborts).",
+            )
+        }
+        return true
+    }
+
     /** TOUCH mode tap. nx/ny are normalized 0..1 against the feed. */
     fun sendTap(nx: Double, ny: Double) {
+        if (replayJobOwnsInput()) return // Round 2 fix (control#1)
         val c = rtClient ?: return
         if (c.sendControl(ControlProtocol.tapJson(nextSeq(), nx, ny))) {
             recordStep { dt -> RecordedStep("tap", nx = nx, ny = ny, dtMs = dt) }
@@ -557,6 +634,7 @@ class ScreenControlViewModel(
 
     /** TOUCH mode drag — one straight stroke from start to end. */
     fun sendSwipe(nx1: Double, ny1: Double, nx2: Double, ny2: Double, durationMs: Long) {
+        if (replayJobOwnsInput()) return // Round 2 fix (control#1)
         val c = rtClient ?: return
         if (c.sendControl(ControlProtocol.swipeJson(nextSeq(), nx1, ny1, nx2, ny2, durationMs))) {
             recordStep { dt ->
@@ -570,6 +648,7 @@ class ScreenControlViewModel(
 
     /** DRAW mode stroke — the whole trail (pattern / PIN / signature). */
     fun sendPath(points: List<Pair<Double, Double>>, durationMs: Long) {
+        if (replayJobOwnsInput()) return // Round 2 fix (control#1)
         if (points.size < ControlProtocol.MIN_PATH_POINTS) return
         val c = rtClient ?: return
         val pts = points.take(ControlProtocol.MAX_PATH_POINTS)
@@ -586,6 +665,7 @@ class ScreenControlViewModel(
 
     /** Quick navigation key: home | back | recents | notifs | lock. */
     fun sendKey(action: String) {
+        if (replayJobOwnsInput()) return // Round 2 fix (control#1)
         val c = rtClient ?: return
         if (c.sendControl(ControlProtocol.keyJson(nextSeq(), action))) {
             recordStep { dt -> RecordedStep("key", action = action, dtMs = dt) }
@@ -600,6 +680,7 @@ class ScreenControlViewModel(
      * half. Also fires NATIVELY from a held finger on the feed.
      */
     fun sendLong(nx: Double, ny: Double, holdMs: Long = ControlProtocol.DEFAULT_LONG_MS) {
+        if (replayJobOwnsInput()) return // Round 2 fix (control#1)
         val c = rtClient ?: return
         if (c.sendControl(ControlProtocol.longJson(nextSeq(), nx, ny, holdMs))) {
             recordStep { dt ->
@@ -617,6 +698,7 @@ class ScreenControlViewModel(
      * how slow the link is.
      */
     fun sendDtap(nx: Double, ny: Double) {
+        if (replayJobOwnsInput()) return // Round 2 fix (control#1)
         val c = rtClient ?: return
         if (c.sendControl(ControlProtocol.dtapJson(nextSeq(), nx, ny))) {
             recordStep { dt -> RecordedStep("dtap", nx = nx, ny = ny, dtMs = dt) }
@@ -631,6 +713,7 @@ class ScreenControlViewModel(
      * OUT. Works in maps, photos, the browser, any zoomable UI.
      */
     fun sendPinch(nx: Double, ny: Double, spread: Boolean) {
+        if (replayJobOwnsInput()) return // Round 2 fix (control#1)
         val c = rtClient ?: return
         if (c.sendControl(ControlProtocol.pinchJson(nextSeq(), nx, ny, spread))) {
             recordStep { dt ->
@@ -655,10 +738,32 @@ class ScreenControlViewModel(
      */
     fun dimScreenNow() {
         val c = rtClient ?: return
-        if (c.sendControl(ControlProtocol.keyJson(nextSeq(), "dim"))) {
-            _ui.update { it.copy(displayDimmed = true) }
-        } else {
-            noteNotLive()
+        // Round 2 fix (control#5): the DIM mirror flips only on the kid's
+        // OK ack — it used to flip on mere send success, so a refused dim
+        // left the toolbar offering LIGHT (un-dim) over a phone that never
+        // dimmed. Same treatment for LIGHT and the post-unlock brighten
+        // (the kid answers ctl_fail when no control session owns the
+        // display — that answer is the truth, the send is not).
+        viewModelScope.launch {
+            val seq = nextSeq()
+            val ack = CompletableDeferred<String>()
+            pendingAcks[seq] = ack
+            val sent = c.sendControl(ControlProtocol.keyJson(seq, "dim"))
+            val out = if (sent) withTimeoutOrNull(stepAckTimeoutMs) { ack.await() } else null
+            pendingAcks.remove(seq)
+            if (out == "ok") {
+                _ui.update { it.copy(displayDimmed = true) }
+            } else {
+                _ui.update {
+                    it.copy(
+                        lastAction = if (!sent) {
+                            "Not connected yet — the DIM was NOT sent."
+                        } else {
+                            "DIM not confirmed by the other phone ($out) — the display state is unchanged."
+                        },
+                    )
+                }
+            }
         }
     }
 
@@ -669,10 +774,27 @@ class ScreenControlViewModel(
      */
     fun lightScreenNow() {
         val c = rtClient ?: return
-        if (c.sendControl(ControlProtocol.keyJson(nextSeq(), "bright"))) {
-            _ui.update { it.copy(displayDimmed = false) }
-        } else {
-            noteNotLive()
+        // Round 2 fix (control#5): ack-gated mirror — see dimScreenNow.
+        viewModelScope.launch {
+            val seq = nextSeq()
+            val ack = CompletableDeferred<String>()
+            pendingAcks[seq] = ack
+            val sent = c.sendControl(ControlProtocol.keyJson(seq, "bright"))
+            val out = if (sent) withTimeoutOrNull(stepAckTimeoutMs) { ack.await() } else null
+            pendingAcks.remove(seq)
+            if (out == "ok") {
+                _ui.update { it.copy(displayDimmed = false) }
+            } else {
+                _ui.update {
+                    it.copy(
+                        lastAction = if (!sent) {
+                            "Not connected yet — the LIGHT was NOT sent."
+                        } else {
+                            "LIGHT not confirmed by the other phone ($out) — the display state is unchanged."
+                        },
+                    )
+                }
+            }
         }
     }
 
@@ -1117,7 +1239,12 @@ class ScreenControlViewModel(
         pendingAcks.remove(bs)
         // v1.23.64: the brighten also clears this VM's DIM mirror — the
         // owner's LIGHT state and AUTO-UNLOCK's closing step agree.
-        if (sent) _ui.update { it.copy(displayDimmed = false) }
+        // Round 2 fix (control#5): the mirror clears only on the kid's OK
+        // ack — it used to clear on mere send success, so a refused
+        // brighten left the toolbar showing DIM (stealth) over a phone
+        // that was still near-black (and the refused-warning appended a
+        // beat later contradicted the button).
+        if (out == "ok") _ui.update { it.copy(displayDimmed = false) }
         if (out != null && out != "ok") {
             _ui.update {
                 it.copy(pullStatus = it.pullStatus + " (screen brighten refused: $out)")

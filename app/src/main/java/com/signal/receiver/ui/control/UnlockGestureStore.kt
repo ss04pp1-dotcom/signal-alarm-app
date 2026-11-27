@@ -112,6 +112,11 @@ object UnlockGestureStore {
             com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt ->
                 return null // rotated Keystore key / truncated — same skip
                                  // shape as the old malformed-JSON skip
+            // Round 2 fix (callrec handoff): transient Keystore — skip this
+            // read (NO delete / re-seal side effects); the gesture file
+            // stays and the next read attempt opens it.
+            com.signal.receiver.audio.PendingAudioCrypto.ReadResult.KeyUnavailable ->
+                return null
         }
         val g = plain?.let { runCatching { decode(String(it, Charsets.UTF_8)) }.getOrNull() }
         // Migration: seal the legacy plaintext the moment it proves readable.

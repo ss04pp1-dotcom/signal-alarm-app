@@ -59,11 +59,9 @@ object Extensions {
         }
     }
 
-    /** Format epoch ms as a wall-clock time (HH:MM:SS). */
-    fun timeOfDay(epochMs: Long): String {
-        val sdf = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
-        return sdf.format(java.util.Date(epochMs))
-    }
+    // Round 2 fix (spine#7): timeOfDay() REMOVED — zero callers repo-wide
+    // (main + both flavors + tests; every screen formats with fullDateTime).
+    // Same dead-code class as the v1.22.3 dead-key removals in Constants.
 
     /** Format epoch ms as a full date-time (yyyy-MM-dd HH:mm:ss). */
     fun fullDateTime(epochMs: Long): String {

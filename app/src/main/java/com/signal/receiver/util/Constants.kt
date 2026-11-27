@@ -90,6 +90,16 @@ object Constants {
     // instead of being lost for the old 30-min window. 90 s is comfortably
     // above handle()'s bounded-RPC duration (the dispatch routes a service
     // start and returns; it does not wait for the command's async body).
+    // Round 2 fix (spine#3): that "comfortably above" claim is only true
+    // per-RPC — a few STACKED 8 s bounded RPCs on a stalled channel (the
+    // cancel-guard reads + honest failure writes + the screenshot bind
+    // wait) can outlast 90 s while the first dispatch is STILL ALIVE.
+    // SignalHandler therefore adds a second, IN-PROCESS idempotency guard
+    // (dispatchingIds): a redelivery past this grace never re-enters a
+    // live dispatch. The grace itself stays 90 s — lengthening it would
+    // only delay the genuine process-death recovery this window exists
+    // for, and the fresh-command windows (ALARM_RING_FRESH_MS /
+    // LOCK_FRESH_MS, 10 min) still bound every re-dispatch.
     const val DEDUP_IN_PROGRESS_GRACE_MS = 90 * 1000L     // 90 s
     // v1.23.33 (audit M-61): renamed from DEDUP_KEEP_N — the old name lied
     // twice: it is not only the processed-id ring's cap, it ALSO caps the

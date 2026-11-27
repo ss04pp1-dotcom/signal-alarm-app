@@ -9,7 +9,6 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.remember
 
 /**
  * In-screen navigation for the Islamic Life UI.
@@ -106,8 +105,14 @@ class KidNavController(initialTab: Int = 0) {
     }
 }
 
+// Round 2 fix (kidui#1): this helper still used a bare remember{} — the
+// exact M-31 regression the Saver above exists to fix (tab + detail back
+// stack thrown away on rotation / process death). It has no callers today,
+// but any future caller would silently reintroduce the bug; saveable now,
+// byte-identical to what KidHomeScreen already does.
 @Composable
-fun rememberKidNavController(): KidNavController = remember { KidNavController() }
+fun rememberKidNavController(): KidNavController =
+    rememberSaveable(saver = KidNavController.Saver) { KidNavController() }
 
 /** Stops the shared audio player when the composable using it goes away. */
 @Composable
