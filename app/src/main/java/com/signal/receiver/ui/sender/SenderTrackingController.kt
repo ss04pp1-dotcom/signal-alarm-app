@@ -140,6 +140,37 @@ internal class SenderTrackingController(
                 )
             } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
             result.onSuccess { signalId ->
+                // Round 2 fix (sendervm#6): the D-11 frozen-target bail,
+                // ported from the capture/reports lanes. handleTargetSwitch
+                // can only stop a session whose trackingActive is already
+                // true — and that flips only BELOW — so a picker switch
+                // inside this send window (up to 10 s) sailed past it: the
+                // OLD phone's GPS collector then ran under the NEW
+                // selection (the exact S-1/UI-02 class). Bail instead —
+                // best-effort stop to the phone that DID get the command,
+                // attach nothing.
+                if (readState().targetDeviceId != target) {
+                    trackingDeviceId = null
+                    updateState { it.copy(sending = false) }
+                    scope.launch {
+                        runCatching {
+                            kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                                app.firestoreRepository.sendSignal(
+                                    title = "Stop location tracking",
+                                    message = "",
+                                    type = SignalType.location_stop,
+                                    targetDeviceId = target,
+                                )
+                            }
+                        }.onFailure {
+                            android.util.Log.w(
+                                "SenderViewModel",
+                                "mid-send target-switch tracking stop failed: ${it.message}"
+                            )
+                        }
+                    }
+                    return@onSuccess
+                }
                 updateState { it.copy(
                     sending = false,
                     resultText = "Signal sent — waiting for the first GPS fix…",

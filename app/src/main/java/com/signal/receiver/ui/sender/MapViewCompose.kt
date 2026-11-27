@@ -303,9 +303,28 @@ fun LiveSatelliteMap(lat: Double, lng: Double, modifier: Modifier = Modifier) {
                     marker.position = GeoPoint(lat, lng)
                     marker.isEnabled = true
                     if (lastPoint[0] != lat || lastPoint[1] != lng) {
+                        val firstFix = lastPoint[0].isNaN() || lastPoint[1].isNaN()
                         lastPoint[0] = lat
                         lastPoint[1] = lng
-                        view.controller.animateTo(GeoPoint(lat, lng))
+                        // Round 2 fix (senderui#8): only re-center when the
+                        // target actually LEFT the visible viewport. The old
+                        // code called animateTo on EVERY GPS update, so every
+                        // fix yanked the camera out from under the owner's
+                        // own pan/zoom gestures (the map kept snapping back
+                        // mid-gesture). While the phone stays on screen the
+                        // marker now moves alone; once it walks off screen
+                        // the camera catches up exactly once. A first fix on
+                        // a fresh view always centers (NaN sentinel).
+                        val center = view.mapCenter
+                        val halfLat = view.latitudeSpanDouble / 2.0
+                        val halfLng = view.longitudeSpanDouble / 2.0
+                        val inView = lat <= center.latitude + halfLat &&
+                            lat >= center.latitude - halfLat &&
+                            lng <= center.longitude + halfLng &&
+                            lng >= center.longitude - halfLng
+                        if (firstFix || !inView) {
+                            view.controller.animateTo(GeoPoint(lat, lng))
+                        }
                     }
                     view.invalidate()
                 }

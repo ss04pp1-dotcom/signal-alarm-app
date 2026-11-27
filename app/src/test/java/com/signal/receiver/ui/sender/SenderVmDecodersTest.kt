@@ -97,6 +97,26 @@ class SenderVmDecodersTest {
         )
     }
 
+    // Round 2 fix (sendervm#2): the pending ceiling — a flood of far-ahead
+    // seqs (hostile/buggy kid, lost base chunk) must not grow the buffer
+    // past CHUNK_REORDER_MAX_PENDING; the saturation skip-forward drains it
+    // in seq order instead of buffering without bound.
+    @Test
+    fun `reorderer caps pending growth on a far-ahead flood`() {
+        val r = ChunkReorderer(stallMs = 60_000L) // stall can never fire here
+        r.offer(0, "a", "d0") // base drains; nextSeq = 1; seq 1 never comes
+        val emitted = mutableListOf<Pair<Int, String>>()
+        for (seq in 2..200) {
+            emitted += r.offer(seq, "a", "d$seq").map { it.first to it.third }
+        }
+        // The cap released mid-flood (not only at flush time).
+        assertTrue(emitted.isNotEmpty())
+        val all = emitted + r.flush().map { it.first to it.third }
+        // Everything offered eventually came out, strictly in seq order —
+        // nothing replayed, nothing stuck in the buffer.
+        assertEquals((2..200).map { it to "d$it" }, all)
+    }
+
     // ------------------------------------------------------------------
     // CappedPcmQueue (v1.23.33 audit M-13 — the M-08 ceiling, now tested)
     // ------------------------------------------------------------------

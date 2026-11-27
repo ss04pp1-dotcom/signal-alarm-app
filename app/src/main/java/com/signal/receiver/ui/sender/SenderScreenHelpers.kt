@@ -708,6 +708,12 @@ internal fun LastCommandBar(
     var elapsed by remember(t) { mutableStateOf(0) }
     LaunchedEffect(t, isWaiting) {
         if (isWaiting) {
+            // Round 2 fix (senderui#9): reset here, not only via remember(t)
+            // — a second command that reuses an identical resultText (e.g.
+            // the same "…waiting" line for a repeat toggle) restarted this
+            // effect but kept the PREVIOUS command's elapsed count, so the
+            // new wait started at "45s" mid-flight.
+            elapsed = 0
             while (true) {
                 delay(1_000L)
                 elapsed += 1

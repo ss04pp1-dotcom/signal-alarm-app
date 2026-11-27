@@ -18,6 +18,12 @@ import com.signal.receiver.util.PayloadCrypto
 // SenderLiveAudioEngine.kt.
 // =============================================================================
 
+/** Round 2 fix (sendervm#2): the reorder buffer's pending-entry ceiling —
+ *  see [ChunkReorderer.offer]. 64 is far above any legitimate burst (the
+ *  kid uploads 2-3 chunks in parallel) and matches the file lane's own
+ *  FILE_DOWNLOAD_MAX_CHUNKS window. */
+private const val CHUNK_REORDER_MAX_PENDING = 64
+
 /**
  * v1.21.4 (audit M8): LIVE chunk reorder buffer, one per active stream.
  * Chunks upload in PARALLEL on the kid side (Semaphore 2-3) and arrive
@@ -41,7 +47,16 @@ internal class ChunkReorderer(private val stallMs: Long = 3_000L) {
             if (nextSeq < 0) nextSeq = seq // first chunk defines the base
             if (seq >= nextSeq) pending[seq] = kind to data
             drainLocked(now, out)
-            if (pending.isNotEmpty() && now - lastEmitAt >= stallMs) {
+            // Round 2 fix (sendervm#2): the skip-forward also fires when the
+            // buffer SATURATES. The 3 s stall only bounds `pending` when time
+            // passes between offers — a hostile/buggy kid streaming far-ahead
+            // seqs (base chunk lost, tail flooding in within the window) grew
+            // the buffer without bound; the cap drains it in seq order exactly
+            // like a stall, keeping owner-side RAM bounded by the ceiling.
+            if (pending.isNotEmpty() &&
+                (pending.size > CHUNK_REORDER_MAX_PENDING ||
+                    now - lastEmitAt >= stallMs)
+            ) {
                 // The next expected seq never landed (lost upload or
                 // Firestore lag) — skip forward to the lowest pending.
                 nextSeq = pending.firstKey()

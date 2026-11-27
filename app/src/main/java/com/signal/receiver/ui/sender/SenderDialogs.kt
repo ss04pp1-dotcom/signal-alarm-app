@@ -591,6 +591,11 @@ internal fun WipeConfirmDialog(
     visible: Boolean,
     deviceLabel: String,
     wipeWord: String,
+    // Round 2 fix (senderui#4): the dialog now also disables its confirm
+    // button while the wipe command is in flight (isWiping) — SetPinDialog
+    // already had this busy discipline; the wipe relied on the dialog
+    // closing alone, and a same-frame double-tap had no second latch.
+    busy: Boolean,
     onWipeWordChange: (String) -> Unit,
     onSend: () -> Unit,
     onDismiss: () -> Unit,
@@ -625,8 +630,12 @@ internal fun WipeConfirmDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onSend, enabled = armed) {
-                Text("💥 WIPE PHONE NOW", color = Error, fontWeight = FontWeight.Bold)
+            TextButton(onClick = onSend, enabled = armed && !busy) {
+                Text(
+                    if (busy) "WIPING…" else "💥 WIPE PHONE NOW",
+                    color = Error,
+                    fontWeight = FontWeight.Bold,
+                )
             }
         },
         dismissButton = {

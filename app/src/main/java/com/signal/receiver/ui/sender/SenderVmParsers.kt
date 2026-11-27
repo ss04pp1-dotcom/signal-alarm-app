@@ -122,16 +122,12 @@ internal fun photoFailureText(reason: String?): String = when (reason) {
     "overlay_permission_missing" ->
         "Photos failed — enable 'Display over other apps' for the app on the " +
             "receiver phone."
-    // v1.23.92 (the "network full but photo never arrived" field fix):
-    // CameraX's ProcessCameraProvider.getInstance() timed out — the cold-
-    // start FCM push class where the system bind never returns in time.
-    // The screenshot lane is unaffected (it does not use CameraX), which
-    // is exactly why the screenshot arrived but the photo did not.
-    "camera_init_timeout" ->
-        "Photos failed — the receiver phone's camera service did not come " +
-            "online in time (this happens when the app was cold-started by " +
-            "the alert and the OS was slow to bind its camera). Opening the " +
-            "app once on that phone usually clears it. Try again."
+    // Round 2 fix (sendervm#5): v1.23.92's original camera_init_timeout
+    // branch lived here — it became DEAD CODE when the v1.23.93 round added
+    // the same key near the top of this when (first match wins), so the
+    // duplicate (a compiler warning and a misleading "live" text nobody
+    // ever saw) is removed; the top entry carries the behavior, pinned by
+    // PhotoFailureTextTest.
     else ->
         "Snapshot failed on the receiver — check its camera permission / Display over other apps."
 }
@@ -290,10 +286,10 @@ internal fun friendlyLiveFailure(reason: String): String = when (reason) {
     "live_service_start_failed", "live_video_launch_failed",
     "live_audio_launch_failed", "live_screen_launch_failed" ->
         "The stream could not be launched on that phone."
-    // v1.23.92: surfaced by the kid's new CameraX init-timeout guard.
-    "camera_init_timeout" ->
-        "The camera on that phone did not come online in time (cold-start " +
-            "bind delay). Opening the app once on that phone usually clears it."
+    // Round 2 fix (sendervm#5, second site): v1.23.92's original
+    // camera_init_timeout branch — dead since the v1.23.93 entry above
+    // shadowed it (first match wins); removed, same as its photoFailureText
+    // twin. The top entry carries the behavior (test-pinned).
     else -> reason.ifBlank { "unknown reason" }
 }
 

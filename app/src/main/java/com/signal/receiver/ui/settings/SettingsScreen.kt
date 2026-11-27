@@ -125,6 +125,19 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
             ) { Text("Select Sound") }
+            // Round 2 fix (senderui#5, WAVE-1 handoff): the honest caption for
+            // the removed Alarm Volume slider (v1.23.46 / audit F-05 deleted
+            // the placebo control; round-2 alarm confirmed AlarmAudioManager
+            // deliberately forces MAX — the v1.23.55 "full means full" owner
+            // rule, WONTFIX). An owner who remembers the old slider now gets
+            // the reason it is gone instead of silence.
+            Text(
+                "The alarm always rings at FULL volume — that is deliberate (an " +
+                    "emergency siren must never come out quiet), so there is no " +
+                    "volume setting.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
 
         // --- Toggles ---

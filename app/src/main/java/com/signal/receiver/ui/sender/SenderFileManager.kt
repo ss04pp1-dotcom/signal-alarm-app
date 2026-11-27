@@ -492,6 +492,16 @@ internal class SenderFileManager(
                 signalId,
                 onChunk = { seq, chunkKind, data ->
                     if (chunkKind != "file") return@observeLiveChunks
+                    // Round 2 fix (sendervm#3): enforce the lane's own chunk
+                    // window at the ENQUEUE edge. A legit kid never exceeds
+                    // FILE_DOWNLOAD_MAX_CHUNKS chunks per file, so a seq
+                    // outside 0..MAX-1 is a hostile/corrupt flood — the old
+                    // shape buffered every DISTINCT seq (unbounded map +
+                    // decode pipe). Delete the doc and store nothing.
+                    if (seq < 0 || seq >= FileTransfer.FILE_DOWNLOAD_MAX_CHUNKS) {
+                        app.firestoreRepository.deleteLiveChunk(signalId, seq)
+                        return@observeLiveChunks
+                    }
                     synchronized(fileLock) {
                         if (chunks.containsKey(seq)) return@observeLiveChunks
                     }
@@ -512,6 +522,28 @@ internal class SenderFileManager(
                 }
                 if (done == null) return@collect
                 val (name, size, chunkCount) = done
+
+                // Round 2 fix (sendervm#3): the peek lane's F-09 ceiling, at
+                // last on the DOWNLOAD lane too — the settle budget, the R2
+                // re-pull loop and the assemble are all chunkCount-driven,
+                // so a corrupt/hostile marker with a huge count drove a
+                // 6-min pull loop for seqs that can never settle. A legit
+                // kid is capped at FILE_DOWNLOAD_MAX_CHUNKS; reject anything
+                // outside that window honestly instead of grinding.
+                if (chunkCount < 0 || chunkCount > FileTransfer.FILE_DOWNLOAD_MAX_CHUNKS) {
+                    updateState { it.copy(
+                        fileDownload = readState().fileDownload.copy(
+                            active = false, isError = true,
+                            statusText = "The download was lost in transit. Try again.",
+                        ),
+                    ) }
+                    wipeCloudPayload {
+                        app.firestoreRepository.clearSignalFileDoneField(signalId)
+                        runCatching { app.firestoreRepository.deleteAllLiveChunks(signalId) }
+                    }
+                    gate.cancel()
+                    return@collect
+                }
 
                 // Firestore delivers the two listeners on different threads —
                 // the last chunk snapshot may still be in flight when the
@@ -821,6 +853,15 @@ internal class SenderFileManager(
                 signalId,
                 onChunk = { seq, chunkKind, data ->
                     if (chunkKind != "file") return@observeLiveChunks
+                    // Round 2 fix (sendervm#4): same enqueue-edge chunk window
+                    // as the download lane — the peek marker's count is already
+                    // F-09-validated, but the notification consumer itself
+                    // accepted any DISTINCT seq into the map (hostile flood →
+                    // unbounded buffered bytes). Delete the doc, store nothing.
+                    if (seq < 0 || seq >= FileTransfer.FILE_DOWNLOAD_MAX_CHUNKS) {
+                        app.firestoreRepository.deleteLiveChunk(signalId, seq)
+                        return@observeLiveChunks
+                    }
                     synchronized(peekLock) {
                         if (chunks.containsKey(seq)) return@observeLiveChunks
                     }
@@ -1091,7 +1132,28 @@ internal class SenderFileManager(
                     target = if (ext.isNotBlank()) File(dir, "$base($i).$ext") else File(dir, "$base($i)")
                     i++
                 }
-                target.outputStream().use { os -> for (b in parts) os.write(b) }
+                // Round 2 fix (files handoff, senderui lane): temp + rename —
+                // the pre-Q path used to stream STRAIGHT into the final
+                // Downloads name, so a mid-write process death or a full
+                // disk left a PARTIAL file with the real name (the owner
+                // sees a corrupt "photo.jpg" that never completes). The
+                // Q+ lane's IS_PENDING already gave atomicity; this brings
+                // the legacy lane to the same contract: a .part scratch
+                // file, an atomic same-filesystem rename, .part deleted on
+                // any failure.
+                val scratch = File(dir, "${target.name}.part")
+                try {
+                    scratch.outputStream().use { os -> for (b in parts) os.write(b) }
+                    if (!scratch.renameTo(target)) {
+                        runCatching { scratch.delete() }
+                        android.util.Log.w("SenderVM", "download save (pre-Q): rename to Downloads failed")
+                        return null
+                    }
+                } catch (t: Throwable) {
+                    runCatching { scratch.delete() }
+                    android.util.Log.w("SenderVM", "download save (pre-Q) failed: ${t.message}")
+                    return null
+                }
                 target.absolutePath
             }
         } catch (_: Exception) {

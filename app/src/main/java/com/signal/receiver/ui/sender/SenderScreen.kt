@@ -230,7 +230,10 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
     var infoTarget by remember { mutableStateOf<DeviceInfo?>(null) }
     // Custom audio-duration text field (local UI state; the chosen value
     // itself lives in the ViewModel so the record button + sender stay in sync).
-    var customDurationText by remember { mutableStateOf("") }
+    // Round 2 fix (senderui#3): rememberSaveable — plain remember wiped the
+    // typed value on rotation while the ViewModel kept the parsed duration,
+    // so the field and the record button could disagree after a turn.
+    var customDurationText by rememberSaveable { mutableStateOf("") }
 
     // v1.10.0: the screen is split into three tabs so the ever-growing
     // feature set stays findable. 0 = ALERT (send signal + connection),
@@ -249,7 +252,12 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
     // dim strip at the bottom. The manifest has no orientation lock, so
     // rotating the phone while in BIG VIEW re-lays it out landscape — the
     // largest picture the phone can show of the same stream.
-    var bigView by remember { mutableStateOf(false) }
+    // Round 2 fix (senderui#2): rememberSaveable — the comment above
+    // PROMISES rotate-while-watching, but plain remember dropped the
+    // overlay on every rotation and kicked the owner back to the small
+    // card. The session's own auto-close effect still handles a track
+    // that goes away.
+    var bigView by rememberSaveable { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -442,7 +450,18 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             modifier = Modifier
                 .weight(1f)
                 // Per-tab scroll state: switching tabs always starts at the top.
-                .verticalScroll(remember(selectedTab) { ScrollState(0) })
+                // Round 2 fix (senderui#1): rememberSaveable + ScrollState.Saver
+                // — plain remember lost the scroll offset on rotation, so a
+                // rotated file-list / monitor scroll jumped back to the top.
+                // The selectedTab input keeps the per-tab reset behavior.
+                .verticalScroll(
+                    // Round 2 fix (compile): `stateSaver` expects the block to
+                    // return a MutableState; ScrollState.Saver saves a plain
+                    // ScrollState — the correct parameter is `saver`.
+                    rememberSaveable(selectedTab, saver = ScrollState.Saver) {
+                        ScrollState(0)
+                    }
+                )
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -524,6 +543,7 @@ fun SenderScreen(viewModel: SenderViewModel = viewModel()) {
             deviceLabel = selectedDevice
                 ?.let { deviceDisplayName(it, state.deviceLabels) } ?: "that phone",
             wipeWord = wipeWord,
+            busy = state.isWiping,
             onWipeWordChange = { wipeWord = it },
             onSend = {
                 wipeWord = ""

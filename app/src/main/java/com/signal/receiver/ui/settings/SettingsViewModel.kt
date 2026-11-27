@@ -19,7 +19,10 @@ data class SettingsUiState(
     val fcmError: String = "",
     val ownerUid: String? = null,
     val alarmSoundUri: String = "",
-    val alarmVolume: Int = 70,
+    // Round 2 fix (senderui#6): the alarmVolume field is GONE — its slider
+    // was the v1.23.46 (audit F-05) placebo removal, and this dead copy kept
+    // suggesting a live setting existed. (AppSettings in storage/ still
+    // carries the stored key for upgrade compatibility — that stays.)
     val vibrationEnabled: Boolean = true,
     val permNotifications: Boolean = false,
     val permFullScreen: Boolean = false,
@@ -69,7 +72,6 @@ class SettingsViewModel(
                 fcmError = s.fcmError,
                 ownerUid = s.ownerUid,
                 alarmSoundUri = s.alarmSoundUri,
-                alarmVolume = s.alarmVolume,
                 vibrationEnabled = s.vibrationEnabled,
                 permNotifications = p.permNotifications,
                 permFullScreen = p.permFullScreen,
@@ -92,6 +94,14 @@ class SettingsViewModel(
     private var refreshInFlight = false
 
     fun refresh() {
+        // Round 2 fix (senderui#7): bump the refresh TRIGGER immediately, not
+        // after the 15 s FCM ensureRegistered. The permission StatusRows used
+        // to stay stale when the owner returned from a system Settings page
+        // while an earlier refresh was still in flight (single-flight returned
+        // early, the trigger never moved) — a just-granted battery exemption
+        // kept reading "Missing". The combine re-queries the binder flags the
+        // moment the trigger moves; the network half keeps its single-flight.
+        _refreshTrigger.value += 1
         if (refreshInFlight) return
         viewModelScope.launch {
             refreshInFlight = true

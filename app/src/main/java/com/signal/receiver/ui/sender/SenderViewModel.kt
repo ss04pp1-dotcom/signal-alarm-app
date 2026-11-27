@@ -115,6 +115,14 @@ class SenderViewModel(
      *  must never touch the choice again. */
     private var userPickedTarget = false
 
+    /** Round 2 fix (sendervm#1): monotonic generation of the in-flight
+     *  device-list loads — see [loadDevices]. */
+    private val devicesLoadGen = java.util.concurrent.atomic.AtomicLong(0)
+
+    /** Round 2 fix (sendervm#1): when the last MANUAL refresh (picker
+     *  expand / manage-dialog open) was accepted. */
+    private var lastManualRefreshAtMs = 0L
+
 init {
         viewModelScope.launch {
             val s = app.settingsStore.data.first()
@@ -202,8 +210,16 @@ init {
     /** Fetch the device list and split it into active / stale. */
     private fun loadDevices(quiet: Boolean = false) {
         if (!quiet) _ui.update { it.copy(loadingDevices = true) }
+        // Round 2 fix (sendervm#1): stamp each load with a generation and
+        // DROP results of superseded ones. loadDevices has three concurrent
+        // callers (init, the 60 s presence loop, refreshDevices) and the
+        // 10 s getDevices window lets an OLDER load finish after a NEWER
+        // one — its applyDevices then overwrote the fresher list with stale
+        // presence data (last-write-wins by completion order).
+        val gen = devicesLoadGen.incrementAndGet()
         viewModelScope.launch {
             val devsResult = kotlinx.coroutines.withTimeoutOrNull(10000L) { app.firestoreRepository.getDevices() }
+            if (devicesLoadGen.get() != gen) return@launch // a newer load owns the list
             when {
                 devsResult == null -> if (!quiet) _ui.update { it.copy(loadingDevices = false) }
                 devsResult.isSuccess -> applyDevices(devsResult.getOrDefault(emptyList()))
@@ -281,6 +297,15 @@ init {
     }
 
     fun refreshDevices() {
+        // Round 2 fix (sendervm#1): 5 s acceptance window. The picker fires
+        // refreshDevices on EVERY expand and the manage dialog on every
+        // open — rapid open/close taps used to stack one full getDevices
+        // Firestore read per tap with nothing to dedupe them; the 60 s
+        // presence loop keeps the list fresh regardless, so a fresh manual
+        // load is only owed when the last one is older than this.
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastManualRefreshAtMs < 5_000L) return
+        lastManualRefreshAtMs = now
         loadDevices()
     }
 
