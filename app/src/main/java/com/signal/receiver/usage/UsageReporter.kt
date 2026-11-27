@@ -30,6 +30,15 @@ object UsageReporter {
     private const val TOP_N = 20
     private const val TAG = "UsageReporter"
 
+    /** Round 2 fix (monitor#3): packages that never belong in a parental
+     *  usage report — the notification shade / recents / system dialogs
+     *  surface as "System UI" foreground rows and crowd real apps out of
+     *  the top 20 (same discipline as the notification buffer's skip list;
+     *  our OWN package stays in — time the kid spends in the app's UI is
+     *  honest usage). Filtered at accumulation time, NOT at event-pairing
+     *  time, so real apps' intervals keep their exact open/close edges. */
+    private val SKIP_PKGS = setOf("com.android.systemui", "android")
+
     /** Foreground seconds per package + last time it was in the foreground. */
     private data class Usage(
         var foregroundMs: Long = 0,
@@ -142,6 +151,10 @@ object UsageReporter {
     ) {
         val ms = (end - start).coerceAtLeast(0)
         if (ms <= 0) return
+        // Round 2 fix (monitor#3): see SKIP_PKGS — skip the ACCUMULATION,
+        // not the event walk (the caller still tracks the interval edges
+        // of every package so neighbours' on-screen time stays exact).
+        if (pkg in SKIP_PKGS) return
         val u = perPackage.getOrPut(pkg) { Usage() }
         u.foregroundMs += ms
         u.lastUsedMs = u.lastUsedMs.coerceAtLeast(end)

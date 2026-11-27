@@ -69,6 +69,41 @@ class LocationService : LifecycleService() {
         mainHandler.postDelayed(capRunnable, SESSION_CAP_MS)
     }
 
+    // Round 2 fix (monitor#2): NO-FIX WATCHDOG + LAST-KNOWN FALLBACK. The
+    // upload throttle's stationary heartbeat (UPLOAD_MAX_GAP_MS) and the
+    // session cap above both only ever fired from code that a FIX reaches
+    // (or the 60-min cap timer). Toggle the system location provider OFF
+    // mid-run (kid pulls the quick-settings tile) and fixes stop silently:
+    // the wake lock lapses after its 10 min (v1.22.14 refresh-on-fix design
+    // — by design), but for up to an HOUR the owner's map went silent with
+    // the FGS alive and no honest "last known" point. This cheap periodic
+    // check detects GPS silence and re-publishes the fused provider's
+    // cached lastLocation at the same 2-min heartbeat cadence, so the
+    // owner keeps seeing the phone's last real position until fixes
+    // resume (or the cap stops the session). [lastFixAtElapsedMs] is
+    // Main-only state, like every other throttle field here.
+    private var lastFixAtElapsedMs = 0L
+    private var lastFallbackAtMs = 0L
+
+    // Round 2 fix (compile): the Runnable posts ITSELF from inside its own
+    // initializer — without an explicit type the K2 checker hits a
+    // recursive-inference dead end on this self-reference.
+    private val noFixRunnable: Runnable = Runnable {
+        if (!isTracking) return@Runnable
+        val now = SystemClock.elapsedRealtime()
+        val silence = now - lastFixAtElapsedMs
+        if (silence >= UPLOAD_MAX_GAP_MS && now - lastFallbackAtMs >= UPLOAD_MAX_GAP_MS) {
+            lastFallbackAtMs = now
+            publishLastKnownFallback()
+        }
+        mainHandler.postDelayed(noFixRunnable, NO_FIX_CHECK_MS)
+    }
+
+    private fun armNoFixWatchdog() {
+        mainHandler.removeCallbacks(noFixRunnable)
+        mainHandler.postDelayed(noFixRunnable, NO_FIX_CHECK_MS)
+    }
+
     companion object {
         private const val NOTIF_ID = 2001
 
@@ -90,6 +125,12 @@ class LocationService : LifecycleService() {
          *  a useful "last known", a yesterday cache is a lie; the live GPS
          *  stream refines either way). */
         private const val SEED_MAX_AGE_MS = 2 * 60 * 60_000L
+
+        /** Round 2 fix (monitor#2): how often the no-fix watchdog looks at
+         *  the GPS silence clock while a session runs (cheap Main-handler
+         *  tick; the fallback itself publishes at most once per
+         *  UPLOAD_MAX_GAP_MS). */
+        private const val NO_FIX_CHECK_MS = 60_000L
 
         /**
          * Live reference to the running service instance (same process).
@@ -117,6 +158,9 @@ class LocationService : LifecycleService() {
             // expire; when GPS stops flowing the lock then lapses naturally
             // instead of being held for the whole hour.
             acquireWakeLock()
+            // Round 2 fix (monitor#2): every fix pushes the no-fix
+            // watchdog's silence clock forward.
+            lastFixAtElapsedMs = SystemClock.elapsedRealtime()
             // v1.22.3 (audit M/privacy): GPS coordinates used to go to
             // logcat on every fix — a parental-monitoring app leaking the
             // child's live position to any attached log reader. Never again.
@@ -321,6 +365,12 @@ class LocationService : LifecycleService() {
             lastUploaded = null
             lastUploadAtMs = 0L
             armCapTimer()
+            // Round 2 fix (monitor#2): a re-tap is a NEW session for the
+            // no-fix watchdog too — fresh silence clock, fresh fallback
+            // budget.
+            lastFixAtElapsedMs = SystemClock.elapsedRealtime()
+            lastFallbackAtMs = 0L
+            armNoFixWatchdog()
             return
         }
         // v1.23.47 (full-project audit F-29): request interval 3 s -> 10 s
@@ -349,6 +399,12 @@ class LocationService : LifecycleService() {
             lastUploaded = null
             lastUploadAtMs = 0L
             armCapTimer()
+            // Round 2 fix (monitor#2): arm the no-fix watchdog on a fresh
+            // registration — the silence clock starts now; the seed below
+            // covers the opening point until the first real fix lands.
+            lastFixAtElapsedMs = SystemClock.elapsedRealtime()
+            lastFallbackAtMs = 0L
+            armNoFixWatchdog()
             // v1.23.30 INSTANT SEED (the Find Hub lesson): publish the
             // fused provider's CACHED lastLocation the moment the session
             // starts, instead of waiting for the first HIGH_ACCURACY fix —
@@ -380,8 +436,50 @@ class LocationService : LifecycleService() {
     private fun stopTracking() {
         if (!isTracking) return
         mainHandler.removeCallbacks(capRunnable)
-        fusedLocationClient.removeLocationUpdates(locationCallback)
+        // Round 2 fix (monitor#2): the no-fix watchdog dies with the session.
+        mainHandler.removeCallbacks(noFixRunnable)
+        // Round 2 fix (monitor#5): with the Google Play services process
+        // dead mid-session this binder call throws (DeadObjectException)
+        // and used to CRASH stopFromRemote()/onDestroy — leaving the FGS +
+        // its notification alive. Best-effort removal, like every other
+        // GMS call in this file.
+        runCatching { fusedLocationClient.removeLocationUpdates(locationCallback) }
         isTracking = false
+    }
+
+    /**
+     * Round 2 fix (monitor#2): the no-fix watchdog's publish half — one
+     * bounded best-effort write of the fused provider's cached lastLocation
+     * (same age cap, IO hop and 25 s write bound as the seed). Never
+     * throws, never touches the fix-path throttle state (dedupe happens on
+     * the Main-side [lastFallbackAtMs] stamp), never refreshes the wake
+     * lock (GPS silence must let it lapse — the v1.22.14 design).
+     */
+    private fun publishLastKnownFallback() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                val cached = fusedLocationClient.lastLocation.await()
+                if (cached == null) return@runCatching
+                val ageMs = System.currentTimeMillis() - cached.time
+                if (ageMs > SEED_MAX_AGE_MS) {
+                    Log.d(TAG, "no-fix fallback: cached fix ${ageMs / 60_000} min old — skipped")
+                    return@runCatching
+                }
+                val app = (application as SignalApp)
+                val settings = app.settingsStore.data.first()
+                val wrote = withTimeoutOrNull(25_000L) {
+                    app.firestoreRepository.updateLocation(
+                        settings.deviceId, cached.latitude, cached.longitude
+                    )
+                }
+                Log.i(
+                    TAG,
+                    "no-fix fallback published (GPS silent, cache age ${ageMs / 60_000} min, wrote=${wrote?.isSuccess})"
+                )
+            }.onFailure {
+                Log.d(TAG, "no-fix fallback skipped: ${it.message}")
+            }
+        }
     }
 
     /**
@@ -460,7 +558,12 @@ class LocationService : LifecycleService() {
                 enableVibration(false)
             }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(channel)
+            // Round 2 fix (monitor#6): a ROM NotificationManager hiccup on
+            // createNotificationChannel() used to crash onCreate — the
+            // service then never reached startForeground either, tripping
+            // the startForegroundService contract on top. The channel is a
+            // cache; a refused create keeps the previous one.
+            runCatching { nm.createNotificationChannel(channel) }
         }
     }
 

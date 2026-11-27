@@ -44,14 +44,34 @@ object PermissionAlertNotifier {
     private const val PREFS_FILE = "permission_alert_notify"
     private const val KEY_PREFIX_NOTIFIED_AT = "notifiedAt_"
 
+    // Round 2 fix (monitor#7): the scan (SharedPreferences first-load read
+    // + per-device dedupe stamps + the notification post) used to run ON
+    // THE CALLER'S THREAD — and both callers reach it from Main (the
+    // app-resume presenceTick and SenderViewModel.applyDevices' Main
+    // viewModelScope), so every resume risked the prefs disk read on Main.
+    // Same class as fbcore#14 / monitor#1. The work is best-effort and
+    // fire-and-forget, so it rides ONE background thread now — which also
+    // serializes overlapping scans (tick racing a screen refresh) so the
+    // dedupe stamps are read+written under a single thread.
+    private val scanExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "perm-alert-scan")
+    }
+
     /**
      * Scan freshly parsed device docs and notify for every NEW permission
      * alert. Never throws — a broken scan must not take down a device-list
-     * refresh or a presence tick.
+     * refresh or a presence tick. Async best-effort (see scanExecutor).
      */
     fun checkAndNotify(context: Context, devices: List<DeviceInfo>) {
         if (AppMode.KID) return
         if (devices.isEmpty()) return
+        val appCtx = context.applicationContext
+        runCatching { scanExecutor.execute { scan(appCtx, devices) } }
+            .onFailure { Log.w(TAG, "permission-alert scan dispatch failed: ${it.message}") }
+    }
+
+    /** The scan body — runs on [scanExecutor]'s thread. */
+    private fun scan(context: Context, devices: List<DeviceInfo>) {
         runCatching {
             val prefs = context.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
             val helper = com.signal.receiver.notification.NotificationHelper(
@@ -80,7 +100,10 @@ object PermissionAlertNotifier {
                     helper.showKidPermissionAlert(device.deviceName, human)
                 }
                 editor.apply()
-                Log.i(TAG, "permission alert dispatched for ${device.deviceName}: '$keys' @$atMs")
+                // Round 2 fix (monitor#8): deviceName (a user-chosen name,
+                // usually the child's) no longer goes to logcat — same PII
+                // discipline as fbcore#9's deviceId removal.
+                Log.i(TAG, "permission alert dispatched: '$keys' @$atMs")
             }
         }.onFailure {
             Log.w(TAG, "permission-alert scan failed: ${it.message}")

@@ -1,6 +1,7 @@
 package com.signal.receiver.notification
 
 import android.content.Context
+import com.signal.receiver.util.NotifBuffer
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -41,6 +42,14 @@ object NotificationReporter {
         }
 
         val entries = KidNotificationListener.Buffer.read(context)
+            .filter {
+                // Round 2 fix (monitor#9): the 48 h TTL is only enforced on
+                // buffer WRITES (append) — a phone idle for days still
+                // served its whole stale tail as a "last two days" report.
+                // Enforce the window on read too: same honesty as the
+                // write-side cutoff, no listener change needed.
+                it.ts >= System.currentTimeMillis() - NotifBuffer.NOTIF_BUFFER_TTL_MS
+            }
             .sortedByDescending { it.ts }
             .take(TOP_N)
 

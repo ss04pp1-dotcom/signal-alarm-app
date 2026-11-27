@@ -3,6 +3,8 @@ package com.signal.receiver.permission
 import android.content.Context
 import com.signal.receiver.util.AppMode
 import com.signal.receiver.util.SignalClock
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * v1.23.93 PERMISSION WATCHDOG (owner request: "kono permission off hole
@@ -262,24 +264,34 @@ object PermissionWatchdog {
      * and a stale lastPass for a different deviceId is rejected by the id
      * check — worst case a re-detected flip on the next heartbeat, which
      * is the SAFE direction (never swallow an alert).
+     *
+     * Round 2 fix (monitor#1): this pass (SharedPreferences first-load
+     * read in [diffForReport] + ~20 PackageManager/Settings binder calls)
+     * used to run on the CALLER's dispatcher — and the caller chain
+     * (registerDevice -> buildRegistrationFields) is reachable from the
+     * Main-dispatcher app-resume presenceTick, so every resume paid disk
+     * I/O on Main (same class as the fbcore#14 gate-prefs fix). Both the
+     * pass and its commit are suspend + Dispatchers.IO now; every caller
+     * already sits in a suspend context, so no call site changed.
      */
-    fun beginPass(context: Context, deviceId: String): Pass {
-        val pm = PermissionManager(context)
-        val current = fullMap(pm)
-        val verdict = diffForReport(context, deviceId, current)
-        val fields: Map<String, Any?> = when {
-            verdict.alertKeys.isNotEmpty() -> mapOf(
-                "permAlertKeys" to verdict.alertKeys.joinToString(","),
-                "permAlertAtMs" to alertStampMs(),
-            )
-            verdict.recovered -> mapOf(
-                "permAlertKeys" to "",
-                "permAlertAtMs" to alertStampMs(),
-            )
-            else -> emptyMap()
+    suspend fun beginPass(context: Context, deviceId: String): Pass =
+        withContext(Dispatchers.IO) {
+            val pm = PermissionManager(context)
+            val current = fullMap(pm)
+            val verdict = diffForReport(context, deviceId, current)
+            val fields: Map<String, Any?> = when {
+                verdict.alertKeys.isNotEmpty() -> mapOf(
+                    "permAlertKeys" to verdict.alertKeys.joinToString(","),
+                    "permAlertAtMs" to alertStampMs(),
+                )
+                verdict.recovered -> mapOf(
+                    "permAlertKeys" to "",
+                    "permAlertAtMs" to alertStampMs(),
+                )
+                else -> emptyMap()
+            }
+            Pass(deviceId, current, verdict, fields).also { lastPass = it }
         }
-        return Pass(deviceId, current, verdict, fields).also { lastPass = it }
-    }
 
     /** The outcome of one [beginPass] — data only, safe to hold. */
     data class Pass(
@@ -294,12 +306,16 @@ object PermissionWatchdog {
 
     /** Persist the pass started by the LAST [beginPass] for THIS device —
      *  call only after the device-doc write landed (direct Firestore or
-     *  the worker pairing lane). No pass / wrong device = no-op. */
-    fun commitLast(context: Context, deviceId: String) {
-        val pass = lastPass ?: return
-        if (pass.deviceId != deviceId) return
-        commitReport(context, deviceId, pass.map, pass.verdict)
-        lastPass = null
+     *  the worker pairing lane). No pass / wrong device = no-op.
+     *  Round 2 fix (monitor#1): suspend + IO hop — see [beginPass] (the
+     *  prefs read here was the same Main-thread resume-path hazard). */
+    suspend fun commitLast(context: Context, deviceId: String) {
+        withContext(Dispatchers.IO) {
+            val pass = lastPass ?: return@withContext
+            if (pass.deviceId != deviceId) return@withContext
+            commitReport(context, deviceId, pass.map, pass.verdict)
+            lastPass = null
+        }
     }
 
     @Volatile

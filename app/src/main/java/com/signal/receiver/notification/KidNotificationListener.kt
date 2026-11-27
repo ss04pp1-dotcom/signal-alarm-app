@@ -129,7 +129,12 @@ class KidNotificationListener : NotificationListenerService() {
         // v1.23.33 (audit M-60): flush any debounce-pending tail before the
         // process loses this service — bounded (~300 entries / tens of KB),
         // one encrypted atomic write at most.
-        runCatching { Buffer.flushNow(applicationContext) }
+        // Round 2 fix (monitor#10): the flush used to run SYNCHRONOUSLY on
+        // MAIN here (an encrypted disk write + Keystore op inside onDestroy
+        // — the StrictMode/ANR class). It rides the writer executor now;
+        // shutdown() drains the queued task first, so the tail still lands
+        // before the executor thread dies.
+        io.execute { runCatching { Buffer.flushNow(applicationContext) } }
         io.shutdown()
         // Audit round (high, monitor#13): onDestroy here does NOT mean the
         // binding is gone for good (the system may recreate the service),
@@ -326,6 +331,11 @@ class KidNotificationListener : NotificationListenerService() {
                 com.signal.receiver.audio.PendingAudioCrypto.ReadResult.NotEncrypted ->
                     f.readText() // legacy plaintext (pre-v1.22.3)
                 com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt ->
+                    return@runCatching emptyList()
+                // Round 2 fix (callrec handoff): transient Keystore — the
+                // buffer file stays untouched for the next flush; empty
+                // report now (same shape as corrupt, no delete here).
+                com.signal.receiver.audio.PendingAudioCrypto.ReadResult.KeyUnavailable ->
                     return@runCatching emptyList()
             }
             json.decodeFromString<Envelope>(plain).items

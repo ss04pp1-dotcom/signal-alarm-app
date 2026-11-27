@@ -131,6 +131,18 @@ object Breadcrumbs {
                 Log.w(TAG, "crumb skipped — no media key (audit F-06)")
                 return@runCatching
             }
+            // Round 2 fix (monitor#11): wipe the LEGACY PLAINTEXT trail. The
+            // F-06 seal stopped WRITING plaintext, but a doc from a
+            // pre-v1.23.46 build keeps its old `crumbs` array forever — the
+            // ciphertext-at-rest promise silently leaked by residue. The
+            // same sealed write now carries FieldValue.delete() for the
+            // legacy field (rules: a kid may touch any non-identity field of
+            // its own doc), so the plaintext copy dies the first time a
+            // sealed trail lands on top of it.
+            val fields = mutableMapOf<String, Any>("crumbsEnc" to sealed)
+            if (doc.get("crumbs") != null) {
+                fields["crumbs"] = com.google.firebase.firestore.FieldValue.delete()
+            }
             // v1.23.77 (deep-audit): same deadline on the write half — the
             // update() also holds appendMutex, so a black-holed channel
             // must not park the next tick either. Timeout = skip this tick
@@ -144,7 +156,7 @@ object Breadcrumbs {
             val wrote = withTimeoutOrNull(CRUMB_RPC_BOUND_MS) {
                 fs.collection(Constants.FS_COLLECTION_DEVICES)
                     .document(deviceId)
-                    .update("crumbsEnc", sealed)
+                    .update(fields)
                     .await()
                 true
             }
@@ -196,9 +208,8 @@ object Breadcrumbs {
         out
     }.getOrDefault(emptyList())
 
-    /** Wire format of one crumb inside the device doc. */
-    private fun crumbToMap(c: com.signal.receiver.model.DeviceInfo.Crumb): Map<String, Any> =
-        mapOf("lat" to c.lat, "lng" to c.lng, "ts" to c.ts)
+    // Round 2 fix (monitor#12): the dead private crumbToMap() (unused since
+    // the F-06 seal — encodeCrumbsEnc writes the JSON wire form) is removed.
 
     /** Parse the raw `crumbs` array of a device doc (both sides use this).
      *  Returns [com.signal.receiver.model.DeviceInfo.Crumb] rows so the kid

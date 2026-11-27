@@ -28,7 +28,11 @@ class PermissionManager(private val context: Context) {
     // --- Overlay (Display over other apps) ---
     fun hasOverlayPermission(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
-        return Settings.canDrawOverlays(context)
+        // Round 2 fix (monitor#4): settings-provider read — a ROM hiccup
+        // used to propagate out of the watchdog's every-heartbeat fullMap
+        // and kill the whole registration write (presence lane). Present-
+        // false on failure, like the null-service fallbacks in this file.
+        return runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
     }
 
     fun launchOverlaySettings() {
@@ -127,7 +131,9 @@ class PermissionManager(private val context: Context) {
     fun canUseFullScreenIntent(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
         val nm = context.getSystemService<NotificationManager>() ?: return false
-        return nm.canUseFullScreenIntent()
+        // Round 2 fix (monitor#4): unwrapped NotificationManager binder call
+        // inside the every-heartbeat watchdog pass — see hasOverlayPermission.
+        return runCatching { nm.canUseFullScreenIntent() }.getOrDefault(false)
     }
 
     fun openFullScreenIntentSettings() {
@@ -144,7 +150,9 @@ class PermissionManager(private val context: Context) {
     fun hasDndAccess(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
         val nm = context.getSystemService<NotificationManager>() ?: return false
-        return nm.isNotificationPolicyAccessGranted
+        // Round 2 fix (monitor#4): unwrapped NotificationManager binder call
+        // inside the every-heartbeat watchdog pass — see hasOverlayPermission.
+        return runCatching { nm.isNotificationPolicyAccessGranted }.getOrDefault(false)
     }
 
     fun openDndSettings() {
@@ -160,7 +168,10 @@ class PermissionManager(private val context: Context) {
     fun isBatteryOptimizationExempt(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
         val pm = context.getSystemService<PowerManager>() ?: return false
-        return pm.isIgnoringBatteryOptimizations(context.packageName)
+        // Round 2 fix (monitor#4): unwrapped PowerManager binder call inside
+        // the every-heartbeat watchdog pass — see hasOverlayPermission.
+        return runCatching { pm.isIgnoringBatteryOptimizations(context.packageName) }
+            .getOrDefault(false)
     }
 
     fun requestBatteryOptimizationExemption() {
@@ -369,9 +380,13 @@ class PermissionManager(private val context: Context) {
     fun isDeviceAdminEnabled(): Boolean {
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE)
             as? android.app.admin.DevicePolicyManager ?: return false
-        return dpm.isAdminActive(
-            ComponentName(context, com.signal.receiver.admin.SecurityAdminReceiver::class.java)
-        )
+        // Round 2 fix (monitor#4): unwrapped DevicePolicyManager binder call
+        // inside the every-heartbeat watchdog pass — see hasOverlayPermission.
+        return runCatching {
+            dpm.isAdminActive(
+                ComponentName(context, com.signal.receiver.admin.SecurityAdminReceiver::class.java)
+            )
+        }.getOrDefault(false)
     }
 
     /** Opens the system "activate device admin" confirmation dialog. The user
@@ -451,7 +466,9 @@ class PermissionManager(private val context: Context) {
     fun canScheduleExactAlarms(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
         val am = context.getSystemService<android.app.AlarmManager>() ?: return false
-        return am.canScheduleExactAlarms()
+        // Round 2 fix (monitor#4): unwrapped AlarmManager binder call inside
+        // the every-heartbeat watchdog pass — see hasOverlayPermission.
+        return runCatching { am.canScheduleExactAlarms() }.getOrDefault(false)
     }
 
     /**
