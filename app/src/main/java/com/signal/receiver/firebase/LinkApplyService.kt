@@ -23,6 +23,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -42,7 +43,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  *  that never turns "linked", no matter how many times they re-send.
  *
  * THE FIX:
- *  The whole decrypt -> sign-in (with retries) -> mark-linked -> delete tail
+ *  The whole decrypt -> sign-in (with retries) -> delete -> mark-linked tail
  *  now runs inside THIS short-lived foreground service:
  *    • foregroundServiceType=dataSync (install-time permission only, no
  *      runtime gate — the phone is unlinked, nobody can tap anything);
@@ -123,8 +124,15 @@ class LinkApplyService : Service() {
                 // caller (PairLinkClient) forwards it to the Worker's
                 // /api/pair/report so the owner sees "link_apply_crash"
                 // instead of an eternal "Account sent…".
-                AccountLinker.lastFailureReason = "apply_crash"
-                Log.e(TAG, "link apply crashed: ${t.message}")
+                // Round 2 fix (pairing#4): a CancellationException here is
+                // routine teardown (onDestroy's cancel), not a crash — it
+                // used to stamp apply_crash anyway, and the poller forwarded
+                // a FALSE crash reason to the worker for a normal service
+                // reap. Real crashes keep the honest code.
+                if (t !is kotlinx.coroutines.CancellationException) {
+                    AccountLinker.lastFailureReason = "apply_crash"
+                    Log.e(TAG, "link apply crashed: ${t.message}")
+                }
             } finally {
                 complete(signalId, ok)
                 stopSelfClean()
@@ -264,8 +272,15 @@ class LinkApplyService : Service() {
                     false
                 }
                 if (!started) {
+                    // Round 2 fix (pairing#5): the inline fallback used to run
+                    // the apply on the CALLER's dispatcher. Every current
+                    // caller is IO/Default, but nothing guaranteed it — and
+                    // the apply is file I/O + RSA + sign-in network. Pinned
+                    // to IO like the service path (serviceScope = IO).
                     val ok = runCatching {
-                        AccountLinker.applyLinkPayload(app, signalId, payloadB64)
+                        withContext(Dispatchers.IO) {
+                            AccountLinker.applyLinkPayload(app, signalId, payloadB64)
+                        }
                     }.getOrDefault(false)
                     pending.remove(signalId)
                     ok

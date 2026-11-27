@@ -8,16 +8,19 @@ import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.storage.SettingsStore
 import com.signal.receiver.util.Constants
 import com.signal.receiver.util.Extensions
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Manages the FCM registration token: get it, persist it locally, push it to
- * Firestore (under devices/{deviceId}) so the Cloud Function can address this
- * device by deviceId.
+ * Firestore (under devices/{deviceId}) so the push backends (the Worker's
+ * devices mirror + /api/send — Round 2 fix, fbcore#12: this line still named
+ * the long-gone Cloud Function) can address this device by deviceId.
  *
  * FCM token lifecycle (v1.22.23 audit rewrite):
  *  - The old raw-TCP probe to mtalk.google.com:5228 is GONE — FCM token
@@ -26,8 +29,13 @@ import kotlinx.coroutines.withTimeoutOrNull
  *    that filter 5228 while 443 is wide open) and permanently sentenced
  *    real phones to the dead "direct_" placeholder = late or no push.
  *  - On physical devices with Play Services available, the real token is
- *    fetched directly with a 10 s ceiling; any failure simply retries on
- *    the next presence tick (~15 min), as before.
+ *    fetched directly with a 10 s ceiling. A phone that has NO real token
+ *    yet (blank / "direct_" placeholder) retries on every presence tick
+ *    (~15 min), as before; a HEALTHY cached token's rotation re-check is
+ *    throttled to once per REAL_TOKEN_RECHECK_MS (6 h, v1.23.77 A-4).
+ *    (Round 2 fix, fbcore#13: this bullet still claimed every failure
+ *    retries on the next tick — a failed re-verify of a healthy token
+ *    also waits out the 6 h stamp gate.)
  *  - True emulators (goldfish/ranchu/vbox fingerprints only — NOT
  *    "test-keys", which countless budget MediaTek/Unisoc phones and
  *    custom ROMs carry on RELEASE builds) quietly stay on the placeholder.
@@ -131,8 +139,15 @@ class FcmTokenRegistrar(
         // re-verify also waits out the 6 h — failure keeps the cached
         // value per STO-05, and the placeholder path is unaffected because
         // needsRealToken bypasses the stamp gate entirely.
+        // Round 2 fix (fbcore#14): the gate stamp is read on Dispatchers.IO —
+        // ensureRegistered also runs on Main (the app-resume presenceTick
+        // path rides MainActivity's lifecycleScope), and a SharedPreferences
+        // first-load read is disk I/O (StrictMode violation / ANR class).
+        val lastRealCheckAt = withContext(Dispatchers.IO) {
+            gatePrefs.getLong(KEY_LAST_REAL_TOKEN_CHECK_AT, 0L)
+        }
         val realRecheckDue = canFetchReal &&
-            System.currentTimeMillis() - gatePrefs.getLong(KEY_LAST_REAL_TOKEN_CHECK_AT, 0L) >=
+            System.currentTimeMillis() - lastRealCheckAt >=
             REAL_TOKEN_RECHECK_MS
 
         if (needsRealToken || realRecheckDue) {
@@ -147,9 +162,16 @@ class FcmTokenRegistrar(
                 // or timed-out re-verify of a healthy cached token also
                 // waits out REAL_TOKEN_RECHECK_MS instead of stretching
                 // every tick.
-                gatePrefs.edit()
-                    .putLong(KEY_LAST_REAL_TOKEN_CHECK_AT, System.currentTimeMillis())
-                    .commit()
+                // Round 2 fix (fbcore#14): the stamp write rides Dispatchers.IO
+                // too (same Main-thread caller class as the read above);
+                // commit() stays synchronous ON that IO thread, so the A-4
+                // ordering guarantee (stamp on disk BEFORE the fetch starts)
+                // is preserved unchanged.
+                withContext(Dispatchers.IO) {
+                    gatePrefs.edit()
+                        .putLong(KEY_LAST_REAL_TOKEN_CHECK_AT, System.currentTimeMillis())
+                        .commit()
+                }
                 try {
                     val t = withTimeoutOrNull(10_000L) { fcm.token.await() }
                     if (!t.isNullOrBlank()) {

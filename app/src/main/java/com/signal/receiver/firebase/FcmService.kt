@@ -18,14 +18,16 @@ import kotlinx.coroutines.launch
 
 /**
  * Firebase Cloud Messaging entry point. Receives high-priority data messages
- * sent by the Cloud Function when a new signal is written to Firestore.
+ * sent by the Worker (/api/signal/put or /api/send) when a new signal lands
+ * (Round 2 fix, fbcore#12: this header still credited the long-gone Cloud
+ * Function — the Worker and its Vercel twin are the push backends now).
  *
  * CRITICAL: This service is instantiated by the system, NOT by us. It runs on
  * the main thread; all real work must happen on a coroutine scope.
  *
  * The payload keys (signalId, type, title, message, sender, ts) are defined
- * in [Constants] under the FCM_KEY_* prefix. The Cloud Function must use the
- * same keys.
+ * in [Constants] under the FCM_KEY_* prefix. The sending backend must use
+ * the same keys.
  *
  * Behaviour:
  *  - Parse the data payload defensively. Any malformed payload is dropped

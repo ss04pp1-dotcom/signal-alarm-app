@@ -295,10 +295,13 @@ object SignalsListener {
             if (served != null) {
                 pendingSinceMs = served.newestAtMs
                 if (served.signals.isNotEmpty()) {
+                    // Round 2 fix (fbcore#9): no deviceId in the log line —
+                    // it is a stable androidId-derived device identifier the
+                    // v1.19.11 rule keeps out of logcat; the count is the
+                    // diagnostic that matters here.
                     Log.i(
                         TAG,
-                        "reconcile: bridge served ${served.signals.size} " +
-                            "command(s) for $deviceId"
+                        "reconcile: bridge served ${served.signals.size} command(s)",
                     )
                     for (p in served.signals) {
                         dispatchFromCatchUp(
@@ -516,7 +519,9 @@ object SignalsListener {
         ""
     }
 
-    /** Firestore document -> [Signal] (mirrors the Cloud Function payload). */
+    /** Firestore document -> [Signal] (mirrors the push payload's
+     *  FCM_KEY_* shapes — sent by the Worker since v1.23.82; Round 2 fix,
+     *  fbcore#12: still named the Cloud Function). */
     private fun parse(signalId: String, data: Map<String, Any?>): Signal? {
         val type = SignalType.fromWire(data[Constants.FS_FIELD_TYPE] as? String) ?: run {
             Log.w(TAG, "Fallback signal $signalId has unknown type — ignored")

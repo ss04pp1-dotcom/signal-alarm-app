@@ -7,6 +7,7 @@ import com.signal.receiver.util.AppMode
 import com.signal.receiver.util.Constants
 import com.google.firebase.appcheck.FirebaseAppCheck
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -69,7 +70,13 @@ class PairingGate(
         // session alive indefinitely — the shared account's credentials are
         // never needed again on this phone.
         auth.signInWithCustomToken(token).await()
-        settingsStore.setPaired(true)
+        // Round 2 fix (pairing#9): NonCancellable persistence (the same
+        // doctrine as both sign-in tails in FirebaseAuthGate) — the presence
+        // tick's ~55 s ceiling can cancel this coroutine right after the
+        // swap landed, leaving paired=false while the session already holds
+        // the kid claims; the next tick then burns a full re-pair round
+        // trip for nothing.
+        withContext(NonCancellable) { settingsStore.setPaired(true) }
         Log.i(TAG, "kid session paired (role:kid, did=$deviceId)")
         true
     }

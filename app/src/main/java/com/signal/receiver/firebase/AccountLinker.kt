@@ -177,6 +177,15 @@ object AccountLinker {
                         cachedPublicKeyB64 = null
                         // fall through to the fresh-generation path below
                     }
+                    // Round 2 fix (callrec handoff): TRANSIENT Keystore
+                    // refusal — the sealed private key is FINE. Non-local
+                    // null return (no delete, NO fresh-keypair regeneration —
+                    // regenerating on a blip would orphan a good key); the
+                    // next registration reads the file normally again.
+                    com.signal.receiver.audio.PendingAudioCrypto.ReadResult.KeyUnavailable -> {
+                        Log.w(TAG, "Keystore busy — link key read deferred to next pass")
+                        return null
+                    }
                 }
                 if (pk8 != null) {
                     // v1.23.57 (full audit F-8): an unreadable key falls
@@ -363,8 +372,12 @@ object AccountLinker {
      *    freshly installed kid phone under the LOCKED rules, which cannot
      *    read the signal doc but still holds the RSA private key.
      * The payload is the same base64 RSA-OAEP ciphertext either way. Every
-     * failure path clears the doc's payload (and marks it failed) so
-     * credentials never linger in the database — even as ciphertext.
+     * failure path clears the doc's payload so credentials never linger in
+     * the database — even as ciphertext. (Round 2 fix pairing#7, kdoc
+     * honesty: the FAILED status itself is stamped by the callers —
+     * SignalHandler's account_link branch on the direct path, the Worker's
+     * /api/pair/report on the poll path; clearSignalPayload only wipes the
+     * payload field.)
      */
     suspend fun applyLinkPayload(app: SignalApp, signalId: String, payloadB64: String): Boolean {
         val context = app.applicationContext
@@ -420,15 +433,19 @@ object AccountLinker {
             repo.clearSignalPayload(signalId)
             return false
         }
-        // 3. Success: mark this device linked (fast feedback for the owner's
-        //    Manage-devices list; the next heartbeat re-confirms it anyway)
-        //    under the ACCOUNT session this phone now holds.
-        //    v1.23.73 (audit FB-02): CancellationException is RETHROWN — the
-        //    per-step runCatching used to swallow it (a ROM kill cancelling
-        //    this coroutine mid-apply left a zombie that kept "succeeding"
-        //    through the remaining steps with cancellation ignored).
-        runCatching { repo.markDeviceLinked(creds.first) }
-            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+        // Round 2 fix (pairing#6): the DELETE now also runs BEFORE
+        //    markDeviceLinked. The old order armed the worker's pairing gate
+        //    (/api/pair/token refuses a device with accountLinked !== true,
+        //    so no session swap was possible yet) and THEN wrote
+        //    accountLinked=true while the credential doc still existed — a
+        //    racing presence tick could pair + swap the session to the kid
+        //    custom token inside the markLinked→delete window, and the
+        //    kid-claims delete (and its payload-wipe fallback) is
+        //    PERMISSION_DENIED by the rules (audit #1's exact verdict) —
+        //    the ciphertext doc then sat for its 24 h TTL. Deleting first
+        //    keeps every write inside the account-session-only window;
+        //    markDeviceLinked (self-healed by every heartbeat registration)
+        //    follows.
         // v1.23.70 (audit #1 — CRITICAL): DELETE the credential doc FIRST,
         //    while this phone still holds the shared ACCOUNT session.
         //    The old order called presenceTick() before the delete — and on
@@ -455,6 +472,15 @@ object AccountLinker {
             }
             d
         }
+        // 3. Success: mark this device linked (fast feedback for the owner's
+        //    Manage-devices list; the next heartbeat re-confirms it anyway)
+        //    under the ACCOUNT session this phone now holds.
+        //    v1.23.73 (audit FB-02): CancellationException is RETHROWN — the
+        //    per-step runCatching used to swallow it (a ROM kill cancelling
+        //    this coroutine mid-apply left a zombie that kept "succeeding"
+        //    through the remaining steps with cancellation ignored).
+        runCatching { repo.markDeviceLinked(creds.first) }
+            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
         // v1.21.1 (rollout sequencing): this phone now holds the shared
         // ACCOUNT session again. If it had already paired as a kid — e.g. it
         // swapped its anonymous pre-link session before this link arrived,
@@ -503,6 +529,11 @@ object AccountLinker {
                 file.readBytes() // legacy plaintext (pre-v1.22.3)
             com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt ->
                 return null // real failure — never fall through to ciphertext
+            // Round 2 fix (callrec handoff): transient Keystore — defer to
+            // the next apply attempt (the failed-apply heal retries; the
+            // sealed key file stays).
+            com.signal.receiver.audio.PendingAudioCrypto.ReadResult.KeyUnavailable ->
+                return null
         }
         // v1.23.57 (full audit F-8): null = unreadable key (corrupt /
         // non-CRT provider) — an honest failed decrypt, not a crash.
@@ -535,8 +566,17 @@ object AccountLinker {
         ) {
             is com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Decrypted -> r.bytes
             com.signal.receiver.audio.PendingAudioCrypto.ReadResult.NotEncrypted ->
-                file.readBytes() // legacy plaintext (pre-v1.22.3)
+                // Round 2 fix (pairing#8): the legacy plaintext read is the
+                // one unguarded I/O in this function — an IOException here
+                // escaped despite the "null on any failure" contract, and
+                // the set_password handler then reported a crash instead of
+                // password_decrypt_failed.
+                runCatching { file.readBytes() }.getOrNull() ?: return null
             com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt ->
+                return null
+            // Round 2 fix (callrec handoff): transient Keystore — defer to
+            // the next set_password attempt; the sealed key file stays.
+            com.signal.receiver.audio.PendingAudioCrypto.ReadResult.KeyUnavailable ->
                 return null
         }
         // v1.23.57 (full audit F-8): null = unreadable key (corrupt /

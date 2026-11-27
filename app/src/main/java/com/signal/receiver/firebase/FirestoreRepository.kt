@@ -46,7 +46,10 @@ import com.signal.receiver.util.LiveStream
  *
  * What's NOT here:
  *  - Authentication. FirebaseAuthGate handles sign-in.
- *  - Sending FCM. The Cloud Function handles FCM dispatch.
+ *  - Sending FCM. The Worker's /api/signal/put + /api/send twins handle
+ *    FCM dispatch. (Round 2 fix, fbcore#12: this line still credited the
+ *    long-gone Cloud Function — the push backends behind triggerPushBackend
+ *    are the Cloudflare Worker and its Vercel twin.)
  *  - Realtime listener. FCM is the reliable wake-up path; Firestore listeners
  *    are for foreground history viewing only.
  */
@@ -249,7 +252,17 @@ class FirestoreRepository(
         // cannot be buffered is LOGGED (a doc observer emits single-digit
         // events; an overflow means the collector is stuck, and silence
         // there hides exactly that).
-        var reg: com.google.firebase.firestore.ListenerRegistration? = null
+        // Round 2 fix (fbcore#1): an AtomicReference, not a captured plain
+        // var — awaitClose's detach can run on a different thread than the
+        // supervised re-attach loop, and the old captured var had neither a
+        // visibility guarantee nor coverage for a cancellation landing
+        // between addSnapshotListener and the reg assignment (the listener
+        // then leaked: awaitClose removed only the STALE attach while the
+        // fresh one kept firing into a closed channel, logging "value
+        // dropped — buffer full" forever).
+        val reg = java.util.concurrent.atomic.AtomicReference<
+            com.google.firebase.firestore.ListenerRegistration?
+            >(null)
         launch {
             // v1.23.51 (SNR-5): an AtomicInteger — the old plain Int was
             // reset (attempts = 0) on the Firestore listener thread and
@@ -281,10 +294,20 @@ class FirestoreRepository(
                         }
                     }
                 }
-                reg = r
-                died.await() // parks until an error kills THIS attach
-                r.remove()
-                if (reg === r) reg = null
+                reg.set(r)
+                try {
+                    died.await() // parks until an error kills THIS attach
+                } finally {
+                    // Round 2 fix (fbcore#1): r.remove() on EVERY exit path.
+                    // The old shape only removed AFTER a normal died-await
+                    // resume — an external cancellation (collector gone)
+                    // unwound the coroutine straight out of await() and the
+                    // attach survived until the awaitClose race above missed
+                    // it. remove() is idempotent, so the double-remove with
+                    // awaitClose below is harmless.
+                    runCatching { r.remove() }
+                }
+                if (reg.get() === r) reg.set(null)
                 val n = attempts.incrementAndGet()
                 if (n < 6 && !isClosedForSend) {
                     delay(500L shl n) // 1 s, 2 s, 4 s, 8 s, 16 s
@@ -295,7 +318,7 @@ class FirestoreRepository(
                 close()
             }
         }
-        awaitClose { runCatching { reg?.remove() } }
+        awaitClose { runCatching { reg.get()?.remove() } }
     }
 
         
@@ -1560,7 +1583,7 @@ class FirestoreRepository(
             status to reason
         }
 
-    suspend fun updateSignalAudio(signalId: String, audioBase64: String): Result<Unit> = runCatching {
+    suspend fun updateSignalAudio(signalId: String, audioBase64: String): Result<Unit> {
         // No isOnline guard: with Firestore offline persistence the write is
         // queued on disk and auto-synced the moment the network returns — this
         // is exactly the "record now, send when online" behavior we want.
@@ -1570,11 +1593,26 @@ class FirestoreRepository(
         // and the owner's app deletes the field right after receiving it.
         // v1.23.46 (audit F-01): bounded wait for a real key first — closes
         // the enc1 weak-write window without losing the capture.
-        PayloadCrypto.awaitRealKey()
-        val plain = Base64.decode(audioBase64, Base64.DEFAULT)
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update("audioBase64", PayloadCrypto.encryptToPayload(plain), "status", "delivered")
-            .await()
+        // Round 2 fix (fbcore#2): the write itself is bounded at the SOURCE
+        // now (the updateSignalPhotoBounded doctrine) — every caller wraps
+        // it in 60 s today, but this was the LAST unbounded kid-side media
+        // .await() on a path whose ViaBridge twin exists; a future caller
+        // that forgets the wrap would reintroduce the F-13 stall disease.
+        // 60 s matches every existing caller's outer ceiling; caller
+        // cancellation is rethrown (the R-4 rule).
+        val payload = try {
+            PayloadCrypto.awaitRealKey()
+            PayloadCrypto.encryptToPayload(Base64.decode(audioBase64, Base64.DEFAULT))
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            return Result.failure(t)
+        }
+        return boundedSignalWrite(60_000L) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update("audioBase64", payload, "status", "delivered")
+                .await()
+        }
     }
 
     /**
@@ -1814,13 +1852,20 @@ class FirestoreRepository(
         signalId: String,
         frontError: String?,
         backError: String?,
-    ): Result<Unit> = runCatching {
+    ): Result<Unit> {
         val updates = mutableMapOf<String, Any>("photoSetComplete" to true)
         frontError?.let { updates["frontPhotoError"] = it }
         backError?.let { updates["backPhotoError"] = it }
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update(updates)
-            .await()
+        // Round 2 fix (fbcore#3): bounded at the SOURCE (the F-3/FR-12
+        // doctrine) — this is the photo marker the ViaBridge twin below
+        // exists for, yet the direct write stayed a bare .await(); the
+        // CameraService caller wraps it in 8 s today, but the bound lives
+        // with the write now, exactly like every sibling report write.
+        return boundedSignalWrite(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update(updates)
+                .await()
+        }
     }
 
     /**
@@ -2419,7 +2464,23 @@ class FirestoreRepository(
      *  download, but this path only runs when the count is gone. Batches of
      *  400 keep WriteBatch under the 500-op ceiling. */
     suspend fun deleteAllLiveChunks(streamSignalId: String, chunkCount: Int? = null) {
+        // Round 2 fix (fbcore#16): the stream ENDED — drop its sticky
+        // bridge-lane entry so the next stream re-proves the direct path
+        // once. Before, the id sat in liveBridgeLaneStreams until 64
+        // entries piled up and the set cleared wholesale: a long-lived
+        // process whose channel had died once kept EVERY later stream on
+        // the HTTPS bridge forever, even after Firestore came back.
+        // Healthy case pays nothing (direct write succeeds instantly);
+        // dead-channel case pays one 20 s probe per stream — negligible
+        // next to a multi-minute stream, and it is the recovery path.
+        liveBridgeLaneStreams.remove(streamSignalId)
         runCatching {
+            // Round 2 fix (fbcore#15): every RPC in this sweep is bounded now
+            // (the F-13/FR-12 doctrine) — callers run it in teardown/finally
+            // coroutines (FileService / LiveStreamService) with no outer
+            // ceiling, so a stalled channel parked stream teardown forever;
+            // a timeout aborts the best-effort sweep (logged below), the
+            // next stream's sweep + the TTL cron collect the rest.
             if (chunkCount != null && chunkCount > 0) {
                 var batch = fs.batch()
                 var ops = 0
@@ -2429,12 +2490,12 @@ class FirestoreRepository(
                             .document("${streamSignalId}__c$i")
                     )
                     if (++ops == 400) {
-                        batch.commit().await()
+                        withTimeout(20_000L) { batch.commit().await() }
                         batch = fs.batch()
                         ops = 0
                     }
                 }
-                if (ops > 0) batch.commit().await()
+                if (ops > 0) withTimeout(20_000L) { batch.commit().await() }
             } else {
                 // v1.22.24 (audit Phase 2): under the kid-aware-6 rules a
                 // KID session may LIST signals only when the query filters
@@ -2455,10 +2516,17 @@ class FirestoreRepository(
                         q = q.whereEqualTo("did", myDid)
                     }
                 }
-                q.get()
-                    .await()
+                withTimeout(SIGNAL_RPC_BOUND_MS) { q.get().await() }
                     .documents
-                    .forEach { doc -> runCatching { doc.reference.delete().await() } }
+                    .forEach { doc ->
+                        // Round 2 fix (fbcore#15): a stalled per-doc delete
+                        // aborts the sweep instead of grinding one hang per
+                        // leftover doc; a FAST delete error keeps the old
+                        // swallow-and-continue shape.
+                        withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) {
+                            runCatching { doc.reference.delete().await() }
+                        } ?: return@runCatching
+                    }
             }
         }.onFailure { Log.w("FirestoreRepository", "deleteAllLiveChunks failed: ${it.message}") }
     }
@@ -2491,12 +2559,21 @@ class FirestoreRepository(
     ) {
         if (myDid.isBlank()) return
         runCatching {
-            fs.collection(Constants.FS_COLLECTION_SIGNALS)
-                .whereEqualTo("did", myDid)
-                .whereEqualTo("type", "live_chunk")
-                .limit(limit)
-                .get()
-                .await()
+            // Round 2 fix (fbcore#15): bounded (the F-13 doctrine) — this
+            // sweep runs at the START of every new stream
+            // (LiveStreamService.runStream), so a stalled channel parked the
+            // stream setup coroutine forever. Same shape as
+            // deleteAllLiveChunks: a stalled RPC aborts the best-effort
+            // sweep (logged below); the next stream's sweep + the 26 h cron
+            // collect the rest.
+            withTimeout(SIGNAL_RPC_BOUND_MS) {
+                fs.collection(Constants.FS_COLLECTION_SIGNALS)
+                    .whereEqualTo("did", myDid)
+                    .whereEqualTo("type", "live_chunk")
+                    .limit(limit)
+                    .get()
+                    .await()
+            }
                 .documents
                 .forEach { doc ->
                     // Belt-and-suspenders: never touch the CURRENT stream's
@@ -2505,7 +2582,9 @@ class FirestoreRepository(
                     if (excludeStreamId != null &&
                         doc.id.startsWith("${excludeStreamId}__c")
                     ) return@forEach
-                    runCatching { doc.reference.delete().await() }
+                    withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) {
+                        runCatching { doc.reference.delete().await() }
+                    } ?: return@runCatching
                 }
         }.onFailure { Log.w("FirestoreRepository", "sweepOrphanLiveChunks failed: ${it.message}") }
     }
@@ -2805,18 +2884,36 @@ class FirestoreRepository(
         // write this report as legacy enc1 (static APK key = obfuscation
         // only). The wait is OUTSIDE the 20 s write bound on purpose.
         PayloadCrypto.awaitRealKey()
-        return boundedSignalWrite(20_000L) {
-            // Same privacy envelope as audio/photos: AES-GCM before the cloud —
-            // a hacked database reveals only ciphertext, and the owner's app
-            // deletes the field right after receiving it.
+        // Same privacy envelope as audio/photos: AES-GCM before the cloud —
+        // a hacked database reveals only ciphertext, and the owner's app
+        // deletes the field right after receiving it.
+        val payload = PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8))
+        val direct = boundedSignalWrite(20_000L) {
             fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
                 .update(
                     "usageReport",
-                    PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8)),
+                    payload,
                     "status", "delivered",
                 )
                 .await()
         }
+        if (direct.isSuccess) return direct
+        // Round 2 fix (fbcore#5): the BRIDGE LANE the sibling reports already
+        // had — fileList/fileDone/photos/audio/screenshot all fall to the
+        // Worker's /api/sig-bridge/write on a dead direct channel (the
+        // Worker's SIG_BRIDGE_STR schema has always accepted usageReport),
+        // but usage/calls/notif were the last report family with NO fallback:
+        // on the BD-NAT-stalled kid (the permanent field state) an honest
+        // report died as usage_upload_failed while the bridge sat idle.
+        // Same direct-then-bridge shape as updateSignalFileListResilient.
+        Log.w(
+            "FirestoreRepository",
+            "usageReport direct write stalled for $signalId — trying the HTTPS bridge (fbcore#5)",
+        )
+        return SignalBridgeClient.writeSignal(
+            SignalApp.get(), signalId,
+            mapOf("usageReport" to payload, "status" to "delivered"),
+        )
     }
 
     /**
@@ -2900,18 +2997,29 @@ class FirestoreRepository(
         // Audit round (high, spine#3): bounded key wait — see
         // updateSignalUsage. Never a legacy enc1 report write.
         PayloadCrypto.awaitRealKey()
-        return boundedSignalWrite(20_000L) {
-            // Same privacy envelope as audio/photos/usage: AES-GCM before the
-            // cloud — a hacked database reveals only ciphertext, and the owner's
-            // app deletes the field right after receiving it.
+        // Same privacy envelope as audio/photos/usage: AES-GCM before the
+        // cloud — a hacked database reveals only ciphertext, and the owner's
+        // app deletes the field right after receiving it.
+        val payload = PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8))
+        val direct = boundedSignalWrite(20_000L) {
             fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
                 .update(
                     "callsReport",
-                    PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8)),
+                    payload,
                     "status", "delivered",
                 )
                 .await()
         }
+        if (direct.isSuccess) return direct
+        // Round 2 fix (fbcore#5): the bridge lane — see updateSignalUsage.
+        Log.w(
+            "FirestoreRepository",
+            "callsReport direct write stalled for $signalId — trying the HTTPS bridge (fbcore#5)",
+        )
+        return SignalBridgeClient.writeSignal(
+            SignalApp.get(), signalId,
+            mapOf("callsReport" to payload, "status" to "delivered"),
+        )
     }
 
     fun observeSignalCalls(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
@@ -2932,17 +3040,28 @@ class FirestoreRepository(
         // Audit round (high, spine#3): bounded key wait — see
         // updateSignalUsage. Never a legacy enc1 report write.
         PayloadCrypto.awaitRealKey()
-        return boundedSignalWrite(20_000L) {
-            // Same privacy envelope: encrypted before the cloud, wiped by the
-            // owner's app right after it receives + displays the report.
+        // Same privacy envelope: encrypted before the cloud, wiped by the
+        // owner's app right after it receives + displays the report.
+        val payload = PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8))
+        val direct = boundedSignalWrite(20_000L) {
             fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
                 .update(
                     "notifReport",
-                    PayloadCrypto.encryptToPayload(reportJson.toByteArray(Charsets.UTF_8)),
+                    payload,
                     "status", "delivered",
                 )
                 .await()
         }
+        if (direct.isSuccess) return direct
+        // Round 2 fix (fbcore#5): the bridge lane — see updateSignalUsage.
+        Log.w(
+            "FirestoreRepository",
+            "notifReport direct write stalled for $signalId — trying the HTTPS bridge (fbcore#5)",
+        )
+        return SignalBridgeClient.writeSignal(
+            SignalApp.get(), signalId,
+            mapOf("notifReport" to payload, "status" to "delivered"),
+        )
     }
 
     fun observeSignalNotif(signalId: String): kotlinx.coroutines.flow.Flow<String?> =
@@ -3041,17 +3160,24 @@ class FirestoreRepository(
      * Kid side: download completion marker (name + size + chunk count),
      * written ONLY after every chunk doc is already in Firestore.
      */
-    suspend fun updateSignalFileDone(signalId: String, doneJson: String): Result<Unit> = runCatching {
+    suspend fun updateSignalFileDone(signalId: String, doneJson: String): Result<Unit> {
         // Audit round (high, spine#3): bounded key wait BEFORE encrypting
         // — never a legacy enc1 done-marker.
         PayloadCrypto.awaitRealKey()
-        fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
-            .update(
-                "fileDone",
-                PayloadCrypto.encryptToPayload(doneJson.toByteArray(Charsets.UTF_8)),
-                "status", "delivered",
-            )
-            .await()
+        // Round 2 fix (fbcore#4): the 20 s SOURCE bound its fileList twin
+        // (v1.23.76 FR-12) already had — the twins were asymmetric (fileList
+        // double-bounded, fileDone a bare .await() behind only the Resilient
+        // wrapper's outer ceiling). Same discipline, same 20 s, so the pair
+        // can never drift apart again.
+        return boundedSignalWrite(20_000L) {
+            fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
+                .update(
+                    "fileDone",
+                    PayloadCrypto.encryptToPayload(doneJson.toByteArray(Charsets.UTF_8)),
+                    "status", "delivered",
+                )
+                .await()
+        }
     }
 
     /**
@@ -3423,8 +3549,15 @@ class FirestoreRepository(
      * caller then keeps its local flag.
      */
     suspend fun readDeviceCamBlockedOn(deviceId: String): Boolean? = runCatching {
-        fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
-            .get().await().getBoolean("camBlockedOn")
+        // Round 2 fix (fbcore#7): bounded like its readDevicePowerCfg sibling
+        // (v1.23.73 FB-03) — SecurityAdmin.ensureCameraBlock reads this on
+        // EVERY presence tick with NO caller-side ceiling, so a stalled
+        // channel parked the whole tick chain (the F-1 disease). Null on
+        // timeout = the caller's documented "keep the local flag" path.
+        withTimeoutOrNull(SIGNAL_RPC_BOUND_MS) {
+            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                .get().await().getBoolean("camBlockedOn")
+        }
     }.getOrNull()
 
     // =========================================================================
@@ -3477,11 +3610,23 @@ class FirestoreRepository(
             if (streak != null) put("lastUnlockStreak", streak.coerceIn(0, 999))
         }
         if (fields.isEmpty()) return
+        // Round 2 fix (fbcore#8): bounded (the F-3 discipline) — the watch-login
+        // telemetry write rode a bare .await() inside SecurityAdmin's appScope
+        // launch, so a stalled channel parked one coroutine per unlock event
+        // forever. The markSignalStopped rethrow rule keeps EXTERNAL
+        // cancellation honest while the deadline itself lands as a logged skip.
         runCatching {
-            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
-                .set(fields, com.google.firebase.firestore.SetOptions.merge())
-                .await()
-        }.onFailure { Log.w(TAG, "unlock state merge failed: ${it.message}") }
+            withTimeout(SIGNAL_RPC_BOUND_MS) {
+                fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                    .set(fields, com.google.firebase.firestore.SetOptions.merge())
+                    .await()
+            }
+        }.onFailure { t ->
+            if (t is kotlinx.coroutines.CancellationException &&
+                t !is kotlinx.coroutines.TimeoutCancellationException
+            ) throw t
+            Log.w(TAG, "unlock state merge failed: ${t.message}")
+        }
     }
 
     /**
@@ -3506,11 +3651,23 @@ class FirestoreRepository(
                 "powerErrAt" to System.currentTimeMillis(),
             )
         }
+        // Round 2 fix (fbcore#8): bounded (the F-3 discipline) — this refusal
+        // report runs inside AdminPowers' every-tick ensure chain with no
+        // caller ceiling; a stalled channel parked the tick (the F-1 disease).
+        // Best-effort shape kept: the deadline lands as a logged skip, the
+        // next tick re-reports; external cancellation still propagates.
         runCatching {
-            fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
-                .set(fields, com.google.firebase.firestore.SetOptions.merge())
-                .await()
-        }.onFailure { Log.w(TAG, "power err merge failed: ${it.message}") }
+            withTimeout(SIGNAL_RPC_BOUND_MS) {
+                fs.collection(Constants.FS_COLLECTION_DEVICES).document(deviceId)
+                    .set(fields, com.google.firebase.firestore.SetOptions.merge())
+                    .await()
+            }
+        }.onFailure { t ->
+            if (t is kotlinx.coroutines.CancellationException &&
+                t !is kotlinx.coroutines.TimeoutCancellationException
+            ) throw t
+            Log.w(TAG, "power err merge failed: ${t.message}")
+        }
     }
 
     /**

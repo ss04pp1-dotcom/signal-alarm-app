@@ -5,6 +5,7 @@ import com.signal.receiver.SignalApp
 import com.signal.receiver.model.DeviceInfo
 import com.signal.receiver.util.Constants
 import com.google.firebase.Timestamp
+import com.google.firebase.firestore.FieldValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -137,7 +138,11 @@ object PairLinkClient {
                 val ok = resp.optBoolean("success", false)
                 if (ok) {
                     lastRegisterRejectionAt = 0L
-                    Log.i(TAG, "pair register ok (${fields["deviceId"]})")
+                    // Round 2 fix (pairing#10, wave-1 fbcore handoff): the
+                    // 80-bit deviceId is the takeover credential's handle —
+                    // it stays out of logcat (the same hygiene the audit
+                    // applied to every other lane).
+                    Log.i(TAG, "pair register ok")
                     // v1.23.93 PERMISSION WATCHDOG: the registration (with
                     // any permAlert fields from the current pass) landed
                     // through the worker lane — consume the pass so the
@@ -166,9 +171,9 @@ object PairLinkClient {
      * One poll cycle: ask the worker for a pending account_link targeted at
      * this deviceId and, when one exists, consume it via
      * [AccountLinker.applyLinkPayload] (decrypt → sign in → derive media key
-     * → mark linked → delete the doc). Returns true when THIS call linked
-     * the phone. No-ops when already linked (every racing caller collapses
-     * into a harmless false).
+     * → delete the doc → mark linked — round 2, pairing#6 order). Returns
+     * true when THIS call linked the phone. No-ops when already linked
+     * (every racing caller collapses into a harmless false).
      */
     suspend fun pollOnce(app: SignalApp): Boolean = pollMutex.withLock {
         // v1.19.2: the FULL setup check, not the session-only one — a kid
@@ -247,7 +252,22 @@ object PairLinkClient {
         // after 3 the link died silently. The service makes the apply
         // survive; retries live inside AccountLinker.applyLinkPayload.
         val ok = LinkApplyService.apply(app, signalId, fetched.second)
-        if (!ok) {
+        // Round 2 fix (pairing#2): the caller's 170 s budget can expire while
+        // the service is STILL applying (documented v1.23.57 F-5: three
+        // slow-link sign-in retries outlive it). The old code treated that
+        // timeout-false as a hard failure: it forwarded a FALSE reason to
+        // /api/pair/report AND the heal below re-registered under the NOW
+        // account session — the worker stamps accountLinked=false on a
+        // fresh-session register (the L-73 guard covers only the same
+        // session), un-linking the doc of a phone that just linked.
+        // needsSetup() flipping false between the entry check and here can
+        // only mean the apply (or a racing one) landed — treat it as success.
+        var linked = ok
+        if (!linked && !app.authGate.needsSetup()) {
+            Log.i(TAG, "pair poll: apply finished past the caller budget — linked")
+            linked = true
+        }
+        if (!linked) {
             lastFailedSignalId = signalId
             lastFailedAt = System.currentTimeMillis()
             // v1.19.5 HEAL: a failed apply most often means the doc carries
@@ -277,7 +297,7 @@ object PairLinkClient {
         } else {
             lastFailedSignalId = null
         }
-        ok
+        linked
     }
 
     // ------------------------------------------------------------------
@@ -314,6 +334,14 @@ object PairLinkClient {
     /** Firestore-native values -> JSON-safe primitives for the worker body. */
     private fun toWireValue(v: Any?): Any? = when (v) {
         is Timestamp -> v.toDate().toInstant().toString() // RFC3339, e.g. 2026-10-19T15:04:05Z
+        // Round 2 fix (pairing#3): FieldValue sentinels (serverTimestamp()
+        // from buildRegistrationFields' updatedAt/lastSeen/createdAt) used
+        // to fall to the pass-through branch and org.json serialized the
+        // sentinel OBJECT (FieldValue$1@… garbage) onto the wire. The worker
+        // stamps its own values and never reads those keys — returning null
+        // drops them (JSONObject.put(key, null) removes the key) so the
+        // register body is honest JSON.
+        is FieldValue -> null
         is Map<*, *> -> {
             val o = JSONObject()
             for ((k, value) in v) o.put(k.toString(), toWireValue(value))
@@ -340,15 +368,22 @@ object PairLinkClient {
  * Cadence while unlinked: one worker registration every ~10 min (keeps the
  * devices doc — and the poll's pairAnonUid binding — fresh; under the open
  * rules this is a harmless duplicate of the heartbeat write) + one poll
- * every ~45–55 s. Once linked the loop idles at a 60 s check and stops
- * touching the network entirely. No UI, no notification, nothing visible on
- * the kid phone — same invisibility contract as the rest of the
- * account_link machinery.
+ * every ~45–55 s (Round 2 fix pairing#1: the interval now grows ~15 s per
+ * idle pass up to ~2 min 10 s — a phone that waits unlinked for days no
+ * longer burns ~1,600 worker polls + radio wakeups a day, and the cap
+ * stays inside the owner's 4-minute watcher window). Once linked the loop
+ * idles at a 60 s check and stops touching the network entirely. No UI, no
+ * notification, nothing visible on the kid phone — same invisibility
+ * contract as the rest of the account_link machinery.
  */
 object PairLinkPoller {
     private const val TAG = "PairLinkPoller"
     private const val POLL_MS = 45_000L
     private const val POLL_JITTER_MS = 10_000L
+    // Round 2 fix (pairing#1): the backoff ladder for idle passes — see the
+    // loop body for the rationale and the cap's watcher-window bound.
+    private const val POLL_BACKOFF_STEP_MS = 15_000L
+    private const val POLL_BACKOFF_MAX_STEPS = 5
     private const val LINKED_IDLE_MS = 60_000L
     private const val REGISTER_EVERY_MS = 10 * 60_000L
 
@@ -362,6 +397,13 @@ object PairLinkPoller {
             app.appScope.launch {
                 Log.i(TAG, "pair poller armed (inert until this phone needs an account)")
                 var lastRegisterAt = 0L
+                // Round 2 fix (pairing#1): consecutive unproductive passes grow
+                // the poll interval. The old flat 45–55 s cadence ran forever
+                // while unlinked — the same always-on-loop class the v1.23.82
+                // push-wake round removed elsewhere. +15 s per idle pass,
+                // capped at +75 s (max interval ~2 min 10 s, still inside the
+                // owner's 4-minute watcher window). Any link resets it.
+                var idleStreak = 0
                 while (true) {
                     try {
                         // v1.19.2: needsSetup (session + local identity) —
@@ -372,14 +414,32 @@ object PairLinkPoller {
                                 runCatching { PairLinkClient.registerViaRepo(app) }
                                 lastRegisterAt = System.currentTimeMillis()
                             }
-                            runCatching { PairLinkClient.pollOnce(app) }
-                            delay(POLL_MS + (0..POLL_JITTER_MS.toInt()).random())
+                            val linked = runCatching { PairLinkClient.pollOnce(app) }
+                                .getOrDefault(false)
+                            idleStreak = if (linked) 0 else idleStreak + 1
+                            delay(
+                                POLL_MS + (0..POLL_JITTER_MS.toInt()).random() +
+                                    minOf(idleStreak, POLL_BACKOFF_MAX_STEPS) *
+                                    POLL_BACKOFF_STEP_MS
+                            )
                         } else {
+                            idleStreak = 0
                             delay(LINKED_IDLE_MS)
                         }
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        // Round 2 fix (pairing#1, second half): the blanket
+                        // catch below swallowed cancellation too — on a
+                        // cancelled scope every delay() rethrows instantly
+                        // and the loop degenerated into a hot spin. Let it die.
+                        throw ce
                     } catch (t: Throwable) {
                         Log.w(TAG, "pair loop iteration issue: ${t.message}")
-                        delay(POLL_MS)
+                        idleStreak++
+                        delay(
+                            POLL_MS +
+                                minOf(idleStreak, POLL_BACKOFF_MAX_STEPS) *
+                                POLL_BACKOFF_STEP_MS
+                        )
                     }
                 }
             }

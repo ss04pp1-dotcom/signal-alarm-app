@@ -42,8 +42,15 @@ import java.util.concurrent.atomic.AtomicLong
  *                        (identity/pairing fields are not in the Worker's
  *                        schema at all).
  *
- * Every caller uses these ONLY as a FALLBACK after the direct Firestore
- * write failed, so a healthy phone never pays the extra hop.
+ * Round 2 fix (fbcore#10) — lane-selection drift corrected: the old header
+ * claimed "Every caller uses these ONLY as a FALLBACK after the direct
+ * Firestore write failed". That stopped being true in v1.23.82: the kid's
+ * [fetchPending] is the PRIMARY reconcile lane (bridge-FIRST — a Served
+ * answer finishes catchUp with zero Firestore reads; the direct paged query
+ * is the FALLBACK), and [putSignal] is the owner's PRIMARY one-call send
+ * (the legacy direct-write + /api/send chain is its fallback). Only
+ * [writeSignal] / [refreshPresence] / the live-chunk lane remain
+ * fallback-only after a direct write failed or stalled.
  */
 object SignalBridgeClient {
     private const val TAG = "SignalBridgeClient"
@@ -362,23 +369,26 @@ object SignalBridgeClient {
 
     /**
      * One poll of the kid's pending commands through the Worker — the
-     * D3 lane catchUp falls back to when its page-0 direct query times
-     * out, and the always-on poller's every beat. [LinkFailed]/[Refused]
-     * are the poll failing (network / auth / shape / rate / quota gate) —
-     * the caller then behaves exactly like the old null. A SUCCESSFUL
-     * empty poll is [Served] with an empty list.
+     * PRIMARY lane of the kid's sparse reconcile since v1.23.82 (the direct
+     * Firestore paged query is the FALLBACK when this is refused or
+     * unreachable). [LinkFailed]/[Refused] are the poll failing (network /
+     * auth / shape / rate / quota gate) — the caller then behaves exactly
+     * like the old null. A SUCCESSFUL empty poll is [Served] with an empty
+     * list.
      * v1.23.64: [force] bypasses the 60 s politeness gate — reserved for
-     * the degraded-channel fast poll (SignalsListener), which still
-     * stamps the gate so an unforced poll right after stays polite.
+     * the forced reconcile (SignalsListener), which still stamps the gate
+     * so an unforced poll right after stays polite.
      * v1.23.81 (the quota round): [since] is the caller's newest-seen
      * doc createdAt watermark (epoch ms; 0 = the old full pull — every
      * older Worker ignores the field and every older behavior is kept).
      * A NEW Worker answers a watermark that already covers the newest
      * doc with an EMPTY list after a 1-doc probe instead of the 50-doc
-     * page — the always-on poller's read bill drops from up to
-     * 50 reads / 15 s to 1 read / 15 s, the difference between the free
+     * page — the wake-path reconcile's read bill drops from up to
+     * 50 reads per wake to 1, the difference between the free
      * plan's 50K daily quota dying by morning (the 2026-11-20 field
-     * state) and surviving the day. The result is the unblurred
+     * state) and surviving the day. (Round 2 fix, fbcore#11: this doc
+     * still named the always-on poller v1.23.82 deleted — the lane is
+     * driven by the sparse wake paths only.) The result is the unblurred
      * [PendingPollResult]: Served (with the watermark to carry next) /
      * Refused (the Worker said no — back off) / LinkFailed.
      */
@@ -458,7 +468,11 @@ object SignalBridgeClient {
                 throw IOException("dev-bridge rejected: " + resp.optString("error", "?"))
             }
         }.onFailure {
-            Log.w(TAG, "dev-bridge presence failed for $deviceId: ${it.message}")
+            // Round 2 fix (fbcore#9): no deviceId in the log line — it is a
+            // stable device identifier (androidId-derived) and the v1.19.11
+            // rule keeps it out of logcat; the caller already knows which
+            // phone's refresh this was.
+            Log.w(TAG, "dev-bridge presence failed: ${it.message}")
         }
     }
 

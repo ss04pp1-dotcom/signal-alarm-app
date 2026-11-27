@@ -7,6 +7,8 @@ import androidx.work.WorkerParameters
 import com.signal.receiver.PresenceTickGate
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.Presence
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Periodic presence heartbeat — see FirestoreRepository.heartbeat().
@@ -49,8 +51,25 @@ class HeartbeatWorker(
         // presenceTick (not plain heartbeat): if this phone's FIRST
         // registration failed at install time, this retries it — otherwise
         // the device would never appear in the owner's picker.
-        runCatching { app.presenceTick() }
-            .onFailure { Log.w(TAG, "Presence tick skipped/failed: ${it.message}") }
+        //
+        // Round 2 fix (fbcore#6): the alarm driver's 55 s whole-tick ceiling
+        // (v1.23.77 A-2/A-5), mirrored — WorkManager holds a wake lock for
+        // the ENTIRE CoroutineWorker run, and doWork had no whole-chain
+        // bound (every RPC inside is individually bounded, but the chain
+        // itself was not), so a slow/stalled chain kept the wake lock for
+        // minutes. A timed-out tick is idempotent and retries on the next
+        // periodic cycle (this worker's own failure policy below); EXTERNAL
+        // cancellation still rethrows (the A-5 rule).
+        val hitCeiling = withTimeoutOrNull(55_000L) {
+            runCatching { app.presenceTick() }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    Log.w(TAG, "Presence tick skipped/failed: ${it.message}")
+                }
+        } == null
+        if (hitCeiling) {
+            Log.w(TAG, "presence tick hit the worker's 55 s ceiling — next periodic cycle retries")
+        }
         // success() even on failure — the next periodic cycle retries soon
         // enough, and Result.retry() would back off much longer than 15 min.
         return Result.success()
