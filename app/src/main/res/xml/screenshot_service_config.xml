@@ -13,8 +13,19 @@
                                     the flag to an ALREADY-ENABLED service
                                     takes effect on the next app update — no
                                     new permission prompt, no re-enable.
+
+  Round 2 fix (build#1): accessibilityFeedbackType="feedbackGeneric" added
+  for parity with the kid-flavor config. ScreenshotService.isEnabledInSettings
+  queries AccessibilityManager.getEnabledAccessibilityServiceList(...), which
+  filters by feedback type — a service declaring NO feedback type never
+  matches ANY mask, so the gate read "disabled" on exactly this flavor (the
+  kid config has declared feedbackGeneric since v1.23.27; the round-2
+  screenshot area added a Settings.Secure fallback and handed the XML drift
+  to this area). Feedback type alone delivers no events — event types stay
+  absent — and re-declaration on an already-enabled service needs no re-enable.
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:canTakeScreenshot="true"
     android:canPerformGestures="true"
+    android:accessibilityFeedbackType="feedbackGeneric"
     android:description="@string/screenshot_service_description" />

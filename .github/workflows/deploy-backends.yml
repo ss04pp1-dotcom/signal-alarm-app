@@ -82,6 +82,10 @@ concurrency:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    # Round 2 fix (build#2): explicit timeout — every OTHER job in this file
+    # has one; without it a hung checkout/paths-filter burns the default
+    # 360-minute job ceiling of Actions minutes before GitHub kills it.
+    timeout-minutes: 10
     outputs:
       cloudflare: ${{ steps.filter.outputs.cloudflare }}
       vercel: ${{ steps.filter.outputs.vercel }}
