@@ -83,6 +83,19 @@ object RtAudioRoute {
     @Volatile private var savedVoice: Int? = null
     @Volatile private var savedMusic: Int? = null
 
+    /** Round 2 fix (rtclient#3): the PRE-SESSION audio mode + explicit
+     *  route, captured by the FIRST apply() before any mutation.
+     *  restore() used to force MODE_NORMAL + speaker-off + a cleared
+     *  communication device unconditionally — a session that ran DURING a
+     *  real phone call (or with a user-chosen speaker/BT route active)
+     *  stomped that state when it ended. Restoring the captured baseline
+     *  keeps the normal case byte-identical (MODE_NORMAL + no explicit
+     *  device) and stops hijacking an in-call phone. Null after restore,
+     *  like the volume baselines. */
+    @Volatile private var savedMode: Int? = null
+    @Volatile private var savedSpeaker: Boolean? = null
+    @Volatile private var savedCommDevice: AudioDeviceInfo? = null
+
     private fun am(context: Context): AudioManager? =
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
@@ -101,6 +114,23 @@ object RtAudioRoute {
     fun apply(context: Context, speakerOn: Boolean, volumeFloors: Boolean = true) {
         val audio = am(context) ?: return
         runCatching {
+            // Round 2 fix (rtclient#3): capture the pre-session mode + route
+            // baseline ONCE, before the first mutation — re-asserts (the
+            // CONNECTED re-apply, speaker toggles mid-session) must not
+            // overwrite it. Not gated on [volumeFloors]: the mode and route
+            // are always touched by apply(), so even a floors=false control
+            // session has them put back at restore().
+            if (savedMode == null) {
+                runCatching {
+                    savedMode = audio.mode
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        savedCommDevice = audio.communicationDevice
+                    } else {
+                        @Suppress("DEPRECATION")
+                        savedSpeaker = audio.isSpeakerphoneOn
+                    }
+                }
+            }
             // WebRTC plays in communication mode; the LIVE AudioTrack rides
             // the same route. Setting the mode ourselves keeps both paths
             // consistent whichever starts first.
@@ -207,13 +237,29 @@ object RtAudioRoute {
     fun restore(context: Context) {
         val audio = am(context) ?: return
         runCatching {
+            // Round 2 fix (rtclient#3): put back the CAPTURED pre-session
+            // route + mode instead of forcing MODE_NORMAL / speaker-off /
+            // cleared device — a session that ran during a real call (or
+            // over a user-chosen speaker/BT route) no longer steals that
+            // state at its end. Null baselines (restore without apply)
+            // behave exactly like the old unconditional writes.
+            val m = savedMode
+            val dev = savedCommDevice
+            val spk = savedSpeaker
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                audio.clearCommunicationDevice()
+                if (dev != null) {
+                    // The pre-session explicit route (e.g. a call's BT
+                    // device) — a stale/gone device simply refuses (false),
+                    // which leaves the default route, same as clear.
+                    runCatching { audio.setCommunicationDevice(dev) }
+                } else {
+                    audio.clearCommunicationDevice()
+                }
             } else {
                 @Suppress("DEPRECATION")
-                audio.isSpeakerphoneOn = false
+                audio.isSpeakerphoneOn = spk ?: false
             }
-            audio.mode = AudioManager.MODE_NORMAL
+            audio.mode = m ?: AudioManager.MODE_NORMAL
             // v1.21.10 (audit G): volumes back to the pre-apply baseline.
             savedVoice?.let { v ->
                 runCatching {
@@ -231,6 +277,9 @@ object RtAudioRoute {
             }
             savedVoice = null
             savedMusic = null
+            savedMode = null
+            savedSpeaker = null
+            savedCommDevice = null
             Log.i(TAG, "audio route restored to normal (volumes returned)")
         }.onFailure { Log.w(TAG, "audio route restore failed: ${it.message}") }
     }

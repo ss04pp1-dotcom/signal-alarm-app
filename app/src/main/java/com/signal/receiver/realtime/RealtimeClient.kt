@@ -348,8 +348,13 @@ class RealtimeClient(private val context: Context) {
      *  check hanging on "CHECKING…" until the kid's 10-min cap. */
     @Volatile private var dcOpened = false
 
-    /** v1.21.4 (audit M10): the CHECK-mode data-channel-open watchdog. */
-    private var dcWatchdog: Job? = null
+    /** v1.21.4 (audit M10): the CHECK-mode data-channel-open watchdog.
+     *  Round 2 fix (rtclient#8): @Volatile per the v1.23.12 (audit 13)
+     *  convention — armed on the WebRTC signaling thread, cancelled from
+     *  teardown's thread. A stale cancel-read only leaves a body its own
+     *  flags already stand down, but the reference follows the file's rule
+     *  like every other cross-thread field. */
+    @Volatile private var dcWatchdog: Job? = null
 
     /** v1.14.0: the offer string we last answered. A DIFFERENT string means
      *  the kid rebuilt its engine (relay-only retry) — we rebuild our side.
@@ -404,8 +409,12 @@ class RealtimeClient(private val context: Context) {
     /** v1.14.0: not-CONNECTED-within-[Realtime.RT_CONNECT_TIMEOUT_MS]
      *  watchdog. Covers BOTH the first attempt and the relay retry, and it
      *  is what finally ends the "connecting forever" hang: a session that
-     *  cannot reach CONNECTED fails honestly instead of dangling. */
-    private var connectDeadline: Job? = null
+     *  cannot reach CONNECTED fails honestly instead of dangling.
+     *  Round 2 fix (rtclient#8): @Volatile — (re-)armed from the executor,
+     *  the WebRTC signaling thread and IO coroutines, cancelled from
+     *  teardown's thread (the v1.23.12 audit-13 convention; the deadlineGen
+     *  body check keeps a stale reference harmless either way). */
+    @Volatile private var connectDeadline: Job? = null
 
     /** v1.23.41 (the CLK-LX2 stall train, part 3): monotonic generation for
      *  [connectDeadline]. The deadline is now (re-)armed from FIVE places
@@ -1296,11 +1305,27 @@ class RealtimeClient(private val context: Context) {
                     kind == RealtimeService.KIND_SCREEN_AUDIO ||
                     kind == RealtimeService.KIND_CONTROL
                 ) {
-                    RtAudioRoute.apply(
-                        context, speakerPref,
-                        volumeFloors = kind != RealtimeService.KIND_CONTROL,
-                    )
-                    routedAudio = true
+                    // Round 2 fix (rtclient#1): the apply + the routedAudio
+                    // flag are ONE atomic step under [nativeAccessLock], and
+                    // the flag is only set for a still-live session. Before,
+                    // a teardown that read routedAudio on another thread
+                    // between this apply and the flag write skipped its
+                    // restore() — MODE_IN_COMMUNICATION + the pinned route
+                    // stayed hijacked past the session. All apply/restore
+                    // decision points now share this lock (setLoudspeaker,
+                    // the CONNECTED re-assert, teardown x2), so the flag and
+                    // the route effects can never disagree. The locked body
+                    // is a few ms of AudioManager binder calls — no deadlock
+                    // (RtAudioRoute never calls back).
+                    synchronized(nativeAccessLock) {
+                        if (!stopped) {
+                            RtAudioRoute.apply(
+                                context, speakerPref,
+                                volumeFloors = kind != RealtimeService.KIND_CONTROL,
+                            )
+                            routedAudio = true
+                        }
+                    }
                 }
 
                 // v1.14.0: honest failure instead of "connecting" forever —
@@ -1515,11 +1540,15 @@ class RealtimeClient(private val context: Context) {
                         // ROMs reset routing when the audio unit spins up.
                         // v1.23.86: the CONTROL shape keeps its zero-volume
                         // guarantee on every re-assert too.
-                        if (routedAudio) {
-                            RtAudioRoute.apply(
-                                context, speakerPref,
-                                volumeFloors = kind != RealtimeService.KIND_CONTROL,
-                            )
+                        // Round 2 fix (rtclient#1): guard + apply under
+                        // [nativeAccessLock] — see createPcAndAnswer's note.
+                        synchronized(nativeAccessLock) {
+                            if (routedAudio) {
+                                RtAudioRoute.apply(
+                                    context, speakerPref,
+                                    volumeFloors = kind != RealtimeService.KIND_CONTROL,
+                                )
+                            }
                         }
                         listener?.onPhase("live", "")
                         // v1.15.0: which path actually won (direct vs TURN)
@@ -1896,7 +1925,23 @@ class RealtimeClient(private val context: Context) {
                                 teardown()
                             }
                         }
+                        // Round 2 fix (rtclient#6): explicit return — the pong
+                        // block used to fall out of the text branch as the
+                        // last handler; the unknown-opcode trace below must
+                        // not catch a consumed pong.
+                        return
                     }
+                    // Round 2 fix (rtclient#6): an unmatched text opcode used
+                    // to vanish in total silence — a kid on a NEWER app
+                    // version (or a corrupt line) left no trace in field
+                    // logs, and version/opcode mismatches were undiagnosable.
+                    // Every current-version line is matched above, so this
+                    // cannot spam.
+                    Log.i(
+                        TAG,
+                        "unrecognized rt-lane text (peer on a different app " +
+                            "version?): ${message.take(60)}"
+                    )
                 }
             }.onFailure { Log.w(TAG, "owner DC message failed", it) }
         }
@@ -2011,7 +2056,16 @@ class RealtimeClient(private val context: Context) {
                     listener?.onUnlockTotal(it)
                     return
                 }
-                handleControlSessionError(message)
+                if (!handleControlSessionError(message)) {
+                    // Round 2 fix (rtclient#6): same version/opcode-mismatch
+                    // trace as the rt lane — an unknown control-lane line
+                    // was dropped in total silence before.
+                    Log.i(
+                        TAG,
+                        "unrecognized rtc-lane text (peer on a different " +
+                            "app version?): ${message.take(60)}"
+                    )
+                }
             }.onFailure { Log.w(TAG, "owner control-lane message failed", it) }
         }
     }
@@ -2227,11 +2281,17 @@ class RealtimeClient(private val context: Context) {
         speakerPref = on
         // v1.23.86: a CONTROL session's speaker switch stays a pure ROUTE
         // change — no volume side effects on any path.
-        if (routedAudio && !stopped) {
-            RtAudioRoute.apply(
-                context, on,
-                volumeFloors = kind != RealtimeService.KIND_CONTROL,
-            )
+        // Round 2 fix (rtclient#1): guard + apply under [nativeAccessLock] —
+        // without the lock a toggle racing teardown could apply the route
+        // AFTER teardown's restore, leaving the phone in
+        // MODE_IN_COMMUNICATION with the speaker hijacked past the session.
+        synchronized(nativeAccessLock) {
+            if (routedAudio && !stopped) {
+                RtAudioRoute.apply(
+                    context, on,
+                    volumeFloors = kind != RealtimeService.KIND_CONTROL,
+                )
+            }
         }
     }
 
@@ -3013,23 +3073,30 @@ class RealtimeClient(private val context: Context) {
         // explicit cancel keeps the invariant readable.
         linkLossDeadline?.cancel()
         linkLossDeadline = null
-        if (routedAudio) {
-            // v1.23.45 (audit R-9): the MIRROR GUARD the LIVE teardown has
-            // carried since v1.14.0 (LiveAudioEngine.stop ->
-            // realtimeOwnsRoute()). This teardown used to restore() the phone
-            // to MODE_NORMAL + pre-session volumes UNCONDITIONALLY — when the
-            // owner ran a LIVE (Firestore-relayed) audio session at the same
-            // time, ending the realtime session yanked the route out from
-            // under the still-playing LIVE stream (live audio went silent /
-            // quiet until someone noticed). LIVE now marks the route busy in
-            // RtAudioRoute.liveSessionActive for exactly its track's
-            // lifetime; the last session out (either side) restores.
-            if (!RtAudioRoute.liveSessionActive) {
-                runCatching { RtAudioRoute.restore(context) }
-            } else {
-                Log.i(TAG, "audio route left in place — a LIVE session is still playing")
+        // Round 2 fix (rtclient#1): the restore decision + the flag now run
+        // under [nativeAccessLock], paired with every apply site (see
+        // createPcAndAnswer's note) — a setLoudspeaker/CONNECTED re-assert
+        // that raced this read could re-apply the route AFTER the restore,
+        // leaving MODE_IN_COMMUNICATION hijacked past the session.
+        synchronized(nativeAccessLock) {
+            if (routedAudio) {
+                // v1.23.45 (audit R-9): the MIRROR GUARD the LIVE teardown has
+                // carried since v1.14.0 (LiveAudioEngine.stop ->
+                // realtimeOwnsRoute()). This teardown used to restore() the phone
+                // to MODE_NORMAL + pre-session volumes UNCONDITIONALLY — when the
+                // owner ran a LIVE (Firestore-relayed) audio session at the same
+                // time, ending the realtime session yanked the route out from
+                // under the still-playing LIVE stream (live audio went silent /
+                // quiet until someone noticed). LIVE now marks the route busy in
+                // RtAudioRoute.liveSessionActive for exactly its track's
+                // lifetime; the last session out (either side) restores.
+                if (!RtAudioRoute.liveSessionActive) {
+                    runCatching { RtAudioRoute.restore(context) }
+                } else {
+                    Log.i(TAG, "audio route left in place — a LIVE session is still playing")
+                }
+                routedAudio = false
             }
-            routedAudio = false
         }
         dcWatchdog?.cancel()
         dcWatchdog = null
@@ -3083,6 +3150,23 @@ class RealtimeClient(private val context: Context) {
                 runCatching { shLocal?.dispose() }
                 runCatching { facLocal?.dispose() }
                 runCatching { amLocal?.release() }
+            }
+            // Round 2 fix (rtclient#1): the belt for the caller-thread
+            // restore above. This executor turn is ordered AFTER any queued
+            // createPcAndAnswer task, so if that task applied the route
+            // while teardown's caller-thread half read routedAudio==false
+            // (the pre-fix orphan window), the flag is NOW true and the
+            // route gets its restore here — after the natives (including the
+            // audio module that held the mode) are gone. The caller-thread
+            // path already nulled the flag after its own restore, so the
+            // normal case still restores exactly once.
+            synchronized(nativeAccessLock) {
+                if (routedAudio) {
+                    routedAudio = false
+                    if (!RtAudioRoute.liveSessionActive) {
+                        runCatching { RtAudioRoute.restore(context) }
+                    }
+                }
             }
             // v1.21.5 (audit N6): DELAY the shared EGL context release. The
             // UI's SurfaceViewRenderer was created with THIS eglContext and

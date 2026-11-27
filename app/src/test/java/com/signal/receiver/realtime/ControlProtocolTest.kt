@@ -189,6 +189,17 @@ class ControlProtocolTest {
     }
 
     @Test
+    fun parseAckRejectsNegativeSeq() {
+        // Round 2 fix (rtclient#7): junk/hostile negative seqs are malformed
+        // (parseCommand requires n >= 1); seq 0 stays the bad_message channel.
+        assertNull(ControlProtocol.parseAck("ctl_ok:-1"))
+        assertNull(ControlProtocol.parseAck("ctl_cancel:-7"))
+        assertNull(ControlProtocol.parseAck("ctl_fail:-3:display_off"))
+        assertNotNull(ControlProtocol.parseAck("ctl_ok:0"))
+        assertNotNull(ControlProtocol.parseAck("ctl_fail:0:bad_message"))
+    }
+
+    @Test
     fun errorEncodingIsPrefixed() {
         assertTrue(
             ControlProtocol.encodeError("display_wake_failed")

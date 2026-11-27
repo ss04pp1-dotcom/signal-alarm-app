@@ -360,13 +360,23 @@ object ControlProtocol {
         is Ack.Failed -> "ctl_fail:$seq:" + ack.reason.take(60)
     }
 
-    /** Parse an ack line; null when it is not one. */
+    /**
+     * Parse an ack line; null when it is not one.
+     * Round 2 fix (rtclient#7): a NEGATIVE seq is rejected like every other
+     * malformed shape — parseCommand requires n >= 1 on the wire, so a
+     * negative ack seq can only be junk/hostile traffic, and it used to
+     * fire onControlAck for arbitrary values (unvalidated JSON-field trust).
+     * seq 0 stays legal: it is the kid's documented bad_message refusal
+     * channel (see RealtimeClient.ackedSeqs).
+     */
     fun parseAck(text: String): Pair<Long, Ack>? {
         if (text.startsWith("ctl_ok:")) {
-            return text.removePrefix("ctl_ok:").toLongOrNull()?.let { it to Ack.Ok }
+            return text.removePrefix("ctl_ok:").toLongOrNull()
+                ?.takeIf { it >= 0L }?.let { it to Ack.Ok }
         }
         if (text.startsWith("ctl_cancel:")) {
-            return text.removePrefix("ctl_cancel:").toLongOrNull()?.let { it to Ack.Cancelled }
+            return text.removePrefix("ctl_cancel:").toLongOrNull()
+                ?.takeIf { it >= 0L }?.let { it to Ack.Cancelled }
         }
         if (text.startsWith("ctl_fail:")) {
             val rest = text.removePrefix("ctl_fail:")
@@ -376,7 +386,9 @@ object ControlProtocol {
             } else {
                 rest to ""
             }
-            return seqPart.toLongOrNull()?.let { it to Ack.Failed(reason.take(60)) }
+            // Round 2 fix (rtclient#7): same negative-seq reject.
+            return seqPart.toLongOrNull()?.takeIf { it >= 0L }
+                ?.let { it to Ack.Failed(reason.take(60)) }
         }
         return null
     }

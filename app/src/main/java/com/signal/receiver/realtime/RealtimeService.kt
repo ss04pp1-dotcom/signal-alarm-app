@@ -439,9 +439,13 @@ class RealtimeService : LifecycleService() {
         instance = this
 
         if (duplicateWake) {
+            // Round 2 fix (rtservice#7): the session id locates the live
+            // rt_sessions signaling doc (offer/answer/candidates) — it does
+            // not belong in logcat; the id-free wording is all this line
+            // ever needed.
             Log.i(
                 TAG,
-                "duplicate wake for session $sessionId (running or in warm-hold) — ignoring"
+                "duplicate wake for a session already running or in warm-hold — ignoring"
             )
             return START_NOT_STICKY
         }
@@ -464,8 +468,18 @@ class RealtimeService : LifecycleService() {
         // coroutine unwinds relative to this start.
         val myGen = generation.incrementAndGet()
         acquireWakeLock()
-        currentSessionId = sessionId
-        runningKind = kind
+        // Round 2 fix (rtservice#5): the takeover pair (id + kind) is
+        // written under the control lock's monitor so the control teardown's
+        // guarded ownership check below can never pair a successor's id with
+        // THIS session's own stale control kind across the two volatile
+        // writes — the mixed read made the check say "a newer CONTROL
+        // session owns the lock", the release was skipped, and the retiring
+        // session leaked its SCREEN wake lock, the controlDimAwake flag and
+        // the DimWakeActivity for up to one lock window.
+        synchronized(controlLockGuard) {
+            currentSessionId = sessionId
+            runningKind = kind
+        }
         // v1.22.16: mic eligibility — captured here (AFTER the duplicate-wake
         // guard) so a duplicate background cold-wake push (micOk=false) for
         // an ALREADY-RUNNING trampoline-started control session cannot
@@ -899,6 +913,19 @@ class RealtimeService : LifecycleService() {
             forceRelay: Boolean,
             iceServers: List<org.webrtc.PeerConnection.IceServer>,
         ): RealtimeEngine {
+            // Round 2 fix (rtservice#2): per-engine identity for the shared
+            // listener below. Both engines of a relay-retry session deliver
+            // their state transitions to the SAME orphan guard and status
+            // writer, and the engine-side stopped-guard only silences
+            // callbacks that arrive AFTER its stop() — a transition already
+            // in flight on a WebRTC thread when the swap happened still
+            // landed: a stale DISCONNECTED/FAILED armed the guard's dead
+            // clock AFTER the replacement engine CONNECTED (three minutes
+            // later "link dead too long" killed the HEALTHY rebuilt
+            // session), a stale "closed" cancelled it outright, and a stale
+            // "connected" wrongly cleared the clock and wrote "live". Only
+            // the CURRENT engine's transitions feed the guard now.
+            val selfRef = java.util.concurrent.atomic.AtomicReference<RealtimeEngine?>(null)
             val eng = RealtimeEngine(
                 applicationContext, kind,
                 // v1.22.16: mic eligibility survives the relay-retry engine
@@ -1006,8 +1033,13 @@ class RealtimeService : LifecycleService() {
                     }
 
                     override fun onStateChanged(state: String) {
+                        // Round 2 fix (rtservice#2): see selfRef above — a
+                        // superseded engine's late transition no longer feeds
+                        // the orphan guard or the session verdicts.
+                        val fromCurrentEngine = currentEngine.get() === selfRef.get()
                         when (state) {
                             "connected" -> {
+                                if (!fromCurrentEngine) return
                                 // v1.17.2: stand down the proactive relay
                                 // watchdog — a pair made it through.
                                 everConnected.set(true)
@@ -1024,6 +1056,11 @@ class RealtimeService : LifecycleService() {
                             // guard ends the session if the down state
                             // outlives RT_ORPHAN_GRACE_MS.
                             "disconnected" -> {
+                                // Round 2 fix (rtservice#2): current engine
+                                // only — a superseded engine's late flap
+                                // must not arm the dead clock over the
+                                // replacement's live link.
+                                if (!fromCurrentEngine) return
                                 orphanGuard.onLinkDown()
                                 Log.i(TAG, "pc DISCONNECTED — orphan clock armed " +
                                     "(${Realtime.RT_ORPHAN_GRACE_MS / 1000} s to live)")
@@ -1038,6 +1075,11 @@ class RealtimeService : LifecycleService() {
                             // that), and superseded engines never deliver it
                             // (the engine suppresses its own stop() echo).
                             "closed" -> {
+                                // Round 2 fix (rtservice#2): current engine
+                                // only — a superseded engine's own stop()
+                                // echo that slipped past the stopped-guard
+                                // must not cancel the healthy replacement.
+                                if (!fromCurrentEngine) return
                                 orphanGuard.onLinkDown()
                                 if (everConnected.get()) {
                                     Log.i(
@@ -1049,7 +1091,11 @@ class RealtimeService : LifecycleService() {
                                 }
                             }
                             "failed" -> {
-                                orphanGuard.onLinkDown()
+                                // Round 2 fix (rtservice#2): only a CURRENT
+                                // engine's death arms the orphan clock; the
+                                // branches below already discriminate a
+                                // stale attempt-1 FAILED (relayRetried).
+                                if (fromCurrentEngine) orphanGuard.onLinkDown()
                                 val dead = currentEngine.get()
                                 val retryServers = relayServersNow()
                                 when {
@@ -1262,6 +1308,13 @@ class RealtimeService : LifecycleService() {
                      * thread; every hop below is thread-safe.
                      */
                     override fun onCameraError(reason: String) {
+                        // Round 2 fix (rtservice#3): same superseded-engine
+                        // class as the state guard above — a capturer
+                        // callback already in flight when the relay retry
+                        // stopped THIS engine (its stopCapture itself can
+                        // fire onCameraFreezed on some HALs) used to cancel
+                        // the HEALTHY replacement session mid-rebuild.
+                        if (currentEngine.get() !== selfRef.get()) return
                         Log.w(TAG, "camera failed on this phone: $reason")
                         diag("camera failed on this phone: $reason")
                         currentEngine.get()?.sendCameraError(reason)
@@ -1441,6 +1494,10 @@ class RealtimeService : LifecycleService() {
                 // slot (both Boolean!) and the compiler rejects the call.
                 extraIceServers = iceServers, forceRelay = forceRelay,
             )
+            // Round 2 fix (rtservice#2): publish this engine's identity to
+            // its own listener before ANY event can fire — start() is only
+            // invoked by the caller after buildEngine returns.
+            selfRef.set(eng)
             engine = eng
             // v1.21.10 (audit C): zero the offer clock BEFORE the swap so the
             // generational answer watchdog can never judge the NEW current
@@ -1808,6 +1865,55 @@ class RealtimeService : LifecycleService() {
             //    data channel, write the honest failure into the session
             //    doc, and end the session.
             if (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO || kind == KIND_CONTROL) {
+                // F) Round 2 fix (rtservice#4): bounded SCTP-OPEN watchdog.
+                //    The pump below waits for the data channel with NO
+                //    deadline: a pc that reaches CONNECTED while the channel
+                //    never opens (a DTLS/SCTP negotiation glitch) hung the
+                //    session forever (see RT_DC_OPEN_TIMEOUT_MS) with the
+                //    mic + CPU lock held and the owner watching a black
+                //    screen. One honest window per engine: the channel must
+                //    open within the timeout of THAT engine's CONNECTED; a
+                //    relay-retry rebuild resets everConnected, so the
+                //    replacement engine re-arms its own window.
+                launch {
+                    var sawConnected = false
+                    var connectedSince = 0L
+                    while (true) {
+                        delay(500L)
+                        if (!isActive) return@launch
+                        val connectedNow = everConnected.get()
+                        if (connectedNow && !sawConnected) {
+                            sawConnected = true
+                            connectedSince = SystemClock.elapsedRealtime()
+                        } else if (!connectedNow) {
+                            // A relay-retry rebuild reset everConnected —
+                            // re-arm on the replacement engine's connect.
+                            sawConnected = false
+                        }
+                        if (!sawConnected) continue
+                        val eng = currentEngine.get() ?: continue
+                        if (eng.isDataChannelOpen()) return@launch
+                        if (SystemClock.elapsedRealtime() - connectedSince >=
+                            Realtime.RT_DC_OPEN_TIMEOUT_MS
+                        ) {
+                            diag(
+                                "the link connected but its data channel never opened " +
+                                    "within ${Realtime.RT_DC_OPEN_TIMEOUT_MS / 1000} s — " +
+                                    "ending instead of streaming to nobody"
+                            )
+                            currentEngine.get()?.sendScreenCaptureError(
+                                "data channel never opened"
+                            )
+                            eScope.launch {
+                                runCatching {
+                                    RealtimeSignaling.setStatusResilient(sessionId, "failed")
+                                }
+                            }
+                            this@coroutineScope.cancel("data channel never opened")
+                            return@launch
+                        }
+                    }
+                }
                 launch {
                     // v1.20.3: wait until the WebRTC connection is LIVE and
                     // the DataChannel is OPEN before taking any screenshots —
@@ -2338,7 +2444,15 @@ class RealtimeService : LifecycleService() {
                 // screen anymore. The takeover session only reuses/releases
                 // the lock when IT is a control session — so we release
                 // whenever the new owner is not.
-                val newOwnerIsControl = runningKind == KIND_CONTROL
+                // Round 2 fix (rtservice#5): newOwnerIsControl joins the id
+                // check INSIDE the monitor (and the successor's
+                // onStartCommand now writes the id+kind pair under the same
+                // monitor — see there). The old outside read could pair a
+                // NEW session's id with THIS session's own stale control
+                // kind across the successor's two volatile writes: the check
+                // then read "a newer CONTROL session owns the lock", the
+                // release was skipped, and the retiring session leaked its
+                // SCREEN wake lock + DimWakeActivity for up to one window.
                 // Audit round (high, rtservice#10): the ownership check now
                 // runs INSIDE the same [controlLockGuard] critical section as
                 // the release. The old check-then-act read currentSessionId
@@ -2359,6 +2473,7 @@ class RealtimeService : LifecycleService() {
                 // session's takeControlDisplayLock runs under this same
                 // guard right after).
                 val shouldRelease = synchronized(controlLockGuard) {
+                    val newOwnerIsControl = runningKind == KIND_CONTROL
                     val mine = currentSessionId == sessionId || !newOwnerIsControl
                     if (mine) {
                         controlDimAwake.value = false
@@ -2453,17 +2568,31 @@ class RealtimeService : LifecycleService() {
      *         no_control_session ack the owner sees).
      */
     fun brightenControlDisplay(): Boolean {
-        if (runningKind != KIND_CONTROL) return false
-        // 1. tell the live DimWakeActivity to drop the near-black
-        //    override (it collects controlDisplayDim).
-        controlDisplayDim.value = false
-        // 2. dim lock out, bright lock in (v1.23.53 RT-B: through the
-        //    shared taker so the D2 renewer keeps BRIGHT windows alive
-        //    past the old 10.5-min boundary too).
-        runCatching {
-            controlDisplayBright = true
-            takeControlDisplayLock()
-        }.onFailure { Log.w(TAG, "control bright wake lock failed: ${it.message}") }
+        // Round 2 fix (rtservice#6): check-and-take under the control lock's
+        // monitor, with a liveness test that survives the teardown window.
+        // The old bare `runningKind != KIND_CONTROL` check raced the control
+        // teardown (this runs on the a11y thread, the teardown on the IO
+        // coroutine): runningKind only retires in the caller's finally, so
+        // a bright/dim command processed in that window took a FRESH
+        // SCREEN_BRIGHT wake lock over a session whose teardown had just
+        // released the old one — nobody owned the new lock and the display
+        // was forced lit for up to RT_LOCK_WINDOW_MS. controlDimAwake is
+        // cleared by the teardown INSIDE this same monitor, so
+        // `runningKind == CONTROL && controlDimAwake` under the guard is a
+        // truthful "a control session still owns the display" test.
+        synchronized(controlLockGuard) {
+            if (runningKind != KIND_CONTROL || !controlDimAwake.value) return false
+            // 1. tell the live DimWakeActivity to drop the near-black
+            //    override (it collects controlDisplayDim).
+            controlDisplayDim.value = false
+            // 2. dim lock out, bright lock in (v1.23.53 RT-B: through the
+            //    shared taker so the D2 renewer keeps BRIGHT windows alive
+            //    past the old 10.5-min boundary too).
+            runCatching {
+                controlDisplayBright = true
+                takeControlDisplayLock()
+            }.onFailure { Log.w(TAG, "control bright wake lock failed: ${it.message}") }
+        }
         Log.i(TAG, "control display BRIGHTENED — back to normal brightness")
         return true
     }
@@ -2483,15 +2612,19 @@ class RealtimeService : LifecycleService() {
      *         no_control_session ack the owner sees).
      */
     fun dimControlDisplay(): Boolean {
-        if (runningKind != KIND_CONTROL) return false
-        // 1. tell the live DimWakeActivity to hold near-zero (it
-        //    collects controlDisplayDim).
-        controlDisplayDim.value = true
-        // 2. bright lock out, dim lock in — the same shared taker.
-        runCatching {
-            controlDisplayBright = false
-            takeControlDisplayLock()
-        }.onFailure { Log.w(TAG, "control dim wake lock failed: ${it.message}") }
+        // Round 2 fix (rtservice#6): the brighten twin — same guarded
+        // check-and-take, same teardown race (see brightenControlDisplay).
+        synchronized(controlLockGuard) {
+            if (runningKind != KIND_CONTROL || !controlDimAwake.value) return false
+            // 1. tell the live DimWakeActivity to hold near-zero (it
+            //    collects controlDisplayDim).
+            controlDisplayDim.value = true
+            // 2. bright lock out, dim lock in — the same shared taker.
+            runCatching {
+                controlDisplayBright = false
+                takeControlDisplayLock()
+            }.onFailure { Log.w(TAG, "control dim wake lock failed: ${it.message}") }
+        }
         Log.i(TAG, "control display DIMMED — owner-requested stealth")
         return true
     }
@@ -2535,6 +2668,10 @@ class RealtimeService : LifecycleService() {
                 "the owner's answer never arrived (setup timed out)"
             raw == "control display wake failed" ->
                 "the display refused to light for screen control"
+            // Round 2 fix (rtservice#4): the SCTP-open watchdog's verdict.
+            raw == "data channel never opened" ->
+                "the direct link connected but its data channel never opened — " +
+                    "the session ended itself instead of streaming nothing"
             raw.startsWith("camera failed:") ->
                 "camera failed on the receiver phone — ${raw.removePrefix("camera failed: ").trim()}"
             raw == "replaced by a newer realtime command" ->

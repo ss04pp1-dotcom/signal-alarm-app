@@ -1528,6 +1528,11 @@ class RealtimeEngine(
     private val dcObserver = object : DataChannel.Observer {
         override fun onBufferedAmountChange(previousAmount: Long) {}
         override fun onStateChange() {
+            // Round 2 fix (rtservice#1): the channel observers' state()
+            // probe rides the same dispose window — a CLOSED transition
+            // fired by stop()'s dc.close() could still be executing when
+            // the teardown turn's dispose freed the channel under it.
+            if (nativesFreed) return
             Log.i(TAG, "kid data channel: ${dataChannel?.state()}")
             // v1.22.15: the channel just OPENED — the caminfo report from
             // session start was queued (the channel did not exist yet) and
@@ -1643,6 +1648,9 @@ class RealtimeEngine(
     private val controlDcObserver = object : DataChannel.Observer {
         override fun onBufferedAmountChange(previousAmount: Long) {}
         override fun onStateChange() {
+            // Round 2 fix (rtservice#1): same dispose-window guard as the
+            // frame lane's observer above.
+            if (nativesFreed) return
             Log.i(TAG, "kid control channel: ${controlChannel?.state()}")
         }
 
@@ -2016,6 +2024,14 @@ class RealtimeEngine(
      *  Every layer best-effort: a diagnostics path must never break a live
      *  session. */
     private fun collectNetStats() {
+        // Round 2 fix (rtservice#1): the dispose-window guard the senders
+        // carry (v1.23.77 B-6). A monitor tick that already passed its
+        // stopped check could still reach getStats on a pc the teardown
+        // executor turn had already freed — pc is nulled only at the END of
+        // that turn, and this tick runs on its own handler thread, so the
+        // null-check alone left exactly the use-after-free window B-6
+        // described for the senders.
+        if (nativesFreed) return
         val p = pc ?: return
         runCatching {
             p.getStats(object : RTCStatsCollectorCallback {
@@ -2146,6 +2162,11 @@ class RealtimeEngine(
      * to break a live session.
      */
     private fun reportSelectedPair(localLabel: String, remoteLabel: String) {
+        // Round 2 fix (rtservice#1): same dispose-window guard — this fires
+        // straight off the CONNECTED signaling callback, and its getStats
+        // could land on a pc the stop() teardown had already freed in the
+        // same window the net monitor's did.
+        if (nativesFreed) return
         val p = pc ?: return
         runCatching {
             p.getStats(object : RTCStatsCollectorCallback {

@@ -53,6 +53,20 @@ object Realtime {
     const val RT_LOCK_RENEW_MS = 4 * 60_000L
     /** Kid side: give up if the owner's SDP answer never arrives. */
     const val RT_ANSWER_TIMEOUT_MS = 40_000L
+    /**
+     * Round 2 fix (rtservice#4): kid-side bound for the "pc CONNECTED but
+     * the SCTP data channel never opened" stuck state. The screen kinds'
+     * whole feed rides the data channel, and the pump waits for it with NO
+     * deadline: a pc that reaches CONNECTED while the channel stays CLOSED
+     * (a DTLS/SCTP negotiation glitch) hung the session FOREVER — the
+     * orphan guard only fires on a DOWN link, the never-connected belt
+     * retires at the first CONNECTED, and no other watchdog distinguishes
+     * "connected, channel dead" — so the mic (screen_audio / control) and
+     * the CPU lock stayed held while the owner watched a black screen.
+     * 30 s after CONNECTED is far above a healthy DTLS/SCTP handshake
+     * (~1-3 s even via relay) and still bounds the hang honestly.
+     */
+    const val RT_DC_OPEN_TIMEOUT_MS = 30_000L
     /** Owner side: how long to wait for the kid to wake + offer (check +
      *  streams). Covers FCM delivery, app cold start and ICE setup.
      *  v1.7.3: 25 s -> 45 s — vivo/Honor ROMs often deliver high-priority

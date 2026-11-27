@@ -439,7 +439,19 @@ object RealtimeSignaling {
                 return@addSnapshotListener
             }
             if (snapshot != null && snapshot.exists()) {
-                trySend(snapshot.toRtSession())
+                // Round 2 fix (rtclient#2): the doc parse is the ONE session
+                // parse not already inside a runCatching (readSession rides
+                // readBounded's catch). A field with an unexpected TYPE (a
+                // hostile or buggy writer on the auth-gated doc, an SDK
+                // behavior change) must never crash the Firestore listener
+                // thread — the whole app goes down with it. A bad snapshot
+                // is skipped like a missing one; the poll net's idempotent
+                // re-read gets another chance.
+                runCatching { snapshot.toRtSession() }
+                    .onFailure {
+                        Log.w("RealtimeSignaling", "session doc parse failed: ${it.message}")
+                    }
+                    .getOrNull()?.let { trySend(it) }
             }
         }
         awaitClose { listener.remove() }

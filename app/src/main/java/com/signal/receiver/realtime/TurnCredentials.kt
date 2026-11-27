@@ -4,10 +4,13 @@ import android.content.Context
 import android.util.Log
 import com.google.firebase.auth.FirebaseAuth
 import com.signal.receiver.util.Constants
+import com.signal.receiver.util.SignalClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -67,6 +70,32 @@ object TurnCredentials {
     private var memoryCache: String? = null
 
     /**
+     * Round 2 fix (rtclient#5): single-flight for the cold fetch. The
+     * session-start fetch and the SignalApp presence-tick prewarm can both
+     * cold-miss at once; both used to run the full 3 x 4 s fetch ladder in
+     * parallel and write the cache twice. The second caller now waits for
+     * the first and reuses the winner's result.
+     */
+    private val fetchMutex = Mutex()
+
+    /**
+     * Round 2 fix (rtclient#4): is this cached credential JSON already dead
+     * by its OWN server-declared expiry (evaluated on the skew-safe
+     * [SignalClock] now)? A wall clock stepped BACKWARD (NTP correcting a
+     * phone that ran hours ahead — the documented wild skew class) inflated
+     * every ttl computation and the caches served 401-ing credentials for
+     * hours (the round-1 "cached-forever credentials" theme: expired creds
+     * = failed relay retry loops). On a healthy clock this NEVER fires — the
+     * ttl was already expiresAt minus a 30 min safety margin — so it is
+     * purely the skew/dead-credential safety net and never contradicts the
+     * cacheTtlFor "a dying cred is still better than none" clamp.
+     */
+    private fun credentialDead(json: String, now: Long): Boolean {
+        val expiresAt = runCatching { JSONObject(json).optLong("expiresAt", 0L) }.getOrDefault(0L)
+        return expiresAt > 0L && now >= expiresAt
+    }
+
+    /**
      * v1.17.3 (audit F3): when the IN-MEMORY copy expires. The kid phone's
      * process lives for DAYS (persistent foreground service + heartbeat
      * worker), and the old memoryCache was served FOREVER once set: after
@@ -87,7 +116,11 @@ object TurnCredentials {
      */
     private fun rememberInMemory(json: String, fallbackMs: Long = CACHE_TTL_MS) {
         memoryCache = json
-        memoryCacheExpiresAt = System.currentTimeMillis() + cacheTtlFor(json, fallbackMs)
+        // Round 2 fix (rtclient#4): the expiry stamp rides the skew-safe
+        // clock — a wall clock stepped backward mid-process must not extend
+        // the memory cache past the credential's real life (see
+        // [credentialDead]).
+        memoryCacheExpiresAt = SignalClock.nowMs() + cacheTtlFor(json, fallbackMs)
     }
 
     /**
@@ -103,13 +136,18 @@ object TurnCredentials {
      */
     suspend fun iceServersJson(context: Context): String? = withContext(Dispatchers.IO) {
         // v1.17.3 (audit F3): the memory copy now EXPIRES like the disk one.
-        val now = System.currentTimeMillis()
-        if (memoryCache != null && now >= memoryCacheExpiresAt) {
+        // Round 2 fix (rtclient#4): every "now" is the skew-safe SignalClock
+        // and a credential past its own server-declared expiry is refused —
+        // see [credentialDead].
+        val now = SignalClock.nowMs()
+        val mem = memoryCache
+        if (mem != null && (now >= memoryCacheExpiresAt || credentialDead(mem, now))) {
             Log.i(TAG, "in-memory TURN credentials expired — refetching")
             memoryCache = null
             memoryCacheExpiresAt = 0L
+        } else if (mem != null) {
+            return@withContext mem
         }
-        memoryCache?.let { return@withContext it }
         val cached = readCache(context)
         if (cached != null) {
             // The memory entry dies exactly when the DISK entry dies (its
@@ -117,6 +155,44 @@ object TurnCredentials {
             rememberInMemory(cached.first, cached.second)
             return@withContext cached.first
         }
+        // Round 2 fix (rtclient#5): single-flight fetch (see [fetchMutex]) —
+        // the cache is re-checked INSIDE the lock so a caller that waited
+        // for the winner reuses its result instead of re-running the ladder.
+        // A cache-derived result keeps its own bookkeeping (the disk entry's
+        // remaining life); only a genuinely fresh fetch writes the caches.
+        var fresh = false
+        val fetched = fetchMutex.withLock {
+            val mem2 = memoryCache
+            if (mem2 != null) return@withLock mem2
+            val disk = readCache(context)
+            if (disk != null) {
+                rememberInMemory(disk.first, disk.second)
+                return@withLock disk.first
+            }
+            fresh = true
+            fetchWithRetries()
+        }
+        if (fetched != null && fresh) {
+            rememberInMemory(fetched)
+            // v1.15.2: cache by the credential's REAL remaining life when the
+            // worker reports expiresAt — never a blind 10 h over an expiry.
+            writeCache(context, fetched, cacheTtlFor(fetched))
+        } else if (fetched == null) {
+            Log.w(TAG, "TURN credentials unavailable after $FETCH_ATTEMPTS attempts — falling back to STUN-only")
+        }
+        fetched
+    }
+
+    /**
+     * v1.14.0: the cold fetch RETRIES (3 attempts, 800 ms apart). A single
+     * 4 s attempt was too fragile: on the user's same-WiFi network the one
+     * request that decides whether the session can relay at all sometimes
+     * lost the race — and a session without relay candidates is exactly
+     * the "both phones on one WiFi can never connect" failure.
+     * Round 2 fix (rtclient#5): extracted so the single-flight mutex can
+     * wrap it; behavior unchanged.
+     */
+    private suspend fun fetchWithRetries(): String? {
         var fetched: String? = null
         var attempt = 0
         while (fetched == null && attempt < FETCH_ATTEMPTS) {
@@ -124,15 +200,7 @@ object TurnCredentials {
             fetched = withTimeoutOrNull(FETCH_TIMEOUT_MS) { fetchFresh() }
             if (fetched == null && attempt < FETCH_ATTEMPTS) delay(800)
         }
-        if (fetched != null) {
-            rememberInMemory(fetched)
-            // v1.15.2: cache by the credential's REAL remaining life when the
-            // worker reports expiresAt — never a blind 10 h over an expiry.
-            writeCache(context, fetched, cacheTtlFor(fetched))
-        } else {
-            Log.w(TAG, "TURN credentials unavailable after $attempt attempts — falling back to STUN-only")
-        }
-        fetched
+        return fetched
     }
 
     // ---------------------------------------------------------------- cache
@@ -170,13 +238,26 @@ object TurnCredentials {
                 runCatching { f.delete() }
                 return null
             }
+            // Round 2 fix (callrec handoff): transient Keystore — the
+            // cache file stays (it may decrypt next time); plain miss now.
+            com.signal.receiver.audio.PendingAudioCrypto.ReadResult.KeyUnavailable -> {
+                Log.w(TAG, "Keystore busy — TURN cache kept, refetching")
+                return null
+            }
         }
         val obj = JSONObject(text)
         val fetchedAt = obj.optLong("fetchedAt", 0L)
         val ttlMs = obj.optLong("ttlMs", CACHE_TTL_MS)
         val json = obj.optString("iceServers", "")
-        val remaining = ttlMs - (System.currentTimeMillis() - fetchedAt)
-        if (remaining > 0 && json.isNotBlank()) json to remaining else null
+        // Round 2 fix (rtclient#4): skew-safe now + the dead-credential gate
+        // (see [credentialDead]). Entries written before this fix carry a
+        // plain-wall-clock stamp — both approximate true time, and the
+        // expiresAt gate bounds any disagreement.
+        val now = SignalClock.nowMs()
+        val remaining = ttlMs - (now - fetchedAt)
+        if (remaining > 0 && json.isNotBlank() && !credentialDead(json, now)) {
+            json to remaining
+        } else null
     }.getOrNull()
 
     private fun writeCache(context: Context, json: String, ttlMs: Long = CACHE_TTL_MS) {
@@ -185,7 +266,10 @@ object TurnCredentials {
         // cache miss as a plain re-fetch (~1 s), and the v1.23.45 R-1
         // share-through-the-session-doc path still covers the kid.
         val payload = JSONObject()
-            .put("fetchedAt", System.currentTimeMillis())
+            // Round 2 fix (rtclient#4): the stamp rides the skew-safe clock so
+            // the ttl math reads the same time base on the way back in
+            // [readCache].
+            .put("fetchedAt", SignalClock.nowMs())
             .put("ttlMs", ttlMs)
             .put("iceServers", json)
             .toString()
@@ -211,7 +295,7 @@ object TurnCredentials {
             JSONObject(json).optLong("expiresAt", 0L)
         }.getOrDefault(0L)
         if (expiresAt <= 0L) return fallbackMs
-        val remaining = expiresAt - System.currentTimeMillis() - EXPIRY_SAFETY_MS
+        val remaining = expiresAt - SignalClock.nowMs() - EXPIRY_SAFETY_MS
         return remaining.coerceIn(5 * 60 * 1000L, CACHE_TTL_MS)
     }
 
