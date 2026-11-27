@@ -11,8 +11,12 @@ object FileTransfer {
     /** Max entries per directory listing. Keeps the encrypted JSON well
      *  under the 1 MB Firestore doc limit even with long file names:
      *  500 × ~120 bytes ≈ 60 KB → ~80 KB base64. Bigger folders return the
-     *  first 500 (dirs first, then files, both alphabetical) + a truncated
-     *  flag so the owner knows to open subfolders instead. */
+     *  first 500 + a truncated flag so the owner knows to open subfolders
+     *  instead.
+     *  Round 2 fix (files#4): doc drift — the truncation window has been
+     *  dirs-first then NEWEST-first within each group since v1.23.4 (see
+     *  FileBrowser), not "both alphabetical" as this comment still said,
+     *  so the shipped 500 are the NEWEST entries. */
     const val FILE_LIST_MAX_ENTRIES = 500
     /** One download chunk (raw bytes) before base64 + encryption. 512 KB →
      *  ~683 KB base64 → stays safely under the 1 MB doc limit with the
@@ -108,7 +112,13 @@ object FileTransfer {
     fun kidSupportsR2Lane(appVersion: String?): Boolean {
         val m = Regex("""^(\d+)\.(\d+)\.(\d+)""").find(appVersion.orEmpty()) ?: return false
         val (maj, min, pat) = m.destructured
-        val have = listOf(maj.toInt(), min.toInt(), pat.toInt())
+        // Round 2 fix (files#2): a tampered/compromised device doc can carry
+        // a version component wider than Int ("99999999999.1.1") — the old
+        // toInt() threw NumberFormatException straight into the owner's
+        // download coroutine. Unparseable answers FALSE, the documented
+        // contract ("never break a download on a version guess").
+        val have = listOf(maj, min, pat).mapNotNull { it.toIntOrNull() }
+        if (have.size != 3) return false
         val want = R2_MIN_KID_VERSION.split('.').map { it.toInt() }
         // Element-wise compare (Kotlin Lists are not Comparable).
         for (i in have.indices) {

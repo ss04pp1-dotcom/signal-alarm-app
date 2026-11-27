@@ -46,7 +46,10 @@ import java.io.FileInputStream
  *    {id}__c{seq} chunk docs live streams use (kind = "file"), then write a
  *    "done" marker into the signal doc so the owner knows the byte count.
  *    Chunks are written SEQUENTIALLY (each awaited) so the done marker can
- *    never land before its chunks. Self-capping: 20 MB / 64 chunks.
+ *    never land before its chunks. Self-capping: 20 MB / 64 chunks on the
+ *    Firestore lane, 64 MB / 8 chunks on the v1.23.62 R2 media lane.
+ *    (Round 2 fix (files#5): doc drift — the header still said only
+ *    "20 MB / 64 chunks", two lanes after v1.23.62.)
  *
  * Same lifecycle armor as LiveStreamService (the lessons of v1.10.8-v1.11.0,
  * applied from day one):
@@ -722,7 +725,17 @@ class FileService : LifecycleService() {
         else 0
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
+        // Round 2 fix (files#1): the R-LOCK pattern LiveStreamService got in
+        // v1.23.52 (realtime audit LV-2) — a REPLACING download/peek reaches
+        // here while the OLD action's lock is still held (its L-53/F-28
+        // finally has not run yet). The old `if (wakeLock?.isHeld == true)
+        // return` made action B INHERIT A's lock object, and A's finally then
+        // released it mid-B (and nulled the field) — B's whole upload ran
+        // with no CPU lease on exactly the dozing ROMs this lock exists for.
+        // Release what is held and take a FRESH lease every action; each
+        // action's own finally releases exactly the object it captured.
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
         val pm = getSystemService<PowerManager>() ?: return
         // v1.23.33 (kid ANR batch): the lease used to be 5 min while the
         // LEGAL worst case is 64 chunks x 45 s of slow-but-succeeding

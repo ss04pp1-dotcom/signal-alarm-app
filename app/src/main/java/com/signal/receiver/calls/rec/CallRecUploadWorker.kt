@@ -63,6 +63,10 @@ class CallRecUploadWorker(
         if (entries.isEmpty()) return@withContext Result.success()
 
         var remaining = 0
+        // Round 2 fix (callrec#8): how many of the remaining entries are
+        // pure KEYLESS holds (nothing the pass could do for them). See the
+        // return verdict at the bottom.
+        var keylessHolds = 0
         var budgetHit = false
         // Audit round (high, spine#3): never upload a recording as legacy
         // enc1 while a real key may still be on its way. ONE bounded wait
@@ -79,6 +83,7 @@ class CallRecUploadWorker(
                 if (ageMs < KEYLESS_HOLD_MS) {
                     Log.i(TAG, "no enc3/enc2 media key yet — holding ${entry.recId} locally (will retry)")
                     remaining++
+                    keylessHolds++
                     continue
                 }
                 Log.w(
@@ -92,17 +97,53 @@ class CallRecUploadWorker(
             // temp (a run that dies mid-queue just overwrites it next
             // time); a legacy plaintext .amr is used as-is. Null = the
             // sealed original will not open (Keystore key lost / truncated)
-            // — dead weight, dropped exactly like an empty file, never
-            // uploaded as garbage.
-            val file = CallRecStore.readableAudio(applicationContext, entry.recId, reportedFile)
-            if (file == null) {
-                Log.e(
-                    TAG,
-                    "sealed audio for ${entry.recId} will not open (Keystore key lost?) — " +
-                        "dropping the pair"
-                )
-                runCatching { CallRecStore.remove(applicationContext, entry.recId) }
-                continue
+            // — never uploaded as garbage; what happens to the pair is the
+            // callrec#7 policy right below (twin fallback, then the
+            // OPEN_FAIL_DROP_MS grace).
+            val sealedOrTwin = CallRecStore.readableAudio(applicationContext, entry.recId, reportedFile)
+            val file: File = if (sealedOrTwin != null) {
+                sealedOrTwin
+            } else {
+                // Round 2 fix (callrec#7): the null unseal used to DELETE
+                // the pair outright, but it conflates two very different
+                // states: (a) a process death mid-copy in
+                // PendingAudioCrypto.sealFileLarge's copyTo fallback leaves
+                // a PARTIAL .enc next to the FULL plaintext original it was
+                // copied from — the pair was dropped although a complete
+                // recording sat on disk; (b) a transiently unavailable
+                // Keystore (early boot / direct-boot) fails the unseal once
+                // and the drop used to be forever. Now: upload the
+                // plaintext twin when it exists; otherwise give the sealed
+                // original the same OPEN_FAIL_DROP_MS grace the
+                // RandomAccessFile path has (v1.23.69) — one unseal retry
+                // per run, drop only after three days.
+                val plainTwin = CallRecStore.audioFile(applicationContext, entry.recId)
+                if (plainTwin.exists() && plainTwin.length() > 0L) {
+                    Log.w(
+                        TAG,
+                        "sealed audio for ${entry.recId} will not open but the plaintext " +
+                            "twin is intact — uploading it"
+                    )
+                    plainTwin
+                } else {
+                    val ageMs = System.currentTimeMillis() - entry.startedAt
+                    if (ageMs > OPEN_FAIL_DROP_MS) {
+                        Log.e(
+                            TAG,
+                            "sealed audio for ${entry.recId} unopenable for " +
+                                "${ageMs / 86_400_000} day(s) (Keystore key lost?) — dropping the pair"
+                        )
+                        runCatching { CallRecStore.remove(applicationContext, entry.recId) }
+                        continue
+                    }
+                    Log.w(
+                        TAG,
+                        "sealed audio for ${entry.recId} not openable right now " +
+                            "(transient?) — will retry"
+                    )
+                    remaining++
+                    continue
+                }
             }
             // v1.23.33 (kid ANR batch — memory + budget): the whole
             // recording used to be read into RAM (file.readBytes() — up
@@ -291,7 +332,25 @@ class CallRecUploadWorker(
                 RecBridge.mergeStateResilient(app, myDid, pendingNow, mutedNow)
             }
         }.onFailure { Log.w(TAG, "post-pass badge refresh failed: ${it.message}") }
-        return@withContext if (remaining == 0) Result.success() else Result.retry()
+        // Round 2 fix (callrec#8): a pass whose ONLY unfinished business is
+        // KEYLESS holds used to return retry() — an endless no-op churn
+        // (retry -> backoff -> the heartbeat's REPLACE resets the backoff
+        // -> retry ...) for up to KEYLESS_HOLD_MS while nothing can move:
+        // no key means nothing is uploadable. Success ENDS the churn; the
+        // heartbeat's unconditional enqueue (CallRecController.ensure,
+        // every ~15 min while the feature is on) re-arms the queue, and a
+        // key that arrives lands in the SAME presence tick (startupChain
+        // fetches media keys BEFORE ensure runs) so upload latency does not
+        // regress. When the feature is OFF there is no heartbeat re-arm —
+        // retry stays, the worker remains its own alarm.
+        val callRecEnabled = runCatching {
+            app.settingsStore.data.first().callRecEnabled
+        }.getOrDefault(false) // read failed = assume OFF = keep the retry alarm
+        return@withContext when {
+            remaining == 0 -> Result.success()
+            keylessHolds == remaining && callRecEnabled -> Result.success()
+            else -> Result.retry()
+        }
     }
 
     companion object {
@@ -339,12 +398,22 @@ class CallRecUploadWorker(
                 val wm = WorkManager.getInstance(context)
                 val app = com.signal.receiver.SignalApp.get(context)
                 app.appScope.launch(Dispatchers.IO) {
-                    val running = runCatching {
+                    val infos = runCatching {
                         wm.getWorkInfosForUniqueWork(CallRec.WORK_NAME_CALLREC_UPLOAD)
                             .get(3, java.util.concurrent.TimeUnit.SECONDS)
                     }.getOrNull()
-                        ?.any { it.state == WorkInfo.State.RUNNING } == true
-                    if (running) {
+                    // Round 2 fix (callrec#6): the state read can TIME OUT
+                    // (busy WorkManager DB) or throw — the old `?: false`
+                    // then fell through to REPLACE, which CANCELS a running
+                    // upload mid-chunk: the exact regression the KEEP policy
+                    // exists to prevent (v1.23.70). An UNKNOWN state now
+                    // takes the conservative KEEP — an unfinished work keeps
+                    // its constraints/backoff (the next heartbeat re-arms
+                    // once the read succeeds), and KEEP still enqueues fresh
+                    // when no unfinished work exists.
+                    val running = infos == null ||
+                        infos.any { it.state == WorkInfo.State.RUNNING }
+                    if (infos != null && running) {
                         android.util.Log.i(
                             TAG, "callrec upload already RUNNING — KEEP (no mid-chunk cancel)",
                         )

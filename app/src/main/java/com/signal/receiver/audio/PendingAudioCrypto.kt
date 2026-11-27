@@ -75,11 +75,19 @@ object PendingAudioCrypto {
      *    plaintext fallback applies.
      *  • [Corrupt] — a MARKED envelope whose decrypt failed (lost/rotated
      *    Keystore key, truncated file): a genuine failure. Never fall back
-     *    to a plaintext read — that reads ciphertext. */
+     *    to a plaintext read — that reads ciphertext.
+     *  • [KeyUnavailable] — Round 2 fix (callrec handoff): the Keystore
+     *    itself could not be reached/key fetched (transient: daemon busy,
+     *    direct-boot, ROM hiccup). The FILE is fine; retrying later will
+     *    open it. Callers must LEAVE the file alone — the old collapse of
+     *    this case into Corrupt made permanent-delete policies (the call-rec
+     *    pending queue drops Corrupt pairs) destroy GOOD sealed pairs on a
+     *    transient Keystore blip. */
     sealed class ReadResult {
         class Decrypted(val bytes: ByteArray) : ReadResult()
         object NotEncrypted : ReadResult()
         object Corrupt : ReadResult()
+        object KeyUnavailable : ReadResult()
     }
 
     private fun key(alias: String): SecretKey? = runCatching {
@@ -102,10 +110,15 @@ object PendingAudioCrypto {
     }.getOrNull()
 
     /** Atomic encrypted write (tmp + rename). False when the Keystore or the
-     *  disk refused — the caller then falls back to the old plaintext write
-     *  (a queued copy beats a lost recording). v1.22.13: the blob now starts
-     *  with [MARKER] so a future decrypt failure can be told apart from a
-     *  legacy plaintext file. */
+     *  disk refused — the caller then decides its own fallback.
+     *  Round 2 fix (liveaudio#6, kdoc drift): this doc used to promise "the
+     *  caller then falls back to the old plaintext write (a queued copy
+     *  beats a lost recording)" — no caller does that anymore:
+     *  AudioService.queueForRetry DROPS the queued copy with a loud log
+     *  (v1.23.47 audit F-26 — no recorded room audio at rest in plaintext),
+     *  so the doc must not suggest one. v1.22.13: the blob now starts with
+     *  [MARKER] so a future decrypt failure can be told apart from a legacy
+     *  plaintext file. */
     fun writeEncrypted(file: File, plain: ByteArray, keyAlias: String = KS_ALIAS): Boolean = runCatching {
         val k = key(keyAlias) ?: return false
         val c = Cipher.getInstance("AES/GCM/NoPadding")
@@ -122,7 +135,12 @@ object PendingAudioCrypto {
         val marked = raw.size > MARKER.size + IV_LEN &&
             raw.copyOfRange(0, MARKER.size).contentEquals(MARKER)
         if (marked) {
-            val k = key(keyAlias) ?: return@runCatching ReadResult.Corrupt
+            // Round 2 fix (callrec handoff): key() == null is TRANSIENT
+            // (Keystore daemon busy / direct-boot) far more often than it
+            // is a genuinely lost key — KeyUnavailable, not Corrupt, so
+            // permanent-delete callers keep the file for the next pass.
+            val k = key(keyAlias)
+                ?: return@runCatching ReadResult.KeyUnavailable
             val ivStart = MARKER.size
             val c = Cipher.getInstance("AES/GCM/NoPadding")
             c.init(
@@ -155,8 +173,11 @@ object PendingAudioCrypto {
                 }
             }
             // Key unavailable or payload too short: the ambiguity gate
-            // alone decides plaintext vs never-openable envelope.
+            // alone decides plaintext vs never-openable envelope. A
+            // key-less non-plaintext blob is TRANSIENT (Round 2,
+            // callrec handoff) — KeyUnavailable, not Corrupt.
             if (looksLikeLegacyPlaintext(raw)) ReadResult.NotEncrypted
+            else if (k == null && raw.size > IV_LEN) ReadResult.KeyUnavailable
             else ReadResult.Corrupt
         }
     }.getOrDefault(ReadResult.Corrupt) // unreadable file (I/O) = corrupt
@@ -199,7 +220,9 @@ object PendingAudioCrypto {
             blob.copyOfRange(0, MARKER.size).contentEquals(MARKER)
         val k = key(keyAlias)
         if (marked) {
-            if (k == null) return@runCatching ReadResult.Corrupt
+            // Round 2 fix (callrec handoff): transient Keystore refusal is
+            // KeyUnavailable, not Corrupt — see readEnvelope's twin fix.
+            if (k == null) return@runCatching ReadResult.KeyUnavailable
             val c = Cipher.getInstance("AES/GCM/NoPadding")
             c.init(
                 Cipher.DECRYPT_MODE, k,
@@ -225,6 +248,9 @@ object PendingAudioCrypto {
             }
         } else {
             if (looksLikeLegacyPlaintext(blob)) ReadResult.NotEncrypted
+            // Round 2 fix (callrec handoff): a key-less binary blob is a
+            // transient refusal — KeyUnavailable, not Corrupt.
+            else if (k == null && blob.size > IV_LEN) ReadResult.KeyUnavailable
             else ReadResult.Corrupt
         }
     }.getOrDefault(ReadResult.Corrupt)

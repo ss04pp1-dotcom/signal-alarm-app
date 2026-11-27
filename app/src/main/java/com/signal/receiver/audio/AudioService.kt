@@ -253,7 +253,21 @@ class AudioService : LifecycleService() {
             }?.forEach { it.delete() }
         }
 
-        tempFile = File(cacheDir, "record_${System.currentTimeMillis()}.3gp")
+        // Round 2 fix (liveaudio#5): the bare-timestamp name is not unique
+        // when the phone's clock steps BACKWARDS (the kid-fleet skew reality
+        // SignalClock exists for): a recording started after the step could
+        // land on a name a previous recording (or its in-flight salvage
+        // upload) still owns — the new 3GP then overwrote the old one, and
+        // the old path's trailing f.delete() afterwards destroyed the NEW
+        // recording. Take the first free variant instead; the 60 s sweep
+        // still matches ("record_*.3gp").
+        val tsBase = System.currentTimeMillis()
+        var temp = File(cacheDir, "record_$tsBase.3gp")
+        var variant = 0
+        while (temp.exists()) {
+            temp = File(cacheDir, "record_${tsBase}_${++variant}.3gp")
+        }
+        tempFile = temp
 
         // v1.23.89 (the "phone naki block kore dise" round — the source
         // ladder, mirroring LiveStreamService.streamAudio): EMUI /

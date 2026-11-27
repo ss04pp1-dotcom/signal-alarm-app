@@ -52,17 +52,32 @@ object CallsSmsReporter {
             CallLog.Calls.DURATION,
             CallLog.Calls.TYPE,
         )
-        context.contentResolver.query(
+        // Round 2 fix (callrec#1): provider-side LIMIT — without it the
+        // CallLog provider sorts the WHOLE table (years of rows on a
+        // long-lived phone) on every report; the client-side cap below
+        // never saved that work. A ROM that refuses the suffix falls back
+        // to the plain sort (the loop still caps the rows read).
+        val cursor = runCatching {
+            context.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                projection,
+                null, null,
+                "${CallLog.Calls.DATE} DESC LIMIT $MAX_CALLS",
+            )
+        }.getOrNull() ?: context.contentResolver.query(
             CallLog.Calls.CONTENT_URI,
             projection,
             null, null,
             "${CallLog.Calls.DATE} DESC",
-        )?.use { c ->
+        )
+        cursor?.use { c ->
             while (c.moveToNext() && arr.length() < MAX_CALLS) {
                 val type = c.getInt(4)
                 arr.put(
                     JSONObject()
-                        .put("n", c.getString(0) ?: "")
+                        // Round 2 fix (callrec#2): canonical number — see
+                        // [canonNumber].
+                        .put("n", canonNumber(c.getString(0) ?: ""))
                         .put("name", c.getString(1) ?: "")
                         .put("ts", c.getLong(2))
                         .put("dur", c.getLong(3))
@@ -103,16 +118,29 @@ object CallsSmsReporter {
         box: String,
     ): List<JSONObject>? = runCatching {
         val out = ArrayList<JSONObject>()
-        context.contentResolver.query(
+        // Round 2 fix (callrec#1): provider-side LIMIT, same as the calls
+        // query — the SMS provider sorted the whole box per report.
+        val cursor = runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
+                null, null,
+                "date DESC LIMIT $MAX_SMS_PER_BOX",
+            )
+        }.getOrNull() ?: context.contentResolver.query(
             uri,
             arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
             null, null,
             "date DESC",
-        )?.use { c ->
+        )
+        cursor?.use { c ->
             while (c.moveToNext() && out.size < MAX_SMS_PER_BOX) {
                 out.add(
                     JSONObject()
-                        .put("a", c.getString(0) ?: "")
+                        // Round 2 fix (callrec#2): canonical address — see
+                        // [canonNumber]; the same contact's calls and texts
+                        // now carry one spelling.
+                        .put("a", canonNumber(c.getString(0) ?: ""))
                         .put("b", (c.getString(1) ?: "").take(SMS_TEXT_MAX_CHARS))
                         .put("ts", c.getLong(2))
                         .put("box", box)
@@ -121,4 +149,21 @@ object CallsSmsReporter {
         }
         out
     }.getOrNull()
+
+    /** Round 2 fix (callrec#2): one canonical wire format per number. The
+     *  CallLog and the SMS provider store the same contact's number in
+     *  different spellings ("+880 1712-345678", "008801712345678",
+     *  "+8801712345678"), which rendered as duplicate-looking rows for one
+     *  contact on the owner's card. Separator variants collapse and a
+     *  leading "00" becomes "+"; national "0…" numbers pass through (the
+     *  country code cannot be inferred without guessing), and anything that
+     *  is not plainly a phone number (emails, named shortcodes) is kept
+     *  verbatim. Internal for the JVM mirror test. */
+    internal fun canonNumber(raw: String): String {
+        val s = raw.trim()
+        if (s.isEmpty() || !s.any { it.isDigit() }) return s
+        if (!s.all { it.isDigit() || it in "+-() .\t" }) return s
+        val e164 = if (s.startsWith("00")) "+" + s.drop(2) else s
+        return e164.filterNot { it in "-() .\t" }
+    }
 }

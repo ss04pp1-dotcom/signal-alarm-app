@@ -106,6 +106,11 @@ class CallRecService : LifecycleService() {
     // the file actually shipped (the last attempt), not a mix.
     @Volatile private var attemptStartedAt = 0L
     @Volatile private var rotationsLeft = 0
+
+    // Round 2 fix (callrec#4): acquire/release cross threads (IO start
+    // coroutine vs Main onDestroy), and the re-acquire swap below must not
+    // interleave with a concurrent release.
+    private val wakeLockGuard = Any()
     private var wakeLock: PowerManager.WakeLock? = null
     private var samplerJob: Job? = null
     private var recordJob: Job? = null
@@ -352,13 +357,39 @@ class CallRecService : LifecycleService() {
                 }
                 runCatching { late.release() }
                 Log.i(TAG, "STOP raced the recorder setup for $recId — late recorder closed")
-                finalizeEntry(
-                    recId, startedAt,
-                    elapsedMs = System.currentTimeMillis() - startedAt,
-                    silent = maxAmplitude < CallRec.CALLREC_SILENT_AMPLITUDE,
-                    stoppedCleanly = clean,
-                    ringStartedAt = ringStartedAt,
-                )
+                // Round 2 fix (callrec#3): the captured sliver used to be
+                // ORPHANED, not finalized — the inline finalizeEntry call
+                // ran inside the CANCELLED recordJob (the stop path had
+                // already cancel()ed it, so the first suspension point —
+                // the CallLog retry delay — aborted the meta write), and
+                // audioFile defaulted to null so even an uninterrupted
+                // run promoted nothing; the file waited for the orphan
+                // sweep. Mirror the stop path: guarded launch on a FRESH
+                // lifecycle coroutine with the file snapshot passed in;
+                // the launch's tail owns the wakelock/stopSelf teardown.
+                // The snapshot rides recorderLock: the stop path's finalize
+                // tail clears tempFile under the same lock.
+                val lateFile = synchronized(recorderLock) { tempFile }
+                lifecycleScope.launch(Dispatchers.IO) {
+                    finalizeInFlight.set(true)
+                    try {
+                        finalizeEntry(
+                            recId, startedAt,
+                            elapsedMs = System.currentTimeMillis() - startedAt,
+                            silent = maxAmplitude < CallRec.CALLREC_SILENT_AMPLITUDE,
+                            stoppedCleanly = clean,
+                            audioFile = lateFile,
+                            ringStartedAt = ringStartedAt,
+                        )
+                        if (!isRecording) {
+                            releaseWakeLock()
+                            stopSelf()
+                        }
+                    } finally {
+                        finalizeInFlight.set(false)
+                    }
+                }
+                return
             }
             // late == null: the stop path already took the recorder and
             // finalized this call — the once-per-recId guard inside
@@ -744,25 +775,35 @@ class CallRecService : LifecycleService() {
         ) == PackageManager.PERMISSION_GRANTED
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
         val pm = getSystemService<PowerManager>() ?: return
-        wakeLock = pm.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "SignalReceiver::CallRec",
-        ).apply {
-            acquire(CallRec.CALLREC_MAX_DURATION_SEC * 1000L + 300_000L)
+        // Round 2 fix (callrec#4): a redial re-entering here while the
+        // previous call's finalize still HELD the lock used to reuse it
+        // without extending the timeout — call B then ran on call A's
+        // 2h5m deadline, which could expire mid-B. Release + re-acquire
+        // refreshes the window every time a call actually starts.
+        synchronized(wakeLockGuard) {
+            runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "SignalReceiver::CallRec",
+            ).apply {
+                acquire(CallRec.CALLREC_MAX_DURATION_SEC * 1000L + 300_000L)
+            }
         }
     }
 
     private fun releaseWakeLock() {
-        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
-        wakeLock = null
+        synchronized(wakeLockGuard) {
+            runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+            wakeLock = null
+        }
     }
 
     override fun onDestroy() {
         instance = null
 
         samplerJob?.cancel()
+        recordJob?.cancel()
         if (isRecording) {
             // System killed the service mid-call: release the mic cleanly.
             // The partial file has no meta yet — the orphan sweep takes it
@@ -775,6 +816,14 @@ class CallRecService : LifecycleService() {
             }
             runCatching { r?.stop() }
             runCatching { r?.release() }
+            // Round 2 fix (callrec#5): tell the controller its recording
+            // died — currentRecId used to stay set with NO live service,
+            // so a later OFFHOOK without an intervening IDLE (a missed
+            // telephony callback) skipped beginRecording for the next
+            // call, and the eventual IDLE relaunched the dead service for
+            // a pointless ACTION_STOP. The controller clears its state;
+            // the partial file goes to the orphan sweep exactly as before.
+            CallRecController.onServiceDiedMidCall()
         }
         releaseWakeLock()
         super.onDestroy()

@@ -356,7 +356,13 @@ object PhotoUploadPlanner {
     fun kidSupportsHdPhotos(appVersion: String?): Boolean {
         val m = Regex("""^(\d+)\.(\d+)\.(\d+)""").find(appVersion.orEmpty()) ?: return false
         val (maj, min, pat) = m.destructured
-        val have = listOf(maj.toInt(), min.toInt(), pat.toInt())
+        // Round 2 fix (files#3): same hardening as FileTransfer's R2 gate
+        // (files#2) — a version component wider than Int used to throw
+        // NumberFormatException into the owner's watcher-arming path.
+        // Unparseable answers FALSE ("never arm a watcher on a version
+        // guess").
+        val have = listOf(maj, min, pat).mapNotNull { it.toIntOrNull() }
+        if (have.size != 3) return false
         val want = HD_MIN_KID_VERSION.split('.').map { it.toInt() }
         for (i in have.indices) {
             if (have[i] != want[i]) return have[i] > want[i]

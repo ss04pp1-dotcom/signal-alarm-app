@@ -295,6 +295,23 @@ object CallRecController {
         ctx.getSharedPreferences("callrec_state", Context.MODE_PRIVATE)
             .getBoolean("lastMuted", false)
 
+    /**
+     * Round 2 fix (callrec#5): the service's onDestroy reports a mid-call
+     * death (system kill) here. The controller's currentRecId used to stay
+     * set with NO live service behind it — a later OFFHOOK without an
+     * intervening IDLE then skipped beginRecording for the next call, and
+     * the eventual IDLE relaunched the dead service for a pointless
+     * ACTION_STOP. Clearing the id keeps the controller honest; the
+     * recorder itself is already released by the service and the partial
+     * file goes to the orphan sweep exactly as before.
+     */
+    fun onServiceDiedMidCall() {
+        if (currentRecId != null) {
+            Log.w(TAG, "recording service died mid-call — controller state cleared")
+            currentRecId = null
+        }
+    }
+
     private fun hasPermissions(ctx: Context): Boolean =
         ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_PHONE_STATE) ==
             PackageManager.PERMISSION_GRANTED &&

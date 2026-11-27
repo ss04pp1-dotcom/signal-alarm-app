@@ -59,6 +59,12 @@ class PendingAudioWorker(
             // CIPHERTEXT as "plaintext", uploaded garbage to the cloud as
             // the audio payload, and silently lost a real recording. Drop
             // the entry instead; the owner's next recording re-requests.
+            // Round 2 fix (callrec handoff): KeyUnavailable (transient
+            // Keystore) keeps the file — the re-list-before-success pass
+            // (liveaudio#5) sees it remain and yields Result.retry(), so
+            // the sealed entry decrypts on a later pass instead of being
+            // deleted as garbage.
+            var keyless = false
             val base64 = runCatching {
                 when (val r = PendingAudioCrypto.readEnvelope(f)) {
                     is PendingAudioCrypto.ReadResult.Decrypted ->
@@ -73,8 +79,16 @@ class PendingAudioWorker(
                         )
                         null
                     }
+                    PendingAudioCrypto.ReadResult.KeyUnavailable -> {
+                        keyless = true
+                        null
+                    }
                 }
             }.getOrNull()
+            if (keyless) {
+                Log.w(TAG, "Keystore busy — keeping queued audio for $signalId")
+                continue
+            }
             if (base64.isNullOrBlank()) {
                 // Corrupt queue entry — drop it rather than retry forever.
                 runCatching { f.delete() }
@@ -174,7 +188,21 @@ class PendingAudioWorker(
                 }
             }
         }
-        return@withContext if (remaining == 0) Result.success() else Result.retry()
+        // Round 2 fix (liveaudio#7): re-list before declaring success. A
+        // queue file saved while THIS run was already past its listing used
+        // to strand: enqueue saw the run RUNNING -> KEEP, the run finished
+        // success() with the new file on disk, and nothing re-armed the
+        // worker — the audio sat unuploaded until some LATER failed
+        // recording enqueued again. Any file that appeared (or remains)
+        // means one more pass.
+        val stillPending = runCatching {
+            dir.listFiles { f -> f.isFile && f.name.endsWith(".b64") }
+        }.getOrNull()
+        return@withContext if (remaining == 0 && stillPending.isNullOrEmpty()) {
+            Result.success()
+        } else {
+            Result.retry()
+        }
     }
 
     companion object {

@@ -41,9 +41,11 @@ import com.signal.receiver.util.LiveStream
 import com.signal.receiver.util.ForegroundGate
 import com.signal.receiver.util.SignalClock
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -63,8 +65,13 @@ import com.signal.receiver.util.safeStartActivity
  * Near-LIVE broadcast service (owner-requested feature).
  *
  * Three modes, one service:
- *  - AUDIO: AudioRecord reads 2-second PCM chunks (8 kHz mono 16-bit ≈ 32 KB),
- *    wraps each in a WAV header and publishes it to Firestore as its own doc
+ *  - AUDIO: AudioRecord reads 2-second PCM chunks (8 kHz mono 16-bit ≈ 32 KB
+ *    on the WIRE — Round 2 fix (liveaudio#8, kdoc drift): this line claimed
+ *    a fixed 8 kHz capture, which the v1.23.97 source×rate ladder replaced;
+ *    the mic opens at 8/16/48 kHz per LiveAudioLadder and every capture is
+ *    folded back down to 8 kHz by LiveAudioLadder.decimateToWire before the
+ *    WAV wrap, so the wire bytes stay what they always were), wraps each in
+ *    a WAV header and publishes it to Firestore as its own doc
  *    (/signals/{streamId}__c{seq}). The owner's app plays chunks as they
  *    arrive → a live listen with ~3-4 s of latency (v1.6.0: was 5 s chunks
  *    and ~8-10 s latency; uploads also no longer pause the mic, so the
@@ -183,7 +190,15 @@ class LiveStreamService : LifecycleService() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var streamJob: Job? = null
+    // Round 2 fix (liveaudio#2): @Volatile — stopIfRunningKindUses reads this
+    // field from OTHER services' threads and stopFromRemote's body writes it
+    // from Dispatchers.Default; without a happens-before edge a stale read
+    // made the concurrent-capture guard report "no live stream" while one
+    // was running, so RealtimeService opened a SECOND reader on the same
+    // mic/camera (silence for both). currentKind got @Volatile for exactly
+    // this companion read (v1.23.77 B-1a); the isActive liveness check the
+    // same fix added reads this field — it needs the same treatment.
+    @Volatile private var streamJob: Job? = null
     private var audioRecord: AudioRecord? = null
 
     /**
@@ -441,12 +456,26 @@ class LiveStreamService : LifecycleService() {
 
         // v1.23.57 (full audit A-1): myGen is now taken at the top of
         // onStartCommand — see the comment there.
+        // Round 2 fix (liveaudio#1): ATOMIC start. A STOP that lands in the
+        // start window (the re-check below, or stopFromRemote's Default-
+        // dispatched body) cancels the job BEFORE Dispatchers.IO has run the
+        // body — and a never-started coroutine runs NO finally. runStream's
+        // finally owns ALL end-of-stream hygiene (releaseMic,
+        // captureActive=false, currentKind=null, scheduleEndOfStream ->
+        // wake-lock release + the warm-hold that stops the service), so the
+        // pre-ATOMIC shape left a zombie foreground service: captureActive
+        // stuck true, currentKind stuck set (false "displaced" verdicts in
+        // the companion guard), and a 31-minute PARTIAL_WAKE_LOCK held while
+        // the dead service idled. ATOMIC guarantees the body is entered and
+        // unwinds through its finally even when cancelled before start.
         streamJob = if (kind == KIND_AUDIO) {
-            lifecycleScope.launch(Dispatchers.IO) {
+            lifecycleScope.launch(Dispatchers.IO, start = CoroutineStart.ATOMIC) {
                 runStream(signalId, kind, myGen, this, settleMs)
             }
         } else {
-            lifecycleScope.launch { runStream(signalId, kind, myGen, this, settleMs) }
+            lifecycleScope.launch(start = CoroutineStart.ATOMIC) {
+                runStream(signalId, kind, myGen, this, settleMs)
+            }
         }
         // v1.23.52 (realtime audit LV-1): a remote STOP fired inside this
         // start's assignment window cancelled the OLD/null job above — the
@@ -574,84 +603,105 @@ class LiveStreamService : LifecycleService() {
             }
             val rungBuffer = maxOf(minBuf, rungSamples * 2)
             var current = openRecord(rung.source, rung.rate, rungBuffer) ?: continue
-            // Rung 0 (the historical default) keeps the full v1.23.72 race
-            // budget — a displaced holder freeing the input is still more
-            // likely than a policy refusal THERE. The policy rungs get one
-            // attempt each: racing through more rungs, each with its own
-            // rate, beats waiting on one that already said no.
-            val attempts = if (rungIdx == 0) 3 else 1
-            var started = false
-            for (attempt in 0 until attempts) {
-                if (attempt > 0) delay(750L)
-                val res = runCatching { current.startRecording() }
-                    .getOrDefault(android.media.AudioRecord.ERROR_INVALID_OPERATION)
-                if (res == android.media.AudioRecord.SUCCESS) { started = true; break }
-                // A refused start may leave the record de-initialized on
-                // some HALs — recreate before the next attempt (the
-                // v1.23.72 discipline).
-                if (attempt < attempts - 1 &&
-                    current.state != android.media.AudioRecord.STATE_INITIALIZED
-                ) {
+            // Round 2 fix (liveaudio#3): a belt around the WHOLE rung. A
+            // replacing stream's stopStreamInternally() releases whatever
+            // candidate was published at cancel time, but this ladder can
+            // then publish ONE more candidate (openRecord above runs before
+            // the cancellation is delivered) and die at a delay() — every
+            // in-loop release path is skipped and runStream's finally skips
+            // releaseMic() because the generation already moved. The leaked
+            // AudioRecord held the mic until process death ("blocked by
+            // another app" for the replacing stream AND every other app).
+            // The finally releases whatever candidate did not graduate; a
+            // second release after the body's own paths is a no-op
+            // (AudioRecord.release() is idempotent).
+            var rungWon = false
+            try {
+                // Rung 0 (the historical default) keeps the full v1.23.72 race
+                // budget — a displaced holder freeing the input is still more
+                // likely than a policy refusal THERE. The policy rungs get one
+                // attempt each: racing through more rungs, each with its own
+                // rate, beats waiting on one that already said no.
+                val attempts = if (rungIdx == 0) 3 else 1
+                var started = false
+                for (attempt in 0 until attempts) {
+                    if (attempt > 0) delay(750L)
+                    val res = runCatching { current.startRecording() }
+                        .getOrDefault(android.media.AudioRecord.ERROR_INVALID_OPERATION)
+                    if (res == android.media.AudioRecord.SUCCESS) { started = true; break }
+                    // A refused start may leave the record de-initialized on
+                    // some HALs — recreate before the next attempt (the
+                    // v1.23.72 discipline).
+                    if (attempt < attempts - 1 &&
+                        current.state != android.media.AudioRecord.STATE_INITIALIZED
+                    ) {
+                        runCatching { current.release() }
+                        if (audioRecord === current) audioRecord = null
+                        current = openRecord(rung.source, rung.rate, rungBuffer) ?: break
+                    }
+                }
+                if (!started) {
+                    Log.w(
+                        TAG,
+                        "live audio: ${rung.label} refused start " +
+                            "(${if (LiveAudioLadder.isLastRung(rungIdx)) "last rung" else "next rung"})"
+                    )
                     runCatching { current.release() }
                     if (audioRecord === current) audioRecord = null
-                    current = openRecord(rung.source, rung.rate, rungBuffer) ?: break
+                    continue
+                }
+                // v1.23.97: FIRST-CHUNK VALIDATION — "started" is not
+                // "producing": a rung that delivers no frames (stolen input)
+                // or EXACT digital silence (a privacy-zeroed input — the
+                // Android-14 while-in-use shape) cannot win on this rung; only
+                // a rung with real audio graduates. The LAST rung's silence is
+                // accepted so the LV-9 muted guard below can report the honest
+                // live_audio_mic_muted. Up to two transient empty reads are
+                // tolerated 250 ms apart — a HAL resume hiccup is not a dead
+                // mic.
+                val probe = ShortArray(rungSamples)
+                var filled = 0
+                var emptyReads = 0
+                while (filled < rungSamples && scope.isActive) {
+                    val n = current.read(probe, filled, rungSamples - filled)
+                    if (n > 0) { filled += n; emptyReads = 0 }
+                    else if (++emptyReads >= 3) break
+                    else delay(250L)
+                }
+                if (!scope.isActive) {
+                    runCatching { current.release() }
+                    if (audioRecord === current) audioRecord = null
+                    return
+                }
+                if (filled <= 0) {
+                    Log.w(
+                        TAG,
+                        "live audio: ${rung.label} produced no frames " +
+                            "(${if (LiveAudioLadder.isLastRung(rungIdx)) "last rung" else "next rung"})"
+                    )
+                    runCatching { current.release() }
+                    if (audioRecord === current) audioRecord = null
+                    continue
+                }
+                val silentProbe = LiveAudioLadder.isAllZero(probe, filled)
+                if (silentProbe && !LiveAudioLadder.isLastRung(rungIdx)) {
+                    Log.w(TAG, "live audio: ${rung.label} delivered digital silence — next rung")
+                    runCatching { current.release() }
+                    if (audioRecord === current) audioRecord = null
+                    continue
+                }
+                record = current
+                activeRate = rung.rate
+                usedRung = rung.label
+                validatedFirst = probe.copyOf(filled)
+                rungWon = true
+                break
+            } finally {
+                if (!rungWon) {
+                    runCatching { current.release() }
+                    if (audioRecord === current) audioRecord = null
                 }
             }
-            if (!started) {
-                Log.w(
-                    TAG,
-                    "live audio: ${rung.label} refused start " +
-                        "(${if (LiveAudioLadder.isLastRung(rungIdx)) "last rung" else "next rung"})"
-                )
-                runCatching { current.release() }
-                if (audioRecord === current) audioRecord = null
-                continue
-            }
-            // v1.23.97: FIRST-CHUNK VALIDATION — "started" is not
-            // "producing": a rung that delivers no frames (stolen input)
-            // or EXACT digital silence (a privacy-zeroed input — the
-            // Android-14 while-in-use shape) cannot win on this rung; only
-            // a rung with real audio graduates. The LAST rung's silence is
-            // accepted so the LV-9 muted guard below can report the honest
-            // live_audio_mic_muted. Up to two transient empty reads are
-            // tolerated 250 ms apart — a HAL resume hiccup is not a dead
-            // mic.
-            val probe = ShortArray(rungSamples)
-            var filled = 0
-            var emptyReads = 0
-            while (filled < rungSamples && scope.isActive) {
-                val n = current.read(probe, filled, rungSamples - filled)
-                if (n > 0) { filled += n; emptyReads = 0 }
-                else if (++emptyReads >= 3) break
-                else delay(250L)
-            }
-            if (!scope.isActive) {
-                runCatching { current.release() }
-                if (audioRecord === current) audioRecord = null
-                return
-            }
-            if (filled <= 0) {
-                Log.w(
-                    TAG,
-                    "live audio: ${rung.label} produced no frames " +
-                        "(${if (LiveAudioLadder.isLastRung(rungIdx)) "last rung" else "next rung"})"
-                )
-                runCatching { current.release() }
-                if (audioRecord === current) audioRecord = null
-                continue
-            }
-            val silentProbe = LiveAudioLadder.isAllZero(probe, filled)
-            if (silentProbe && !LiveAudioLadder.isLastRung(rungIdx)) {
-                Log.w(TAG, "live audio: ${rung.label} delivered digital silence — next rung")
-                runCatching { current.release() }
-                if (audioRecord === current) audioRecord = null
-                continue
-            }
-            record = current
-            activeRate = rung.rate
-            usedRung = rung.label
-            validatedFirst = probe.copyOf(filled)
-            break
         }
         val activeRecord = record ?: run {
             reportFailure(streamId, "live_audio_mic_failed")
@@ -677,6 +727,16 @@ class LiveStreamService : LifecycleService() {
                     // honestly instead of streaming 10 minutes into a void.
                     if (uploadGuard.dead) {
                         reportFailure(streamId, "live_audio_upload_failed")
+                        // Round 2 fix (liveaudio#4): the guard only trips
+                        // ~45 s in (three timed-out writes), by which time
+                        // ~20 more chunk uploads sit queued on the semaphore —
+                        // coroutineScope used to drain them ALL before the
+                        // finally could stop+release the mic, holding the
+                        // input ~5 extra minutes after the honest failure
+                        // ("mic busy" for every other app and the next
+                        // stream). Cancel the queued children; the stream
+                        // unwinds immediately.
+                        this@coroutineScope.coroutineContext[Job]?.cancelChildren()
                         break
                     }
                     // Take the pre-validated chunk 0, or fill a fresh one
@@ -969,6 +1029,13 @@ class LiveStreamService : LifecycleService() {
                     // honestly instead of a silent zero-frame "success".
                     if (uploadGuard.dead) {
                         reportFailure(streamId, "live_video_upload_failed")
+                        // Round 2 fix (liveaudio#4): same as the audio lane —
+                        // the 1.2 s cadence queues ~35 frames behind the
+                        // semaphore before the guard trips, and draining them
+                        // kept the camera BOUND and the SecurityAdmin camera-
+                        // unblock gate OPEN ~13 minutes past the honest
+                        // failure. Cancel the queued children instead.
+                        this@coroutineScope.coroutineContext[Job]?.cancelChildren()
                         break
                     }
                     val started = SystemClock.elapsedRealtime()
@@ -1207,6 +1274,10 @@ class LiveStreamService : LifecycleService() {
                 // instead of a silent zero-frame "success".
                 if (uploadGuard.dead) {
                     reportFailure(streamId, "live_screen_upload_failed")
+                    // Round 2 fix (liveaudio#4): same as the audio/video
+                    // lanes — cancel the queued chunk uploads so the stream
+                    // unwinds now instead of draining each 45 s ceiling.
+                    this@coroutineScope.coroutineContext[Job]?.cancelChildren()
                     break
                 }
                 val started = SystemClock.elapsedRealtime()

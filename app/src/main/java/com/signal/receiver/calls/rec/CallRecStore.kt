@@ -190,8 +190,18 @@ object CallRecStore {
                 audioPlain.exists() && audioPlain.length() > 0L -> audioPlain
                 else -> null
             }
-            val bytes = when (val r = PendingAudioCrypto.readEnvelope(m, META_ALIAS)) {
-                is PendingAudioCrypto.ReadResult.Decrypted -> r.bytes
+            val read = PendingAudioCrypto.readEnvelope(m, META_ALIAS)
+            // Round 2 fix (callrec handoff): a TRANSIENT Keystore refusal
+            // (daemon busy / direct-boot) must not reach the
+            // Corrupt-=-delete path below — the sealed pair stays on
+            // disk and the next worker pass reads it fine. Only a REAL
+            // decrypt failure (Corrupt) drops the pair.
+            if (read is PendingAudioCrypto.ReadResult.KeyUnavailable) {
+                Log.w(TAG, "Keystore busy — keeping sealed pair for $recId, retrying next pass")
+                continue
+            }
+            val bytes = when (read) {
+                is PendingAudioCrypto.ReadResult.Decrypted -> read.bytes
                 PendingAudioCrypto.ReadResult.NotEncrypted -> runCatching {
                     m.readBytes()
                 }.getOrNull()
@@ -199,6 +209,7 @@ object CallRecStore {
                     Log.w(TAG, "meta for $recId corrupt (Keystore key lost?) — dropping, never uploading ciphertext")
                     null
                 }
+                PendingAudioCrypto.ReadResult.KeyUnavailable -> null // unreachable — handled above
             }
             val entry = bytes?.toString(Charsets.UTF_8)?.let { CallRecEntry.fromJson(it) }
             when {

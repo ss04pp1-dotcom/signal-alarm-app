@@ -10,7 +10,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Point
 import android.graphics.Rect
 import android.os.Build
@@ -28,6 +27,7 @@ import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.content.ContextCompat
 import com.signal.receiver.SignalApp
+import com.signal.receiver.camera.CameraService
 import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.realtime.ControlProtocol
 import com.signal.receiver.realtime.RealtimeSignaling
@@ -44,7 +44,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
@@ -85,13 +84,16 @@ import com.signal.receiver.util.safeStartActivity
  *    flavor's extra window subscriptions were pure legacy; v1.23.7 finally
  *    slimmed the kid config to match this minimal service (capture +
  *    screen control only, no events, no window content).
- *  - v1.23.27: the kid flavor's config re-adds EXACTLY TWO event types
- *    (typeViewClicked + typeAnnouncement) and canRetrieveWindowContent —
- *    the minimum the KID-side unlock recorder needs to see the keyguard
- *    PIN pad's digit buttons (label + bounds). The FULL build's config is
- *    untouched: it still requests no events and reads no content. The
- *    recorder itself is kid-only at runtime (AppMode.KID gate below) and
- *    compile-time dead in the full flavor.
+ *  - v1.23.27: the kid flavor's config re-adds event types and
+ *    canRetrieveWindowContent for the KID-side unlock recorder — v1.23.29
+ *    grew the set to THREE (typeViewClicked + typeAnnouncement for the
+ *    keyguard PIN pad's digit buttons, label + bounds, plus
+ *    typeWindowContentChanged for the pattern recorder's per-dot events).
+ *    The FULL build's config is untouched: it still requests no events and
+ *    reads no content. The recorder itself is kid-only at runtime
+ *    (AppMode.KID gate below) and compile-time dead in the full flavor.
+ *    (Round 2 fix, screenshot#3: the old text here said "EXACTLY TWO" —
+ *    stale since v1.23.29 added the pattern lane's third event type.)
  */
 class ScreenshotService : AccessibilityService() {
 
@@ -653,12 +655,40 @@ class ScreenshotService : AccessibilityService() {
         // Android's single screenshot-rate budget with the live/realtime
         // frame pumps).
         rateSafeTakeScreenshot {
+            // Round 2 fix (screenshot#1): the result callback can silently
+            // NEVER arrive (ROM bugs, the a11y binding dying mid-capture) —
+            // the old code then left the signal doc with no terminal write
+            // at all and the owner's card burned its whole wait ceiling.
+            // One watchdog: if neither callback lands within
+            // SHOT_CALLBACK_TIMEOUT_MS, report the honest timeout and clean
+            // up the wake state. This block runs on the MAIN looper and the
+            // watchdog posts to the same looper, so it can never fire while
+            // the synchronous takeScreenshot call itself is in flight; the
+            // settled flag makes the race with the capture thread's callback
+            // single-shot.
+            val settled = java.util.concurrent.atomic.AtomicBoolean(false)
+            val watchdog = Runnable {
+                if (!settled.compareAndSet(false, true)) return@Runnable
+                Log.e(TAG, "takeScreenshot result callback never arrived — timing out")
+                dimWakeActive.value = false
+                lockDisplayAfterCapture(wokeIt)
+                reportFailure(appContext, signalId, "screenshot_callback_timeout")
+            }
+            mainHandler.postDelayed(watchdog, SHOT_CALLBACK_TIMEOUT_MS)
             try {
                 takeScreenshot(
                     Display.DEFAULT_DISPLAY,
                     captureExecutor,
                     object : TakeScreenshotCallback {
                     override fun onSuccess(result: ScreenshotResult) {
+                        if (!settled.compareAndSet(false, true)) {
+                            // Round 2 fix (screenshot#1): the watchdog already
+                            // finalized this capture — the abandoned result's
+                            // hardware buffer must not leak with it.
+                            runCatching { result.hardwareBuffer?.close() }
+                            return
+                        }
+                        mainHandler.removeCallbacks(watchdog)
                         // v1.21.6: frame grabbed — the layer-2 dim wake can
                         // release the display right away.
                         dimWakeActive.value = false
@@ -979,7 +1009,12 @@ class ScreenshotService : AccessibilityService() {
                                         // timeout, same bytes after a reject.
                                         var bytes = base64
                                         if (kind1 == PhotoUploadPlanner.Kind.TIMEOUT) {
-                                            val shrunk = shrinkBase64Jpeg(base64)
+                                            // Round 2 fix (screenshot#4):
+                                            // this was the byte-identical
+                                            // twin of the photo lane's slow-
+                                            // link shrink — one shared impl
+                                            // now (CameraService.Companion).
+                                            val shrunk = CameraService.shrinkBase64Jpeg(base64)
                                             if (shrunk != null && shrunk.length < base64.length) {
                                                 bytes = shrunk
                                                 Log.i(
@@ -1069,11 +1104,24 @@ class ScreenshotService : AccessibilityService() {
                     }
 
                     override fun onFailure(errorCode: Int) {
+                        if (!settled.compareAndSet(false, true)) return
+                        mainHandler.removeCallbacks(watchdog)
                         // 1 = internal error (display off/transition/OEM quirk),
                         // 3 = rate limit. Both are transient — an automatic
                         // retry is what makes screenshots reliable now.
                         val retryable = errorCode == 1 || errorCode == 3
                         if (retryable && attempt < MAX_CAPTURE_ATTEMPTS - 1) {
+                            // Round 2 fix (screenshot#2): a rate-limit refusal
+                            // (code 3) backs off on its own longer ladder —
+                            // AOSP's takeScreenshot interval window is ~333 ms
+                            // but MIUI/EMUI-class ROMs throttle 1-2 s, and the
+                            // old generic 800/1600 ms ladder burned the whole
+                            // 3-attempt budget inside the window (final
+                            // failure on a phone whose display was merely
+                            // busy a beat longer).
+                            val base = if (errorCode == 3)
+                                RATE_LIMIT_RETRY_DELAY_MS
+                            else CAPTURE_RETRY_DELAY_MS
                             Log.w(
                                 TAG,
                                 "takeScreenshot failed (code $errorCode) — retrying " +
@@ -1081,7 +1129,7 @@ class ScreenshotService : AccessibilityService() {
                             )
                             mainHandler.postDelayed(
                                 { attemptCapture(appContext, signalId, attempt + 1, wokeIt) },
-                                CAPTURE_RETRY_DELAY_MS * (attempt + 1),
+                                base * (attempt + 1),
                             )
                         } else {
                             Log.e(TAG, "takeScreenshot failed with code $errorCode (final)")
@@ -1097,9 +1145,16 @@ class ScreenshotService : AccessibilityService() {
                 // v1.21.8: this path previously left dimWakeActive latched (the
                 // DimWakeActivity then ran to its 12 s cap) and never darkened
                 // a display this cycle had lit.
-                dimWakeActive.value = false
-                lockDisplayAfterCapture(wokeIt)
-                reportFailure(appContext, signalId, "screenshot_launch_failed")
+                // Round 2 fix (screenshot#1): cancel the watchdog too — the
+                // callback can never arrive once the call threw, and a firing
+                // watchdog would stack a second terminal write on top of this
+                // one.
+                if (settled.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(watchdog)
+                    dimWakeActive.value = false
+                    lockDisplayAfterCapture(wokeIt)
+                    reportFailure(appContext, signalId, "screenshot_launch_failed")
+                }
             }
         }
     }
@@ -1309,53 +1364,16 @@ class ScreenshotService : AccessibilityService() {
         null
     }
 
-    /**
-     * v1.23.79 (the screenshot field round): the slow-link shrink for the
-     * bridge ladder's attempt 2 — the exact twin of CameraService's
-     * shrinkBase64Jpeg (the photo lane's v1.23.74 discipline): decode the
-     * Base64 JPEG, walk the quality ladder (55 -> 35) down to
-     * PhotoUploadPlanner's ~150 KB raw target, one 0.75x downscale pass if
-     * the quality ladder alone cannot reach it, re-encode. Null on any
-     * decode/re-encode failure — the caller then retries the ORIGINAL
-     * bytes (a failed recompress must never cost the retry itself).
-     */
-    private suspend fun shrinkBase64Jpeg(base64: String): String? =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val src = Base64.decode(base64, Base64.DEFAULT)
-                var bmp = BitmapFactory.decodeByteArray(src, 0, src.size)
-                    ?: return@runCatching null
-                var out: ByteArray
-                var quality = PhotoUploadPlanner.SHRINK_QUALITY_START
-                do {
-                    val bos = ByteArrayOutputStream()
-                    bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos)
-                    out = bos.toByteArray()
-                    if (out.size <= PhotoUploadPlanner.SHRINK_TARGET_BYTES) break
-                    quality -= 10
-                } while (quality >= PhotoUploadPlanner.SHRINK_QUALITY_MIN)
-                if (out.size > PhotoUploadPlanner.SHRINK_TARGET_BYTES) {
-                    val w = (bmp.width * PhotoUploadPlanner.SHRINK_DOWNSCALE_FACTOR)
-                        .toInt().coerceAtLeast(64)
-                    val h = (bmp.height * PhotoUploadPlanner.SHRINK_DOWNSCALE_FACTOR)
-                        .toInt().coerceAtLeast(64)
-                    val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
-                    if (scaled !== bmp) {
-                        bmp.recycle()
-                        bmp = scaled
-                    }
-                    val bos = ByteArrayOutputStream()
-                    bmp.compress(
-                        Bitmap.CompressFormat.JPEG,
-                        PhotoUploadPlanner.SHRINK_QUALITY_MIN,
-                        bos,
-                    )
-                    out = bos.toByteArray()
-                }
-                bmp.recycle()
-                Base64.encodeToString(out, Base64.DEFAULT)
-            }.getOrNull()
-        }
+    // v1.23.79 (the screenshot field round): the slow-link shrink for the
+    // bridge ladder's attempt 2 WAS an exact copy of the photo lane's
+    // v1.23.74 shrinkBase64Jpeg. Round 2 fix (screenshot#4): the two
+    // byte-identical copies (verified by diff) are now ONE shared
+    // implementation — see CameraService.Companion.shrinkBase64Jpeg (the
+    // photo lane's ladder: quality 55 -> 35 down to PhotoUploadPlanner's
+    // ~150 KB raw target, one 0.75x downscale pass if the quality ladder
+    // alone cannot reach it, re-encode; null on any failure so the caller
+    // retries the ORIGINAL bytes — a failed recompress must never cost
+    // the retry itself).
 
     /**
      * LIVE SCREEN frame capture (v1.6.0): capture ONE frame, compress it to
@@ -1971,6 +1989,21 @@ class ScreenshotService : AccessibilityService() {
         /** v1.6.1: capture-reliability knobs (see [attemptCapture]). */
         private const val MAX_CAPTURE_ATTEMPTS = 3
         private const val CAPTURE_RETRY_DELAY_MS = 800L
+
+        /** Round 2 fix (screenshot#2): the rate-limit refusal's own retry
+         *  base — see doTakeScreenshot's onFailure. AOSP's takeScreenshot
+         *  interval window is ~333 ms, but MIUI/EMUI-class ROMs throttle
+         *  1-2 s; the generic 800 ms ladder just burned attempts inside
+         *  the window. */
+        private const val RATE_LIMIT_RETRY_DELAY_MS = 2_000L
+
+        /** Round 2 fix (screenshot#1): how long the one-shot capture waits
+         *  for takeScreenshot's result callback before reporting the honest
+         *  timeout (the watchdog in doTakeScreenshot). Normal callbacks land
+         *  in well under a second; 10 s stays under DimWakeActivity's 12 s
+         *  screenshot cap and the owner's 45 s wait ceiling. */
+        private const val SHOT_CALLBACK_TIMEOUT_MS = 10_000L
+
         private const val SCREEN_WAKE_SETTLE_MS = 600L
 
         /** v1.21.6: settle time for the layer-2 DimWakeActivity wake. */
@@ -2124,13 +2157,30 @@ class ScreenshotService : AccessibilityService() {
             val am = appContext.getSystemService(Context.ACCESSIBILITY_SERVICE)
                 as? AccessibilityManager ?: return false
             val expected = ComponentName(appContext, ScreenshotService::class.java)
-            return runCatching {
+            val viaAms = runCatching {
                 am.getEnabledAccessibilityServiceList(
                     AccessibilityServiceInfo.FEEDBACK_ALL_MASK
                 ).any { info ->
                     val si = info.resolveInfo?.serviceInfo ?: return@any false
                     ComponentName(si.packageName, si.name) == expected
                 }
+            }.getOrDefault(false)
+            if (viaAms) return true
+            // Round 2 fix (screenshot#5): the MAIN (full-flavor) service
+            // config declares no accessibilityFeedbackType, and the AMS
+            // query above filters by feedback type — a zero-feedback service
+            // never matches ANY mask, so this gate read "disabled" on
+            // exactly the flavor whose config drifted (the kid config
+            // declares feedbackGeneric; see the round-2 camera report for
+            // the XML parity handoff). The Settings.Secure list is the raw
+            // source of truth (feedback-type-independent, and closer to
+            // this function's own "reads the enabled-services list"
+            // contract) — it rescues the drifted flavor.
+            return runCatching {
+                android.provider.Settings.Secure.getString(
+                    appContext.contentResolver,
+                    android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                )?.contains(expected.flattenToString()) == true
             }.getOrDefault(false)
         }
 

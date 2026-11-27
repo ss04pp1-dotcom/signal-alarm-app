@@ -152,6 +152,59 @@ class CameraService : LifecycleService() {
             svc.stopForReplacement()
             return true
         }
+
+        /**
+         * v1.23.74: the slow-link rescue recompress — decode the captured
+         * JPEG and re-encode at [PhotoUploadPlanner]'s smaller target, with
+         * a quality ladder and (only if the ladder alone cannot reach it)
+         * one downscale pass. The capture-time compressToBase64 budget
+         * (~240 KB) stays untouched — healthy channels keep the quality;
+         * only a link that ALREADY burned a full 60 s budget pays for the
+         * diet. Runs on IO; null on any failure so the caller retries the
+         * ORIGINAL bytes.
+         *
+         * Round 2 fix (camera#4): moved from a private instance member to
+         * the companion (internal) and shared with ScreenshotService — its
+         * private copy was byte-identical (verified by diff before the
+         * move), and two copies of the same ladder drift apart silently.
+         */
+        internal suspend fun shrinkBase64Jpeg(base64: String): String? =
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val src = Base64.decode(base64, Base64.DEFAULT)
+                    var bmp = BitmapFactory.decodeByteArray(src, 0, src.size)
+                        ?: return@runCatching null
+                    var out: ByteArray
+                    var quality = PhotoUploadPlanner.SHRINK_QUALITY_START
+                    do {
+                        val bos = ByteArrayOutputStream()
+                        bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos)
+                        out = bos.toByteArray()
+                        if (out.size <= PhotoUploadPlanner.SHRINK_TARGET_BYTES) break
+                        quality -= 10
+                    } while (quality >= PhotoUploadPlanner.SHRINK_QUALITY_MIN)
+                    if (out.size > PhotoUploadPlanner.SHRINK_TARGET_BYTES) {
+                        val w = (bmp.width * PhotoUploadPlanner.SHRINK_DOWNSCALE_FACTOR)
+                            .toInt().coerceAtLeast(64)
+                        val h = (bmp.height * PhotoUploadPlanner.SHRINK_DOWNSCALE_FACTOR)
+                            .toInt().coerceAtLeast(64)
+                        val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
+                        if (scaled !== bmp) {
+                            bmp.recycle()
+                            bmp = scaled
+                        }
+                        val bos = ByteArrayOutputStream()
+                        bmp.compress(
+                            Bitmap.CompressFormat.JPEG,
+                            PhotoUploadPlanner.SHRINK_QUALITY_MIN,
+                            bos,
+                        )
+                        out = bos.toByteArray()
+                    }
+                    bmp.recycle()
+                    Base64.encodeToString(out, Base64.DEFAULT)
+                }.getOrNull()
+            }
     }
 
     /**
@@ -213,6 +266,20 @@ class CameraService : LifecycleService() {
      */
     private val photosInFlight = java.util.concurrent.atomic.AtomicInteger(0)
 
+    /**
+     *  Round 2 fix (camera#1): set the moment a TERMINAL WRITE for the
+     *  active signal has been decided (a replacement stop, the pipeline's
+     *  own failure paths, or queueing the photo-set marker op — which owns
+     *  every remaining verdict). onDestroy's OS-kill salvage write and
+     *  stopForReplacement's displaced-failure write both check it so a
+     *  second terminal verdict can never stack on a decided one (the
+     *  round-1 "two terminal writes, winner undefined" class: a kill
+     *  landing while markFailedResilient was mid-write, or a replacement
+     *  landing in the marker op's queued-but-unrun window). Reset when a
+     *  new capture claims the service.
+     */
+    @Volatile private var terminalWriteStarted = false
+
     /** v1.21.5: the owner asked for a NEWER camera command — this capture
      *  steps aside (the same semantics the owner's STOP button would have
      *  produced for the OLD signal). Photos already uploaded stay (the
@@ -229,13 +296,20 @@ class CameraService : LifecycleService() {
         // flight their own completion/failure writes decide the outcome (and
         // the owner's old-kid grace ladder finalizes with whatever arrived);
         // skipping the failure write here is the honest choice.
-        if (sid != null && photosInFlight.get() == 0) {
+        // Round 2 fix (camera#1): the guard now also covers the marker op's
+        // queued-but-unrun window (terminalWriteStarted) — the old check
+        // only counted photo uploads, so a replacement landing between the
+        // marker op's queueing and its photoSetComplete/failure write put
+        // TWO terminal verdicts on one doc.
+        if (sid != null && photosInFlight.get() == 0 && !terminalWriteStarted) {
+            terminalWriteStarted = true // Round 2 fix (camera#1)
             reportFailure(sid, "camera_replaced_by_newer_command")
         } else if (sid != null) {
             Log.i(
                 TAG,
-                "stopForReplacement: photo upload in flight — leaving the " +
-                    "verdict to the upload path for $sid"
+                "stopForReplacement: a terminal write is already in flight " +
+                    "(photos or the marker op) — leaving the verdict to that " +
+                    "path for $sid"
             )
         }
         // v1.23.12 (audit 7): cancel the LENS LADDER only, and let pendingOps
@@ -298,7 +372,19 @@ class CameraService : LifecycleService() {
         }
 
         if (captureJob?.isActive == true) {
-            // A capture is already running for an earlier signal; don't
+            // Round 2 fix (camera#3): a re-delivered start for the SAME
+            // signal that is already capturing (FCM redelivery, the
+            // sender cold-wake loop re-pushing one signal id, an activity
+            // config-change recreation) must be a NO-OP — the in-flight
+            // capture IS this command's capture. The old unconditional
+            // camera_busy write raced the working capture's own photo /
+            // marker writes onto the SAME doc: two terminal verdicts, the
+            // v1.23.69 activity-side fix's service-side twin.
+            if (signalId == activeSignalId) {
+                Log.i(TAG, "duplicate start for the in-flight capture — already capturing")
+                return START_NOT_STICKY
+            }
+            // A capture is already running for an EARLIER signal; don't
             // fight over the camera — tell the sender this one failed fast
             // instead of leaving it waiting forever.
             reportFailure(signalId, "camera_busy")
@@ -306,6 +392,7 @@ class CameraService : LifecycleService() {
         }
         instance = this
         activeSignalId = signalId
+        terminalWriteStarted = false // Round 2 fix (camera#1): a new capture claims the verdict lane
 
         // v1.21.4 (audit F3): a snapshot REPLACES a running LIVE video
         // broadcast / realtime camera session. ProcessCameraProvider is a
@@ -389,6 +476,7 @@ class CameraService : LifecycleService() {
                         "camera_init_timeout (the screenshot lane is " +
                         "unaffected; it does not use ProcessCameraProvider)"
                 )
+                terminalWriteStarted = true // Round 2 fix (camera#1)
                 markFailedResilient(app, signalId, "camera_init_timeout")
                 return
             }
@@ -530,6 +618,12 @@ class CameraService : LifecycleService() {
             // immediately after queueing this coroutine, so the lens
             // phase's opsLeave could hit zero before the body ever ran).
             opsEnter()
+            // Round 2 fix (camera#1): this op owns every remaining terminal
+            // verdict for the signal (photoSetComplete / set failure /
+            // both-lens failure) — stamp the decision point synchronously so
+            // a replacement stop or the OS-kill salvage in onDestroy can
+            // never stack a second verdict on top of it.
+            terminalWriteStarted = true
             app.appScope.launch {
                 try {
                     frontUploadJob?.join()
@@ -628,6 +722,7 @@ class CameraService : LifecycleService() {
             // running and still write their per-lens markers.
             Log.e(TAG, "capture pipeline crashed", t)
             val app = SignalApp.get(this)
+            terminalWriteStarted = true // Round 2 fix (camera#1)
             opsEnter() // v1.22.14 (audit A1): synchronous — never queued
             app.appScope.launch {
                 try {
@@ -912,53 +1007,11 @@ class CameraService : LifecycleService() {
         else PhotoUploadPlanner.Outcome.rejected(token2 ?: token1)
     }
 
-    /**
-     * v1.23.74: the slow-link rescue recompress — decode the captured
-     * JPEG and re-encode at [PhotoUploadPlanner]'s smaller target, with
-     * a quality ladder and (only if the ladder alone cannot reach it)
-     * one downscale pass. The capture-time [compressToBase64] budget
-     * (~240 KB) stays untouched — healthy channels keep the quality;
-     * only a link that ALREADY burned a full 60 s budget pays for the
-     * diet. Runs on IO; null on any failure so the caller retries the
-     * ORIGINAL bytes.
-     */
-    private suspend fun shrinkBase64Jpeg(base64: String): String? =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val src = Base64.decode(base64, Base64.DEFAULT)
-                var bmp = BitmapFactory.decodeByteArray(src, 0, src.size)
-                    ?: return@runCatching null
-                var out: ByteArray
-                var quality = PhotoUploadPlanner.SHRINK_QUALITY_START
-                do {
-                    val bos = ByteArrayOutputStream()
-                    bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos)
-                    out = bos.toByteArray()
-                    if (out.size <= PhotoUploadPlanner.SHRINK_TARGET_BYTES) break
-                    quality -= 10
-                } while (quality >= PhotoUploadPlanner.SHRINK_QUALITY_MIN)
-                if (out.size > PhotoUploadPlanner.SHRINK_TARGET_BYTES) {
-                    val w = (bmp.width * PhotoUploadPlanner.SHRINK_DOWNSCALE_FACTOR)
-                        .toInt().coerceAtLeast(64)
-                    val h = (bmp.height * PhotoUploadPlanner.SHRINK_DOWNSCALE_FACTOR)
-                        .toInt().coerceAtLeast(64)
-                    val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
-                    if (scaled !== bmp) {
-                        bmp.recycle()
-                        bmp = scaled
-                    }
-                    val bos = ByteArrayOutputStream()
-                    bmp.compress(
-                        Bitmap.CompressFormat.JPEG,
-                        PhotoUploadPlanner.SHRINK_QUALITY_MIN,
-                        bos,
-                    )
-                    out = bos.toByteArray()
-                }
-                bmp.recycle()
-                Base64.encodeToString(out, Base64.DEFAULT)
-            }.getOrNull()
-        }
+    // v1.23.74: the slow-link rescue recompress now lives in the companion
+    // as the ONE shared implementation — Round 2 fix (camera#4):
+    // ScreenshotService carried a byte-identical private twin (verified by
+    // diff before the move) and the two copies would drift apart silently.
+    // See CameraService.Companion.shrinkBase64Jpeg for the full history.
 
     /**
      * v1.23.83 (the full-resolution photo round) — THE HD LADDER DRIVER.
@@ -1609,13 +1662,27 @@ data class LensShot(
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
         } else 0
 
+    /**
+     *  Round 2 fix (camera#2): all wake-lock mutation happens under this
+     *  guard. rearmWakeLockForHd() runs on the app scope's Default
+     *  dispatcher (the HD ladder rides the marker op coroutine) while
+     *  onStartCommand/onDestroy touch the same field on main — the old
+     *  unsynchronized release/re-acquire pairs could interleave (release
+     *  on main, re-acquire on Default) and strand a second held lock that
+     *  nobody releases, or make two acquires race past the isHeld check.
+     *  JVM monitors are reentrant, so rearm's inner acquire is safe.
+     */
+    private val wakeLockGuard = Any()
+
     private fun acquireWakeLock(timeoutMs: Long = CAPTURE_WAKELOCK_MS) {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService<PowerManager>() ?: return
-        wakeLock = pm.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "SignalReceiver::CameraService",
-        ).apply { acquire(timeoutMs) /* v1.23.44 (trio audit CS-1): was 300 s — the worst-case chain (lens ladder ~110 s incl. dim-wake retries + sequential front-then-back uploads, 2 × 45 s × 2 attempts ≈ 180 s) is ~290 s: almost ZERO margin, and on EMUI-class ROMs the tail could doze mid-upload. 480 s holds the whole chain with ~190 s of margin; the normal path still releases early in onDestroy when the service stops. */ }
+        synchronized(wakeLockGuard) {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService<PowerManager>() ?: return
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "SignalReceiver::CameraService",
+            ).apply { acquire(timeoutMs) /* v1.23.44 (trio audit CS-1): was 300 s — the worst-case chain (lens ladder ~110 s incl. dim-wake retries + sequential front-then-back uploads, 2 × 45 s × 2 attempts ≈ 180 s) is ~290 s: almost ZERO margin, and on EMUI-class ROMs the tail could doze mid-upload. 480 s holds the whole chain with ~190 s of margin; the normal path still releases early in onDestroy when the service stops. */ }
+        }
     }
 
     /**
@@ -1631,14 +1698,20 @@ data class LensShot(
      * (pendingOps holds it) — only the lock's timeout needed the HD size.
      */
     private fun rearmWakeLockForHd() {
-        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
-        wakeLock = null
-        acquireWakeLock(PhotoUploadPlanner.HD_WAKELOCK_MS)
+        // Round 2 fix (camera#2): the release + re-acquire pair is atomic
+        // under the same guard the main-thread paths use — see wakeLockGuard.
+        synchronized(wakeLockGuard) {
+            runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+            wakeLock = null
+            acquireWakeLock(PhotoUploadPlanner.HD_WAKELOCK_MS)
+        }
     }
 
     private fun releaseWakeLock() {
-        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
-        wakeLock = null
+        synchronized(wakeLockGuard) { // Round 2 fix (camera#2)
+            runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+            wakeLock = null
+        }
     }
 
     private fun stopSelfClean() {
@@ -1655,9 +1728,21 @@ data class LensShot(
         // until its own client-side ceiling. Salvage an honest failure on a
         // scope that survives this service; photos already uploaded remain
         // visible to the owner's listener either way.
+        // Round 2 fix (camera#1): the salvage write is now single-shot and
+        // verdict-aware. It used to fire unconditionally while the lens
+        // phase ran, so it stacked "camera_service_killed" on top of (a) a
+        // markFailedResilient already mid-write inside the dying job, (b)
+        // the marker op queued on the app scope (which survives this
+        // destroy), or (c) an in-flight photo upload — the same double
+        // terminal write the v1.23.77 D-14 guard fixed for replacement
+        // stops. Skip whenever ANY of those owns the verdict; the owner's
+        // grace ladder finalizes with whatever arrived.
         val dyingSignalId = activeSignalId
         val jobStillActive = captureJob?.isActive == true
-        if (dyingSignalId != null && jobStillActive) {
+        if (dyingSignalId != null && jobStillActive &&
+            photosInFlight.get() == 0 && !terminalWriteStarted
+        ) {
+            terminalWriteStarted = true // Round 2 fix (camera#1)
             SignalApp.get(this).appScope.launch {
                 runCatching { reportFailure(dyingSignalId, "camera_service_killed") }
             }
