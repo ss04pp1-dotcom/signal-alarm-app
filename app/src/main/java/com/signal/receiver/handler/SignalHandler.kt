@@ -236,6 +236,14 @@ object SignalHandler {
         if (ScreenshotService.isEnabledInSettings(context)) "screenshot_service_slow"
         else "screenshot_service_disabled"
 
+    /** Round 2 fix (spine#3): signalIds with a dispatch currently running
+     *  in THIS process — the in-process half of the two-layer one-shot
+     *  guard (the 90 s in-progress grace in ProcessedSignalsStore is the
+     *  disk-level half). Single-process app (no android:process in the
+     *  manifest), so an in-memory set is complete. */
+    private val dispatchingIds =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     suspend fun handle(context: Context, signal: Signal) {
         val app = SignalApp.get(context)
         val processed: ProcessedSignalsStore = app.processedStore
@@ -257,6 +265,26 @@ object SignalHandler {
             Log.i(TAG, "Duplicate signal ${signal.signalId} — ignoring.")
             return
         }
+
+        // Round 2 fix (spine#3): IN-PROCESS one-shot idempotency. The 90 s
+        // grace above is the DISK-level guard; a dispatch whose synchronous
+        // chain OUTLASTS it (a few stacked 8 s bounded RPCs on a stalled
+        // channel — the cancel-guard reads, the honest failure writes, the
+        // screenshot bind wait) used to let a re-delivery re-enter the SAME
+        // one-shot command (alarm / lock / snapshot) IN PARALLEL with the
+        // still-running first attempt. While an attempt is alive in THIS
+        // process it owns the id: the re-delivery returns here, and the
+        // unconfirmed ring entry markInProgress just re-armed keeps
+        // blocking later re-deliveries until the live attempt confirms.
+        if (!dispatchingIds.add(signal.signalId)) {
+            Log.i(
+                TAG,
+                "Signal ${signal.signalId} still dispatching in this process " +
+                    "— skipping parallel re-dispatch"
+            )
+            return
+        }
+        try {
 
         // 2. Persist locally — BEST-EFFORT (v1.23.34): history is a local
         //    diagnostic; a failing append (disk pressure etc.) used to crash
@@ -319,6 +347,11 @@ object SignalHandler {
         // 30-min window. Only the cancellation path above and a hard
         // process death skip this line — deliberately.
         processed.confirmProcessed(signal.signalId)
+        } finally {
+            // Round 2 fix (spine#3): release the in-process claim on every
+            // exit — completion, crash-guard, cancellation alike.
+            dispatchingIds.remove(signal.signalId)
+        }
     }
 
     /** v1.23.34: the dispatch body of the old [handle] — dedupe and history

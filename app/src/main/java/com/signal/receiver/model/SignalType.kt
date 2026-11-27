@@ -12,8 +12,12 @@ import kotlinx.serialization.Serializable
 enum class SignalType {
     message,   // Show notification (and optionally full-screen message UI).
     alarm,     // Start alarm engine + show full-screen alarm UI.
-    both,
-    stop, location_start, location_stop, record_audio, snapshot, screenshot,      // Start alarm engine + show full-screen alarm UI that also displays the message.
+    both,      // Start alarm engine + show full-screen alarm UI that also displays the message.
+    // Round 2 fix (spine#4): the trailing comment above used to sit on the
+    // stop/location_start/... line — it describes `both` and had drifted
+    // onto the wrong enum row (kdoc drift; nothing reads enum comments at
+    // runtime, but the file is the wire-protocol doc).
+    stop, location_start, location_stop, record_audio, snapshot, screenshot,
     /** Near-live audio broadcast: receiver streams WAV chunks, sender plays them as they arrive. */
     live_audio,
     /** Near-live video broadcast: receiver streams front-camera JPEG frames as a live feed. */

@@ -104,11 +104,23 @@ class NotificationHelper(
      * the Notification object directly; posting it again via notify() would
      * double-fire.
      */
-    fun buildAlarmForegroundForService(signal: Signal, isTest: Boolean = false): Notification {
+    fun buildAlarmForegroundForService(
+        signal: Signal,
+        isTest: Boolean = false,
+        // Round 2 fix (alarm#low3): false suppresses the full-screen intent —
+        // used for the one-frame stop/contract notification, which must never
+        // flash AlarmActivity on a cold STOP/SNOOZE entry with the screen off.
+        withFullScreenIntent: Boolean = true,
+    ): Notification {
         val stopPi = com.signal.receiver.receiver.AlarmActionReceiver.pendingIntent(
             context, Constants.ACTION_STOP_ALARM, signal.signalId
         )
-        val builder = NotificationCompat.Builder(context, Constants.CHANNEL_ALARM)
+        // Round 2 fix (alarm#2): the alarm FGS notification posts on the
+        // SILENT high-importance twin channel (see NotificationChannels) —
+        // the old CHANNEL_ALARM sound + vibration pattern doubled up with
+        // AlarmAudioManager's looping MediaPlayer and VibrationManager's
+        // waveform at every alarm start.
+        val builder = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_ALARM_FGS)
             .setSmallIcon(R.drawable.ic_alarm)
             .setContentTitle(signal.title.ifBlank { context.getString(R.string.service_alarm_title) })
             .setContentText(signal.message.ifBlank { context.getString(R.string.service_alarm_text) })
@@ -157,9 +169,12 @@ class NotificationHelper(
                 context, 0, alarmIntent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
-            builder
-                .setFullScreenIntent(fullScreenPi, true)
-                .setContentIntent(fullScreenPi)
+            builder.setContentIntent(fullScreenPi)
+            // Round 2 fix (alarm#low3): only the RINGING alarm takes over
+            // the screen — the one-frame contract notification must not.
+            if (withFullScreenIntent) {
+                builder.setFullScreenIntent(fullScreenPi, true)
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             builder.setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFAULT)

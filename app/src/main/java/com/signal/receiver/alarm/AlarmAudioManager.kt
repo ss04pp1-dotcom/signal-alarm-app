@@ -113,6 +113,13 @@ class AlarmAudioManager(
      *  dead value while this class's own doc claimed the slider worked. The
      *  volume is now applied per alarm; the default keeps the old MAX
      *  behavior for callers that pass nothing.
+     *
+     *  Round 2 fix (alarm#4, doc-only): the paragraph above is SUPERSEDED by
+     *  the v1.23.55 owner's rule — see [applyAlarmStreamVolume]. The alarm
+     *  stream is forced to MAX on every alarm; [volumePercent] stays in the
+     *  signature purely for call-site compatibility and is deliberately NOT
+     *  applied. The Settings slider that writes alarmVolume is a known dead
+     *  control (hiding it belongs to the settings UI, not this file).
      */
     fun start(preferredUri: String? = null, volumePercent: Int = 100) {
         // v1.23.46 (audit F-11): declared OUTSIDE the try so the catch can
@@ -202,14 +209,19 @@ class AlarmAudioManager(
         // back (see applyAlarmStreamVolume). Best-effort: if the process dies
         // mid-alarm the level simply stays — exactly the old behavior, never
         // worse.
+        // Round 2 fix (alarm#3): clear the baseline ONLY when the restore
+        // actually took (verified by read-back in tryRestoreVolume). The old
+        // code reset savedStreamVolume to -1 BEFORE restoring, so a failed
+        // setStreamVolume (e.g. a DND total-silence policy blocks STREAM_ALARM
+        // changes) lost the user's pre-alarm level FOREVER — and the next
+        // start() re-baselined the forced MAX (see applyAlarmStreamVolume).
+        // A failed restore keeps the baseline pending so the next stop()
+        // cycle can still put it back.
         if (savedStreamVolume >= 0) {
             val restore = savedStreamVolume
-            savedStreamVolume = -1
             savedVolumeGen = 0
-            runCatching {
-                context.getSystemService<AudioManager>()?.setStreamVolume(
-                    AudioManager.STREAM_ALARM, restore, 0,
-                )
+            if (tryRestoreVolume(restore)) {
+                savedStreamVolume = -1
             }
         }
     }
@@ -235,7 +247,14 @@ class AlarmAudioManager(
         val current = runCatching {
             am.getStreamVolume(AudioManager.STREAM_ALARM)
         }.getOrDefault(-1)
-        savedStreamVolume = current
+        // Round 2 fix (alarm#3): do NOT re-baseline while a previous forced
+        // level is still pending (its restore failed — the stream reads the
+        // FORCED max, and saving that would erase the user's real pre-alarm
+        // level). Any OTHER current level (the user moved it themselves
+        // between alarms) still wins and becomes the new baseline.
+        if (current >= 0 && (savedStreamVolume < 0 || current != max)) {
+            savedStreamVolume = current
+        }
         savedVolumeGen = myGen
         runCatching {
             am.setStreamVolume(
@@ -249,23 +268,36 @@ class AlarmAudioManager(
     /** v1.23.57 (full audit A-3): restore the forced level NOW when it was
      *  THIS generation that wrote it — called from the superseded bail-outs
      *  of start()'s ladder. A newer start's save is never touched (its own
-     *  stop cycle owns that restore). */
+     *  stop cycle owns that restore).
+     *  Round 2 fix (alarm#3): same restore-then-verify discipline as
+     *  stopInternal — a failed restore (DND) keeps the baseline pending for
+     *  the next stop cycle instead of losing it. */
     private fun restoreVolumeIfMine(myGen: Int) {
         if (savedVolumeGen != myGen || savedStreamVolume < 0) return
         val restore = savedStreamVolume
-        savedStreamVolume = -1
         savedVolumeGen = 0
-        runCatching {
-            context.getSystemService<AudioManager>()?.setStreamVolume(
-                AudioManager.STREAM_ALARM, restore, 0,
-            )
+        if (tryRestoreVolume(restore)) {
+            savedStreamVolume = -1
         }
     }
 
-    /** The bundled 2 s looping emergency beep (res/raw/alarm_fallback.wav). */
+    /** Round 2 fix (alarm#3): restore + VERIFY via read-back — true only
+     *  when STREAM_ALARM actually reads back at [value] (setStreamVolume can
+     *  be refused under an active DND volume restriction without the level
+     *  moving). */
+    private fun tryRestoreVolume(value: Int): Boolean = runCatching {
+        val am = context.getSystemService<AudioManager>() ?: return@runCatching false
+        am.setStreamVolume(AudioManager.STREAM_ALARM, value, 0)
+        am.getStreamVolume(AudioManager.STREAM_ALARM) == value
+    }.getOrDefault(false)
+
+    /** The bundled 2 s looping emergency beep (res/raw/alarm_fallback.wav).
+     *  Round 2 fix (alarm#low8): the direct R.raw constant replaces the old
+     *  getDeclaredField("alarm_fallback") reflection lookup — same value at
+     *  runtime, no reflection cost, and a renamed/missing resource now fails
+     *  at COMPILE time instead of silently degrading the fallback ladder. */
     private fun bundledFallbackUri(): Uri? = runCatching {
-        val id = R.raw::class.java.getDeclaredField("alarm_fallback").getInt(null)
-        Uri.parse("android.resource://${context.packageName}/$id")
+        Uri.parse("android.resource://${context.packageName}/${R.raw.alarm_fallback}")
     }.getOrNull()
 
     /** Prepare + start the looping MediaPlayer for ONE candidate URI.

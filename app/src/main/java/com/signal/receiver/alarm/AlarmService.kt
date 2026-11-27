@@ -207,14 +207,33 @@ class AlarmService : LifecycleService() {
         private const val SNOOZE_PREFS = "alarm_snooze_state"
         private const val KEY_SNOOZE_ARMED_AT = "armedAtMs"
         private const val KEY_SNOOZE_SIGNAL_ID = "signalId"
+        // Round 2 fix (alarm#1): marks a snooze armed through the INEXACT
+        // setAndAllowWhileIdle path (no SCHEDULE_EXACT_ALARM grant) — the
+        // freshness window below must cover Doze's deferral of that path.
+        private const val KEY_SNOOZE_INEXACT = "inexact"
 
+        /** Round 2 fix (alarm#1): generous Doze/OEM allowance for an inexact
+         *  re-fire (allow-while-idle is rate-limited ~1/9 min and OEM ROMs
+         *  defer further) — better a stale-but-live flag than a dropped
+         *  remote STOP. */
+        private const val SNOOZE_INEXACT_SLACK_MS = 15 * 60_000L
+
+        // Round 2 fix (alarm#low7, accepted+documented): this is a DELIBERATE
+        // synchronous SharedPreferences read on the caller's thread — the
+        // snooze bookkeeping is consulted from startAlarm / needsStop /
+        // cancelScheduledSnooze, several of which run on the MAIN thread.
+        // The file holds two/three keys, so the first (only) load is a tiny
+        // XML read; moving it off-main would mean a suspend API threading
+        // through UI button handlers and the service start path for a
+        // sub-millisecond read. ANR risk accepted and documented here.
         private fun snoozePrefs(ctx: Context): SharedPreferences =
             ctx.getSharedPreferences(SNOOZE_PREFS, Context.MODE_PRIVATE)
 
-        private fun persistSnoozeArmed(ctx: Context, signalId: String) {
+        private fun persistSnoozeArmed(ctx: Context, signalId: String, inexact: Boolean) {
             snoozePrefs(ctx).edit()
                 .putLong(KEY_SNOOZE_ARMED_AT, System.currentTimeMillis())
                 .putString(KEY_SNOOZE_SIGNAL_ID, signalId)
+                .putBoolean(KEY_SNOOZE_INEXACT, inexact)
                 .apply()
         }
 
@@ -223,12 +242,25 @@ class AlarmService : LifecycleService() {
         }
 
         /** True while a snooze re-fire is (or was) scheduled — freshness
-         *  bounded; a stale flag is cleared and ignored. */
+         *  bounded; a stale flag is cleared and ignored.
+         *  Round 2 fix (alarm#1): the window now depends on HOW the re-fire
+         *  was armed. The old fixed 5 min + 2 min assumed an EXACT alarm;
+         *  on the inexact path (no SCHEDULE_EXACT_ALARM grant —
+         *  setAndAllowWhileIdle) Doze can push the re-fire past it, the
+         *  flag was then cleared as stale, and the owner's remote STOP saw
+         *  needsStop()==false and was silently dropped while the delayed
+         *  PendingIntent still rang the phone. An inexact snooze keeps the
+         *  flag alive across a generous Doze/OEM allowance; the stale-flag
+         *  cost stays bounded (a routine stop cold-starts this service for
+         *  a no-op cancel + a brief SILENT contract notification). */
         private fun snoozePossiblyArmed(ctx: Context): Boolean {
-            val at = snoozePrefs(ctx).getLong(KEY_SNOOZE_ARMED_AT, 0L)
+            val prefs = snoozePrefs(ctx)
+            val at = prefs.getLong(KEY_SNOOZE_ARMED_AT, 0L)
             if (at == 0L) return false
+            val slack = if (prefs.getBoolean(KEY_SNOOZE_INEXACT, false))
+                SNOOZE_INEXACT_SLACK_MS else 120_000L
             if (System.currentTimeMillis() - at >
-                Constants.SNOOZE_DURATION_MS + 120_000L
+                Constants.SNOOZE_DURATION_MS + slack
             ) {
                 clearPersistedSnooze(ctx)
                 return false
@@ -297,7 +329,12 @@ class AlarmService : LifecycleService() {
             Constants.ACTION_SNOOZE_ALARM -> { satisfyForegroundContract(); snoozeAlarm(intent) }
             else -> { satisfyForegroundContract(); stopSelfSafely() }
         }
-        return START_STICKY
+        // Round 2 fix (alarm#low1): START_NOT_STICKY. A sticky restart after
+        // process death arrives with a NULL intent, which the branch above
+        // can only satisfy-contract + stop — pure churn (a notification
+        // flash per death). The alarm payload is unrecoverable anyway; the
+        // snooze re-fire / FCM paths are the real recovery drivers.
+        return START_NOT_STICKY
     }
 
     /**
@@ -305,8 +342,14 @@ class AlarmService : LifecycleService() {
      * (see AlarmEngine). If the service was NOT already in the foreground,
      // stopping without ever calling startForeground() makes the system crash
      * the whole app ("did not then call Service.startForeground()"). This
-     * satisfies the contract with a zero-permission dataSync entry that lives
-     * for a fraction of a second before the service stops.
+     * satisfies the contract with a mediaPlayback-typed entry (matching the
+     * ringing alarm's own FGS type; FOREGROUND_SERVICE_MEDIA_PLAYBACK is an
+     * install-time permission) that lives for a fraction of a second before
+     * the service stops — ForegroundGate falls back to the zero-runtime-
+     * permission dataSync type if the typed entry is rejected.
+     * Round 2 fix (alarm#low2): the doc used to claim a "zero-permission
+     * dataSync entry" while the code has always passed MEDIA_PLAYBACK —
+     * the comment now matches the code (which is correct as-is).
      */
     private fun satisfyForegroundContract() {
         if (_running.value) return // already foreground from startAlarm()
@@ -317,7 +360,14 @@ class AlarmService : LifecycleService() {
                     signalId = "_stop", type = SignalType.stop,
                     title = "", message = "", sender = null,
                     createdAt = 0L, targetDeviceId = "",
-                ), false
+                ),
+                isTest = false,
+                // Round 2 fix (alarm#low3): the contract notification lives
+                // <1 s and is NEVER the ringing alarm — its full-screen
+                // intent (cold STOP/SNOOZE entry with the screen off) could
+                // flash AlarmActivity for a moment on the owner's phone.
+                // Suppress it; only a ringing alarm takes over the screen.
+                withFullScreenIntent = false,
             ),
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0,
@@ -364,6 +414,18 @@ class AlarmService : LifecycleService() {
             stopSelfSafely()
             return
         }
+        // Round 2 fix (alarm#5): _running flips true HERE — it used to be
+        // set ~100 lines below, after the ForegroundGate entry + notification
+        // build + start-job launch. A remote STOP (the FCM handler runs on a
+        // different thread) landing inside that gap saw needsStop()==false —
+        // and its pending-stop latch had already been consumed at the top of
+        // startAlarm — so the STOP was dropped and the siren rang to its
+        // 5-min cap. From here on a STOP sees a running alarm and is
+        // dispatched; its onStartCommand queues behind this one on the main
+        // thread and tears the freshly-started siren down. Every later
+        // early-exit (!entered) still routes through stopSelfSafely(), which
+        // resets _running.
+        _running.value = true
         val signal = Signal(
             signalId = startingSignalId,
             type = SignalType.fromWire(intent.getStringExtra(Constants.EXTRA_SIGNAL_TYPE))
@@ -415,10 +477,22 @@ class AlarmService : LifecycleService() {
         startJob?.cancel()
         startJob = null
         startJob = lifecycleScope.launch {
-            val settings = settingsStore.data.first()
+            // Round 2 fix (alarm#6): DataStore's .first() is NOT
+            // exception-free (IOException on a failed read, CorruptionException
+            // on a damaged file) and lifecycleScope carries no CrashGuard
+            // handler — unguarded, a read failure killed this coroutine and
+            // the process mid-start: FGS + wakelock up, siren never fired.
+            // Degrade to defaults (system default sound ladder, vibration on)
+            // so the alarm still rings when its settings cannot be read.
+            val settings = runCatching { settingsStore.data.first() }.getOrNull()
             // v1.22.3 (audit correctness): the persisted Alarm Volume setting
             // is finally APPLIED (it used to be ignored — every alarm forced
             // MAX regardless of the Settings slider).
+            // Round 2 fix (alarm#4, doc): SUPERSEDED by the v1.23.55 owner
+            // rule (see AlarmAudioManager.applyAlarmStreamVolume) — the
+            // volume argument is passed through for call-site compatibility
+            // but the alarm stream is forced to MAX regardless; the Settings
+            // slider that writes alarmVolume is a known dead control.
             // v1.23.33 (kid ANR batch): the siren ladder — the RingtoneManager
             // provider query plus up to three SYNCHRONOUS MediaPlayer.prepare()
             // candidates — used to run on this service's MAIN dispatcher (the
@@ -429,12 +503,11 @@ class AlarmService : LifecycleService() {
                 // a stop that raced this start must never be overridden by
                 // a late audio.start.
                 if (!_running.value) return@withContext
-                audio.start(settings.alarmSoundUri.ifBlank { null }, settings.alarmVolume)
+                audio.start(settings?.alarmSoundUri?.ifBlank { null }, settings?.alarmVolume ?: 100)
             }
             // v1.23.44 (AL-2): same guard for the inline half.
-            if (_running.value) vibration.start(settings.vibrationEnabled)
+            if (_running.value) vibration.start(settings?.vibrationEnabled ?: true)
         }
-        _running.value = true
         // v1.22.25 (audit 1.1): arm the safety cap.
         scheduleAutoStop()
         // v1.22.26 (user request "let the kid stop it"): on KID builds the
@@ -571,7 +644,11 @@ class AlarmService : LifecycleService() {
             return
         }
         val triggerAt = System.currentTimeMillis() + Constants.SNOOZE_DURATION_MS
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()) {
+        // Round 2 fix (alarm#1): remember WHICH path armed the re-fire — the
+        // inexact one can be deferred by Doze past the old 7-min freshness
+        // window (see snoozePossiblyArmed).
+        val inexact = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()
+        if (inexact) {
             am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pending)
         } else {
             am.setExactAndAllowWhileIdle(
@@ -586,7 +663,9 @@ class AlarmService : LifecycleService() {
         stopKidStopUiLoop()
         // v1.23.12 (audit 15): persist the armed state — a process kill
         // between now and the re-fire must not strand an unstoppable ring.
-        persistSnoozeArmed(this, sig?.signalId ?: "")
+        // Round 2 fix (alarm#1): the arming PATH rides along — the inexact
+        // one widens the freshness window (see snoozePossiblyArmed).
+        persistSnoozeArmed(this, sig?.signalId ?: "", inexact)
         cancelAutoStop()
         _running.value = false
         stopSelfSafely()
@@ -712,6 +791,19 @@ class AlarmService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        // Round 2 fix (alarm#low4): a SYSTEM-initiated destroy (OOM / OEM
+        // killer mid-siren) used to skip the ACTION_ALARM_STOPPED broadcast —
+        // only stopSelfSafely() sent it, so the kid stop screen (and any
+        // AlarmActivity) sat on a stale "ringing" UI nothing could close.
+        // _running is still true exactly when the system killed a live
+        // alarm; broadcast so the screens close themselves.
+        if (_running.value) {
+            runCatching {
+                sendBroadcast(
+                    Intent(Constants.ACTION_ALARM_STOPPED).setPackage(packageName)
+                )
+            }
+        }
         instance = null
         cancelAutoStop()
         // v1.23.42: no leaked relaunch ticks past a dead service.

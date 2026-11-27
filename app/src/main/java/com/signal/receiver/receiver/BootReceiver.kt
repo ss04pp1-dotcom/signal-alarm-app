@@ -73,6 +73,14 @@ class BootReceiver : BroadcastReceiver() {
                 // block; whatever did not finish keeps its runCatching
                 // semantics and simply retries on the next heartbeats
                 // (WorkManager + the exact-alarm scheduler both self-heal).
+                // Round 2 fix (alarm#low6, documented): like the heartbeat
+                // tick, this 8 s ceiling is SOFT — it cancels at suspension
+                // points only, so a blocking stretch (a slow silentSignIn
+                // driver, provider calls) can outlive it and the goAsync
+                // slot's ~10 s window. The three ops below are individually
+                // runCatching-guarded and self-heal on the next heartbeat;
+                // restructuring them onto runInterruptible threads is
+                // outside the alarm area's safe scope.
                 withTimeoutOrNull(8_000L) {
                     val app = SignalApp.get(context)
                     runCatching { app.authGate.silentSignIn() }

@@ -109,6 +109,16 @@ class HeartbeatAlarmReceiver : BroadcastReceiver() {
                     Log.i(TAG, "full presence tick skipped — a driver ran one <10 min ago")
                 } else {
                     PresenceTickGate.markFullTick(context)
+                    // Round 2 fix (alarm#low6, documented): this ceiling is
+                    // SOFT — withTimeoutOrNull cancels only at SUSPENSION
+                    // points, so a blocking (non-suspending) stretch inside
+                    // presenceTick (blocking IO, provider calls) can outlive
+                    // it; pure blocking work cannot be interrupted from here
+                    // without threading runInterruptible through presenceTick
+                    // (outside the alarm area). The HARD bounds that still
+                    // hold: the tick wake lock auto-expires (it is acquired
+                    // with HEARTBEAT_TICK_WAKE_MS = 65 s) and the goAsync
+                    // broadcast slot is released by the 9 s watchdog below.
                     withTimeoutOrNull(55_000L) {
                         runCatching { app.presenceTick() }
                             .onFailure {

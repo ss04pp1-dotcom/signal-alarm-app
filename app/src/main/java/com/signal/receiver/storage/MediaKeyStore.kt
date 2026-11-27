@@ -206,44 +206,63 @@ class MediaKeyStore(
 
     private data class DevKey(val keyId: String, val raw: ByteArray)
 
-    /** deviceId -> { keyId, keyB64 } from the on-disk cache (null if none). */
-    private fun loadFromCache(): Map<String, DevKey>? = runCatching {
-        val f = cacheFile
-        if (!f.exists() || f.length() < 6) return@runCatching null
-        val blob = f.readBytes()
-        val plain = when (blob[0].toInt()) {
-            WRAP_KEYSTORE -> {
-                val wk = obtainWrapKey() ?: return@runCatching null
-                val iv = blob.copyOfRange(1, 13)
-                val ct = blob.copyOfRange(13, blob.size)
-                val c = Cipher.getInstance("AES/GCM/NoPadding")
-                c.init(Cipher.DECRYPT_MODE, wk, GCMParameterSpec(128, iv))
-                c.doFinal(ct)
+    /**
+     * deviceId -> { keyId, keyB64 } from the on-disk cache (null if none).
+     *
+     * Round 2 fix (spine#1): suspend + IO-confined. This read (and the
+     * persist below) used to run their blocking file work on the CALLER's
+     * dispatcher while the caller holds cacheMutex — a Main-dispatcher
+     * caller (SenderCaptureController's ViewModel-scope decode retry) did
+     * main-thread disk reads/writes + fsync (jank/ANR class on slow flash)
+     * and blocked every other key caller's thread. The coroutine mutex is
+     * held across the withContext hop, so the read-modify-write stays
+     * atomic; waiters SUSPEND instead of blocking their threads.
+     */
+    private suspend fun loadFromCache(): Map<String, DevKey>? = withContext(Dispatchers.IO) {
+        runCatching {
+            val f = cacheFile
+            if (!f.exists() || f.length() < 6) return@runCatching null
+            val blob = f.readBytes()
+            val plain = when (blob[0].toInt()) {
+                WRAP_KEYSTORE -> {
+                    val wk = obtainWrapKey() ?: return@runCatching null
+                    val iv = blob.copyOfRange(1, 13)
+                    val ct = blob.copyOfRange(13, blob.size)
+                    val c = Cipher.getInstance("AES/GCM/NoPadding")
+                    c.init(Cipher.DECRYPT_MODE, wk, GCMParameterSpec(128, iv))
+                    c.doFinal(ct)
+                }
+                WRAP_PLAIN -> blob.copyOfRange(1, blob.size)
+                else -> return@runCatching null
             }
-            WRAP_PLAIN -> blob.copyOfRange(1, blob.size)
-            else -> return@runCatching null
-        }
-        val json = JSONObject(String(plain, Charsets.UTF_8))
-        val out = mutableMapOf<String, DevKey>()
-        // org.json.Iterator loop (keys() since API 1) — keySet() for-in hit
-        // an ambiguous-iterator resolution on the CI compiler.
-        val kit = json.keys()
-        while (kit.hasNext()) {
-            val did = kit.next()
-            val e = json.optJSONObject(did) ?: continue
-            val keyId = e.optString("keyId")
-            val b64 = e.optString("key")
-            if (keyId.isBlank() || b64.isBlank()) continue
-            val raw = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: continue
-            if (raw.size != 32) continue
-            out[did] = DevKey(keyId, raw)
-        }
-        out
-    }.getOrNull()
+            val json = JSONObject(String(plain, Charsets.UTF_8))
+            val out = mutableMapOf<String, DevKey>()
+            // org.json.Iterator loop (keys() since API 1) — keySet() for-in hit
+            // an ambiguous-iterator resolution on the CI compiler.
+            val kit = json.keys()
+            while (kit.hasNext()) {
+                val did = kit.next()
+                val e = json.optJSONObject(did) ?: continue
+                val keyId = e.optString("keyId")
+                val b64 = e.optString("key")
+                if (keyId.isBlank() || b64.isBlank()) continue
+                val raw = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: continue
+                if (raw.size != 32) continue
+                out[did] = DevKey(keyId, raw)
+            }
+            out
+        }.getOrNull()
+    }
 
     private val persistMutex = Any()
 
-    private fun persistToCache(keys: Map<String, DevKey>) {
+    // Round 2 fix (spine#1): suspend + IO-confined — same rationale as
+    // loadFromCache above: the AtomicWrite chain is fsync-backed BLOCKING
+    // I/O and used to run on the caller's dispatcher inside cacheMutex;
+    // a Main-scope caller wrote disk ON the main thread. cacheMutex (a
+    // coroutine mutex) is held across the hop, so concurrent merges stay
+    // serialized exactly as before — waiters park coroutines, not threads.
+    private suspend fun persistToCache(keys: Map<String, DevKey>) {
         // v1.23.77 (deep-audit plaintext ring): a latched Keystore failure
         // must not persist the key map AT ALL. The old fallback wrote the
         // WHOLE ring as WRAP_PLAIN plaintext into noBackupFilesDir — on the
@@ -268,55 +287,57 @@ class MediaKeyStore(
         // truncated cache — recoverable (loadFromCache null → re-fetch) but
         // avoidable; concurrent writes could also interleave. The Signal/
         // History stores have had this exact treatment since v1.22.3.
-        synchronized(persistMutex) {
-            runCatching {
-                val json = JSONObject()
-                for ((did, k) in keys) {
-                    json.put(did, JSONObject().put("keyId", k.keyId).put("key", Base64.getEncoder().encodeToString(k.raw)))
-                }
-                val plain = json.toString().toByteArray(Charsets.UTF_8)
-                val wk = obtainWrapKey()
-                val out = if (wk != null) {
-                    // v1.22.23 (audit): AndroidKeyStore keys are generated
-                    // with setRandomizedEncryptionRequired(true) (the
-                    // DEFAULT — we never disable it), so the Keystore itself
-                    // creates and cryptographically binds a fresh random IV
-                    // on every encryption init. A CALLER-supplied
-                    // GCMParameterSpec IV is rejected with
-                    // InvalidAlgorithmParameterException ("Caller-provided
-                    // IV not permitted") — the old code hit exactly that on
-                    // EVERY persist, and this runCatching swallowed it, so
-                    // media_keys.bin was NEVER written: every cold start
-                    // re-fetched over the network and an OFFLINE cold start
-                    // downgraded new captures to the weaker enc2/enc1 keys.
-                    // PendingAudioCrypto had the correct pattern all along:
-                    // init WITHOUT an IV, then read the Keystore's own
-                    // c.iv back and store it — the load path's [flag][12
-                    // bytes iv][ct] layout already expects exactly this.
-                    val c = Cipher.getInstance("AES/GCM/NoPadding")
-                    c.init(Cipher.ENCRYPT_MODE, wk)
-                    val iv = c.iv
-                    byteArrayOf(WRAP_KEYSTORE.toByte()) + iv + c.doFinal(plain)
-                } else {
-                    // v1.23.77 (deep-audit plaintext ring, race backstop):
-                    // obtainWrapKey() just failed for the FIRST time (the
-                    // latch was still false when the guard above passed) —
-                    // same rule as the guard: write NOTHING rather than the
-                    // whole key map in plaintext.
-                    Log.w(
-                        TAG,
-                        "Keystore unavailable mid-persist — key cache NOT written " +
-                            "(in-memory only; /api/key re-fetches on next launch)"
-                    )
-                    return@synchronized
-                }
-                cacheFile.parentFile?.mkdirs()
-                // v1.23.33 (audit M-62): the shared atomic write owns the
-                // tmp+rename dance; the mutex above still serializes CALLS.
-                if (!AtomicWrite.writeBytes(cacheFile, out)) {
-                    Log.w(TAG, "cache persist failed (atomic write refused)")
-                }
-            }.onFailure { Log.w(TAG, "cache persist failed: ${it.message}") }
+        withContext(Dispatchers.IO) {
+            synchronized(persistMutex) {
+                runCatching {
+                    val json = JSONObject()
+                    for ((did, k) in keys) {
+                        json.put(did, JSONObject().put("keyId", k.keyId).put("key", Base64.getEncoder().encodeToString(k.raw)))
+                    }
+                    val plain = json.toString().toByteArray(Charsets.UTF_8)
+                    val wk = obtainWrapKey()
+                    val out = if (wk != null) {
+                        // v1.22.23 (audit): AndroidKeyStore keys are generated
+                        // with setRandomizedEncryptionRequired(true) (the
+                        // DEFAULT — we never disable it), so the Keystore itself
+                        // creates and cryptographically binds a fresh random IV
+                        // on every encryption init. A CALLER-supplied
+                        // GCMParameterSpec IV is rejected with
+                        // InvalidAlgorithmParameterException ("Caller-provided
+                        // IV not permitted") — the old code hit exactly that on
+                        // EVERY persist, and this runCatching swallowed it, so
+                        // media_keys.bin was NEVER written: every cold start
+                        // re-fetched over the network and an OFFLINE cold start
+                        // downgraded new captures to the weaker enc2/enc1 keys.
+                        // PendingAudioCrypto had the correct pattern all along:
+                        // init WITHOUT an IV, then read the Keystore's own
+                        // c.iv back and store it — the load path's [flag][12
+                        // bytes iv][ct] layout already expects exactly this.
+                        val c = Cipher.getInstance("AES/GCM/NoPadding")
+                        c.init(Cipher.ENCRYPT_MODE, wk)
+                        val iv = c.iv
+                        byteArrayOf(WRAP_KEYSTORE.toByte()) + iv + c.doFinal(plain)
+                    } else {
+                        // v1.23.77 (deep-audit plaintext ring, race backstop):
+                        // obtainWrapKey() just failed for the FIRST time (the
+                        // latch was still false when the guard above passed) —
+                        // same rule as the guard: write NOTHING rather than the
+                        // whole key map in plaintext.
+                        Log.w(
+                            TAG,
+                            "Keystore unavailable mid-persist — key cache NOT written " +
+                                "(in-memory only; /api/key re-fetches on next launch)"
+                        )
+                        return@runCatching
+                    }
+                    cacheFile.parentFile?.mkdirs()
+                    // v1.23.33 (audit M-62): the shared atomic write owns the
+                    // tmp+rename dance; the mutex above still serializes CALLS.
+                    if (!AtomicWrite.writeBytes(cacheFile, out)) {
+                        Log.w(TAG, "cache persist failed (atomic write refused)")
+                    }
+                }.onFailure { Log.w(TAG, "cache persist failed: ${it.message}") }
+            }
         }
     }
 

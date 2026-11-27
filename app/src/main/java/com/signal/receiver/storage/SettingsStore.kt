@@ -25,8 +25,13 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
  * Stored locally on-device. Used by:
  *  - AlarmAudioManager (sound uri, volume)
  *  - VibrationManager (on/off)
- *  - SignalHandler (full-screen message toggle)
- *  - UI screens (default behavior, device id)
+ *  - SignalHandler (camera_block / callrec_toggle / mute_toggle mirrors)
+ *  - UI screens (device id, labels, onboarding)
+ *  - FirebaseAuthGate / SecurityAdmin / heartbeat (media keys, powers,
+ *    phone status mirrors)
+ *  Round 2 fix (spine#5): the old list named SignalHandler's
+ *  "full-screen message toggle" — removed with its placebo UI in
+ *  v1.23.46 (audit F-05); the consumers above are the live ones.
  *
  * Why DataStore: type-safe, async-first, avoids StrictMode + ANR issues that
  * SharedPreferences causes on background reads.
@@ -163,7 +168,10 @@ class SettingsStore(private val context: Context) {
     // only the map was misplaced).
 
     suspend fun setDeviceId(id: String) = context.dataStore.edit { it[Keys.DEVICE_ID] = id }
-    suspend fun setDeviceName(name: String) = context.dataStore.edit { it[Keys.DEVICE_NAME] = name }
+    // Round 2 fix (spine#10): setDeviceName() REMOVED — zero callers
+    // repo-wide (registration reports Build.MODEL via the DEVICE_NAME read
+    // default; no screen ever edited it). The READ stays: an old APK's
+    // persisted device_name value still honors the owner's choice.
     suspend fun setFcmToken(token: String) = context.dataStore.edit { it[Keys.FCM_TOKEN] = token }
     suspend fun setFcmRegistered(registered: Boolean) =
         context.dataStore.edit { it[Keys.FCM_REGISTERED] = registered }
@@ -183,11 +191,15 @@ class SettingsStore(private val context: Context) {
     // A lost/rotated Keystore key (envelope that will not open) reads as
     // “no key” — the account screen re-derives at the next sign-in,
     // the documented recovery path.
+    // Round 2 fix (spine#2): a sealing REFUSAL at write time persists
+    // NOTHING too now (same rule as the read side) — the old fallback
+    // wrote the plaintext twin, the exact at-rest leak F-15 sealed.
     // ------------------------------------------------------------------
     private val mediaKeyWrapAlias = "settings_media_key_wrap"
 
-    /** Seal raw key bytes; null when the Keystore refused (caller falls
-     *  back to the plaintext twin so a working key never gets LOST). */
+    /** Seal raw key bytes; null when the Keystore refused (the caller then
+     *  persists NOTHING — Round 2 fix (spine#2); the old plaintext-twin
+     *  fallback was the at-rest leak the sealing exists to close). */
     private fun sealKey(raw: ByteArray): ByteArray? =
         com.signal.receiver.audio.PendingAudioCrypto.sealBytes(raw, mediaKeyWrapAlias)
 
@@ -212,6 +224,11 @@ class SettingsStore(private val context: Context) {
                          // fall through to the plaintext twin below
                 com.signal.receiver.audio.PendingAudioCrypto.ReadResult.Corrupt ->
                     return null // rotated Keystore key — re-derive at sign-in
+                // Round 2 fix (callrec handoff): transient Keystore — same
+                // honest miss (no delete happens here); the ENC slot stays
+                // and the next unwrap attempt reads it fine.
+                com.signal.receiver.audio.PendingAudioCrypto.ReadResult.KeyUnavailable ->
+                    return null
             }
         }
         if (plainB64.isNullOrBlank()) return null
@@ -228,9 +245,16 @@ class SettingsStore(private val context: Context) {
 
     // v1.18.0 (audit S4): the derived media key, persisted app-privately.
     // v1.23.46 (audit F-15): SEALED under the Keystore now (M-58 closed).
-    // When sealing is impossible (Keystore refusal) the plaintext twin is
-    // still written — a working key beats a lost one, and the refusal is
-    // loud in logcat exactly like H-16's PII buffer policy.
+    // Round 2 fix (spine#2): when sealing is impossible (Keystore refusal)
+    // NOTHING is persisted — the v1.23.77 plaintext-at-rest policy
+    // MediaKeyStore already enforces for the enc3 ring. The old F-15
+    // fallback wrote the plaintext twin "so a working key never gets
+    // LOST"; a base64 key sitting bare in this DataStore file is exactly
+    // the leak the sealing was built to close. The key stays in memory
+    // (PayloadCrypto holds it for this launch); needsSetup() then sees
+    // "no key" and the account screen / account_link re-derives at the
+    // next sign-in — the same documented recovery path an unopenable
+    // envelope already had.
     suspend fun setMediaKeyB64(b64: String) = context.dataStore.edit {
         if (b64.isBlank()) {
             it.remove(Keys.MEDIA_KEY)
@@ -244,10 +268,9 @@ class SettingsStore(private val context: Context) {
             } else {
                 android.util.Log.w(
                     "SettingsStore",
-                    "media key could NOT be Keystore-sealed — persisting the " +
-                        "plaintext fallback this once (F-15)"
+                    "media key could NOT be Keystore-sealed — NOT persisting " +
+                        "plaintext (round 2 spine#2; in-memory only, re-derived at sign-in)"
                 )
-                it[Keys.MEDIA_KEY] = b64
             }
         }
     }
@@ -256,6 +279,9 @@ class SettingsStore(private val context: Context) {
      * v1.23.33 (audit L-90): persist the LEGACY constant-salt twin (decode
      * compat for enc2 blobs written before the account-bound salt).
      * v1.23.46 (audit F-15): sealed like the primary.
+     * Round 2 fix (spine#2): seal refusal persists NOTHING (see
+     * setMediaKeyB64) — the twin is decode-compat only and re-derives
+     * with the primary at the next sign-in.
      */
     suspend fun setMediaKeyLegacyB64(b64: String) = context.dataStore.edit {
         if (b64.isBlank()) {
@@ -268,14 +294,21 @@ class SettingsStore(private val context: Context) {
                 it[Keys.MEDIA_KEY_LEGACY_ENC] = sealed
                 it.remove(Keys.MEDIA_KEY_LEGACY)
             } else {
-                it[Keys.MEDIA_KEY_LEGACY] = b64
+                // Round 2 fix (spine#2): no plaintext twin — see the primary.
+                android.util.Log.w(
+                    "SettingsStore",
+                    "legacy media key could NOT be sealed — NOT persisting plaintext " +
+                        "(round 2 spine#2)"
+                )
             }
         }
     }
 
     /** v1.23.46 (audit F-15): the PRE-600K stash — the keys this phone
      *  derived before the PBKDF2 bump, kept as decode twins. Sealed when
-     *  possible; the plaintext string twins are the write fallback. */
+     *  possible; Round 2 fix (spine#2): a seal refusal persists NOTHING
+     *  (the old plaintext-twin write was the at-rest leak; see the
+     *  primary setter above). */
     suspend fun setMediaKeyPre600B64(b64: String) = context.dataStore.edit {
         if (b64.isBlank()) {
             it.remove(Keys.MEDIA_KEY_PRE600)
@@ -287,7 +320,12 @@ class SettingsStore(private val context: Context) {
                 it[Keys.MEDIA_KEY_PRE600_ENC] = sealed
                 it.remove(Keys.MEDIA_KEY_PRE600)
             } else {
-                it[Keys.MEDIA_KEY_PRE600] = b64
+                // Round 2 fix (spine#2): no plaintext twin.
+                android.util.Log.w(
+                    "SettingsStore",
+                    "pre600 media key could NOT be sealed — NOT persisting plaintext " +
+                        "(round 2 spine#2)"
+                )
             }
         }
     }
@@ -303,7 +341,13 @@ class SettingsStore(private val context: Context) {
                 it[Keys.MEDIA_KEY_LEGACY_PRE600_ENC] = sealed
                 it.remove(Keys.MEDIA_KEY_LEGACY_PRE600)
             } else {
-                it[Keys.MEDIA_KEY_LEGACY_PRE600] = b64
+                // Round 2 fix (spine#2): no plaintext twin on a seal
+                // refusal — same rule as the three setters above.
+                android.util.Log.w(
+                    "SettingsStore",
+                    "pre600 legacy media key could NOT be sealed — NOT persisting " +
+                        "plaintext (round 2 spine#2)"
+                )
             }
         }
     }
@@ -313,8 +357,11 @@ class SettingsStore(private val context: Context) {
     }
     suspend fun setAlarmSoundUri(uri: String) =
         context.dataStore.edit { it[Keys.ALARM_SOUND_URI] = uri }
-    suspend fun setAlarmVolume(vol: Int) =
-        context.dataStore.edit { it[Keys.ALARM_VOLUME] = vol.coerceIn(0, 100) }
+    // Round 2 fix (spine#11): setAlarmVolume() REMOVED — zero callers
+    // repo-wide (the volume slider left the Settings screen long ago; every
+    // phone runs the 70 default). The READ stays: AlarmService still maps
+    // a legacy persisted alarm_volume to the stream volume, so an old
+    // APK's chosen value keeps applying on upgraded phones.
     suspend fun setVibrationEnabled(enabled: Boolean) =
         context.dataStore.edit { it[Keys.VIBRATION_ENABLED] = enabled }
     // v1.23.46 (audit F-05): setFullscreenMessageEnabled / setDefaultBehavior

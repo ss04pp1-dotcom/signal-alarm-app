@@ -147,8 +147,25 @@ class AlarmActionReceiver : BroadcastReceiver() {
             )
         }
 
-        /** v1.23.33 (audit M-48): the per-alarm PI slot key. */
-        fun piRequestCode(action: String, signalId: String): Int =
-            (action.hashCode() xor signalId.hashCode()) and 0x7FFFFFFF
+        /** v1.23.33 (audit M-48): the per-alarm PI slot key.
+         *  Round 2 fix (alarm#low5): the old `action.hashCode() xor
+         *  signalId.hashCode()` key degenerates to a bare String.hashCode
+         *  collision test between two ids (the shared action term cancels),
+         *  and String.hashCode pairs collide on trivially structured strings —
+         *  two colliding snoozes then shared ONE PendingIntent slot and the
+         *  second FLAG_UPDATE_CURRENT rewrote the first armed re-fire's
+         *  payload. The id is now hashed with FNV-1a over its UTF-16 units
+         *  first: still a STABLE per-signal key (every cancel path rebuilds
+         *  the identical code from the same id), but the structured-collision
+         *  class is gone. (A snooze armed by a pre-Round-2 build can no
+         *  longer be named for cancel after an upgrade — accepted: it fires
+         *  at most once, 5 min later.) */
+        fun piRequestCode(action: String, signalId: String): Int {
+            var idHash = 0x811c9dc5.toInt() // FNV-1a 32-bit offset basis
+            for (c in signalId) {
+                idHash = (idHash xor c.code) * 0x01000193 // FNV-1a prime
+            }
+            return (action.hashCode() xor idHash) and 0x7FFFFFFF
+        }
     }
 }

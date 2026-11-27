@@ -135,6 +135,13 @@ class ProcessedSignalsStore(private val context: Context) {
      * for [Constants.DEDUP_IN_PROGRESS_GRACE_MS] — past that grace the
      * previous attempt is dead (process death / cancellation) and this
      * re-delivery re-dispatches, refreshed as a new in-progress entry.
+     *
+     * Round 2 fix (spine#3) note: this grace is the DISK-level guard only.
+     * SignalHandler adds an IN-PROCESS in-flight guard on top, so a
+     * redelivery past the grace never re-enters a dispatch that is still
+     * ALIVE in this process (stacked bounded RPCs can outlive the grace) —
+     * the re-arm below then simply re-extends the blocking window until
+     * the live attempt confirms.
      */
     suspend fun markInProgress(signalId: String): Boolean = mutex.withLock {
         hydrated.await()

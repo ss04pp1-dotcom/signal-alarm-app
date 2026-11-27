@@ -133,5 +133,8 @@ class SignalHistoryStore(private val context: Context) {
         }
     }
 
-    fun snapshot(): List<Signal> = _history.value
+    // Round 2 fix (spine#8): snapshot() REMOVED — zero callers repo-wide
+    // (every consumer collects the [history] StateFlow: HomeViewModel's
+    // combine, HistoryViewModel's stateIn). Dead accessor, same class as
+    // the v1.22.3 dead-key removals.
 }
