@@ -599,8 +599,11 @@ fun PowerConsoleScreen(navController: NavHostController) {
         // v1.23.23: the admin health of the picked phone — a kid whose
         // Device admin is off does NOTHING with any command below.
         AdminHealthCard(picked, viewModel.powerErrText(picked))
-        val cfg = AdminPowers.parse(picked?.powerCfg)
         val targetIsOther = picked != null && picked.deviceId != state.ownDeviceId
+        // v1.24.02: the LOCKDOWN preset — every restriction below in one tap.
+        Spacer(Modifier.height(8.dp))
+        LockdownCard(viewModel, state, enabled = targetIsOther)
+        val cfg = AdminPowers.parse(picked?.powerCfg)
         PowerCatalog.ADMIN.forEach { feature ->
             PowerRow(
                 title = feature.title,
@@ -1181,6 +1184,74 @@ private fun WipeControls(feature: PowerFeature, viewModel: PowerViewModel, state
 }
 
 // ------------------------------------------------------------------- dialog
+
+@Composable
+private fun LockdownCard(viewModel: PowerViewModel, state: PowerUiState, enabled: Boolean) {
+    var confirm by remember { mutableStateOf(false) }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = DarkCard),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Text("Quick Preset", style = MaterialTheme.typography.titleSmall, color = Amber)
+            Text(
+                "LOCKDOWN flips every restriction below ON at its strictest with one " +
+                    "command — all six lock-screen blocks, screen-capture block, a 30 s " +
+                    "lock timeout, a 6-character minimum PIN and forced network time. LIFT " +
+                    "turns exactly those back off. The wrong-PIN auto-wipe is never touched " +
+                    "by a preset.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Button(
+                    onClick = { confirm = true },
+                    enabled = enabled && !state.busy,
+                    colors = ButtonDefaults.buttonColors(containerColor = Error),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f).height(52.dp),
+                ) {
+                    Text("🔒 LOCKDOWN", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = { viewModel.liftLockdown() },
+                    enabled = enabled && !state.busy,
+                    colors = ButtonDefaults.buttonColors(containerColor = Success),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f).height(52.dp),
+                ) {
+                    Text("LIFT", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+    if (confirm) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text("Apply LOCKDOWN?", color = Error) },
+            text = {
+                Text(
+                    "This blocks every lock-screen feature on the other phone, caps its " +
+                        "lock timeout at 30 seconds and sets a 6-character minimum for its " +
+                        "NEXT PIN. Reversible any time with LIFT. It does NOT arm the " +
+                        "wrong-PIN auto-wipe.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.lockdown(); confirm = false }) {
+                    Text("LOCKDOWN", color = Error, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+        )
+    }
+}
 
 @Composable
 private fun ConfirmDialog(

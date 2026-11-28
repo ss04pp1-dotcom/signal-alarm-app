@@ -66,6 +66,10 @@ object AdminPowers {
         "at", "mp", "st", "so",
     )
 
+    /** The keyguard family — the keys whose setter REPLACES the whole
+     *  keyguard policy, so they must always be written as a whole map. */
+    private val KEYGUARD_KEYS = setOf("fp", "fc", "sm", "nf", "cm", "sc")
+
     /**
      * Encode a cfg map into the wire string ("mf=3;cb=1"). Unknown keys
      * are dropped; every value is normalized to a Long.
@@ -206,8 +210,7 @@ object AdminPowers {
         value: Long,
     ): String? {
         if (key !in KEYS) return "power_unknown_key"
-        val keyguardFamily = key == "fp" || key == "fc" || key == "sm" ||
-            key == "nf" || key == "cm" || key == "sc"
+        val keyguardFamily = key in KEYGUARD_KEYS
         if (!keyguardFamily) return applyOne(app, key, value)
         val raw = runCatching {
             app.firestoreRepository.readDevicePowerCfg(deviceId)
@@ -229,6 +232,38 @@ object AdminPowers {
         }
         val cfg = HashMap(parse(raw))
         cfg[key] = value
+        return applyAll(app, cfg)
+    }
+
+    /**
+     * v1.24.02 (the "admin power stronger" round — LOCKDOWN preset): apply
+     *  SEVERAL keys at once, merged into the phone's STORED full cfg — the
+     *  multi-key generalization of [applyOneMerged]. The owner's LOCKDOWN /
+     *  LIFT presets carry ten keys in ONE admin_power message; applying them
+     *  one by one would re-write the keyguard policy six times, and a
+     *  one-key map on a keyguard key is the exact sibling-wipe
+     *  [applyOneMerged] exists to prevent. One merged whole-map apply is both
+     *  correct and one DPM call per key. Non-keyguard-only maps apply as-is.
+     */
+    suspend fun applyManyMerged(
+        app: com.signal.receiver.SignalApp,
+        deviceId: String,
+        overrides: Map<String, Long>,
+    ): String? {
+        val keys = overrides.filterKeys { it in KEYS }
+        if (keys.isEmpty()) return "power_unknown_key"
+        if (keys.keys.none { it in KEYGUARD_KEYS }) return applyAll(app, keys)
+        val raw = runCatching {
+            app.firestoreRepository.readDevicePowerCfg(deviceId)
+        }.getOrNull()
+        // Same degraded-read discipline as applyOneMerged (D-16): no full
+        // cfg to merge into -> skip the keyguard writes rather than wipe.
+        if (raw.isNullOrBlank() || parse(raw).isEmpty()) {
+            Log.w(TAG, "degraded read: skipping keyguard preset until next ensure")
+            return "power_cfg_unreadable"
+        }
+        val cfg = HashMap(parse(raw))
+        cfg.putAll(keys)
         return applyAll(app, cfg)
     }
 

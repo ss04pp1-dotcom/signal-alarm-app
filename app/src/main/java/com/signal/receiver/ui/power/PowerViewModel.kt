@@ -160,7 +160,24 @@ class PowerViewModel(
      * reason in red, and an expired (unreachable) toggle is AMBER because
      * the doc field still applies at that phone's next check-in.
      */
-    fun sendPower(key: String, value: Long, successText: String) {
+    fun sendPower(key: String, value: Long, successText: String) =
+        sendPowerMap(mapOf(key to value), successText, resultKey = key)
+
+    /**
+     * v1.24.02 (the "admin power stronger" round): ONE preset = SEVERAL
+     *  keys in one shot. The owner's LOCKDOWN / LIFT presets carry ten keys;
+     *  the old one-key [sendPower] would have sent ten signals, written the
+     *  doc ten times, and re-written the kid's keyguard policy six times.
+     *  Here the whole override map is merged into the device doc ONCE and
+     *  travels as ONE multi-pair admin_power message ("cb=1;fp=1;…") — the
+     *  kid applies it as one whole-map write (AdminPowers.applyManyMerged).
+     *  Ack-follow, amber/red honesty and the busy gate are [sendPower]'s.
+     */
+    fun sendPowerMap(
+        overrides: Map<String, Long>,
+        successText: String,
+        resultKey: String = "preset",
+    ) {
         val dev = selectedDevice() ?: run {
             _ui.update { it.copy(
                 isError = true,
@@ -171,7 +188,9 @@ class PowerViewModel(
         if (_ui.value.busy) return
         viewModelScope.launch {
             _ui.update { it.copy(busy = true, isError = false, isWarning = false, resultText = "") }
-            val newCfg = AdminPowers.merge(dev.powerCfg, key, value)
+            val newCfg = AdminPowers.encode(
+                AdminPowers.parse(dev.powerCfg).toMutableMap().apply { putAll(overrides) }
+            )
             val fieldOk = runCatching {
                 withTimeoutOrNull(10_000L) {
                     app.firestoreRepository.setDevicePowerCfg(dev.deviceId, newCfg)
@@ -181,7 +200,7 @@ class PowerViewModel(
                 withTimeoutOrNull(15_000L) {
                     app.firestoreRepository.sendSignal(
                         title = "Power setting",
-                        message = "$key=$value",
+                        message = AdminPowers.encode(overrides),
                         type = SignalType.admin_power,
                         targetDeviceId = dev.deviceId,
                     )
@@ -202,7 +221,7 @@ class PowerViewModel(
                     },
                     isError = !fieldOk,
                     isWarning = fieldOk,
-                    resultKey = key,
+                    resultKey = resultKey,
                 ) }
                 loadDevices(quiet = true)
                 return@launch
@@ -220,14 +239,14 @@ class PowerViewModel(
                         "next check-in. Tap the toggle again when your " +
                         "connection is steadier.",
                     isWarning = true,
-                    resultKey = key,
+                    resultKey = resultKey,
                 ) }
             } else {
                 _ui.update { it.copy(
                     busy = false,
                     resultText = "Sent — waiting for that phone to confirm…",
                     isWarning = false,
-                    resultKey = key,
+                    resultKey = resultKey,
                 ) }
             }
             observeSignal(
@@ -239,11 +258,42 @@ class PowerViewModel(
                 "No confirmation from that phone yet (2+ min). The setting IS " +
                     "saved — that phone applies it at its next check-in, about " +
                     "every 15 min while it is reachable.",
-                key = key,
+                key = resultKey,
             )
             loadDevices(quiet = true)
         }
     }
+
+    // ------------------------------------------------------ presets
+
+    /**
+     * v1.24.02 (the "admin power stronger" round): LOCKDOWN — every
+     *  restriction at once, one tap. The keys are exactly the console's own
+     *  toggles at their strictest: all six keyguard blocks, screen-capture
+     *  block, a 30 s lock timeout, a 6-character minimum PIN and forced
+     *  network time. Deliberately NOT included: Wrong-PIN Auto-Wipe — arming
+     *  a factory reset inside a one-tap preset is a decision the owner makes
+     *  on that power's own screen, with its own warning.
+     */
+    fun lockdown() = sendPowerMap(
+        mapOf(
+            "cb" to 1L, "fp" to 1L, "fc" to 1L, "sm" to 1L, "nf" to 1L, "cm" to 1L, "sc" to 1L,
+            "lt" to 30_000L, "mp" to 6L, "at" to 1L,
+        ),
+        "🔒 LOCKDOWN applied on the other phone — every lock-screen feature " +
+            "blocked, 30 s lock timeout, 6-character minimum PIN, network time forced.",
+        resultKey = "lockdown",
+    )
+
+    /** v1.24.02: LIFT — the exact inverse of [lockdown] (every preset key off). */
+    fun liftLockdown() = sendPowerMap(
+        mapOf(
+            "cb" to 0L, "fp" to 0L, "fc" to 0L, "sm" to 0L, "nf" to 0L, "cm" to 0L, "sc" to 0L,
+            "lt" to 0L, "mp" to 0L, "at" to 0L,
+        ),
+        "Lockdown lifted on the other phone — every restriction in the preset is off.",
+        resultKey = "lockdown",
+    )
 
     // ------------------------------------------------------ action powers
 
