@@ -256,6 +256,22 @@ store.set('signals/live_own__c9', {
   );
 }
 
+// 4b. v1.24.02: the MediaRecorder FALLBACK lane's `amr` kind rides the same
+//     bridge (whitelisted like audio/video/screen/file) and lands with its
+//     own kind — the owner's live-chunk consumer dispatches on it.
+{
+  const res = await post('/api/live-bridge/write', kidToken('dev_mine'), {
+    streamId: 'live_own', seq: 1, kind: 'amr', data: 'enc3:AAECAwQFBgcICQ==',
+  });
+  const doc = store.get('signals/live_own__c1');
+  check(
+    "fallback lane: kind 'amr' accepted, stored as kind=amr",
+    res.status === 200 && doc && doc.kind.stringValue === 'amr' &&
+      doc.liveStreamId.stringValue === 'live_own' && doc.seq.integerValue === '1',
+    `res=${res.status} kind=${doc && doc.kind && doc.kind.stringValue}`
+  );
+}
+
 // 5. same chunk retried by the SAME kid -> 200 already_uploaded, doc untouched
 {
   const before = JSON.stringify(store.get('signals/live_own__c0'));
