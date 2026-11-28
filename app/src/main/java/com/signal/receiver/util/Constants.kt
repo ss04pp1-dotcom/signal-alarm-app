@@ -170,6 +170,10 @@ object Constants {
     const val DIR_HISTORY = "history"
     const val FILE_PROCESSED = "processed.json"
     const val FILE_HISTORY = "history.json"
+    /** Round 3 (spine#46): how many quarantined `history.json.corrupt-<ts>`
+     *  copies survive the sweep — the newest few for diagnosis, older ones
+     *  reaped (they used to accumulate forever). */
+    const val HISTORY_QUARANTINE_KEEP = 10
     // v1.23.33 (audit M-61): the dead trio DIR_SETTINGS / PREFS_BOOT /
     // PREF_KEY_FCM_REGISTERED is GONE — zero readers repo-wide (verified
     // by grep before deletion; the boot flag they described has been

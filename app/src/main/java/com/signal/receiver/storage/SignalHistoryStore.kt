@@ -95,6 +95,27 @@ class SignalHistoryStore(private val context: Context) {
                     File(file.parentFile, file.name + ".corrupt-" + System.currentTimeMillis())
                 )
             }
+            // Round 3 (spine#46): the quarantined copies used to accumulate
+            // forever — one file per corruption event, never swept. Keep the
+            // newest few for diagnosis and reap the rest, best-effort.
+            sweepQuarantine()
+        }
+    }
+
+    /** Round 3 (spine#46): bound the `.corrupt-<ts>` quarantine. The newest
+     *  [Constants.HISTORY_QUARANTINE_KEEP] copies survive for inspection;
+     *  older ones are deleted. Best-effort — a failed delete is ignored,
+     *  the next corruption event sweeps again. */
+    private fun sweepQuarantine() {
+        runCatching {
+            val dir = file.parentFile ?: return
+            val prefix = Constants.FILE_HISTORY + ".corrupt-"
+            val quarantined = dir.listFiles { f -> f.name.startsWith(prefix) }
+                ?.sortedBy { it.name.substringAfterLast('-').toLongOrNull() ?: 0L }
+                ?: return
+            quarantined.dropLast(Constants.HISTORY_QUARANTINE_KEEP).forEach {
+                runCatching { it.delete() }
+            }
         }
     }
 
