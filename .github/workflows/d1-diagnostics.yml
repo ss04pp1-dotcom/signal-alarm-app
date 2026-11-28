@@ -61,7 +61,7 @@ jobs:
             # READ-ONLY GUARD: exactly one statement, and it must start
             # with SELECT. No ';' stacking, no PRAGMA/WRITE escape.
             case "$1" in
-              *[;\`]*) echo "REJECTED: ';' and backticks are not allowed (single SELECT only)."; exit 1 ;;
+              *';'*) echo "REJECTED: ';' is not allowed (single SELECT only)."; exit 1 ;;
             esac
             case "$(printf '%s' "$1" | tr -d '[:space:]')" in
               [Ss][Ee][Ll][Ee][Cc][Tt]*) ;;
