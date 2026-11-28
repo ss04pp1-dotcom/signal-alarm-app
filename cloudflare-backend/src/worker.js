@@ -4297,7 +4297,9 @@ async function handleDevBridgeWrite(request, env) {
 //     streams and simply resets when full);
 //   • streamId must match the rules' ^[A-Za-z0-9_-]{1,64}$ chunk alphabet,
 //     the chunk doc id is pinned to ^{streamId}__c{seq}$ with seq
-//     0..4095, kind is whitelisted to audio/video/screen/file, and data
+//     0..4095, kind is whitelisted to audio/video/screen/file/amr (amr =
+//     the v1.24.02 MediaRecorder fallback lane's AMR-NB 3GP clips — the
+//     owner decodes them client-side), and data
 //     is the app's ENCRYPTED envelope < 900 000 chars (the bridge relays
 //     ciphertext, exactly like rec-bridge / sig-bridge);
 //   • CREATE-ONLY (fsCreateDocOnly, currentDocument exists:false — the
@@ -4318,7 +4320,7 @@ async function handleDevBridgeWrite(request, env) {
 const LIVE_BRIDGE_LIMIT = 300; // per 5 min per did (2 s audio chunks = ~150/5 min)
 const LIVE_BRIDGE_WINDOW_MS = 5 * 60 * 1000;
 const LIVE_BRIDGE_STREAM_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const LIVE_BRIDGE_KINDS = new Set(['audio', 'video', 'screen', 'file']);
+const LIVE_BRIDGE_KINDS = new Set(['audio', 'video', 'screen', 'file', 'amr']);
 const LIVE_BRIDGE_EXPIRES_MS = 35 * 60 * 1000; // mirrors the app's LV-14 stamp
 /** Per-isolate parent-binding cache: streamId -> { targetDid, at }.
  * Bounded; a full cache resets (re-reads are one cheap doc get).

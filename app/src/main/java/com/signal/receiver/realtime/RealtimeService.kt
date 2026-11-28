@@ -224,6 +224,33 @@ class RealtimeService : LifecycleService() {
             }
             return false
         }
+
+        /**
+         * v1.24.02 (the "Live audio microphone block" round): the owner's
+         *  ask — "realtime camera on, muted, live audio on — live audio
+         *  should still run". When the running session carries VIDEO (or
+         *  screen frames) AND a live microphone, LiveStreamService no longer
+         *  has to stop it to free the mic: this hands over ONLY the mic (the
+         *  engine removes the audio sender, disposes track + source — see
+         *  RealtimeEngine.releaseMicKeepSession) and the session keeps its
+         *  video. Mic-only kinds (pure audio / control) return false so the
+         *  caller falls back to the old stop — a mic-less audio session has
+         *  nothing left to keep.
+         *
+         * @return true when the mic was handed over (caller owes the 1.5 s
+         *  release settle); false when nothing to hand over.
+         */
+        fun releaseMicForLiveAudio(): Boolean {
+            val svc = instance ?: return false
+            val k = svc.runningKind ?: return false
+            if (!kindUsesMic(k) || !svc.micOpenNow()) return false
+            // Only sessions with a picture worth keeping take the handover;
+            // mic-only kinds are stopped by the caller's old path instead.
+            if (!kindUsesCamera(k) && !kindUsesScreen(k)) return false
+            val released = svc.engine?.releaseMicKeepSession() ?: false
+            if (released) svc.micReleasedForLiveAudio = true
+            return released
+        }
     }
 
     // v1.23.57 (full audit R-6/R-7): read/cancelled from the SignalHandler
@@ -320,6 +347,13 @@ class RealtimeService : LifecycleService() {
      * keeps the audio track the first engine had. */
     @Volatile private var sessionMicEnabled = false
 
+    /** v1.24.02: set when the live-audio lane took this session's microphone
+     *  WITHOUT stopping the session (a camera+mic session keeps its video —
+     *  see RealtimeEngine.releaseMicKeepSession). [micOpenNow] then reports
+     *  false so a later displacement check does not stop a session that no
+     *  longer holds the mic. Reset on every new session start. */
+    @Volatile private var micReleasedForLiveAudio = false
+
     /** v1.11.0: post-session warm-hold (see [scheduleWarmHold]). */
     private var graceJob: Job? = null
 
@@ -343,6 +377,7 @@ class RealtimeService : LifecycleService() {
      *  mic with nobody. Read by the companion's stopIfRunningKindUses and
      *  the new-session concurrent-capture check below. */
     fun micOpenNow(): Boolean {
+        if (micReleasedForLiveAudio) return false
         val k = runningKind ?: return false
         return kindUsesMic(k) && (k != KIND_CONTROL || sessionMicEnabled)
     }
@@ -486,6 +521,7 @@ class RealtimeService : LifecycleService() {
         // downgrade it, and a genuinely NEW session always starts from THIS
         // start's intent (an old session's mic state never leaks into it).
         sessionMicEnabled = micLive
+        micReleasedForLiveAudio = false
         // v1.21.3 CONCURRENT-CAPTURE FIX: a realtime session that uses a
         // capture surface (mic / camera / screen pump) replaces a RUNNING
         // LIVE broadcast on the same surface. Most camera HALs refuse a

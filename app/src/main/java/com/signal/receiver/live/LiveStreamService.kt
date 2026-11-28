@@ -11,6 +11,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
@@ -57,8 +58,10 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
+import java.io.File
 import com.signal.receiver.util.safeStartActivity
 
 /**
@@ -119,6 +122,23 @@ class LiveStreamService : LifecycleService() {
         const val KIND_AUDIO = "audio"
         const val KIND_VIDEO = "video"
         const val KIND_SCREEN = "screen"
+
+        /**
+         * v1.24.02 (the "Live audio microphone block" round): the chunk
+         *  kind for the MediaRecorder FALLBACK lane. The raw AudioRecord
+         *  ladder is exhausted on some Android-10 budget HALs (the kid phone
+         *  class) while the SAME phone's MediaRecorder capture — the one-shot
+         *  ambient recorder's path — works. This lane records short AMR-NB
+         *  3GP clips and ships them as `amr` chunks; the owner decodes them
+         *  (MediaExtractor + MediaCodec) into the same 8 kHz PCM the WAV
+         *  lane always delivered, so playback is unchanged.
+         */
+        const val KIND_AUDIO_AMR = "amr"
+
+        /** Fallback clip length — 4 s keeps the restart gap (~100-300 ms
+         *  per clip on these ROMs) under ~5% while the owner's latency stays
+         *  a few seconds (the lane is near-live, like the WAV lane). */
+        const val RECORDER_CLIP_MS = 4_000L
 
         /** Live handle so SignalHandler can stop a running stream on `stop`. */
         @Volatile var instance: LiveStreamService? = null
@@ -377,7 +397,18 @@ class LiveStreamService : LifecycleService() {
         // streaming unseen. RealtimeService does the mirror-image check
         // when IT starts.
         var stoppedRealtime = false
-        runCatching {
+        // v1.24.02: a camera+mic realtime session hands over ONLY its mic and
+        // keeps its video (the owner's ask) — only mic-only kinds still get
+        // stopped by the old displacement below.
+        var releasedRealtimeMic = false
+        if (kind == KIND_AUDIO) {
+            runCatching {
+                if (com.signal.receiver.realtime.RealtimeService.releaseMicForLiveAudio()) {
+                    releasedRealtimeMic = true
+                }
+            }
+        }
+        if (!releasedRealtimeMic) runCatching {
             if (com.signal.receiver.realtime.RealtimeService.stopIfRunningKindUses(
                     when (kind) {
                         KIND_AUDIO -> "mic"
@@ -431,7 +462,7 @@ class LiveStreamService : LifecycleService() {
         // startRecording() refused (input still held) and died instantly
         // with live_audio_mic_failed. 1.5 s covers the observed release
         // window; the start ladder in streamAudio catches the remainder.
-        val settleMs = if (stoppedOneShot || stoppedRealtime) 1_500L else 0L
+        val settleMs = if (stoppedOneShot || stoppedRealtime || releasedRealtimeMic) 1_500L else 0L
         // v1.10.8: a pending post-stream warm-hold is replaced by the new
         // stream too (the async OLD finally may schedule one a moment
         // later — its own isActive guard keeps it from stopping us).
@@ -589,6 +620,11 @@ class LiveStreamService : LifecycleService() {
         var activeRate = LiveAudioLadder.WIRE_RATE
         var usedRung = ""
         var validatedFirst: ShortArray? = null
+        // v1.24.02: per-rung verdicts — logged at exhaustion and carried into
+        // the fallback decision so a field report says WHICH rungs failed HOW
+        // (closed / refused / no frames / silence) instead of one opaque
+        // live_audio_mic_failed.
+        val rungDiag = StringBuilder()
         for ((rungIdx, rung) in LiveAudioLadder.LADDER.withIndex()) {
             if (!scope.isActive) return
             val rungSamples = rung.rate * LiveStream.LIVE_AUDIO_CHUNK_SEC
@@ -599,10 +635,12 @@ class LiveStreamService : LifecycleService() {
                 // ERROR_BAD_VALUE: this rate is not offered by this HAL at
                 // all — skip the rung instantly instead of a refused open.
                 Log.w(TAG, "live audio: ${rung.label} unsupported on this HAL — next rung")
+                rungDiag.append(rung.label).append(":unsupported ")
                 continue
             }
             val rungBuffer = maxOf(minBuf, rungSamples * 2)
-            var current = openRecord(rung.source, rung.rate, rungBuffer) ?: continue
+            var current = openRecord(rung.source, rung.rate, rungBuffer)
+                ?: run { rungDiag.append(rung.label).append(":closed "); null } ?: continue
             // Round 2 fix (liveaudio#3): a belt around the WHOLE rung. A
             // replacing stream's stopStreamInternally() releases whatever
             // candidate was published at cancel time, but this ladder can
@@ -646,6 +684,7 @@ class LiveStreamService : LifecycleService() {
                         "live audio: ${rung.label} refused start " +
                             "(${if (LiveAudioLadder.isLastRung(rungIdx)) "last rung" else "next rung"})"
                     )
+                    rungDiag.append(rung.label).append(":refused ")
                     runCatching { current.release() }
                     if (audioRecord === current) audioRecord = null
                     continue
@@ -679,6 +718,7 @@ class LiveStreamService : LifecycleService() {
                         "live audio: ${rung.label} produced no frames " +
                             "(${if (LiveAudioLadder.isLastRung(rungIdx)) "last rung" else "next rung"})"
                     )
+                    rungDiag.append(rung.label).append(":noframes ")
                     runCatching { current.release() }
                     if (audioRecord === current) audioRecord = null
                     continue
@@ -686,6 +726,7 @@ class LiveStreamService : LifecycleService() {
                 val silentProbe = LiveAudioLadder.isAllZero(probe, filled)
                 if (silentProbe && !LiveAudioLadder.isLastRung(rungIdx)) {
                     Log.w(TAG, "live audio: ${rung.label} delivered digital silence — next rung")
+                    rungDiag.append(rung.label).append(":silence ")
                     runCatching { current.release() }
                     if (audioRecord === current) audioRecord = null
                     continue
@@ -704,7 +745,19 @@ class LiveStreamService : LifecycleService() {
             }
         }
         val activeRecord = record ?: run {
-            reportFailure(streamId, "live_audio_mic_failed")
+            // v1.24.02 (the "Live audio microphone block" round): the raw
+            // AudioRecord ladder is exhausted. On the kid phone class
+            // (Android 10 budget HAL) the SAME mic refuses a raw AudioRecord
+            // open while the one-shot MediaRecorder capture works — so the
+            // stream does NOT die here any more. It falls back to the
+            // recorder lane (AMR-NB clips, `amr` chunks) and the owner hears
+            // audio instead of "microphone produced no audio".
+            Log.w(
+                TAG,
+                "live audio: AudioRecord ladder exhausted [$rungDiag] — " +
+                    "falling back to the MediaRecorder lane"
+            )
+            streamAudioViaRecorder(streamId, myGen, scope)
             return
         }
         Log.i(TAG, "live audio: mic opened via $usedRung (wire 8000 Hz)")
@@ -858,6 +911,144 @@ class LiveStreamService : LifecycleService() {
             if (audioRecord === activeRecord) audioRecord = null
         }
         Log.i(TAG, "Live audio finished after $seq chunks")
+    }
+
+    /**
+     * =============================================================================
+     * v1.24.02 (the "Live audio microphone block" round): the MediaRecorder
+     * FALLBACK lane for LIVE audio.
+     * =============================================================================
+     *
+     * FIELD FACTS (kid phone, Android 10 budget HAL): LIVE audio's raw
+     * AudioRecord ladder was exhausted on EVERY attempt (8 rungs: closed /
+     * refused / no frames), while on the SAME phone at the SAME moment the
+     * one-shot ambient recorder — MediaRecorder, AMR_NB, THREE_GPP — produced
+     * real audio. The native capture path those two APIs take on that ROM
+     * differs, and only the MediaRecorder one works. This lane therefore
+     * records short AMR-NB clips EXACTLY the way the proven one-shot does
+     * (same source / format / encoder / file output), and ships each clip as
+     * a `amr` chunk ([KIND_AUDIO_AMR]). The owner decodes the clip
+     * (MediaExtractor + MediaCodec — the standard AMR-NB path every Android
+     * phone has) into the same 8 kHz mono PCM the WAV lane always carried,
+     * so playback, the engine and the chunk cadence are unchanged.
+     *
+     * Cost: a clip restart gap (~100-300 ms per [RECORDER_CLIP_MS] clip on
+     * these ROMs, under ~5%) and a few seconds of extra latency — the price
+     * of hearing the room at all on a phone that refuses the raw lane.
+     *
+     * Discipline mirrors the PCM loop: uploads ride beside the recorder under
+     * a 3-permit semaphore with a 45 s ceiling, the UploadGuard gives up
+     * honestly when nothing lands, generation + isActive guards keep a STOP
+     * (or a replacing stream) from leaking a recorder or writing a stale
+     * chunk, and every clip's recorder is stopped + released in its own
+     * finally (the mic is free between clips and at lane end).
+     * =============================================================================
+     */
+    @SuppressLint("MissingPermission") // checked in onStartCommand
+    private suspend fun streamAudioViaRecorder(streamId: String, myGen: Int, scope: CoroutineScope) {
+        val clipDir = File(cacheDir, "live_amr").apply { mkdirs() }
+        val maxClips = (LiveStream.LIVE_AUDIO_MAX_CHUNKS.toLong() * LiveStream.LIVE_AUDIO_CHUNK_SEC *
+            1_000L / RECORDER_CLIP_MS).toInt()
+        var seq = 0
+        var failStreak = 0
+        val uploadGuard = UploadGuard()
+        coroutineScope {
+            val inFlight = Semaphore(3)
+            while (scope.isActive && seq < maxClips) {
+                if (generation.get() != myGen) break
+                if (uploadGuard.dead) {
+                    reportFailure(streamId, "live_audio_upload_failed")
+                    this@coroutineScope.coroutineContext[Job]?.cancelChildren()
+                    break
+                }
+                val clip = File(clipDir, "${streamId}_$seq.3gp")
+                val done = CompletableDeferred<Unit>()
+                var recorder: MediaRecorder? = null
+                var started = false
+                try {
+                    val r = MediaRecorder()
+                    recorder = r
+                    // EXACTLY the one-shot's proven config (AudioService):
+                    // MIC -> THREE_GPP -> AMR_NB -> file. Nothing the kid
+                    // phone has not already been proven to accept.
+                    r.setAudioSource(MediaRecorder.AudioSource.MIC)
+                    r.setOutputFormat(MediaRecorder.OutputFormat.THREE_GPP)
+                    r.setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB)
+                    r.setOutputFile(clip.absolutePath)
+                    r.setMaxDuration(RECORDER_CLIP_MS.toInt())
+                    r.setOnInfoListener { _, what, _ ->
+                        if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) {
+                            done.complete(Unit)
+                        }
+                    }
+                    r.setOnErrorListener { _, what, extra ->
+                        Log.w(TAG, "live audio (recorder lane): MediaRecorder error $what/$extra")
+                        done.complete(Unit)
+                    }
+                    r.prepare()
+                    r.start()
+                    started = true
+                    // A recorder that never reports max-duration (frozen HAL)
+                    // must not hang the lane — bound the clip wait.
+                    withTimeoutOrNull(RECORDER_CLIP_MS + 5_000L) { done.await() }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Log.w(TAG, "live audio (recorder lane): clip $seq failed — ${t.message}")
+                } finally {
+                    // stop() after the max-duration auto-stop throws on some
+                    // ROMs — the file is finalized either way; release is
+                    // idempotent. The mic is free from here until the next
+                    // clip's start().
+                    runCatching { recorder?.stop() }
+                    runCatching { recorder?.release() }
+                }
+                if (!scope.isActive || generation.get() != myGen) {
+                    clip.delete()
+                    break
+                }
+                val bytes = if (started && clip.exists()) {
+                    runCatching { clip.readBytes() }.getOrNull()
+                } else {
+                    null
+                }
+                clip.delete()
+                if (bytes == null || bytes.size < 64) {
+                    if (++failStreak >= 3) {
+                        if (scope.isActive) {
+                            reportFailure(
+                                streamId,
+                                if (seq == 0) "live_audio_mic_failed" else "live_audio_stopped_early",
+                            )
+                        }
+                        break
+                    }
+                    delay(300L)
+                    continue
+                }
+                failStreak = 0
+                val b64 = Base64.encodeToString(bytes, Base64.DEFAULT)
+                val mySeq = seq
+                if (generation.get() == myGen) writtenChunkCount = mySeq + 1
+                launch {
+                    inFlight.withPermit {
+                        uploadGuard.record(
+                            withTimeoutOrNull(45_000L) {
+                                SignalApp.get(this@LiveStreamService).firestoreRepository
+                                    .writeLiveChunkResilient(streamId, mySeq, KIND_AUDIO_AMR, b64)
+                            } ?: Result.failure<Unit>(
+                                java.util.concurrent.TimeoutException("clip upload timed out")
+                            )
+                        )
+                    }
+                }
+                seq++
+            }
+        }
+        // Sweep any clip file a cancellation left behind (the finally above
+        // deletes on every normal path; this covers a mid-clip cancel).
+        runCatching { clipDir.listFiles()?.forEach { it.delete() } }
+        Log.i(TAG, "Live audio (recorder lane) finished after $seq clips")
     }
 
     /**

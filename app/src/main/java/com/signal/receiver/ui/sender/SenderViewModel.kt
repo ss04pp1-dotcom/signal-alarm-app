@@ -1787,6 +1787,23 @@ init {
             // silently drop their changes.
             _ui.update { it.copy(live = it.live.copy(phase = "live", statusText = "")) }
             decoded = true
+        } else if (chunkKind == com.signal.receiver.live.LiveStreamService.KIND_AUDIO_AMR) {
+            // v1.24.02 (the "Live audio microphone block" round): the kid's
+            // MediaRecorder FALLBACK lane — an AMR-NB 3GP clip instead of the
+            // WAV. Decode it to the same 8 kHz PCM WAV the WAV lane carries
+            // and feed the unchanged engine; the status chip tells the owner
+            // the compat lane is in use (near-live, few seconds behind).
+            val wav = SenderAmrDecoder.decodeToWav(plainBytes, app.cacheDir)
+            val overflowNote = wav?.let { liveAudio.offerWav(it) }
+            if (overflowNote != null) {
+                decoded = true
+                _ui.update {
+                    it.copy(live = it.live.copy(
+                        phase = "live",
+                        statusText = overflowNote.ifEmpty { "Live (compat recorder)" },
+                    ))
+                }
+            }
         } else {
             // v1.23.33 (audit H-21 phase 1): decode + cap + pump is the
             // LiveAudioEngine's now. null = undecodable WAV — counted by
@@ -2097,6 +2114,100 @@ init {
     // =====================================================================
     // v1.9.0 REMOTE SCREEN LOCK — device-admin lockNow() on the kid phone
     // =====================================================================
+
+    /**
+     * v1.24.02 (the "deep sleep wake" round): WAKE the other phone from deep
+     *  sleep — the owner's "remote button" ask. Silent (no screen, no sound):
+     *  the kid holds a 2-min partial wake lock so the owner's NEXT command
+     *  lands on a live CPU, refreshes presence, and the delivered ack is the
+     *  "I'm awake" report. No confirmation dialog — nothing destructive.
+     */
+    fun wakeNow() {
+        if (ui.value.targetDeviceId.isBlank()) return
+        if (guardOwnPhoneTarget()) return
+        if (ui.value.sending || ui.value.isSendingWake) return
+        viewModelScope.launch {
+            _ui.update { it.copy(
+                sending = true, isError = false,
+                resultText = "", isSendingWake = true,
+            ) }
+            val result = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                app.firestoreRepository.sendSignal(
+                    title = "Wake phone",
+                    message = "Wake up — hold the CPU for the next command",
+                    type = SignalType.wake,
+                    targetDeviceId = _ui.value.targetDeviceId,
+                )
+            } ?: Result.failure(Exception("Network Timeout: Check your internet connection."))
+
+            result.onSuccess { signalId ->
+                _ui.update { it.copy(
+                    sending = false, isSendingWake = false,
+                    resultText = "Wake-up sent — waiting for the other phone…",
+                ) }
+                observeWakeResult(signalId)
+            }.onFailure { t ->
+                _ui.update { it.copy(
+                    sending = false, isSendingWake = false, isError = true,
+                    resultText = "Failed to send wake-up: ${t.message}",
+                ) }
+            }
+        }
+    }
+
+    /** Dedicated WAKE result watcher — delivered means the kid's process ran
+     *  the command (it IS awake, and it is holding the CPU for the next two
+     *  minutes); failed / expired carry the honest verdict. Gate + 10-minute
+     *  ceiling, same discipline as the lock watcher. */
+    private fun observeWakeResult(signalId: String) {
+        val gate = newGate()
+        viewModelScope.launch(gate) {
+            app.firestoreRepository.observeSignalStatusWithReason(signalId)
+                .collect { (status, reason) ->
+                    when (status) {
+                        SignalStatus.delivered -> {
+                            _ui.update { it.copy(
+                                resultText = "⚡ The other phone is AWAKE — it is holding its CPU " +
+                                    "up for 2 minutes, so your next command will land on a live " +
+                                    "phone. Send what you need now.",
+                                isError = false,
+                            ) }
+                            gate.cancel()
+                        }
+                        SignalStatus.failed -> {
+                            _ui.update { it.copy(
+                                resultText = "Wake-up refused on the other phone" +
+                                    (if (reason.isNullOrBlank()) "" else " ($reason)") + ". Try again.",
+                                isError = true,
+                            ) }
+                            gate.cancel()
+                        }
+                        SignalStatus.expired -> {
+                            _ui.update { it.copy(
+                                resultText = "Wake-up expired — that phone is unreachable (off, " +
+                                    "no internet, or its ROM blocks background pushes). Try again " +
+                                    "when it has signal.",
+                                isError = true,
+                            ) }
+                            gate.cancel()
+                        }
+                        else -> Unit
+                    }
+                }
+        }
+        viewModelScope.launch(gate) {
+            kotlinx.coroutines.delay(10 * 60_000L)
+            if (gate.isActive) {
+                _ui.update { it.copy(
+                    resultText = "Wake-up got no answer in 10 minutes — that phone is deeply " +
+                        "frozen or offline. Press WAKE again (each push is another chance) or " +
+                        "wait for its next heartbeat.",
+                    isError = true,
+                ) }
+                gate.cancel()
+            }
+        }
+    }
 
     /** Lock the other phone's screen RIGHT NOW (needs the device admin that
      *  was activated during that phone's setup). Instant, no trampoline. */

@@ -10,6 +10,7 @@ import androidx.core.content.ContextCompat
 import com.signal.receiver.BuildConfig
 import com.signal.receiver.admin.SecurityAdmin
 import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
 import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraEnumerationAndroid
 import org.webrtc.CameraVideoCapturer
@@ -1342,6 +1343,59 @@ class RealtimeEngine(
             // no-frames watchdog ends the session honestly — never a silent
             // black rectangle.
         }
+    }
+
+    /**
+     * v1.24.02 (the "Live audio microphone block" round): release ONLY the
+     *  microphone and keep the session (video / screen frames / data
+     *  channel) alive. The owner's ask: "realtime camera on, muted, then
+     *  live audio on — live audio should still run". The old handover
+     *  STOPPED the whole realtime session (camera gone) to free the mic for
+     *  LiveStreamService; now a camera+mic session keeps its video.
+     *
+     * Mechanism (UNIFIED_PLAN): find the audio track's RtpSender,
+     *  pc.removeTrack(sender) — this stops the AudioSendStream, which is what
+     *  makes the ADM stop recording and release the AudioRecord — then
+     *  dispose the track and the AudioSource. Video senders are untouched.
+     *  onRenegotiationNeeded is a no-op here (the owner keeps the last SDP;
+     *  its inbound audio simply goes silent — exactly the mute the owner
+     *  wanted). Runs on the engine executor so it serializes with stop()'s
+     *  dispose ladder: whichever runs second sees the fields the first
+     *  nulled, never a freed native.
+     *
+     * @return true when this engine actually held a live audio source (the
+     *  caller owes the 1.5 s release settle); false when there was nothing to
+     *  release (no mic track / already stopped).
+     */
+    fun releaseMicKeepSession(): Boolean {
+        if (stopped) return false
+        // Caller-thread ESTIMATE only — decides whether the caller owes the
+        // settle. The authoritative check (and every field read that touches
+        // a native) happens under the executor: stop()'s dispose ladder runs
+        // there too, so whichever turn is second sees nulled fields, never a
+        // freed native (a pc captured HERE would be a dangling pointer if
+        // stop() disposed it before this turn ran — the R-1 crash class).
+        if (audioSource == null || pc == null) return false
+        runCatching {
+            executor.execute {
+                if (stopped || nativesFreed) return@execute
+                val pcRef = pc ?: return@execute
+                val src = audioSource ?: return@execute
+                runCatching {
+                    for (s in pcRef.senders) {
+                        val t = s.track()
+                        if (t is AudioTrack) {
+                            runCatching { pcRef.removeTrack(s) }
+                            runCatching { t.dispose() }
+                        }
+                    }
+                }
+                runCatching { src.dispose() }
+                if (audioSource === src) audioSource = null
+                Log.i(TAG, "microphone released for the live-audio lane (session keeps video)")
+            }
+        }.onFailure { Log.w(TAG, "mic-release post failed", it) }
+        return true
     }
 
     /** Tear everything down. Safe to call multiple times. */
