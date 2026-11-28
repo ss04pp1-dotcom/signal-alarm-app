@@ -2636,6 +2636,11 @@ init {
     /** Open the kid phone's storage root (first screen of the file manager). */
     fun openFileManager() = fileManager.open()
 
+    /** Round 3 (senderui#41): per-chunk download progress, OUTSIDE the
+     *  monolithic [ui] state — the download banner collects this directly,
+     *  so a chunk no longer recomposes the whole MonitorTab. */
+    val fileDownloadBytes: StateFlow<Long> get() = fileManager.downloadBytes
+
     /** Request a fresh listing of [path] (null / blank = storage root). */
     fun browseFiles(path: String?) = fileManager.browse(path)
 

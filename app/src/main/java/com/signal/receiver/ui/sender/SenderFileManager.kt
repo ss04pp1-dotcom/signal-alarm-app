@@ -15,6 +15,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 
 /**
@@ -51,6 +54,14 @@ internal class SenderFileManager(
     // v1.12.0 FILE MANAGER — one gate for the active download (chunk
     // collector + done-marker watcher + failure watcher).
     private var fileDownloadJob: Job? = null
+
+    /** Round 3 (senderui#41): per-chunk progress lives OUTSIDE SenderUiState.
+     *  Every chunk used to copy the whole UI state, so the ENTIRE MonitorTab
+     *  (100+ file rows with unstable keys) recomposed per chunk. Only the
+     *  download banner collects this flow; the state keeps the rare fields
+     *  (active/name/total/status) plus the FINAL byte count. */
+    private val _downloadBytes = MutableStateFlow(0L)
+    val downloadBytes: StateFlow<Long> = _downloadBytes.asStateFlow()
 
     /** v1.16.0 PHOTO PEEK — the active preview request (if any). */
     private var filePeekJob: Job? = null
@@ -335,6 +346,9 @@ internal class SenderFileManager(
         val wirePath = if (useR2Lane) entry.path + FileTransfer.R2_FLAG_SUFFIX else entry.path
 
         scope.launch(gate) {
+            // Round 3 (senderui#41): a fresh transfer starts from zero — the
+            // side flow is reset here, the state's copy at completion.
+            _downloadBytes.value = 0L
             updateState { it.copy(
                 fileDownload = FileDownloadUiState(
                     active = true,
@@ -401,7 +415,7 @@ internal class SenderFileManager(
                 if (push == FileTransfer.FILES_WAKE_MAX_PUSHES) break
                 kotlinx.coroutines.delay(FileTransfer.WAKE_RETRY_INTERVAL_MS)
                 // Chunks started / error shown / user cancelled → stop.
-                if (readState().fileDownload.bytesReceived > 0L ||
+                if (_downloadBytes.value > 0L ||
                     readState().fileDownload.isError || !gate.isActive
                 ) break
             }
@@ -474,13 +488,17 @@ internal class SenderFileManager(
                 // over the honest timeout verdict — the consumers are
                 // gate-scoped, but this body runs between suspension points.
                 if (!gate.isActive) return@launch
-                updateState { it.copy(
-                    fileDownload = readState().fileDownload.copy(
-                        bytesReceived = readState().fileDownload.bytesReceived + plain.size,
-                        statusText = "Streaming" +
-                            if (useR2Lane) " (media lane)…" else "…",
-                    ),
-                ) }
+                // Round 3 (senderui#41): bump the side flow, not the whole
+                // UI state — and write the "Streaming…" label only on the
+                // transition (a same-value copy still mints a new state and
+                // recomposes the full MonitorTab).
+                _downloadBytes.value += plain.size
+                val streamingText = "Streaming" +
+                    if (useR2Lane) " (media lane)…" else "…"
+                updateState { st ->
+                    if (st.fileDownload.statusText == streamingText) st
+                    else st.copy(fileDownload = st.fileDownload.copy(statusText = streamingText))
+                }
                 // Consume the notification server-side (keeps Firestore
                 // clean — the R2 OBJECT is swept after the assemble).
                 app.firestoreRepository.deleteLiveChunk(signalId, msg.first)
@@ -583,12 +601,12 @@ internal class SenderFileManager(
                                 // consumer had already stored, and the
                                 // progress bar could run past 100%.
                                 if (inserted) {
-                                    updateState { it.copy(
-                                        fileDownload = readState().fileDownload.copy(
-                                            bytesReceived = readState().fileDownload.bytesReceived + plain.size,
-                                            statusText = "Streaming (media lane)…",
-                                        ),
-                                    ) }
+                                    // Round 3 (senderui#41): side flow, not state.
+                                    _downloadBytes.value += plain.size
+                                    updateState { st ->
+                                        if (st.fileDownload.statusText == "Streaming (media lane)…") st
+                                        else st.copy(fileDownload = st.fileDownload.copy(statusText = "Streaming (media lane)…"))
+                                    }
                                 }
                             } else {
                                 kotlinx.coroutines.delay(2_000L)
@@ -637,6 +655,9 @@ internal class SenderFileManager(
                         active = false,
                         isError = saved == null,
                         savedTo = saved ?: "",
+                        // Round 3 (senderui#41): the final byte count lands in
+                        // the state ONCE, so the finished banner is coherent.
+                        bytesReceived = _downloadBytes.value,
                         statusText = if (saved != null)
                             "Saved to $saved — cloud copies deleted."
                         else
@@ -696,7 +717,7 @@ internal class SenderFileManager(
                     fileDownload = readState().fileDownload.copy(
                         active = false, isError = true,
                         statusText = "Download timed out (partial: " +
-                            "${readState().fileDownload.bytesReceived} bytes). Try again.",
+                            "${_downloadBytes.value} bytes). Try again.",
                     ),
                 ) }
                 // v1.23.77 (deep-audit D-9): CANCEL THE GATE. The old ceiling

@@ -2995,7 +2995,11 @@ private fun MonitorTab(
     }
 
     // --- v1.12.0 download banner (progress / saved / failed) ---
+    // Round 3 (senderui#41): the per-chunk byte counter comes from a dedicated
+    // StateFlow — the monolithic UI state no longer changes per chunk, so the
+    // 100+ file rows below are not recomposed on every progress tick.
     val dl = state.fileDownload
+    val dlBytes by viewModel.fileDownloadBytes.collectAsState()
     if (dl.name.isNotBlank()) {
         Spacer(modifier = Modifier.height(8.dp))
         Card(
@@ -3013,12 +3017,12 @@ private fun MonitorTab(
                 if (dl.active) {
                     if (dl.totalBytes > 0) {
                         LinearProgressIndicator(
-                            progress = { (dl.bytesReceived.toFloat() / dl.totalBytes).coerceIn(0f, 1f) },
+                            progress = { (dlBytes.toFloat() / dl.totalBytes).coerceIn(0f, 1f) },
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
                     Text(
-                        "${formatFileSize(dl.bytesReceived)}" +
+                        "${formatFileSize(dlBytes)}" +
                             (if (dl.totalBytes > 0) " / ${formatFileSize(dl.totalBytes)}" else "") +
                             " — ${dl.statusText}",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
