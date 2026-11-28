@@ -2103,8 +2103,20 @@ android {
         //   cleanup across all 17 audited areas. Full before/after in the
         //   round-2 fix report.
         // =====================================================================
-        versionCode = 218
-        versionName = "1.24.00"
+        // v1.24.01 (versionCode 219) — ROUND 3: THE RE-VERIFICATION ROUND.
+        //   Re-audited every WONT-FIX / SKIPPED item round 2 left behind:
+        //   ~25 verified as FALSE POSITIVES (the code already does what the
+        //   finding asked), the rest are documented design decisions (kept
+        //   as-is, deliberately). The two genuinely fixable items shipped:
+        //   • senderui#41 — download progress lived in the monolithic UI
+        //     state, so EVERY chunk recomposed the whole MonitorTab (100+
+        //     file rows). Per-chunk bytes now ride a dedicated StateFlow;
+        //     only the download banner recomposes.
+        //   • spine#46 — quarantined history.json.corrupt-<ts> copies
+        //     accumulated forever; now capped to the newest 10.
+        // =====================================================================
+        versionCode = 219
+        versionName = "1.24.01"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
