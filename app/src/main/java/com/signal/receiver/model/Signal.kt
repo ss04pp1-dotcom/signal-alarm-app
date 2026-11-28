@@ -49,6 +49,7 @@ data class Signal(
         SignalType.stop -> "Stop"
         SignalType.account_link -> "Account link"
         SignalType.wake_nudge -> "Wake nudge"
+        SignalType.wake -> "Wake phone"
         else -> type.name
     }
 }

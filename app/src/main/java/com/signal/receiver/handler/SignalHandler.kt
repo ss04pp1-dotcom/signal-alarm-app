@@ -2,6 +2,7 @@ package com.signal.receiver.handler
 
 import android.Manifest
 import android.content.Context
+import android.os.PowerManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -1322,11 +1323,17 @@ object SignalHandler {
             SignalType.admin_power -> {
                 val msg = signal.message.trim()
                 runCatching {
-                    val idx = msg.indexOf('=')
-                    if (idx <= 0 || idx == msg.length - 1) error("power_bad_payload")
-                    val key = msg.substring(0, idx).trim()
-                    val value = msg.substring(idx + 1).trim().toLongOrNull()
-                        ?: error("power_bad_value")
+                    // v1.24.02 (the "admin power stronger" round): the message
+                    // carries ONE "key=value" (every existing toggle) or SEVERAL
+                    // "k1=v1;k2=v2" (the owner's LOCKDOWN / LIFT presets). The
+                    // codec parses both; one key keeps the unchanged
+                    // applyOneMerged path, several go through applyManyMerged
+                    // (ONE whole-map write — see its doc).
+                    val parsed = com.signal.receiver.admin.AdminPowers.parse(msg)
+                    if (parsed.isEmpty()) error("power_bad_payload")
+                    val ownDid = runCatching {
+                        app.settingsStore.data.first().deviceId
+                    }.getOrDefault("")
                     // v1.23.70 (audit #12): the MERGED apply — a keyguard
                     // family key is applied against this phone's STORED
                     // full cfg so the replacing setKeyguardDisabledFeatures
@@ -1334,12 +1341,16 @@ object SignalHandler {
                     // wiped the sibling blocks for ~15 min; see
                     // AdminPowers.applyOneMerged). Non-keyguard keys are
                     // byte-identical to the old one-key apply.
-                    val ownDid = runCatching {
-                        app.settingsStore.data.first().deviceId
-                    }.getOrDefault("")
-                    val reason = com.signal.receiver.admin.AdminPowers.applyOneMerged(
-                        app, ownDid, key, value,
-                    )
+                    val reason = if (parsed.size == 1) {
+                        val (k, v) = parsed.entries.first()
+                        com.signal.receiver.admin.AdminPowers.applyOneMerged(
+                            app, ownDid, k, v,
+                        )
+                    } else {
+                        com.signal.receiver.admin.AdminPowers.applyManyMerged(
+                            app, ownDid, parsed,
+                        )
+                    }
                     if (reason != null) error(reason)
                 }.onFailure {
                     Log.e(TAG, "admin_power handler failed: ${it.message}")
@@ -1368,6 +1379,28 @@ object SignalHandler {
             SignalType.wake_nudge -> {
                 runCatching { SignalsListener.catchUp(app, force = true) }
                     .onFailure { Log.w(TAG, "wake-nudge forced catch-up failed: ${it.message}") }
+            }
+
+            // v1.24.02 (the "deep sleep wake" round): the owner's WAKE
+            // button. A dozing phone that got this far has ALREADY woken —
+            // the FCM handler is running on it. The job is (1) hold the CPU
+            // up for a bounded window so the owner's NEXT command lands on a
+            // live process instead of a re-frozen one, (2) refresh presence
+            // so the owner's "last seen" says now, and (3) the tail's
+            // delivered ack IS the "I'm awake" report. Silent by design —
+            // no screen, no sound: the kid phone is a disguised app and a
+            // lit display at 3 am would give it away. No staleness guard: a
+            // late wake is harmless (nothing destructive) and still tells the
+            // truth — the phone IS awake now.
+            SignalType.wake -> {
+                runCatching {
+                    (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                        ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SignalReceiver::WakeHold")
+                        ?.apply { acquire(Constants.WAKE_HOLD_MS) }
+                }.onFailure { Log.w(TAG, "wake hold lock failed: ${it.message}") }
+                runCatching { app.presenceTick() }
+                    .onFailure { Log.w(TAG, "wake presence tick failed: ${it.message}") }
+                Log.i(TAG, "WAKE from owner — CPU held ${Constants.WAKE_HOLD_MS / 1000}s, presence refreshed")
             }
 
             // v1.9.0 CALLS + SMS — kid returns who called / texted (last 50

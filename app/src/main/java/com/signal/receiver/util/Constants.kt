@@ -174,6 +174,12 @@ object Constants {
      *  copies survive the sweep — the newest few for diagnosis, older ones
      *  reaped (they used to accumulate forever). */
     const val HISTORY_QUARANTINE_KEEP = 10
+    /** v1.24.02 (the "deep sleep wake" round): how long the kid holds a
+     *  PARTIAL_WAKE_LOCK after a `wake` signal — the window in which the
+     *  owner's next command lands on a live CPU instead of a re-frozen one.
+     *  Two minutes covers the owner reading "AWAKE" and tapping the next
+     *  control; the lock auto-expires (leak guard) even if the process dies. */
+    const val WAKE_HOLD_MS = 2 * 60_000L
     // v1.23.33 (audit M-61): the dead trio DIR_SETTINGS / PREFS_BOOT /
     // PREF_KEY_FCM_REGISTERED is GONE — zero readers repo-wide (verified
     // by grep before deletion; the boot flag they described has been

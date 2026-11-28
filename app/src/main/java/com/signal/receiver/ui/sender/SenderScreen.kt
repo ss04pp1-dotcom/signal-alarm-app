@@ -2335,6 +2335,30 @@ private fun MonitorTab(
                 }
                 Spacer(modifier = Modifier.height(12.dp))
             }
+            // v1.24.02 (the "deep sleep wake" round): the owner's remote WAKE
+            // button — silent, no screen/sound on the kid phone. The status
+            // text below the card carries the verdict ("AWAKE" / refused /
+            // expired / no answer), same lane the lock button reports on.
+            Button(
+                onClick = { viewModel.wakeNow() },
+                enabled = !state.sending && !state.isSendingWake && !state.isSendingLock,
+                colors = ButtonDefaults.buttonColors(containerColor = Amber),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(56.dp),
+            ) {
+                Text(
+                    if (state.isSendingWake) "WAKING…" else "⚡ WAKE PHONE (silent)",
+                    color = Color.Black, fontWeight = FontWeight.Bold,
+                )
+            }
+            Text(
+                "Wakes the other phone from deep sleep with NO sound and NO screen — " +
+                    "its CPU stays up for 2 minutes so your next command lands on a live " +
+                    "phone. When the status says AWAKE, send what you need right away.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(12.dp))
             Button(
                 onClick = onRequestLockConfirm,
                 enabled = !state.sending && !state.isSendingLock,

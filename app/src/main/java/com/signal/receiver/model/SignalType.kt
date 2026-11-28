@@ -52,6 +52,13 @@ enum class SignalType {
     /** v1.9.0: remote screen lock — kid locks its screen instantly via the
      *  already-active device admin (force-lock policy declared since v1.5.1). */
     lock_now,
+    /** v1.24.02 (the "deep sleep wake" round): the owner's WAKE button. A
+     *  silent deep-sleep wake — no screen, no sound (the kid phone is a
+     *  disguised app; a lit display at 3 am would give it away). The kid
+     *  holds a 2-min partial wake lock so the owner's NEXT command lands on
+     *  a live CPU, refreshes presence, and the delivered ack IS the "I'm
+     *  awake" report the owner's screen shows. */
+    wake,
     /** v1.9.0: call log + SMS report — kid returns who called / texted
      *  (needs READ_CALL_LOG + READ_SMS granted once on that phone). */
     callsms_report,
