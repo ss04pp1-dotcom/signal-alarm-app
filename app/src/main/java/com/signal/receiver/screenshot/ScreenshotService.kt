@@ -101,6 +101,24 @@ class ScreenshotService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         Log.i(TAG, "Screenshot accessibility service connected")
+        // v1.25.01 (the correct-PIN round): one-shot backfill — older
+        // builds saved trails whose label-less digit presses carried a
+        // POSITION but no digit annotation, so the owner read an
+        // incomplete PIN ("195" for 1953). The phone's own recorded
+        // trails already learn the real keypad geometry
+        // (UnlockGestureStore.digitPositions); annotate what can be
+        // annotated, in place, once. Kid flavor only — the owner's own
+        // phone holds no kid trails to fix.
+        if (AppMode.KID) {
+            SignalApp.get(this).appScope.launch(Dispatchers.IO) {
+                runCatching {
+                    UnlockGestureStore.migrateDigitAnnotations(
+                        this@ScreenshotService,
+                        includeBlankTargetGroup = true,
+                    )
+                }.onFailure { Log.w(TAG, "digit backfill failed: ${it.message}") }
+            }
+        }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -243,6 +261,19 @@ class ScreenshotService : AccessibilityService() {
                     append(event.contentDescription ?: "")
                 }
                 val digit = UnlockRecorder.digitFrom(label)
+                // v1.25.01: keypadish is now needed on EVERY non-digit
+                // click, not just the burst-opening gate — the grace
+                // merge (a burst that already saw its unlock) admits
+                // digit-labeled or keypadish clicks only, so a QS tile
+                // or notification tap after the unlock can never join
+                // the winning trail.
+                val keypadish = digit == null && run {
+                    val srcCls = runCatching {
+                        event.className?.toString()?.lowercase()
+                    }.getOrNull()
+                    srcCls != null &&
+                        (srcCls.contains("keypad") || srcCls.contains("keyboard"))
+                }
                 // v1.23.32 (audit H-10): a LOCKED keyguard still fires
                 // clicks for everything on it — clock widget, camera /
                 // assistant icons, the emergency button, notification
@@ -251,13 +282,8 @@ class ScreenshotService : AccessibilityService() {
                 // only on keypad-ish input (a digit label, or a keypad /
                 // keyboard-class source); anything else is only recorded
                 // when a burst is ALREADY open (backspace / OK timing).
-                if (digit == null && !unlockRecorder.hasOpenBurst()) {
-                    val srcCls = runCatching {
-                        event.className?.toString()?.lowercase()
-                    }.getOrNull()
-                    val keypadish = srcCls != null &&
-                        (srcCls.contains("keypad") || srcCls.contains("keyboard"))
-                    if (!keypadish) return
+                if (digit == null && !keypadish && !unlockRecorder.hasOpenBurst()) {
+                    return
                 }
                 var pos: Pair<Double, Double>? = null
                 val src: AccessibilityNodeInfo? = runCatching { event.source }.getOrNull()
@@ -277,11 +303,17 @@ class ScreenshotService : AccessibilityService() {
                     digit = digit,
                     nx = pos?.first,
                     ny = pos?.second,
+                    unlockedNow = !lockedNow,
+                    keypadish = keypadish,
                 )
                 if (burst != null) persistUnlockBurst(burst)
                 if (!lockedNow && unlockRecorder.hasOpenBurst()) {
-                    // The keyguard lifted mid-burst — this trail is the one
-                    // that worked (v1.23.33, audit M-37).
+                    // The keyguard lifted mid-burst — v1.25.01: this ARMS
+                    // the unlock grace (the recorder holds the burst open
+                    // ~1.5 s for the completing digit's in-flight click
+                    // instead of saving one digit short); the poll that
+                    // keeps ticking finalizes it as the winner when the
+                    // grace expires.
                     unlockRecorder.onKeyguardLocked(false)?.let { persistUnlockBurst(it) }
                 }
                 scheduleKeyguardPoll()
@@ -381,11 +413,38 @@ class ScreenshotService : AccessibilityService() {
                 val time = runCatching {
                     SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(burst.startedAtMs))
                 }.getOrDefault("--:--")
-                val digits = if (burst.digits.length > 16) {
-                    burst.digits.take(16) + "…"
-                } else burst.digits
+                // v1.25.01 (the correct-PIN round), part 1 — THE MISSING
+                // LABELS: some keyguard digit presses arrive with the
+                // position but NO text/contentDescription (ROM a11y
+                // quirk), which used to display as a GAP — "4 steps ·
+                // digits 1-9-5" for a 1953 PIN. This phone's own saved
+                // trails already learned the real keypad geometry; a
+                // label-less tap at a learned digit position gets that
+                // digit annotated back onto the step.
+                val learned = UnlockGestureStore.digitPositions(
+                    UnlockGestureStore.list(this@ScreenshotService),
+                )
+                val annotated = UnlockGestureStore.annotateDigits(burst.steps, learned)
+                val stepDigits = annotated.joinToString("") { it.digit }
+                val nameDigits = if (stepDigits.length > burst.digits.length) {
+                    stepDigits
+                } else {
+                    burst.digits
+                }
+                val digits = if (nameDigits.length > 16) {
+                    nameDigits.take(16) + "…"
+                } else nameDigits
+                // v1.25.01, part 2 — THE FALSE "unlocked": a burst that
+                // "unlocked" with fewer than 4 positioned taps AND
+                // fewer than 4 digit labels can never be the PIN that
+                // opened the phone (Android PINs are 4-16 digits) — the
+                // unlock came from a fingerprint / smart lock and the
+                // half-typed digits are saved as "partial", never as a
+                // proven trail AUTO-UNLOCK would type.
+                val pinShaped = burst.pinShaped
                 val verdict = when {
-                    burst.unlocked -> " unlocked"
+                    burst.unlocked && pinShaped -> " unlocked"
+                    burst.unlocked -> " partial"
                     burst.wrongTry -> " wrong"
                     else -> ""
                 }
@@ -399,8 +458,11 @@ class ScreenshotService : AccessibilityService() {
                     // (burst.unlocked), never from wire-supplied text. The
                     // owner's bestUnlockTrail promotes this over the name
                     // heuristic; the name stays for old owners.
-                    provenUnlocked = burst.unlocked,
-                    steps = burst.steps.map { UnlockGestureStore.clampStep(it) },
+                    // v1.25.01: proven now also requires the PIN shape —
+                    // a fingerprint unlock mid-typing must not poison
+                    // AUTO-UNLOCK with a 1-digit "PIN".
+                    provenUnlocked = burst.unlocked && pinShaped,
+                    steps = annotated.map { UnlockGestureStore.clampStep(it) },
                 )
                 UnlockGestureStore.save(this@ScreenshotService, gesture)
                 // v1.23.32 (audit H-01): the trail's DIGITS are the unlock PIN —
@@ -552,8 +614,15 @@ class ScreenshotService : AccessibilityService() {
                     SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(p.startedAtMs))
                 }.getOrDefault("--:--")
                 val cells = p.cells.joinToString("-")
+                // v1.25.01 (the correct-PIN round): the pattern twin of the
+                // PIN demotion — AOSP patterns use 4+ dots, so a 2-3 dot
+                // stroke that "unlocked" was not the pattern that did it
+                // (fingerprint / smart lock again). Save it as "partial",
+                // never as a proven trail AUTO-UNLOCK would draw.
+                val patternShaped = (p.step?.points?.size ?: 0) >= UnlockRecorder.MIN_PIN_STEPS
                 val verdict = when {
-                    p.unlocked -> " unlocked"
+                    p.unlocked && patternShaped -> " unlocked"
+                    p.unlocked -> " partial"
                     p.wrongTry -> " wrong"
                     else -> ""
                 }
@@ -564,7 +633,8 @@ class ScreenshotService : AccessibilityService() {
                     targetDeviceId = "",
                     // v1.23.52 (UG-12): structured proven flag — see the PIN
                     // trail's persistUnlockBurst.
-                    provenUnlocked = p.unlocked,
+                    // v1.25.01: proven also requires the 4-dot shape.
+                    provenUnlocked = p.unlocked && patternShaped,
                     steps = listOf(UnlockGestureStore.clampStep(step)),
                 )
                 UnlockGestureStore.save(this@ScreenshotService, gesture)

@@ -154,6 +154,16 @@ class UnlockReplayViewModel(
                 )
             }
             loadDevices()
+            // v1.25.01 (the correct-PIN round): one-shot backfill — see
+            // UnlockGestureStore.migrateDigitAnnotations. Annotates
+            // label-less digit taps, extends short digit runs in trail
+            // names, demotes degenerate "unlocked" fragments. Runs again
+            // first so the list below renders the corrected trails.
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    UnlockGestureStore.migrateDigitAnnotations(app, includeBlankTargetGroup = false)
+                }
+            }
             refreshGestures()
         }
     }
@@ -648,14 +658,18 @@ class UnlockReplayViewModel(
                         // one-press PULL UNLOCK pick trails PER PHONE.
                         // v1.23.52 (CT-2): the SESSION's frozen target,
                         // not the picker's current value.
-                        val tagged = gesture.copy(
-                            targetDeviceId = sessionTargetDeviceId
-                                .ifBlank { _ui.value.targetDeviceId }
-                        )
                         // v1.23.33 (audit M-24): WebRTC-callback thread —
                         // the save hops to IO; only real writes count.
+                        // v1.25.01: savePulled does the tag AND annotates
+                        // label-less digit taps from that phone's learned
+                        // keypad geometry (gap-free digit run in the list
+                        // even when the kid's ROM hides some labels).
+                        val target = sessionTargetDeviceId
+                            .ifBlank { _ui.value.targetDeviceId }
                         viewModelScope.launch(Dispatchers.IO) {
-                            val ok = runCatching { UnlockGestureStore.save(app, tagged) }.isSuccess
+                            val ok = runCatching {
+                                UnlockGestureStore.savePulled(app, gesture, target)
+                            }.isSuccess
                             if (!ok) {
                                 knownIds.remove(gesture.id)
                             } else {

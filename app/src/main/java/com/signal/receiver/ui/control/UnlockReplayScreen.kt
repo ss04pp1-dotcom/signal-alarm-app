@@ -168,7 +168,16 @@ fun UnlockReplayScreen(
                         "PULL connects to the other phone once and fetches the unlock " +
                             "trails its own lock screen recorded — the holder's real " +
                             "presses, digits named (4·2·7·9), pacing kept. Already-held " +
-                            "trails are skipped, so pulling again only fetches new ones.",
+                            "trails are skipped, so pulling again only fetches new ones. " +
+                            // v1.25.01 (the correct-PIN round): the marking
+                            // confused the owner ("why is every new trail
+                            // dead-buttoned?"). A trail pulled from a phone
+                            // that is NOT the target selected above replays
+                            // against the WRONG keypad — the button stays
+                            // disabled until the target matches.
+                            "A trail pulled from a DIFFERENT phone than the one " +
+                            "selected above shows OTHER PHONE — switch the target " +
+                            "to that phone to replay it.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -206,6 +215,15 @@ fun UnlockReplayScreen(
                             // ViewModel; blank = an old owner-recorded trail.
                             val fromOtherPhone = g.targetDeviceId.isNotBlank() &&
                                 g.targetDeviceId != ui.targetDeviceId
+                            // v1.25.01: name WHICH phone — a bare "OTHER " +
+                            // "PHONE" with a dead button told the owner
+                            // nothing about what to switch the target to.
+                            val otherLabel = if (fromOtherPhone) {
+                                val dName = ui.devices.firstOrNull {
+                                    it.deviceId == g.targetDeviceId
+                                }?.deviceName?.trim().orEmpty()
+                                if (dName.isNotEmpty()) "OTHER PHONE ($dName)" else "OTHER PHONE"
+                            } else ""
                             Row(
                                 Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -217,7 +235,7 @@ fun UnlockReplayScreen(
                                         formatWhen(g.createdAtMs) + " · " +
                                             g.steps.size + " step(s)" +
                                             (if (digits.isNotBlank()) " · digits $digits" else "") +
-                                            (if (fromOtherPhone) " · OTHER PHONE" else ""),
+                                            (if (fromOtherPhone) " · $otherLabel" else ""),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = if (fromOtherPhone) {
                                             MaterialTheme.colorScheme.error

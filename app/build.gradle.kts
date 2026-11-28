@@ -2132,8 +2132,44 @@ android {
         //     in ONE multi-pair admin_power signal (applyManyMerged).
         //   • Worker: live-bridge kind whitelist gains `amr`.
         // =====================================================================
-        versionCode = 220
-        versionName = "1.25.00"
+        // v1.25.01 (versionCode 221) — THE CORRECT-PIN ROUND.
+        //   The owner's report: "shothik pin record korte parbe na — unlock
+        //   dekhachhe kintu PIN thik na" (records say "unlocked" with a
+        //   wrong/incomplete PIN; AUTO-UNLOCK unreliable). Four root causes
+        //   fixed in the kid-side unlock recorder + the shared trail store:
+        //   • RACE (the missing LAST digit): the 800 ms keyguard poll
+        //     finalized the burst the moment it saw the unlock; the
+        //     completing digit's a11y click was still in flight and then
+        //     dropped ("17:28 195 unlocked" for a 1953 PIN). Bursts now
+        //     hold a 1.5 s post-unlock GRACE that merges the in-flight
+        //     digit (digit-labeled/keypadish clicks only — QS noise can
+        //     never join; capped at 3 merges).
+        //   • A11Y THROTTLE: kid a11y config notificationTimeout 300->0 —
+        //     the framework-side throttle held/merged same-source keyguard
+        //     click events, another way digits vanished.
+        //   • FALSE "unlocked" (fingerprint era): a burst that unlocked
+        //     with <4 positioned taps AND <4 digits (Android PINs are 4-16)
+        //     is saved as " partial", never proven — the phone opened with
+        //     a finger, not those digits. Patterns get the same 4-dot rule.
+        //   • MISSING LABELS: a digit press whose event carried position
+        //     but no text/description displayed as a GAP ("4 steps ·
+        //     digits 1-9-5"). Steps are now annotated from the keypad
+        //     geometry the phone's own trails learned (unique match within
+        //     radius 0.08, never guessed), names rebuilt with the full run
+        //     ("17:28 1953 unlocked").
+        //   • AUTO-UNLOCK hardening: bestUnlockTrail only considers
+        //     replay-shaped trails (>=4 positioned taps or a >=4-point
+        //     pattern); degenerate fragments return null (honest "no
+        //     usable trail") instead of typing a wrong PIN and burning the
+        //     failed-attempt counter.
+        //   • ONE-SHOT BACKFILL: both phones annotate/demote their EXISTING
+        //     saved trails on first run (kid: service connect; owner: both
+        //     view models' init); future PULLs annotate at import.
+        //   • Unlock Replay list: OTHER PHONE now names WHICH phone, plus
+        //     an explainer line (switch the target above to replay it).
+        // =====================================================================
+        versionCode = 221
+        versionName = "1.25.01"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

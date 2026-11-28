@@ -1,6 +1,7 @@
 package com.signal.receiver.ui.control
 
 import android.content.Context
+import com.signal.receiver.unlock.UnlockRecorder
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -437,6 +438,71 @@ object UnlockGestureStore {
     }
 
     /**
+     * v1.25.01 (the correct-PIN round): the annotation radius — a
+     * label-less tap is matched to a learned digit position only when it
+     * is the UNIQUE learned digit within this normalized Euclidean
+     * distance. A keyguard digit button is ~0.10-0.12 of the screen wide
+     * with adjacent centers ~0.22-0.25 apart, so 0.08 sits safely inside
+     * exactly one button and can never bridge two.
+     */
+    const val DIGIT_MATCH_RADIUS = 0.08
+
+    /**
+     * v1.25.01: annotate label-less positioned tap steps with the digit
+     * their position implies, using the keypad geometry this phone's own
+     * trails already learned (see [digitPositions]). A step keeps its
+     * (possibly empty) digit when the map is too small, no learned digit
+     * sits within [DIGIT_MATCH_RADIUS], or more than one does (ambiguous
+     * — never guess: a wrong annotation shows the owner a WRONG PIN).
+     * Pure display/replay-metadata fix: positions (what a replay actually
+     * sends) are untouched.
+     */
+    fun annotateDigits(
+        steps: List<RecordedStep>,
+        learned: Map<String, Pair<Double, Double>>,
+    ): List<RecordedStep> {
+        if (learned.size < UnlockRecorder.MIN_PIN_DIGITS) return steps
+        if (steps.none { it.kind == "tap" && it.digit.isEmpty() }) return steps
+        return steps.map { step ->
+            if (step.kind != "tap" || step.digit.isNotEmpty() ||
+                step.nx !in 0.0..1.0 || step.ny !in 0.0..1.0
+            ) {
+                step
+            } else {
+                val near = learned.entries
+                    .filter { (d, p) ->
+                        d.length == 1 && d[0] in '0'..'9' &&
+                            dist(step.nx, step.ny, p.first, p.second) <= DIGIT_MATCH_RADIUS
+                    }
+                    .toList()
+                if (near.size == 1) step.copy(digit = near.first().key) else step
+            }
+        }
+    }
+
+    /** Normalized Euclidean distance helper for [annotateDigits]. */
+    private fun dist(x1: Double, y1: Double, x2: Double, y2: Double): Double {
+        val dx = x1 - x2
+        val dy = y1 - y2
+        return kotlin.math.sqrt(dx * dx + dy * dy)
+    }
+
+    /**
+     * v1.25.01: is this trail SHAPED like something that can type an
+     * unlock — at least [UnlockRecorder.MIN_PIN_STEPS] positioned taps
+     * (Android PINs are 4-16 digits), or a pattern stroke of at least 4
+     * points (AOSP patterns use 4+ dots)? Trails below this bar (a
+     * one-digit fingerprint-era fragment, a half-typed attempt) must
+     * never be handed to AUTO-UNLOCK: it would type a wrong PIN and burn
+     * the phone's failed-attempt counter.
+     */
+    fun replayShaped(g: UnlockGesture): Boolean =
+        g.steps.any { it.kind == "path" && it.points.size >= UnlockRecorder.MIN_PIN_STEPS } ||
+            g.steps.count {
+                it.kind == "tap" && it.nx in 0.0..1.0 && it.ny in 0.0..1.0
+            } >= UnlockRecorder.MIN_PIN_STEPS
+
+    /**
      * v1.23.28: the trail a one-press PULL UNLOCK should replay for one
      * phone. Preference order (the kid names its trails "HH:MM 4279
      * unlocked" / "HH:MM pattern 1-5-8 unlocked" / "… wrong"):
@@ -449,18 +515,142 @@ object UnlockGestureStore {
      *   3. any digit-annotated trail, newest first;
      *   4. newest trail of any shape (an owner-recorded pattern / PIN).
      * Null when the phone has nothing saved at all.
+     *
+     * v1.25.01 (the correct-PIN round): every tier is now restricted to
+     * [replayShaped] trails. Pre-v1.25.01 kids promoted one-digit
+     * fingerprint-era fragments to "proven" (unlocked with a finger, not
+     * the PIN); replaying such a fragment types a wrong PIN — the exact
+     * "unlock dekhachhe kintu PIN thik na" report. When NOTHING is
+     * replay-shaped, return null: AUTO-UNLOCK's honest "no usable trail"
+     * beats typing garbage on the kid's keyguard.
      */
     fun bestUnlockTrail(gestures: List<UnlockGesture>): UnlockGesture? {
         if (gestures.isEmpty()) return null
-        val flagProven = gestures.filter { it.provenUnlocked }
+        val candidates = gestures.filter { replayShaped(it) }
+        if (candidates.isEmpty()) return null
+        val flagProven = candidates.filter { it.provenUnlocked }
         if (flagProven.isNotEmpty()) return flagProven.maxByOrNull { it.createdAtMs }
-        val proven = gestures.filter { it.name.contains("unlocked", ignoreCase = true) }
+        val proven = candidates.filter { it.name.contains("unlocked", ignoreCase = true) }
         if (proven.isNotEmpty()) return proven.maxByOrNull { it.createdAtMs }
-        val withDigits = gestures.filter { g -> g.steps.any { it.digit.length == 1 } }
+        val withDigits = candidates.filter { g -> g.steps.any { it.digit.length == 1 } }
         if (withDigits.isEmpty()) {
-            return gestures.maxByOrNull { it.createdAtMs }
+            return candidates.maxByOrNull { it.createdAtMs }
         }
         return withDigits.maxByOrNull { it.createdAtMs }
+    }
+
+    /**
+     * v1.25.01: import one PULLED trail on the owner side — stamp it
+     * with the phone it came from AND annotate its label-less digit taps
+     * from the keypad geometry already learned for THAT phone (trails
+     * pulled before this build, or from a kid still on an older build,
+     * otherwise display their gaps forever). Returns true when saved.
+     */
+    fun savePulled(
+        context: Context,
+        gesture: UnlockGesture,
+        targetDeviceId: String,
+    ): Boolean {
+        val learned = runCatching {
+            val target = targetDeviceId.ifBlank { gesture.targetDeviceId }
+            if (target.isBlank()) emptyMap()
+            else digitPositions(
+                list(context).filter { it.targetDeviceId == target },
+            )
+        }.getOrDefault(emptyMap())
+        val annotated = annotateDigits(gesture.steps, learned)
+        save(context, gesture.copy(targetDeviceId = targetDeviceId, steps = annotated))
+        return true
+    }
+
+    /**
+     * v1.25.01 (the correct-PIN round): one-shot backfill of trails saved
+     * by older builds —
+     *  1. label-less digit taps get their digit annotated from the
+     *     keypad geometry the phone's own trails learned (per
+     *     [targetDeviceId] group; the kid passes
+     *     [includeBlankTargetGroup] = true because ALL of its own trails
+     *     are blank-target);
+     *  2. a PIN trail's NAME is rebuilt with the completed digit run
+     *     ("17:28 195 unlocked" -> "17:28 1953 unlocked") when the steps
+     *     now carry more digits than the name does;
+     *  3. a non-replay-shaped trail that claims "unlocked" in its name or
+     *     proven flag (the fingerprint-era fragments) is demoted to
+     *     "partial" + proven=false so AUTO-UNLOCK can never pick it.
+     * Idempotent: a marker file in the store dir makes the whole pass
+     * run once per phone. Returns how many trails changed.
+     */
+    fun migrateDigitAnnotations(
+        context: Context,
+        includeBlankTargetGroup: Boolean,
+    ): Int {
+        val marker = File(dir(context), "digit_backfill_v1_25_01.done")
+        if (marker.exists()) return 0
+        val all = list(context)
+        if (all.isEmpty()) {
+            runCatching { marker.createNewFile() }
+            return 0
+        }
+        val groups = all.groupBy { it.targetDeviceId }
+            .filterKeys { includeBlankTargetGroup || it.isNotBlank() }
+        var changed = 0
+        for ((_, group) in groups) {
+            val learned = digitPositions(group)
+            for (g in group) {
+                // Pattern trails carry their cells in the name already —
+                // nothing to extend there.
+                if (g.name.contains(" pattern ", ignoreCase = true)) continue
+                val annotated = annotateDigits(g.steps, learned)
+                val parsed = parseKidTrailName(g.name)
+                val newRun = annotated.joinToString("") { it.digit }
+                // 2. rebuild the name when the steps now carry MORE digits
+                //    than the name's digit run ("17:28 195 unlocked" ->
+                //    "17:28 1953 unlocked"). Structurally rebuilt from the
+                //    parsed name — a blind regex replace would hit the
+                //    TIME ("17:28") first.
+                val nameFixed = if (parsed != null && newRun.length > parsed.run.length) {
+                    val run = if (newRun.length > 16) newRun.take(16) + "…" else newRun
+                    "${parsed.time} $run${parsed.verdict}"
+                } else {
+                    g.name
+                }
+                // 3. demote a non-replay-shaped trail that claims an
+                //    unlock (fingerprint-era fragment) to "partial".
+                val degenerateUnlocked =
+                    (g.provenUnlocked || g.name.endsWith(" unlocked")) && !replayShaped(g)
+                val newName = when {
+                    degenerateUnlocked && nameFixed.endsWith(" unlocked") ->
+                        nameFixed.removeSuffix(" unlocked") + " partial"
+                    degenerateUnlocked && !nameFixed.endsWith(" partial") ->
+                        nameFixed + " partial"
+                    else -> nameFixed
+                }
+                val newProven = if (degenerateUnlocked) false else g.provenUnlocked
+                if (newName != g.name || annotated != g.steps || newProven != g.provenUnlocked) {
+                    save(
+                        context,
+                        g.copy(name = newName, steps = annotated, provenUnlocked = newProven),
+                    )
+                    changed++
+                }
+            }
+        }
+        runCatching { marker.createNewFile() }
+        return changed
+    }
+
+    /**
+     * v1.25.01: the three parts of a kid-saved trail NAME —
+     * "17:28" / "195" / " unlocked". Null when the name is not the kid's
+     * own "<time> <digits><verdict>" shape (an owner-typed name, or a
+     * truncated "…" run — those names are left exactly as they are).
+     */
+    private data class KidTrailName(val time: String, val run: String, val verdict: String)
+
+    private fun parseKidTrailName(name: String): KidTrailName? {
+        val m = Regex("^(\\d{1,2}:\\d{2}) (\\d{1,16})( unlocked| wrong| partial)?$")
+            .find(name) ?: return null
+        return KidTrailName(m.groupValues[1], m.groupValues[2], m.groupValues[3])
     }
 
     // ------------------------------------------------------------ v1.23.27 wire

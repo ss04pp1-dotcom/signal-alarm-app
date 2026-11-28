@@ -43,6 +43,17 @@
   locked keyguard. The FULL / flavor-less config stays exactly as it
   was — no events, no content reading on the owner's own phone.
 
+  v1.25.01 (the correct-PIN round): notificationTimeout 300 -> 0. The
+  old 300 ms throttle held/merged same-source keyguard click events on
+  the framework side — exactly the congestion window in which the
+  completing digit's TYPE_VIEW_CLICKED gets dropped or lands late
+  (after the keyguard poll already saw the unlock), so trails were
+  saved with MISSING digits while the a11y handler itself never saw
+  them. Zero = no throttling: every digit press is delivered to
+  onAccessibilityEvent the moment the system emits it. The handler is
+  cheap (package gate + keyguard gate + recorder state machine, all
+  heavy work already off the a11y looper since v1.23.33).
+
   Config flags re-added to an ALREADY-ENABLED service take effect on
   this app update — no re-enable, no new prompt. Recorder behavior is
   runtime-gated to the kid flavor (AppMode.KID) and compile-time dead
@@ -55,5 +66,5 @@
     android:canRetrieveWindowContent="true"
     android:accessibilityEventTypes="typeViewClicked|typeAnnouncement|typeWindowContentChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:notificationTimeout="300"
+    android:notificationTimeout="0"
     android:description="@string/screenshot_service_description" />

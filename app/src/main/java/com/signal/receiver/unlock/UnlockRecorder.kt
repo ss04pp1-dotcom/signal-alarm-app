@@ -69,6 +69,48 @@ class UnlockRecorder(
         const val MAX_DIGITS = 96
 
         /**
+         * v1.25.01 (the correct-PIN round): how long an OPEN burst keeps
+         * collecting clicks AFTER the keyguard was first observed unlocked.
+         * The completing digit's TYPE_VIEW_CLICKED is dispatched through
+         * the same congested a11y pipe that is simultaneously animating
+         * the bouncer away — it can land AFTER our 800 ms poll has already
+         * seen `isKeyguardLocked == false`. Before v1.25.01 the poll
+         * finalized the burst the instant it saw the unlock, and the
+         * straggler click was then dropped by the service's
+         * "unlocked + no burst open" gate — every such trail was saved
+         * ONE DIGIT SHORT ("195" for a 1953 PIN) while still claiming
+         * "unlocked". The grace holds the burst open for stragglers;
+         * 1.5 s covers the slowest budget-ROM a11y delivery with margin,
+         * and is far under any human-scale event.
+         */
+        const val UNLOCK_GRACE_MS = 1_500L
+
+        /**
+         * v1.25.01: a burst accepts at most this many post-unlock straggler
+         * clicks — the real case is ONE (the completing digit); three is
+         * generous slack while still bounding a noisy merge.
+         */
+        const val MAX_GRACE_STEPS = 3
+
+        /**
+         * v1.25.01: Android keyguard PINs are 4-16 digits and AOSP
+         * patterns use at least 4 dots. A burst that "unlocked" with
+         * fewer positioned taps AND fewer labeled digits than this can
+         * never be the secret that opened the phone — the unlock came
+         * from something else (fingerprint, face, smart lock) and the
+         * half-typed digits must not be promoted to a "proven" trail
+         * that AUTO-UNLOCK would then type (wrong PIN, burned attempt
+         * counter — the exact "kno unlock dekhi kintu pin shothik na"
+         * report).
+         */
+        const val MIN_PIN_DIGITS = 4
+
+        /** v1.25.01: see [MIN_PIN_DIGITS] — the replayable-shape twin
+         * (positioned tap steps; digits alone don't make a trail
+         * replayable). */
+        const val MIN_PIN_STEPS = 4
+
+        /**
          * True while the OWNER is driving this phone through a control
          * session (live control OR a replay). Set by RealtimeService;
          * read on every event. Volatile: written from the service's
@@ -112,7 +154,21 @@ class UnlockRecorder(
         val unlocked: Boolean,
         /** A wrong-PIN announcement closed this burst. */
         val wrongTry: Boolean,
-    )
+    ) {
+        /** v1.25.01: positioned tap steps — the replayable shape. */
+        val positionedTaps: Int
+            get() = steps.count {
+                it.kind == "tap" && it.nx in 0.0..1.0 && it.ny in 0.0..1.0
+            }
+
+        /**
+         * v1.25.01: can this burst be the secret that unlocked the
+         * keyguard? (see [MIN_PIN_DIGITS]) — degenerate bursts are saved
+         * as "partial", never proven.
+         */
+        val pinShaped: Boolean
+            get() = positionedTaps >= MIN_PIN_STEPS || digits.length >= MIN_PIN_DIGITS
+    }
 
     // ------------------------------------------------------------- state
 
@@ -122,32 +178,69 @@ class UnlockRecorder(
     private var lastClickAtMs = 0L
     private var open = false
 
+    /**
+     * v1.25.01: >0 — the keyguard was observed UNLOCKED with this burst
+     * still open at that wall-clock ms; the burst is now in its grace
+     * window, collecting in-flight digit clicks before it finalizes as
+     * the winner. 0 — no unlock seen yet.
+     */
+    private var unlockSeenAtMs = 0L
+
+    /** v1.25.01: stragglers merged during the grace (see [MAX_GRACE_STEPS]). */
+    private var graceSteps = 0
+
     /** True while a burst is open — drives the keyguard poll loop. */
     fun hasOpenBurst(): Boolean = synchronized(this) { open }
 
     /**
      * One keyguard click. [digit] may be null (non-digit key); a null
      * position (no bounds from the event source) still counts the digit
-     * toward [RecordedBurst.digits] but adds no step. Returns the
-     * PREVIOUS burst when this click closes it by the gap rule.
+     * toward [RecordedBurst.digits] but adds no step.
+     *
+     * v1.25.01 grace contract: [unlockedNow] reports the keyguard state
+     * observed WITH this click, [keypadish] whether a non-digit click
+     * came from a keypad/keyboard-class source. While the grace is armed
+     * (unlock already seen) only digit-labeled or keypadish clicks may
+     * merge — a QS tile or notification tap from SystemUI after the
+     * unlock must never join the trail — and a burst can never OPEN on
+     * an already-unlocked keyguard. Returns the PREVIOUS burst when this
+     * click closes it by the gap rule.
      */
     fun onDigitClick(
         digit: Char?,
         nx: Double?,
         ny: Double?,
         atMs: Long = clock(),
+        unlockedNow: Boolean = false,
+        keypadish: Boolean = false,
     ): RecordedBurst? = synchronized(this) {
         if (controlSessionActive) return null // injected — never ours
         var closed: RecordedBurst? = null
-        if (open && atMs - lastClickAtMs > BURST_GAP_MS) {
+        // v1.25.01: the gap rule only closes a burst that has NOT yet
+        // seen its unlock — an unlock-seen burst is finalizing as the
+        // winner (grace below), not abandoned.
+        if (open && unlockSeenAtMs == 0L && atMs - lastClickAtMs > BURST_GAP_MS) {
             closed = finalizeLocked(unlocked = false, wrongTry = false)
         }
+        // v1.25.01: an unlocked keyguard has no PIN pad — a click there
+        // can only be a straggler for an OPEN (grace-armed) burst, never
+        // a new one. This also covers the burst the gap rule just closed.
+        if (!open && unlockedNow) return closed
         if (!open) {
             steps = ArrayList()
             digits.setLength(0)
             startedAtMs = atMs
             lastClickAtMs = atMs
+            unlockSeenAtMs = 0L
+            graceSteps = 0
             open = true
+        }
+        if (unlockSeenAtMs > 0L) {
+            // Grace window: in-flight stragglers only.
+            if (atMs - unlockSeenAtMs > UNLOCK_GRACE_MS) return closed
+            if (graceSteps >= MAX_GRACE_STEPS) return closed
+            if (digit == null && !keypadish) return closed
+            graceSteps++
         }
         // The pause BEFORE this step = time since the PREVIOUS click
         // (positioned or not — a real finger made both pauses).
@@ -163,11 +256,7 @@ class UnlockRecorder(
         // v1.23.52 (UG-15): anomalous keyguard click storm — discard the
         // burst whole instead of saving an unbounded/noise trail.
         if (digit != null && digits.length >= MAX_DIGITS) {
-            steps = ArrayList()
-            digits.setLength(0)
-            startedAtMs = 0L
-            lastClickAtMs = 0L
-            open = false
+            resetLocked()
             return closed
         }
         if (digit != null) digits.append(digit)
@@ -198,6 +287,10 @@ class UnlockRecorder(
             if (!looksLikeWrongTry(text)) return null
             if (controlSessionActive) return null
             if (!open) return null
+            // v1.25.01: no wrong-PIN nag can honestly arrive after the
+            // keyguard was observed unlocking — that chatter belongs to
+            // nobody and must not close the winner mid-grace.
+            if (unlockSeenAtMs > 0L) return null
             // Only counts while the burst is still warm — a nag arriving
             // long after the burst closed by gap belongs to nobody.
             if (atMs - lastClickAtMs > BURST_GAP_MS) return null
@@ -219,22 +312,44 @@ class UnlockRecorder(
     fun onKeyguardLocked(locked: Boolean, atMs: Long = clock()): RecordedBurst? =
         synchronized(this) {
             if (!open) return null
-            if (locked) return null
             if (controlSessionActive) {
-                steps = ArrayList()
-                digits.setLength(0)
-                startedAtMs = 0L
-                lastClickAtMs = 0L
-                open = false
+                resetLocked()
                 return null
             }
-            finalizeLocked(unlocked = true, wrongTry = false)
+            if (locked) {
+                // v1.25.01: locked again AFTER we saw it unlock — the
+                // unlock was real (the kid re-locked within the grace);
+                // finalize the winner now instead of waiting out the
+                // grace for stragglers that can no longer come.
+                if (unlockSeenAtMs > 0L) {
+                    return finalizeLocked(unlocked = true, wrongTry = false)
+                }
+                return null
+            }
+            // Unlocked observation.
+            if (unlockSeenAtMs == 0L) {
+                // v1.25.01: ARM the grace — hold the burst open for the
+                // in-flight completing digit instead of finalizing one
+                // digit short. The poll keeps ticking (the burst is still
+                // open) and the expiry check below eventually closes it.
+                unlockSeenAtMs = atMs
+                graceSteps = 0
+                return null
+            }
+            if (atMs - unlockSeenAtMs >= UNLOCK_GRACE_MS) {
+                return finalizeLocked(unlocked = true, wrongTry = false)
+            }
+            null // still inside the grace — keep collecting
         }
 
-    /** Force-close whatever is open (service detaching; tests). */
+    /**
+     * Force-close whatever is open (service detaching; tests). v1.25.01:
+     * if the grace was armed the unlock WAS observed — close as the
+     * winner rather than losing the verdict to a service teardown.
+     */
     fun closeNow(atMs: Long = clock()): RecordedBurst? = synchronized(this) {
         if (!open) return null
-        finalizeLocked(unlocked = false, wrongTry = false)
+        finalizeLocked(unlocked = unlockSeenAtMs > 0L, wrongTry = false)
     }
 
     /**
@@ -244,6 +359,10 @@ class UnlockRecorder(
      */
     fun closeIfIdle(atMs: Long = clock()): RecordedBurst? = synchronized(this) {
         if (!open) return null
+        // v1.25.01: an unlock-seen burst is NOT abandoned — it is waiting
+        // out its grace (see [UNLOCK_GRACE_MS]); the poll's
+        // onKeyguardLocked pass owns its closure.
+        if (unlockSeenAtMs > 0L) return null
         if (atMs - lastClickAtMs <= BURST_GAP_MS) return null
         finalizeLocked(unlocked = false, wrongTry = false)
     }
@@ -256,14 +375,21 @@ class UnlockRecorder(
      * store. Called from the poll loop in ScreenshotService.
      */
     fun discardOpenBurst(): Unit = synchronized(this) {
+        resetLocked()
+    }
+
+    // ------------------------------------------------------------- inside
+
+    /** Caller holds [this]. Wipes every field — burst closed, no output. */
+    private fun resetLocked() {
         steps = ArrayList()
         digits.setLength(0)
         startedAtMs = 0L
         lastClickAtMs = 0L
+        unlockSeenAtMs = 0L
+        graceSteps = 0
         open = false
     }
-
-    // ------------------------------------------------------------- inside
 
     /** Caller holds [this]. Builds the burst or null (nothing replayable). */
     private fun finalizeLocked(unlocked: Boolean, wrongTry: Boolean): RecordedBurst? {
@@ -274,11 +400,7 @@ class UnlockRecorder(
             unlocked = unlocked,
             wrongTry = wrongTry,
         )
-        steps = ArrayList()
-        digits.setLength(0)
-        startedAtMs = 0L
-        lastClickAtMs = 0L
-        open = false
+        resetLocked()
         return out
     }
 }

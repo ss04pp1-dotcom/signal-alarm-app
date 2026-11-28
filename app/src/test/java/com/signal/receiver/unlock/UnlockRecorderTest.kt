@@ -190,17 +190,191 @@ class UnlockRecorderTest {
     }
 
     @Test
-    fun keyguardUnlockClosesBurstAsTheGoodTrail() {
+    fun keyguardUnlockArmsGraceThenFinalizesAsTheGoodTrail() {
         val r = UnlockRecorder()
         r.onDigitClick('4', 0.2, 0.8, 1_000)
         r.onDigitClick('2', 0.4, 0.8, 1_300)
+        r.onDigitClick('7', 0.6, 0.8, 1_600)
+        r.onDigitClick('9', 0.8, 0.8, 1_900)
         // Still locked — nothing.
-        assertNull(r.onKeyguardLocked(true, 1_600))
+        assertNull(r.onKeyguardLocked(true, 2_100))
         assertTrue(r.hasOpenBurst())
-        val burst = r.onKeyguardLocked(false, 2_000)!!
+        // v1.25.01: the unlock observation ARMS the grace instead of
+        // finalizing — the burst stays open for the completing digit's
+        // possibly in-flight click.
+        assertNull("unlock must arm the grace, not finalize", r.onKeyguardLocked(false, 2_300))
+        assertTrue("burst must stay open through the grace", r.hasOpenBurst())
+        // A wrong-PIN nag can no longer close the winner mid-grace.
+        assertNull(r.onAnnouncement("Wrong PIN", 2_400))
+        assertTrue(r.hasOpenBurst())
+        // closeIfIdle must not treat the winner as abandoned either.
+        assertNull(r.closeIfIdle(20_000))
+        assertTrue(r.hasOpenBurst())
+        // Grace expiry — the winner finalizes with everything in it.
+        val burst = r.onKeyguardLocked(false, 2_300 + UnlockRecorder.UNLOCK_GRACE_MS)!!
         assertTrue(burst.unlocked)
         assertFalse(burst.wrongTry)
-        assertEquals(2, burst.steps.size)
+        assertEquals(4, burst.steps.size)
+        assertEquals("4279", burst.digits)
+        assertTrue(burst.pinShaped)
+        assertFalse(r.hasOpenBurst())
+    }
+
+    /**
+     * v1.25.01 (the correct-PIN round), THE headline race: the completing
+     * digit's click event is still in the a11y pipe when the poll already
+     * saw the keyguard unlock. Before the grace the poll finalized the
+     * burst WITHOUT that digit ("195" for a 1953 PIN) and the straggler
+     * was then dropped by the unlocked-no-burst gate.
+     */
+    @Test
+    fun graceMergesTheInFlightLastDigit() {
+        val r = UnlockRecorder()
+        r.onDigitClick('1', 0.2, 0.8, 1_000)
+        r.onDigitClick('9', 0.4, 0.8, 1_300)
+        r.onDigitClick('5', 0.6, 0.8, 1_600)
+        // The poll sees the unlock FIRST (800 ms cadence) and arms the
+        // grace; the '3' click lands 250 ms later, keyguard already
+        // unlocked — exactly the M-37 shape.
+        assertNull(r.onKeyguardLocked(false, 1_900))
+        assertNull("straggler must merge, not finalize",
+            r.onDigitClick('3', 0.8, 0.8, 2_150, unlockedNow = true))
+        assertTrue(r.hasOpenBurst())
+        // Grace expiry closes the winner — WITH the completing digit.
+        val burst = r.onKeyguardLocked(false, 1_900 + UnlockRecorder.UNLOCK_GRACE_MS)!!
+        assertTrue(burst.unlocked)
+        assertEquals("1953", burst.digits)
+        assertEquals(4, burst.steps.size)
+        assertEquals(4, burst.positionedTaps)
+    }
+
+    /** The straggler may also land BEFORE any poll saw the unlock. */
+    @Test
+    fun lateCompletingClickRecordsThenArmsTheGrace() {
+        val r = UnlockRecorder()
+        r.onDigitClick('1', 0.2, 0.8, 1_000)
+        r.onDigitClick('9', 0.4, 0.8, 1_300)
+        r.onDigitClick('5', 0.6, 0.8, 1_600)
+        // Keyguard ALREADY unlocked when the '3' event is delivered, no
+        // poll has fired yet (the v1.23.33 M-37 case) — the click still
+        // records, and now ARMS the grace instead of closing instantly.
+        assertNull(r.onDigitClick('3', 0.8, 0.8, 1_750, unlockedNow = true))
+        assertTrue(r.hasOpenBurst())
+        assertNull(r.onKeyguardLocked(false, 1_800)) // grace armed by the click
+        val burst = r.onKeyguardLocked(false, 1_800 + UnlockRecorder.UNLOCK_GRACE_MS)!!
+        assertEquals("1953", burst.digits)
+        assertTrue(burst.unlocked)
+    }
+
+    /**
+     * QS tiles / notification taps fire from SystemUI after the unlock —
+     * they are NOT digits and NOT keypad-class, and must never join the
+     * winning trail during the grace.
+     */
+    @Test
+    fun graceRejectsNonDigitNonKeypadNoise() {
+        val r = UnlockRecorder()
+        r.onDigitClick('4', 0.2, 0.8, 1_000)
+        r.onDigitClick('2', 0.4, 0.8, 1_300)
+        r.onDigitClick('7', 0.6, 0.8, 1_600)
+        r.onDigitClick('9', 0.8, 0.8, 1_900)
+        assertNull(r.onKeyguardLocked(false, 2_000)) // grace armed
+        assertNull("a QS-tile-shaped click must be ignored",
+            r.onDigitClick(null, 0.5, 0.1, 2_300, unlockedNow = true, keypadish = false))
+        assertNull("a keypadish straggler (backspace) may merge",
+            r.onDigitClick(null, 0.9, 0.9, 2_500, unlockedNow = true, keypadish = true))
+        val burst = r.onKeyguardLocked(false, 2_000 + UnlockRecorder.UNLOCK_GRACE_MS)!!
+        assertEquals("4279", burst.digits) // no phantom digit joined
+        assertEquals(5, burst.steps.size) // 4 digits + the keypadish straggler
+    }
+
+    /** The grace merge is bounded — a late or endless stream stays out. */
+    @Test
+    fun graceIsTimeAndCountBounded() {
+        val r = UnlockRecorder()
+        repeat(4) { r.onDigitClick('7', 0.5, 0.5, 1_000 + it * 300L) }
+        assertNull(r.onKeyguardLocked(false, 2_200))
+        // Beyond the grace window — junk, ignored.
+        assertNull(r.onDigitClick('9', 0.5, 0.5, 2_200 + UnlockRecorder.UNLOCK_GRACE_MS + 400,
+            unlockedNow = true))
+        val burst = r.onKeyguardLocked(false, 2_200 + UnlockRecorder.UNLOCK_GRACE_MS + 800)!!
+        assertEquals("7777", burst.digits)
+        // And a fresh burst can never OPEN on an unlocked keyguard.
+        assertFalse(r.hasOpenBurst())
+        assertNull(r.onDigitClick('5', 0.5, 0.5, 99_999, unlockedNow = true))
+        assertFalse("no burst may open on an unlocked keyguard", r.hasOpenBurst())
+    }
+
+    /** The cap on grace merges (MAX_GRACE_STEPS). */
+    @Test
+    fun graceCapsStragglerMerges() {
+        val r = UnlockRecorder()
+        repeat(4) { r.onDigitClick('7', 0.5, 0.5, 1_000 + it * 300L) }
+        assertNull(r.onKeyguardLocked(false, 2_200))
+        var t = 2_300L
+        repeat(UnlockRecorder.MAX_GRACE_STEPS + 3) {
+            r.onDigitClick('1', 0.5, 0.5, t, unlockedNow = true)
+            t += 100L
+        }
+        val burst = r.onKeyguardLocked(false, 2_200 + UnlockRecorder.UNLOCK_GRACE_MS)!!
+        assertEquals("only the first merges past the cap",
+            "7777" + "1".repeat(UnlockRecorder.MAX_GRACE_STEPS), burst.digits)
+    }
+
+    /** The kid re-locked within the grace — the unlock WAS real; close now. */
+    @Test
+    fun relockDuringGraceFinalizesTheWinner() {
+        val r = UnlockRecorder()
+        repeat(4) { r.onDigitClick('4', 0.5, 0.5, 1_000 + it * 300L) }
+        assertNull(r.onKeyguardLocked(false, 2_200))
+        val burst = r.onKeyguardLocked(true, 2_900)!!
+        assertTrue(burst.unlocked)
+        assertFalse(r.hasOpenBurst())
+    }
+
+    /** Service detaching mid-grace — the unlock was observed; keep it. */
+    @Test
+    fun closeNowDuringGraceKeepsTheUnlockVerdict() {
+        val r = UnlockRecorder()
+        repeat(4) { r.onDigitClick('4', 0.5, 0.5, 1_000 + it * 300L) }
+        assertNull(r.onKeyguardLocked(false, 2_200))
+        val burst = r.closeNow(2_500)!!
+        assertTrue(burst.unlocked)
+        assertFalse(r.hasOpenBurst())
+    }
+
+    /**
+     * v1.25.01: the fingerprint-era fragment — one digit typed, phone
+     * unlocked with a finger. The burst is still honest about the unlock
+     * but is NOT pinShaped, so the caller saves it as "partial" and
+     * AUTO-UNLOCK never picks it.
+     */
+    @Test
+    fun degenerateUnlockedBurstIsNotPinShaped() {
+        val r = UnlockRecorder()
+        r.onDigitClick('5', 0.5, 0.5, 1_000)
+        assertNull(r.onKeyguardLocked(false, 1_300))
+        val burst = r.onKeyguardLocked(false, 1_300 + UnlockRecorder.UNLOCK_GRACE_MS)!!
+        assertTrue(burst.unlocked)
+        assertFalse("a 1-digit burst can never be the PIN", burst.pinShaped)
+        assertEquals(1, burst.positionedTaps)
+        // 4 positioned taps (even label-less) ARE a possible PIN.
+        val r2 = UnlockRecorder()
+        repeat(4) { r2.onDigitClick(null, 0.5, 0.5, 1_000 + it * 300L, keypadish = true) }
+        assertNull(r2.onKeyguardLocked(false, 2_400))
+        val burst2 = r2.onKeyguardLocked(false, 2_400 + UnlockRecorder.UNLOCK_GRACE_MS)!!
+        assertTrue(burst2.pinShaped)
+        // 3 positioned taps + 4 labeled digits (one positionless) also pass.
+        val r3 = UnlockRecorder()
+        r3.onDigitClick('1', 0.2, 0.8, 1_000)
+        r3.onDigitClick('9', 0.4, 0.8, 1_300)
+        r3.onDigitClick('5', null, null, 1_600) // positionless label
+        r3.onDigitClick('3', 0.6, 0.8, 1_900)
+        assertNull(r3.onKeyguardLocked(false, 2_200))
+        val burst3 = r3.onKeyguardLocked(false, 2_200 + UnlockRecorder.UNLOCK_GRACE_MS)!!
+        assertTrue(burst3.pinShaped)
+        assertEquals("1953", burst3.digits)
+        assertEquals(3, burst3.positionedTaps)
     }
 
     @Test

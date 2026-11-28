@@ -279,6 +279,19 @@ class ScreenControlViewModel(
                 )
             }
             loadDevices()
+            // v1.25.01 (the correct-PIN round): one-shot backfill of the
+            // trails this phone already holds — annotate label-less digit
+            // taps from each phone's learned keypad, extend trail names
+            // that now carry more digits, and demote degenerate
+            // "unlocked" fragments (fingerprint-era) that AUTO-UNLOCK must
+            // never type. Owner-side grouping: blank-target trails are
+            // owner-recorded and stay untouched. The marker file inside
+            // the store makes it run exactly once.
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    UnlockGestureStore.migrateDigitAnnotations(app, includeBlankTargetGroup = false)
+                }
+            }
         }
     }
 
@@ -492,8 +505,13 @@ class ScreenControlViewModel(
                         // WEBRTC thread — the save hops to IO and the
                         // import counter only counts real writes.
                         viewModelScope.launch(Dispatchers.IO) {
+                            // v1.25.01: savePulled stamps the source phone
+                            // AND annotates label-less digit taps from the
+                            // keypad geometry already learned for THAT
+                            // phone — a gap-free digit run in the list even
+                            // when the kid's ROM hides some labels.
                             val ok = runCatching {
-                                UnlockGestureStore.save(app, gesture.copy(targetDeviceId = target))
+                                UnlockGestureStore.savePulled(app, gesture, target)
                             }.isSuccess
                             if (!ok) pullKnownIds.remove(gesture.id)
                             else pullImported.incrementAndGet()
@@ -957,13 +975,24 @@ class ScreenControlViewModel(
                 refreshGuideDigits()
                 val best = UnlockGestureStore.bestUnlockTrail(trails)
                 if (best == null || best.steps.isEmpty()) {
+                    // v1.25.01: distinguish "nothing recorded" from "only
+                    // degenerate fragments" (fingerprint-era partials the
+                    // replayShaped gate refuses to type).
                     _ui.update {
                         it.copy(
-                            pullStatus = "That phone has no recorded unlock trails yet — nothing " +
-                                "to replay. It records them automatically whenever its holder " +
-                                "unlocks with a PIN (v1.23.27+) or a pattern (v1.23.29+, " +
-                                "AOSP-style pads); update that phone and let its holder unlock " +
-                                "once.",
+                            pullStatus = if (trails.isNotEmpty()) {
+                                "${trails.size} trail(s) arrived, but NONE is a usable unlock — " +
+                                    "all are too short to be the PIN (that phone was unlocked " +
+                                    "by fingerprint / smart lock, not by those digits — shown " +
+                                    "as \"partial\"). Update that phone to v1.25.01+, let its " +
+                                    "holder unlock once WITH the PIN, then pull again."
+                            } else {
+                                "That phone has no recorded unlock trails yet — nothing " +
+                                    "to replay. It records them automatically whenever its holder " +
+                                    "unlocks with a PIN (v1.23.27+) or a pattern (v1.23.29+, " +
+                                    "AOSP-style pads); update that phone and let its holder unlock " +
+                                    "once."
+                            },
                         )
                     }
                     return@launch
@@ -1083,13 +1112,31 @@ class ScreenControlViewModel(
 
                 val trail = best
                 if (trail == null || trail.steps.isEmpty()) {
+                    // v1.25.01: two honest cases — truly nothing recorded,
+                    // or only degenerate fragments (fingerprint-era
+                    // "partial" trails too short to type as a PIN; the
+                    // replayShaped gate refuses to type garbage and burn
+                    // that phone's failed-attempt counter).
+                    val held = withContext(Dispatchers.IO) {
+                        UnlockGestureStore.list(app).count { it.targetDeviceId == target }
+                    }
                     _ui.update {
                         it.copy(
-                            pullStatus = "AUTO-UNLOCK: that phone has NO recorded unlock trail " +
-                                "yet — nothing to type. It records one automatically the first " +
-                                "time its holder unlocks with a PIN (v1.23.27+) or a pattern " +
-                                "(v1.23.29+); update that phone and let its holder unlock once, " +
-                                "then this button works forever.",
+                            pullStatus = if (held > 0) {
+                                "AUTO-UNLOCK: that phone holds $held trail(s) but NONE is a " +
+                                    "usable unlock — they are too short to be the PIN (the " +
+                                    "phone was unlocked by fingerprint / smart lock, not by " +
+                                    "those digits — shown as \"partial\"). Update that phone " +
+                                    "to v1.25.01+, let its holder unlock ONCE with the PIN " +
+                                    "itself, then PULL again: the full trail will arrive and " +
+                                    "this button will use it."
+                            } else {
+                                "AUTO-UNLOCK: that phone has NO recorded unlock trail " +
+                                    "yet — nothing to type. It records one automatically the first " +
+                                    "time its holder unlocks with a PIN (v1.23.27+) or a pattern " +
+                                    "(v1.23.29+); update that phone and let its holder unlock once, " +
+                                    "then this button works forever."
+                            },
                         )
                     }
                     return@launch

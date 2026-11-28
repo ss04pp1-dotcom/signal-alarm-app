@@ -260,21 +260,83 @@ class UnlockGestureStoreTest {
         assertTrue(UnlockGestureStore.digitPositions(emptyList()).isEmpty())
     }
 
+    // -------------------------------- v1.25.01 position-inferred annotation
+
+    /**
+     * The correct-PIN round: a label-less positioned tap (a ROM a11y
+     * quirk that cost the owner real digits — "4 steps · digits 1-9-5"
+     * for a 1953 PIN) is annotated from the keypad geometry this phone's
+     * own trails already learned.
+     */
+    @Test
+    fun annotateDigitsFillsLabellessTapsFromLearnedGeometry() {
+        // The kid phone's learned keypad: 1 at (0.11,0.71), 9 at (0.78,0.52)...
+        val learned = mapOf(
+            "1" to (0.11 to 0.71), "2" to (0.50 to 0.71), "3" to (0.89 to 0.71),
+            "9" to (0.78 to 0.52),
+        )
+        val steps = listOf(
+            tapStep("1", 0.11, 0.71),
+            tapStep("9", 0.78, 0.52),
+            tapStep("", 0.11, 0.71),  // the '1' press, label lost
+            tapStep("", 0.50, 0.71),  // the '2' press, label lost
+        )
+        val out = UnlockGestureStore.annotateDigits(steps, learned)
+        assertEquals("1", out[0].digit)
+        assertEquals("9", out[1].digit)
+        assertEquals("inferred from position", "1", out[2].digit)
+        assertEquals("inferred from position", "2", out[3].digit)
+        // Positions (what the replay actually sends) are untouched.
+        assertEquals(steps[2].nx, out[2].nx, 1e-12)
+        assertEquals(steps[3].ny, out[3].ny, 1e-12)
+    }
+
+    @Test
+    fun annotateDigitsNeverGuesses() {
+        // Four learned digits (the map-size floor), two of them so close
+        // that a tap between them is ambiguous.
+        val learned = mapOf(
+            "1" to (0.30 to 0.60), "2" to (0.34 to 0.60),
+            "9" to (0.78 to 0.52), "5" to (0.50 to 0.30),
+        )
+        // A tap equidistant between "1" and "2" stays label-less.
+        val between = listOf(tapStep("", 0.32, 0.60))
+        assertTrue("ambiguous position must stay blank",
+            UnlockGestureStore.annotateDigits(between, learned)[0].digit.isEmpty())
+        // A tap far from every learned digit stays label-less.
+        val far = listOf(tapStep("", 0.05, 0.05))
+        assertTrue("no learned digit nearby must stay blank",
+            UnlockGestureStore.annotateDigits(far, learned)[0].digit.isEmpty())
+        // A map with fewer than 4 learned digits is not trusted at all.
+        val tinyMap = mapOf("1" to (0.11 to 0.71))
+        val lone = listOf(tapStep("", 0.11, 0.71))
+        assertTrue("tiny map must not annotate",
+            UnlockGestureStore.annotateDigits(lone, tinyMap)[0].digit.isEmpty())
+        // Non-tap steps and already-labeled steps pass through untouched.
+        val mixed = listOf(
+            tapStep("7", 0.11, 0.71),
+            RecordedStep(kind = "key", action = "home", dtMs = 200),
+        )
+        assertEquals(mixed, UnlockGestureStore.annotateDigits(mixed, learned))
+    }
+
     // ---------------------------------------------- v1.23.28 best-trail pick
 
     @Test
     fun bestUnlockTrailPrefersNewestUnlocked() {
+        // v1.25.01: every candidate now carries a full 4-tap PIN shape —
+        // the replayShaped gate (below) drops anything shorter.
         val wrong = gesture(
             id = "w", name = "21:14 1111 wrong", atMs = 3_000L,
-            steps = listOf(tapStep("1"), tapStep("1")),
+            steps = (1..4).map { tapStep("1") },
         )
         val older = gesture(
             id = "o", name = "20:00 4279 unlocked", atMs = 2_000L,
-            steps = listOf(tapStep("4"), tapStep("2")),
+            steps = listOf(tapStep("4"), tapStep("2"), tapStep("7"), tapStep("9")),
         )
         val newer = gesture(
             id = "n", name = "21:02 9999 unlocked", atMs = 4_000L,
-            steps = listOf(tapStep("9"), tapStep("9")),
+            steps = (1..4).map { tapStep("9") },
         )
         val best = UnlockGestureStore.bestUnlockTrail(listOf(wrong, older, newer))!!
         assertEquals("n", best.id)
@@ -295,7 +357,7 @@ class UnlockGestureStoreTest {
         )
         val digit = gesture(
             id = "d", name = "15:00 1234", atMs = 9_000L,
-            steps = listOf(tapStep("1"), tapStep("2")),
+            steps = listOf(tapStep("1"), tapStep("2"), tapStep("3"), tapStep("4")),
         )
         val best = UnlockGestureStore.bestUnlockTrail(listOf(pattern, digit))!!
         assertEquals("p", best.id)
@@ -306,7 +368,7 @@ class UnlockGestureStoreTest {
         // No "unlocked" name anywhere — newest digit trail wins over the
         // older unnamed one, and over a newer but digit-less trail.
         val unnamed = gesture(id = "u", name = "21:00 55", atMs = 2_000L,
-            steps = listOf(tapStep("5")))
+            steps = listOf(tapStep("5"), tapStep("5"), tapStep("5"), tapStep("5")))
         val pattern = gesture(
             id = "p", name = "kid pattern", atMs = 5_000L,
             steps = listOf(RecordedStep(kind = "path", points = listOf(0.1 to 0.1, 0.9 to 0.9),
@@ -321,10 +383,48 @@ class UnlockGestureStoreTest {
         // Only owner-recorded (digit-less) trails — newest one is the pick.
         val a = gesture(id = "a", atMs = 1_000L, steps = listOf(
             RecordedStep(kind = "key", action = "home", dtMs = 200)))
-        val b = gesture(id = "b", atMs = 9_000L, steps = listOf(
-            RecordedStep(kind = "tap", nx = 0.5, ny = 0.5, dtMs = 200)))
+        val b = gesture(id = "b", atMs = 9_000L, steps = (1..4).map { tapStep("") })
         assertEquals("b", UnlockGestureStore.bestUnlockTrail(listOf(a, b))!!.id)
         assertNull(UnlockGestureStore.bestUnlockTrail(emptyList()))
+    }
+
+    /**
+     * v1.25.01 (the correct-PIN round): the replayShaped gate — a trail
+     * with fewer than 4 positioned taps (or a <4-point pattern) can never
+     * type an unlock, no matter what its name or proven flag claims. A
+     * pre-v1.25.01 kid promoted one-digit fingerprint-era fragments to
+     * "proven"; AUTO-UNLOCK must refuse them, not type them.
+     */
+    @Test
+    fun bestUnlockTrailRefusesDegenerateFragments() {
+        val oneDigit = gesture(
+            id = "frag", name = "09:11 5 unlocked", atMs = 9_000L,
+            steps = listOf(tapStep("5")),
+        ).copy(provenUnlocked = true)
+        val threeTaps = gesture(
+            id = "half", name = "17:28 195 unlocked", atMs = 8_000L,
+            steps = listOf(tapStep("1"), tapStep("9"), tapStep("5")),
+        ).copy(provenUnlocked = true)
+        val shortPattern = gesture(
+            id = "sp", name = "07:00 pattern 1-2 unlocked", atMs = 7_000L,
+            steps = listOf(RecordedStep(kind = "path",
+                points = listOf(0.2 to 0.2, 0.8 to 0.8), durMs = 500, dtMs = 200)),
+        ).copy(provenUnlocked = true)
+        assertNull("a 1-digit fragment is never a PIN",
+            UnlockGestureStore.bestUnlockTrail(listOf(oneDigit)))
+        assertNull("3 positioned taps cannot type a PIN",
+            UnlockGestureStore.bestUnlockTrail(listOf(threeTaps)))
+        assertNull("a 2-dot path cannot be a pattern",
+            UnlockGestureStore.bestUnlockTrail(listOf(shortPattern)))
+        assertNull("all-degenerate stores yield no pick at all",
+            UnlockGestureStore.bestUnlockTrail(listOf(oneDigit, threeTaps, shortPattern)))
+        // ...but the SAME store with one honest 4-tap trail picks it.
+        val honest = gesture(
+            id = "ok", name = "22:28 1975 unlocked", atMs = 6_000L,
+            steps = listOf(tapStep("1"), tapStep("9"), tapStep("7"), tapStep("5")),
+        ).copy(provenUnlocked = true)
+        assertEquals("ok", UnlockGestureStore.bestUnlockTrail(
+            listOf(oneDigit, threeTaps, shortPattern, honest))!!.id)
     }
 
     // ------------------------------------------------------------------
