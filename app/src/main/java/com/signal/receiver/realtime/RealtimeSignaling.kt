@@ -382,9 +382,19 @@ object RealtimeSignaling {
         object Unknown : SessionDocStatus
     }
 
-    suspend fun readSessionDocStatus(sessionId: String): SessionDocStatus {
+    suspend fun readSessionDocStatus(
+        sessionId: String,
+        // v1.25.02 (the "phone jege nai" round): the DISPATCH-path caller
+        // (SignalHandler's rt_ branch) passes a SHORT budget — the FCM
+        // unfreeze window on the field's freeze-class ROM is ~10 s and the
+        // old 8 s direct-stall bound + bridge fallback ate all of it, so
+        // the rt dispatch died mid-read and the row sat 'pushed' forever.
+        // 3 s direct (stalled channel → null) + ~1-2 s bridge still fits
+        // the window with room for the service start.
+        budgetMs: Long = RPC_BOUND_MS,
+    ): SessionDocStatus {
         val snap = try {
-            readBounded { doc(sessionId).get(Source.SERVER).await() }
+            readBounded(budgetMs) { doc(sessionId).get(Source.SERVER).await() }
                 ?: return bridgeStatus(sessionId) // stalled direct read
         } catch (t: Exception) {
             return bridgeStatus(sessionId)

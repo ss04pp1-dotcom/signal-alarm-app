@@ -94,6 +94,20 @@ internal fun staleLockVerdict(
 object SignalHandler {
     private const val TAG = "SignalHandler"
 
+    /**
+     * v1.25.02 (the "phone jege nai" round): the cancel-guard read budget
+     * on the DISPATCH path. A high-priority FCM push unfreezes this ROM's
+     * cached kid process for only ~10 s; a guard read that eats its full
+     * 8 s stall bound on the BD-NAT channel leaves no window for the
+     * command itself — the dispatch died mid-guard, no terminal ever
+     * landed, and the D1 row sat 'pushed' forever while screenshots (no
+     * guard) delivered in 7-26 s all day (2026-11-28 field evidence).
+     * 3 s here + the null-fallback ("not cancelled — proceed") keeps the
+     * guard's orphan protection on healthy channels and fits the window
+     * on stalled ones.
+     */
+    private const val CANCEL_GUARD_READ_MS = 3_000L
+
     private fun hasPermission(context: Context, permission: String): Boolean =
         ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 
@@ -597,7 +611,7 @@ object SignalHandler {
                         // exactly like "the restart comes up for 5 seconds
                         // and then stops itself".
                         val cancelled = app.firestoreRepository
-                            .readSignalStatus(signal.signalId)
+                            .readSignalStatus(signal.signalId, CANCEL_GUARD_READ_MS)
                         if (cancelled == SignalStatus.stopped) {
                             Log.i(
                                 TAG,
@@ -643,7 +657,7 @@ object SignalHandler {
                     else -> {
                         // v1.11.0 cancel-guard — see the live_audio branch.
                         val cancelled = app.firestoreRepository
-                            .readSignalStatus(signal.signalId)
+                            .readSignalStatus(signal.signalId, CANCEL_GUARD_READ_MS)
                         if (cancelled == SignalStatus.stopped) {
                             Log.i(
                                 TAG,
@@ -704,7 +718,7 @@ object SignalHandler {
                     else -> {
                         // v1.11.0 cancel-guard — see the live_audio branch.
                         val cancelled = app.firestoreRepository
-                            .readSignalStatus(signal.signalId)
+                            .readSignalStatus(signal.signalId, CANCEL_GUARD_READ_MS)
                         if (cancelled == SignalStatus.stopped) {
                             Log.i(
                                 TAG,
@@ -830,7 +844,13 @@ object SignalHandler {
                 // created" — it is always "already over". Skip it.
                 val sessRead = if (sessionId.isBlank()) null
                 else runCatching {
-                    RealtimeSignaling.readSessionDocStatus(sessionId)
+                    // v1.25.02 (the "phone jege nai" round): SHORT budget —
+                    // the dispatch must fit the FCM unfreeze window (see
+                    // CANCEL_GUARD_READ_MS); the bridge fallback inside
+                    // covers the stalled channel.
+                    RealtimeSignaling.readSessionDocStatus(
+                        sessionId, budgetMs = CANCEL_GUARD_READ_MS,
+                    )
                 }.getOrNull()
                 when (sessRead) {
                     is RealtimeSignaling.SessionDocStatus.Found ->
@@ -1398,8 +1418,30 @@ object SignalHandler {
                         ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SignalReceiver::WakeHold")
                         ?.apply { acquire(Constants.WAKE_HOLD_MS) }
                 }.onFailure { Log.w(TAG, "wake hold lock failed: ${it.message}") }
-                runCatching { app.presenceTick() }
-                    .onFailure { Log.w(TAG, "wake presence tick failed: ${it.message}") }
+                // v1.25.02 (the "phone jege nai" round): the hold is now a
+                // REAL foreground-service escort, not just the wake lock —
+                // the field's freeze-class ROM freezes a CACHED process
+                // even while it holds a partial wake lock (2026-11-28
+                // evidence: the kid's heartbeat went silent for 31+ min
+                // while the process still dispatched pushes), and a
+                // running dataSync FGS is the one state the freezer leaves
+                // alone. Reuses ScreenshotHoldService's escort (90 s
+                // foreground + the shared warm-hold taper) — best-effort:
+                // a refused start keeps the bare-lock behavior.
+                runCatching {
+                    com.signal.receiver.screenshot.ScreenshotHoldService.escort(context)
+                }.onFailure { Log.w(TAG, "wake escort failed: ${it.message}") }
+                // v1.25.02: the presence refresh is now ASYNC — the inline
+                // tick could take 20-50 s on the stalled BD-NAT channel,
+                // burning the whole FCM unfreeze window before the tail's
+                // delivered ack ("I'm awake") could land; the owner read
+                // "expired / phone unreachable" while the phone was up.
+                // The escort + wake lock keep the process alive for the
+                // async tick to finish under.
+                SignalApp.get(context).appScope.launch {
+                    runCatching { app.presenceTick() }
+                        .onFailure { Log.w(TAG, "wake presence tick failed: ${it.message}") }
+                }
                 Log.i(TAG, "WAKE from owner — CPU held ${Constants.WAKE_HOLD_MS / 1000}s, presence refreshed")
             }
 
@@ -1569,7 +1611,7 @@ object SignalHandler {
                     else -> {
                         // v1.11.0 cancel-guard — see the live_audio branch.
                         val cancelled = app.firestoreRepository
-                            .readSignalStatus(signal.signalId)
+                            .readSignalStatus(signal.signalId, CANCEL_GUARD_READ_MS)
                         if (cancelled == SignalStatus.stopped) {
                             Log.i(
                                 TAG,
@@ -1625,7 +1667,7 @@ object SignalHandler {
                     else -> {
                         // v1.11.0 cancel-guard — see the live_audio branch.
                         val cancelled = app.firestoreRepository
-                            .readSignalStatus(signal.signalId)
+                            .readSignalStatus(signal.signalId, CANCEL_GUARD_READ_MS)
                         if (cancelled == SignalStatus.stopped) {
                             Log.i(
                                 TAG,
@@ -1679,7 +1721,7 @@ object SignalHandler {
                     else -> {
                         // v1.11.0 cancel-guard — see the live_audio branch.
                         val cancelled = app.firestoreRepository
-                            .readSignalStatus(signal.signalId)
+                            .readSignalStatus(signal.signalId, CANCEL_GUARD_READ_MS)
                         if (cancelled == SignalStatus.stopped) {
                             Log.i(
                                 TAG,
@@ -1793,7 +1835,7 @@ object SignalHandler {
                 // unreadable doc (offline) stays optimistic, exactly like
                 // the live_* branches.
                 val cancelled = runCatching {
-                    app.firestoreRepository.readSignalStatus(signal.signalId)
+                    app.firestoreRepository.readSignalStatus(signal.signalId, CANCEL_GUARD_READ_MS)
                 }.getOrNull()
                 if (cancelled == SignalStatus.stopped) {
                     Log.i(

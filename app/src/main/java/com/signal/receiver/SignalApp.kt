@@ -457,6 +457,28 @@ class SignalApp : Application(), Configuration.Provider {
                 Log.w(TAG, "paired flag cleared — session lost its kid claims (revoked or replaced)")
             }
         }
+        // v1.25.02 (the "phone jege nai" round): THE MISSED-COMMAND
+        // RECOVERY NOW RUNS FIRST, not last. The tick's whole-chain ceiling
+        // is 55 s (the alarm driver since v1.23.77, the WorkManager twin
+        // since round 2) and on the stalled-BD-NAT kid the steps that used
+        // to precede this — heartbeat direct-write 8 s timeout + worker
+        // register 409 + dev-bridge + Breadcrumbs' 25 s location write —
+        // could eat all of it: the tick was cancelled BEFORE the catch-up
+        // ever ran, so a command whose FCM push got lost (the freeze-class
+        // ROM throttles rapid high-priority pushes to a cached app) was
+        // never re-read. Field evidence 2026-11-28: the kid's heartbeat
+        // wrote its liveness (dev-bridge landed) while rt_/alarm/stop
+        // rows sat 'pushed' forever. Command recovery is the most
+        // time-critical product of every wake path; liveness can be late.
+        runCatching { SignalsListener.catchUp(this) }
+            .onFailure {
+                // v1.23.77 (deep-audit A-5): rethrow cancellation — same
+                // reason as the startup-chain wrapper above: a swallowed
+                // CancellationException meant the enclosing timeout (or a
+                // cancelled caller) could never actually abort the tick.
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Signal catch-up skipped: ${it.message}")
+            }
         if (s.deviceId.isBlank() || !s.fcmRegistered) {
             runCatching { fcmRegistrar.ensureRegistered() }
                 .onFailure { Log.w(TAG, "Registration retry deferred: ${it.message}") }
@@ -481,21 +503,9 @@ class SignalApp : Application(), Configuration.Provider {
                     }
                 }
         }
-        // v1.10.1 — missed-signal catch-up: re-check the newest signals for
-        // this device on every wake. If the push shortcut (Vercel) was
-        // unreachable from the OWNER's network at send time AND this process
-        // was dead when the signal was written, this is the safety net that
-        // still delivers it (~15 min worst case). Throttled + dedupe-safe —
-        // see SignalsListener.catchUp.
-        runCatching { SignalsListener.catchUp(this) }
-            .onFailure {
-                // v1.23.77 (deep-audit A-5): rethrow cancellation — same
-                // reason as the startup-chain wrapper above: a swallowed
-                // CancellationException meant the enclosing timeout (or a
-                // cancelled caller) could never actually abort the tick.
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                Log.w(TAG, "Signal catch-up skipped: ${it.message}")
-            }
+        // v1.10.1 — missed-signal catch-up: MOVED UP (v1.25.02) to run
+        // BEFORE the heartbeat/Breadcrumbs chain — see the comment at its
+        // new home above the registration branch.
         // v1.23.93 PERMISSION WATCHDOG (owner flavor): the background half
         // of "kono permission off hole jeno Notification day owner ke" —
         // a protected phone's heartbeat stamps permAlertKeys/permAlertAtMs

@@ -1528,7 +1528,20 @@ class FirestoreRepository(
      * NOT start a stream the owner already gave up on. One tiny doc read
      * before dispatching a live stream (see SignalHandler).
      */
-    suspend fun readSignalStatus(signalId: String): SignalStatus? = runCatching {
+    suspend fun readSignalStatus(
+        signalId: String,
+        // v1.25.02 (the "phone jege nai" round): the DISPATCH-PATH
+        // cancel-guards (SignalHandler's live_/file_/alarm branches) now
+        // pass a SHORTER budget — a high-priority FCM push unfreezes this
+        // ROM's cached process for only ~10 s, and a guard read that eats
+        // its full 8 s stall bound on the BD-NAT channel leaves no window
+        // for the command itself: the dispatch died mid-guard, the
+        // terminal never landed, and the row sat 'pushed' forever (the
+        // 2026-11-28 D1 evidence: 35/35 screenshots — no guard —
+        // delivered in 7-26 s, while guard-carrying types stuck). The
+        // default stays 8 s for non-dispatch callers.
+        budgetMs: Long = 8_000L,
+    ): SignalStatus? = runCatching {
         // v1.23.43 (all-situations realtime audit, R-STALL): bounded. The
         // seven SignalHandler cancel-guards call this before every
         // live_/file_/alarm command, and on a silently-stalled gRPC channel
@@ -1541,7 +1554,7 @@ class FirestoreRepository(
         // proceeds (the owner can still stop it; the guard re-checks on the
         // next attempt). Reads are side-effect-free, so abandoning a stale
         // one costs nothing.
-        withTimeoutOrNull(8_000L) {
+        withTimeoutOrNull(budgetMs) {
             val raw = fs.collection(Constants.FS_COLLECTION_SIGNALS).document(signalId)
                 .get().await().getString(Constants.FS_FIELD_STATUS)
             raw?.let { runCatching { SignalStatus.valueOf(it.lowercase()) }.getOrNull() }

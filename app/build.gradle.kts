@@ -2168,8 +2168,34 @@ android {
         //   • Unlock Replay list: OTHER PHONE now names WHICH phone, plus
         //     an explainer line (switch the target above to replay it).
         // =====================================================================
-        versionCode = 221
-        versionName = "1.25.01"
+        // v1.25.02 (versionCode 222) — THE "PHONE JEGE NAI" ROUND.
+        //   The owner's report: "network thik thak erporo bolse phone jege
+        //   nai" — commands say the phone is unreachable while the network
+        //   is fine. D1 evidence (2026-11-28): every screenshot/snapshot
+        //   dispatched in 7-26 s (35/35) while rt_/alarm/stop/live_audio
+        //   rows sat 'pushed' forever, AND the kid's heartbeat went silent
+        //   31+ min while the process was provably dispatching. Root
+        //   causes: (a) the ROM freezes the cached kid process — a
+        //   high-priority FCM push buys only a ~10 s unfreeze window and
+        //   rapid pushes are throttled (first-of-burst gets through, the
+        //   rest defer), (b) the rt_/alarm dispatch prologues burned the
+        //   whole window (8 s stall-bounded guard reads on the BD-NAT
+        //   channel), (c) presenceTick ran its catch-up LAST, after steps
+        //   that can eat the whole 55 s ceiling — the recovery sweep never
+        //   ran, (d) WAKE burned its ack window on an inline 20-50 s
+        //   presence tick under a bare wake lock the freezer ignores.
+        //   Fixes: catch-up FIRST in every tick + a backlog sweep on EVERY
+        //   FCM arrival (one unfreeze window heals the whole pending
+        //   queue); dispatch-path guard reads 8 s -> 3 s (rt session read
+        //   + the seven cancel-guards; null-fallback unchanged); WAKE acks
+        //   in ~2 s with an ASYNC presence tick held up by a REAL
+        //   dataSync FGS escort (ScreenshotHoldService's) + the wake lock;
+        //   rt_ catch-up skips with a PROVEN-dead session now write the
+        //   honest delivered terminal (rows stop re-serving forever).
+        //   Tests: SignalsListenerRtDecisionTest (10 cases).
+        // =====================================================================
+        versionCode = 222
+        versionName = "1.25.02"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

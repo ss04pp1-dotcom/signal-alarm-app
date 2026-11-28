@@ -51,6 +51,44 @@ internal fun catchUpGateDecision(
     (nowMs - lastCatchUpAt >= normalWindowMs) ||
         (force && nowMs - lastForcedCatchUpAt >= forcedGapMs)
 
+/** v1.25.02: the rt_ catch-up verdict (JVM-tested — see
+ *  SignalsListenerRtDecisionTest). Extracted from dispatchFromCatchUp so
+ *  the skip semantics are pin-able without Firebase on the classpath. */
+internal enum class RtCatchUpDecision { DISPATCH, SKIP_AND_MARK, SKIP_SILENT }
+
+/**
+ * v1.25.02 (the "phone jege nai" round): the rt_ wake's catch-up verdict.
+ *
+ *  - Found + terminal ("failed"/"stop")  -> SKIP_AND_MARK (the session is
+ *    OVER — a fact; the wake was processed and correctly declined, so
+ *    delivered is the honest terminal, exactly the SignalHandler branch's
+ *    v1.22.3 doctrine)
+ *  - Missing (session ran + doc deleted at its end) -> SKIP_AND_MARK
+ *    (same fact-based terminal; the old silent skip left the row
+ *    'pushed' forever in the D1 inbox, re-served by every poll)
+ *  - Unknown / read-throw + AGE within the owner's patience window
+ *    (youngOptimisticMs) -> DISPATCH optimistically (v1.23.70: the
+ *    bridge-served reconcile serves commands exactly when this read
+ *    answers Unknown; a young wake gets its chance)
+ *  - Unknown / read-throw + too old -> SKIP_SILENT (never proven dead —
+ *    a terminal would be a guess; the row ages out via the TTL sweep)
+ *  - Found + non-terminal -> DISPATCH (the owner is still waiting)
+ */
+internal fun rtCatchUpDecision(
+    found: Boolean?,
+    sessionStatus: String?,
+    ageMs: Long,
+    youngOptimisticMs: Long,
+): RtCatchUpDecision = when {
+    found == true && (sessionStatus == "failed" || sessionStatus == "stop") ->
+        RtCatchUpDecision.SKIP_AND_MARK
+    found == false -> RtCatchUpDecision.SKIP_AND_MARK
+    found == true -> RtCatchUpDecision.DISPATCH
+    // found == null: Unknown or the read threw — age decides.
+    ageMs <= youngOptimisticMs -> RtCatchUpDecision.DISPATCH
+    else -> RtCatchUpDecision.SKIP_SILENT
+}
+
 /**
  * v1.23.82 — THE PUSH-WAKE ROUND ("emi signal pathale app jagbe; app shob
  * shomoy jege thakbe na").
@@ -442,37 +480,58 @@ object SignalsListener {
             val youngOptimisticMs =
                 com.signal.receiver.util.Realtime.RT_CHECK_TIMEOUT_MS + 60_000L
             val sess = runCatching {
-                com.signal.receiver.realtime.RealtimeSignaling.readSessionDocStatus(sid)
+                com.signal.receiver.realtime.RealtimeSignaling.readSessionDocStatus(
+                    // v1.25.02: SHORT budget — the catch-up often runs
+                    // inside an FCM unfreeze window on the freeze-class
+                    // ROM; the bridge fallback inside covers a stalled
+                    // direct channel (see the SignalHandler twin).
+                    sid, budgetMs = 3_000L,
+                )
             }.getOrNull()
-            when (sess) {
-                null -> {
-                    val age = com.signal.receiver.util.SignalClock.nowMs() - signal.createdAt
-                    if (age > youngOptimisticMs) return
+            // v1.25.02 (the "phone jege nai" round): the decision is
+            // extracted (JVM-tested, see rtCatchUpDecision) and the two
+            // FACT-based skips (session terminal / session gone) now
+            // write the honest delivered terminal — the SAME doctrine the
+            // SignalHandler rt branch has had since v1.22.3 ("the wake
+            // WAS processed — correctly declined — delivered is the
+            // honest terminal"). The old silent return left those rows
+            // 'pushed' FOREVER in the D1 inbox: every later poll re-served
+            // them, and the owner's history never resolved.
+            val decision = rtCatchUpDecision(
+                found = when (sess) {
+                    null -> null
+                    is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Found -> true
+                    is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Missing -> false
+                    is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Unknown -> null
+                },
+                sessionStatus = (sess as? com.signal.receiver.realtime
+                    .RealtimeSignaling.SessionDocStatus.Found)?.status,
+                ageMs = com.signal.receiver.util.SignalClock.nowMs() - signal.createdAt,
+                youngOptimisticMs = youngOptimisticMs,
+            )
+            when (decision) {
+                RtCatchUpDecision.DISPATCH -> Unit // fall through to the dispatch below
+                RtCatchUpDecision.SKIP_AND_MARK -> {
                     Log.i(
                         TAG,
-                        "rt_ signal ${signal.signalId}: session read THREW and " +
-                            "${age / 1000}s old — young, dispatching optimistically (v1.23.70)",
+                        "rt_ signal ${signal.signalId}: session already over — marking " +
+                            "delivered (the wake was processed: correctly declined)",
                     )
-                }
-                is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Found ->
-                    if (sess.status == "failed" || sess.status == "stop") return
-                is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Missing -> return
-                is com.signal.receiver.realtime.RealtimeSignaling.SessionDocStatus.Unknown -> {
-                    val age =
-                        com.signal.receiver.util.SignalClock.nowMs() - signal.createdAt
-                    if (age > youngOptimisticMs) {
-                        Log.i(
-                            TAG,
-                            "rt_ signal ${signal.signalId}: session unreadable (Unknown) " +
-                                "and ${age / 1000}s old — past the optimistic window, skipping",
-                        )
-                        return
+                    scope.launch {
+                        runCatching {
+                            app.firestoreRepository.markSignalDelivered(signal.signalId)
+                        }.onFailure {
+                            Log.w(TAG, "dead-session delivered-mark failed: ${it.message}")
+                        }
                     }
+                    return
+                }
+                RtCatchUpDecision.SKIP_SILENT -> {
                     Log.i(
                         TAG,
-                        "rt_ signal ${signal.signalId}: session unreadable (Unknown) but " +
-                            "only ${age / 1000}s old — dispatching optimistically (v1.23.70)",
+                        "rt_ signal ${signal.signalId}: session unreadable and too old — skipping",
                     )
+                    return
                 }
             }
         }

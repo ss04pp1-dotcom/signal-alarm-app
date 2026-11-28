@@ -16,6 +16,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
+// v1.25.02: the post-push backlog sweep uses SignalsListener (same
+// package — no import needed): the freeze-class ROM's one wake window
+// now recovers the whole pending queue, not just this message.
+
 /**
  * Firebase Cloud Messaging entry point. Receives high-priority data messages
  * sent by the Worker (/api/signal/put or /api/send) when a new signal lands
@@ -135,6 +139,22 @@ class FcmService : FirebaseMessagingService() {
         // high-priority FCM window keeps the process alive long enough to
         // finish the dedupe + dispatch work.
         scope.launch {
+            // v1.25.02 (the "phone jege nai" round): BACKLOG SWEEP FIRST.
+            // On the field's freeze-class ROM a high-priority push is the
+            // ONE moment a frozen cached process runs at all (~10 s
+            // unfreeze window), and Android throttles RAPID high-priority
+            // pushes to a cached app — the FIRST push of a burst gets
+            // through, the rest are deferred while the process refreezes
+            // (2026-11-28 D1 evidence: 35/35 first-of-burst screenshots
+            // delivered in 7-26 s; the rt_/alarm/stop that followed within
+            // a minute sat 'pushed' forever). So the moment ANY push lands
+            // we re-read the pending queue too: this one wake window now
+            // recovers every command the throttled pushes could not
+            // deliver, instead of only the command this message carries.
+            // catchUp is internally throttled (4-min gate), dedupe-safe
+            // and terminal-protected — safe on every arrival.
+            runCatching { SignalsListener.catchUp(app) }
+                .onFailure { Log.w(tag, "post-push backlog sweep failed: ${it.message}") }
             // v1.21.5 (audit N2): FCM was the ONE delivery channel with no
             // terminal-status guard. A genuine FCM duplicate redelivered
             // >30 min after execution (past the dedupe ring) could re-fire a
