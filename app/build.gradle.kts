@@ -2115,8 +2115,25 @@ android {
         //   • spine#46 — quarantined history.json.corrupt-<ts> copies
         //     accumulated forever; now capped to the newest 10.
         // =====================================================================
-        versionCode = 219
-        versionName = "1.24.01"
+        // v1.25.00 (versionCode 220) — THE "MICROPHONE BLOCK" ROUND.
+        //   • LIVE AUDIO FIX (the field's #1 complaint): on the Android-10
+        //     budget-HAL kid phone the raw AudioRecord ladder refused every
+        //     rung while the one-shot MediaRecorder capture worked — so LIVE
+        //     audio now FALLS BACK to a MediaRecorder lane (AMR-NB 3GP clips,
+        //     `amr` chunks) that the owner decodes (MediaExtractor+MediaCodec)
+        //     into the same 8 kHz WAV. Per-rung diagnostics logged.
+        //   • Realtime + live audio together: a camera+mic realtime session
+        //     now hands over ONLY its mic (removeTrack + dispose) and keeps
+        //     its video instead of being stopped.
+        //   • WAKE PHONE (silent): the owner's remote wake button — the kid
+        //     holds a 2-min partial wake lock + refreshes presence; delivered
+        //     = "AWAKE". Deep-sleep answer to "press a button and know it's up".
+        //   • LOCKDOWN / LIFT preset in the Power Console — ten admin powers
+        //     in ONE multi-pair admin_power signal (applyManyMerged).
+        //   • Worker: live-bridge kind whitelist gains `amr`.
+        // =====================================================================
+        versionCode = 220
+        versionName = "1.25.00"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
