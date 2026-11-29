@@ -242,6 +242,10 @@ class RealtimeService : LifecycleService() {
          */
         fun releaseMicForLiveAudio(): Boolean {
             val svc = instance ?: return false
+            // v1.25.03 (round-7): a newer live-audio lane claiming the mic
+            // cancels any pending mic-RETURN - the session must stay muted
+            // (a rebuild now would fight the new stream for the input).
+            svc.micReturnRequested = false
             val k = svc.runningKind ?: return false
             if (!kindUsesMic(k) || !svc.micOpenNow()) return false
             // Only sessions with a picture worth keeping take the handover;
@@ -250,6 +254,25 @@ class RealtimeService : LifecycleService() {
             val released = svc.engine?.releaseMicKeepSession() ?: false
             if (released) svc.micReleasedForLiveAudio = true
             return released
+        }
+
+        /**
+         * v1.25.03 (round-7, THE MIC RETURN): LiveStreamService calls this
+         * from its audio stream's end-of-stream finally - the broadcast that
+         * borrowed this session's microphone is over, and the session should
+         * get its mic back. No-op unless a handover actually happened
+         * ([micReleasedForLiveAudio]); the session's own watcher (in
+         * runSession) then rebuilds its engine with the microphone
+         * re-attached (a fresh offer on the SAME session doc - the
+         * relay-retry shape the owner's client has re-answered automatically
+         * since v1.14.0), trading a ~5-15 s video gap for picture AND sound
+         * instead of the v1.24.02 behavior where the session stayed muted
+         * until the owner restarted it by hand ("chobi ase kintu shobdo nai").
+         */
+        fun returnMicAfterLiveAudio() {
+            val svc = instance ?: return
+            if (!svc.micReleasedForLiveAudio) return
+            svc.micReturnRequested = true
         }
     }
 
@@ -353,6 +376,14 @@ class RealtimeService : LifecycleService() {
      *  false so a later displacement check does not stop a session that no
      *  longer holds the mic. Reset on every new session start. */
     @Volatile private var micReleasedForLiveAudio = false
+
+    /** v1.25.03 (round-7): the live-audio lane has ENDED and the session
+     *  should take its microphone back - the session-scope watcher (in
+     *  runSession) polls this flag and rebuilds the engine with the mic
+     *  re-attached. Cleared by a NEWER live-audio handover
+     *  (releaseMicForLiveAudio) and by every new session start, so a stale
+     *  request from a dead session never rebuilds a live one. */
+    @Volatile private var micReturnRequested = false
 
     /** v1.11.0: post-session warm-hold (see [scheduleWarmHold]). */
     private var graceJob: Job? = null
@@ -522,6 +553,10 @@ class RealtimeService : LifecycleService() {
         // start's intent (an old session's mic state never leaks into it).
         sessionMicEnabled = micLive
         micReleasedForLiveAudio = false
+        // v1.25.03 (round-7): a mic-return request can only ever belong to
+        // the session that handed the mic over - a NEW session must never
+        // inherit (and act on) a dead predecessor's flag.
+        micReturnRequested = false
         // v1.21.3 CONCURRENT-CAPTURE FIX: a realtime session that uses a
         // capture surface (mic / camera / screen pump) replaces a RUNNING
         // LIVE broadcast on the same surface. Most camera HALs refuse a
@@ -1879,6 +1914,84 @@ class RealtimeService : LifecycleService() {
                 }
             }
 
+            // v1.25.03 (round-7): THE MIC RETURN WATCHER. v1.24.02's handover
+            // (releaseMicForLiveAudio) keeps a camera session's VIDEO alive
+            // while a LIVE AUDIO broadcast borrows its microphone - but when
+            // that broadcast ended, the session stayed muted FOREVER (the
+            // owner's "chobi ase kintu shobdo nai": picture, no sound, until
+            // a manual restart). LiveStreamService's audio finally now flags
+            // [micReturnRequested] via returnMicAfterLiveAudio(); this
+            // watcher answers by rebuilding the session's engine with the
+            // microphone re-attached - the exact relay-retry shape (fresh
+            // offer on the SAME session doc, which the owner's client has
+            // re-answered automatically since v1.14.0) - trading a ~5-15 s
+            // video gap for picture AND sound.
+            launch {
+                while (true) {
+                    delay(1_000L)
+                    if (!isActive) return@launch
+                    if (!micReturnRequested) continue
+                    // Consume the request BEFORE settling: a live-audio
+                    // successor that claims the mic during the settle clears
+                    // the flag again (releaseMicForLiveAudio), and this
+                    // watcher must not fire on the stale request.
+                    micReturnRequested = false
+                    if (!micReleasedForLiveAudio) continue
+                    // The live lane's finally released its AudioRecord just
+                    // before flagging us; 1.5 s mirrors the handover settle
+                    // so the new engine's audio module never fights a
+                    // half-closed record.
+                    delay(1_500L)
+                    if (!isActive) return@launch
+                    // Belt-and-braces: a successor LIVE AUDIO stream may
+                    // have claimed the mic inside the settle - never rebuild
+                    // into a running audio capture.
+                    if (com.signal.receiver.live.LiveStreamService
+                            .audioStreamActiveNow()
+                    ) {
+                        continue
+                    }
+                    if (!micReleasedForLiveAudio) continue
+                    val old = currentEngine.get() ?: continue
+                    micReleasedForLiveAudio = false
+                    val onRelay = old.isRelayForced()
+                    val servers = if (onRelay) relayServersNow() else extraIceServers
+                    diag(
+                        "live audio over - rebuilding the engine with the " +
+                            "microphone back (same session, fresh offer)"
+                    )
+                    runCatching {
+                        // Stop the old engine first so its audio module and
+                        // EGL release start draining BEFORE the new engine
+                        // opens the mic / builds its own context - the same
+                        // order the relay retry uses.
+                        runCatching { old.stop() }
+                        val eng2 = buildEngine(onRelay, servers).also { it.start() }
+                        // buildEngine already published itself into
+                        // currentEngine; re-feed every owner candidate we
+                        // have ever seen so the fresh pc pairs them without
+                        // waiting for a re-trickle.
+                        ownerCandidatesSeen.forEach { c ->
+                            if (applied.add(c)) eng2.onRemoteCandidate(c)
+                        }
+                    }.onFailure {
+                        Log.e(TAG, "mic-return rebuild failed", it)
+                        diag(
+                            "mic-return rebuild failed: " +
+                                (it.message ?: it.javaClass.simpleName)
+                        )
+                        // The old engine is stopped - this session is dead;
+                        // end it honestly instead of streaming to nobody.
+                        eScope.launch {
+                            runCatching {
+                                RealtimeSignaling.setStatusResilient(sessionId, "failed")
+                            }
+                        }
+                        this@coroutineScope.cancel("mic-return rebuild failed")
+                    }
+                }
+            }
+
             // B) Screen modes: pump accessibility-captured JPEG frames into
             //    the data channel at a steady cadence (delivery is instant;
             //    capture speed is limited only by Android's rate limit).
@@ -1901,19 +2014,40 @@ class RealtimeService : LifecycleService() {
             //    data channel, write the honest failure into the session
             //    doc, and end the session.
             if (kind == KIND_SCREEN || kind == KIND_SCREEN_AUDIO || kind == KIND_CONTROL) {
-                // F) Round 2 fix (rtservice#4): bounded SCTP-OPEN watchdog.
-                //    The pump below waits for the data channel with NO
-                //    deadline: a pc that reaches CONNECTED while the channel
-                //    never opens (a DTLS/SCTP negotiation glitch) hung the
-                //    session forever (see RT_DC_OPEN_TIMEOUT_MS) with the
-                //    mic + CPU lock held and the owner watching a black
-                //    screen. One honest window per engine: the channel must
-                //    open within the timeout of THAT engine's CONNECTED; a
-                //    relay-retry rebuild resets everConnected, so the
-                //    replacement engine re-arms its own window.
+                // F) Round 2 fix (rtservice#4), v1.25.03 (round-7) ADAPTIVE:
+                //    the SCTP-OPEN watchdog. The pump below waits for the
+                //    data channel with NO deadline: a pc that reaches
+                //    CONNECTED while the channel never opens (a DTLS/SCTP
+                //    negotiation glitch) hung the session forever (see
+                //    RT_DC_OPEN_TIMEOUT_MS) with the mic + CPU lock held and
+                //    the owner watching a black screen. One honest window
+                //    per engine: the channel must open within the timeout of
+                //    THAT engine's CONNECTED; a relay-retry / mic-return
+                //    rebuild resets everConnected, so the replacement engine
+                //    re-arms its own window.
+                //
+                //    ROUND-7: the window is no longer a flat kill. When it
+                //    expires, one getStats snapshot pair (RtDcOpenDecision)
+                //    decides whether the DTLS handshake is STILL MOVING
+                //    (dtls "connecting", or bytes arriving on the selected
+                //    pair) - the slow BD-NAT relay sessions 1.23.99 waited
+                //    out and eventually delivered (the owner's "realtime is
+                //    not like before") - and each yes buys one
+                //    RT_DC_OPEN_EXTEND_SLICE_MS slice up to
+                //    RT_DC_OPEN_EXTEND_CAP_MS. A stalled link (frozen bytes,
+                //    dtls "new"/"failed"/"closed", or the DTLS-done-but-
+                //    channel-dead glitch this watchdog was built for) still
+                //    ends honestly at its current deadline.
                 launch {
                     var sawConnected = false
                     var connectedSince = 0L
+                    // v1.25.03 (round-7): the adaptive deadline + its two
+                    // progress snapshots (the poll cadence below keeps them
+                    // ~5 s apart near the deadline).
+                    var deadlineMs = Realtime.RT_DC_OPEN_TIMEOUT_MS
+                    var lastPollAt = 0L
+                    var snapOld: RtDcOpenDecision.Snapshot? = null
+                    var snapNew: RtDcOpenDecision.Snapshot? = null
                     while (true) {
                         delay(500L)
                         if (!isActive) return@launch
@@ -1921,33 +2055,71 @@ class RealtimeService : LifecycleService() {
                         if (connectedNow && !sawConnected) {
                             sawConnected = true
                             connectedSince = SystemClock.elapsedRealtime()
+                            // Fresh engine (first connect, relay-retry or
+                            // mic-return rebuild): a fresh base window and
+                            // fresh snapshots - the previous engine's cached
+                            // DTLS/bytes belong to a dead pc.
+                            deadlineMs = Realtime.RT_DC_OPEN_TIMEOUT_MS
+                            lastPollAt = 0L
+                            snapOld = null
+                            snapNew = null
                         } else if (!connectedNow) {
-                            // A relay-retry rebuild reset everConnected —
-                            // re-arm on the replacement engine's connect.
+                            // A relay-retry / mic-return rebuild reset
+                            // everConnected - re-arm on the replacement
+                            // engine's connect.
                             sawConnected = false
                         }
                         if (!sawConnected) continue
                         val eng = currentEngine.get() ?: continue
                         if (eng.isDataChannelOpen()) return@launch
-                        if (SystemClock.elapsedRealtime() - connectedSince >=
-                            Realtime.RT_DC_OPEN_TIMEOUT_MS
+                        val elapsed = SystemClock.elapsedRealtime() - connectedSince
+                        // Progress sampling: one cached getStats round every
+                        // 5 s once the deadline is within reach, so the
+                        // decision at expiry always has two samples ~5 s
+                        // apart (the async callback lands within a tick or
+                        // two; readDcProgress returns the last landed cache).
+                        if (elapsed >= deadlineMs - 10_000L &&
+                            SystemClock.elapsedRealtime() - lastPollAt >= 5_000L
                         ) {
-                            diag(
-                                "the link connected but its data channel never opened " +
-                                    "within ${Realtime.RT_DC_OPEN_TIMEOUT_MS / 1000} s — " +
-                                    "ending instead of streaming to nobody"
-                            )
-                            currentEngine.get()?.sendScreenCaptureError(
-                                "data channel never opened"
-                            )
-                            eScope.launch {
-                                runCatching {
-                                    RealtimeSignaling.setStatusResilient(sessionId, "failed")
-                                }
-                            }
-                            this@coroutineScope.cancel("data channel never opened")
-                            return@launch
+                            lastPollAt = SystemClock.elapsedRealtime()
+                            snapOld = snapNew
+                            snapNew = eng.readDcProgress()
+                            eng.pollDcProgress()
                         }
+                        if (elapsed < deadlineMs) continue
+                        val nowSnap = eng.readDcProgress()
+                        if (deadlineMs < Realtime.RT_DC_OPEN_EXTEND_CAP_MS &&
+                            RtDcOpenDecision.shouldExtend(snapOld ?: nowSnap, nowSnap)
+                        ) {
+                            val from = deadlineMs
+                            deadlineMs = minOf(
+                                deadlineMs + Realtime.RT_DC_OPEN_EXTEND_SLICE_MS,
+                                Realtime.RT_DC_OPEN_EXTEND_CAP_MS,
+                            )
+                            snapOld = snapNew
+                            snapNew = nowSnap
+                            diag(
+                                "data channel still closed at ${from / 1000} s but the " +
+                                    "handshake is still moving (dtls=${nowSnap.dtlsState}) " +
+                                    "- waiting to ${deadlineMs / 1000} s like 1.23.99 did"
+                            )
+                            continue
+                        }
+                        diag(
+                            "the link connected but its data channel never opened " +
+                                "within ${deadlineMs / 1000} s (dtls=${nowSnap.dtlsState}) " +
+                                "- ending instead of streaming to nobody"
+                        )
+                        currentEngine.get()?.sendScreenCaptureError(
+                            "data channel never opened"
+                        )
+                        eScope.launch {
+                            runCatching {
+                                RealtimeSignaling.setStatusResilient(sessionId, "failed")
+                            }
+                        }
+                        this@coroutineScope.cancel("data channel never opened")
+                        return@launch
                     }
                 }
                 launch {

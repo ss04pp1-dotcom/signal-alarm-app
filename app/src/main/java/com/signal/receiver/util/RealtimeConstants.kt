@@ -65,8 +65,32 @@ object Realtime {
      * the CPU lock stayed held while the owner watched a black screen.
      * 30 s after CONNECTED is far above a healthy DTLS/SCTP handshake
      * (~1-3 s even via relay) and still bounds the hang honestly.
+     * v1.25.03 (round-7): this is now the BASE window — see
+     * [RT_DC_OPEN_EXTEND_SLICE_MS]; a link whose handshake is provably
+     * still moving (DTLS "connecting", or bytes still arriving on the
+     * selected pair) earns extension slices instead of the flat kill,
+     * restoring the 1.23.99 "slow relay eventually connects" outcomes
+     * the flat 30 s took away.
      */
     const val RT_DC_OPEN_TIMEOUT_MS = 30_000L
+    /**
+     * v1.25.03 (round-7): one extension slice for the ADAPTIVE DC-open
+     * watchdog. When the current window (base or already-extended)
+     * expires and [com.signal.receiver.realtime.RtDcOpenDecision] still
+     * sees progress, the deadline moves forward by this much —
+     * re-checked, not blank-chequered, so a link that stalls LATER is
+     * still caught within one slice of the stall.
+     */
+    const val RT_DC_OPEN_EXTEND_SLICE_MS = 15_000L
+    /**
+     * v1.25.03 (round-7): the hard ceiling of every extension combined —
+     * a session whose channel has not opened 90 s after CONNECTED is
+     * dead no matter what the snapshots say (the slowest relay handshakes
+     * 1.23.99 ever delivered landed in 40-60 s; 90 s covers them with
+     * margin while still ending the mic/CPU-lock hold honestly far below
+     * the old infinite hang).
+     */
+    const val RT_DC_OPEN_EXTEND_CAP_MS = 90_000L
     /** Owner side: how long to wait for the kid to wake + offer (check +
      *  streams). Covers FCM delivery, app cold start and ICE setup.
      *  v1.7.3: 25 s -> 45 s — vivo/Honor ROMs often deliver high-priority

@@ -206,6 +206,21 @@ class LiveStreamService : LifecycleService() {
             }
             return false
         }
+
+        /**
+         * v1.25.03 (round-7): is a LIVE AUDIO stream capturing right now?
+         * RealtimeService's mic-return watcher asks this right before
+         * rebuilding its engine with the microphone back - a successor
+         * audio stream that claimed the mic inside the rebuild's settle
+         * must never find itself fighting the engine's audio module for
+         * the input. Same liveness shape as stopIfRunningKindUses (B-1a):
+         * kind match + a LIVE streamJob, so the 4-minute warm-hold corpse
+         * (kind already cleared by the finally) never counts.
+         */
+        fun audioStreamActiveNow(): Boolean {
+            val svc = instance ?: return false
+            return svc.currentKind == KIND_AUDIO && svc.streamJob?.isActive == true
+        }
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -577,7 +592,20 @@ class LiveStreamService : LifecycleService() {
             Log.e(TAG, "stream crashed", t)
             reportFailure(signalId, "live_${kind}_crashed")
         } finally {
-            if (generation.get() == myGen) releaseMic()
+            if (generation.get() == myGen) {
+                releaseMic()
+                // v1.25.03 (round-7): THIS stream's audio lane is over and
+                // no successor took the mic (the generation guard above is
+                // exactly the "replaced" test) - if a realtime session had
+                // handed its microphone over to this broadcast, give it
+                // back: RealtimeService rebuilds that session's engine with
+                // the mic re-attached so the owner's camera feed regains its
+                // sound instead of staying muted forever. No-op unless the
+                // handover actually happened.
+                if (kind == KIND_AUDIO) runCatching {
+                    com.signal.receiver.realtime.RealtimeService.returnMicAfterLiveAudio()
+                }
+            }
             // v1.19.8: the capture truly ended — a dim-wake display waiting
             // on this flag can go dark again. Generation-guarded so an OLD
             // stream's finally never darkens a NEWER stream's window.

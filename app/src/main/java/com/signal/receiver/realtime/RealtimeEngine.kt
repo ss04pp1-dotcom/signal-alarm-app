@@ -890,6 +890,78 @@ class RealtimeEngine(
         return runCatching { dataChannel?.state() == DataChannel.State.OPEN }.getOrDefault(false)
     }
 
+    // ------------------------------------------------------------------
+    // v1.25.03 (round-7): the DC-OPEN PROGRESS PROBE. The service's
+    // adaptive SCTP-open watchdog needs to know, at its deadline, whether
+    // the link is still MOVING (DTLS handshake retrying / bytes arriving)
+    // or genuinely stalled. Two @Volatile caches written by ONE async
+    // getStats round ([pollDcProgress]) and read by [readDcProgress] on
+    // the watchdog's next tick — the same callback-then-cache shape the
+    // net monitor has used since v1.23.45. Per-engine by construction:
+    // a relay-retry / mic-return rebuild swaps the whole engine, so the
+    // caches reset with it (and the watchdog re-arms on the new engine's
+    // own CONNECTED).
+    // ------------------------------------------------------------------
+    @Volatile private var dcDtlsState: String? = null
+    @Volatile private var dcPairBytesRecv: Long = -1L
+
+    /** Ask for one async getStats round refreshing the caches above.
+     *  Best-effort by design — a diagnostics path must never break a
+     *  live session (a failed round simply leaves the previous values,
+     *  and the decision treats "no evidence" as "no extension"). */
+    fun pollDcProgress() {
+        // The dispose-window guard every getStats caller carries
+        // (v1.23.77 B-6 / rtservice#1).
+        if (nativesFreed) return
+        val p = pc ?: return
+        runCatching {
+            p.getStats(object : RTCStatsCollectorCallback {
+                override fun onStatsDelivered(report: RTCStatsReport?) {
+                    runCatching {
+                        if (stopped || report == null) return
+                        val stats =
+                            report.getStatsMap() as? Map<String, Any?> ?: return
+                        var dtls: String? = null
+                        // -1 = not seen yet (the codebase's net-monitor
+                        // sentinel idiom — a non-null Long needs no smart
+                        // cast across the capturing closure below).
+                        var pairBytes = -1L
+                        for (anyS in stats.values) {
+                            val s = anyS as? RTCStats ?: continue
+                            val m = s.getMembers() as? Map<String, Any?> ?: continue
+                            when (s.getType()) {
+                                "transport" ->
+                                    (m["dtlsState"] as? String)?.let { dtls = it }
+                                "candidate-pair" ->
+                                    if (pairBytes < 0L &&
+                                        SelectedPairStats.isSelected(m)
+                                    ) {
+                                        (m["bytesReceived"] as? Number)
+                                            ?.let { pairBytes = it.toLong() }
+                                    }
+                            }
+                        }
+                        dcDtlsState = dtls
+                        if (pairBytes >= 0L) dcPairBytesRecv = pairBytes
+                    }.onFailure {
+                        Log.w(TAG, "dc-progress parse failed: ${it.message}")
+                    }
+                }
+            })
+        }.onFailure { Log.w(TAG, "dc-progress getStats failed: ${it.message}") }
+    }
+
+    /** The watchdog's cached truth (latest [pollDcProgress] result). */
+    fun readDcProgress(): RtDcOpenDecision.Snapshot =
+        RtDcOpenDecision.Snapshot(dcDtlsState, dcPairBytesRecv)
+
+    /** v1.25.03 (round-7): was this engine built relay-only? The
+     *  mic-return rebuild mirrors whatever transport policy the LIVE
+     * engine was using, so a session rescued onto TURN by the relay
+     * retry does not get pushed back onto a direct path its network
+     * already proved dead. */
+    fun isRelayForced(): Boolean = forceRelay
+
     /**
      * Screen mode: send one JPEG frame. Returns false when the channel is
      * not open yet (the caller simply skips this tick) — or, v1.18.0 (audit
