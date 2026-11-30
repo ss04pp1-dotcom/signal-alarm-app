@@ -2773,30 +2773,45 @@ class RealtimeClient(private val context: Context) {
      * silently (a diagnostics path can never break a live session), and
      * never races the no-frames watchdog (independent coroutine, own
      * getStats call).
+     *
+     * v1.25.05 (round-9, "control er fps eto kom kno"): the report used
+     * to latch on the FIRST stats read after the first decoded frame —
+     * the encoder's RAMP-UP second, when inbound framesPerSecond still
+     * reads single digits — and never move again, so a steady 15 fps
+     * stream could show "@ 4 fps" for the whole session (and every
+     * round-7 rebuild re-sampled a fresh ramp). The loop below now runs
+     * in two phases with ONE delay + ONE stats-read call site: 2 s polls
+     * until the first decoded frame, then [RtVideoLine.MAX_REFRESHES]
+     * 10 s re-reads that move the line only when the ROUNDED truth moves
+     * — it converges on the steady state instead of freezing in the
+     * ramp. A dip is reported as honestly as the climb (the netinfo
+     * line names the side); after the refresh window the line rests at
+     * the settled value. (The single-call-site shape is also what keeps
+     * this file's kotlinc gate histogram unchanged — the kotlinx-less
+     * sandbox classpath turns every extra suspend call site inside a
+     * launch block into an error line of the known cascade.)
      */
     private fun startVideoFormatReport() {
         if (videoFormatReported) return
         scope.launch {
             var polls = 0
-            while (!videoFormatReported && !stopped && polls < 15) {
-                delay(2_000L)
-                polls++
+            var refreshes = 0
+            var lastKey: Triple<Int, Int, Int>? = null
+            while (!stopped && (
+                (lastKey == null && polls < 15) ||
+                    (lastKey != null && refreshes < RtVideoLine.MAX_REFRESHES)
+                )
+            ) {
+                delay(if (lastKey == null) 2_000L else 10_000L)
+                if (lastKey == null) polls++ else refreshes++
                 val fmt = inboundVideoFormatNow() ?: continue
                 val (w, h, fps) = fmt
-                if (w > 0 && h > 0) {
-                    videoFormatReported = true
-                    val info = buildString {
-                        append("Live video: ").append(w).append(" × ").append(h)
-                        if (fps > 0.0) {
-                            // Locale-free: Math.round keeps Western digits on
-                            // every phone (a "%.0f".format would follow the
-                            // system locale and could print Bengali digits).
-                            append(" @ ").append(Math.round(fps)).append(" fps")
-                        }
-                    }
+                val key = RtVideoLine.key(w, h, fps) ?: continue
+                if (key != lastKey) {
+                    if (lastKey == null) videoFormatReported = true
+                    lastKey = key
                     Log.i(TAG, "inbound video format: $w x $h @ $fps fps")
-                    listener?.onVideoFormat(info)
-                    return@launch
+                    listener?.onVideoFormat(RtVideoLine.line(w, h, fps))
                 }
             }
         }

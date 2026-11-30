@@ -2225,8 +2225,35 @@ android {
         // is ALWAYS another app's call, so the gate can never misfire on
         // our own realtime + live-audio mic handover (v1.24.02/round-7).
         // =====================================================================
-        versionCode = 224
-        versionName = "1.25.04"
+        // v1.25.05 (versionCode 225) — ROUND-9, the "control er fps eto kom
+        // kno" round. The fps in the "Live video: … @ N fps" line under the
+        // live video read far below the motion actually shown. Field
+        // diagnosis — three truths make a low number LEGITIMATE on this
+        // phone (the line must be believed when it says them):
+        //   - the kid side captures the LARGEST full-FOV mode by design
+        //   (v1.22.2's full-room era) and CLAMPS the fps to that mode's
+        //   hardware max — on the field kid phone the big modes list ~15
+        //   and the 8 MP readout ~7-10, while every fast 24-30 fps mode is
+        //   a CENTER CROP that hides 30-40% of the room. ~14-15 fps is the
+        //   honest ceiling of "full room", not a regression;
+        //   - MAINTAIN_FRAMERATE (v1.20.1) sheds PIXELS not frames on a
+        //   weak link, so a low fps is rarely the network;
+        //   - round-7 rebuilds the whole video session after every LIVE
+        //   AUDIO broadcast, and every rebuild's first seconds ride the
+        //   encoder's ramp-up.
+        // But the line itself added a FOURTH, artificial dip: it latched
+        // the FIRST stats read — taken in that same ramp-up second, when
+        // inbound framesPerSecond still reads single digits — and NEVER
+        // moved again, so a steady 15 fps stream could show "@ 4 fps"
+        // for the whole session. FIX — RtVideoLine (pure JVM, tested — 8
+        // cases): the report now KEEPS SAMPLING (5 re-reads, one every
+        // 10 s) and moves the line only when the ROUNDED truth moves, so
+        // it converges on the steady state instead of freezing in the
+        // ramp; a dip is reported as honestly as the climb (the netinfo
+        // line beside it names the side).
+        // =====================================================================
+        versionCode = 225
+        versionName = "1.25.05"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
