@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.PowerManager
@@ -20,6 +21,7 @@ import com.signal.receiver.R
 import com.signal.receiver.SignalApp
 import com.signal.receiver.util.AmbientAudio
 import com.signal.receiver.util.ForegroundGate
+import com.signal.receiver.util.MicCallGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -173,6 +175,21 @@ class AudioService : LifecycleService() {
             reportFailure(signalId, "audio_busy")
             return START_NOT_STICKY
         }
+        // v1.25.04 (round-8, the "bar bar eita uthe" round): a call on
+        // this phone (WhatsApp / phone call — see MicCallGate) owns the
+        // microphone: Android 10+ privacy-silences every background capture
+        // while the in-call app records, so this recording could only ever
+        // be digital silence, and the MediaRecorder open re-triggers the OS
+        // mic arbitration — the "… is currently recording audio. Google
+        // Play service will not be able to record right now" dialog the
+        // owner's kid saw popping up repeatedly mid-call. The gate sits
+        // BEFORE the displacement block on purpose: a LIVE stream already
+        // running under the same call keeps its surface (a displaced stream
+        // buys nothing when the replacement refuses to record too).
+        if (callBusyNow()) {
+            reportFailure(signalId, "audio_mic_busy_call")
+            return START_NOT_STICKY
+        }
         busy = true
         // v1.23.33 (audit M-41): the lock is taken AFTER the busy-guard —
         // every duplicate tap used to acquire a fresh timed wake lock and
@@ -212,6 +229,29 @@ class AudioService : LifecycleService() {
         ContextCompat.checkSelfPermission(
             this, android.Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
+
+    /**
+     * v1.25.04 (round-8, the "bar bar eita uthe" round): true while a
+     * communication session — a phone call, a WhatsApp / IMO / VoIP call,
+     * an incoming ring — owns this phone's audio path (see [MicCallGate]
+     * for the full field facts: a background capture opened now is
+     * privacy-silenced by Android and every open pops the OS
+     * mic-contention dialog). Read-only, never throws; a missing
+     * AudioManager just means "not busy".
+     */
+    private fun callBusyNow(): Boolean {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        val mode = am.mode
+        if (MicCallGate.busy(mode)) {
+            Log.i(
+                TAG,
+                "mic is owned by a communication session " +
+                    "(${MicCallGate.modeLabel(mode)}) — not touching it"
+            )
+            return true
+        }
+        return false
+    }
 
     private fun onPermissionMissing(signalId: String) {
         val app = SignalApp.get(this)

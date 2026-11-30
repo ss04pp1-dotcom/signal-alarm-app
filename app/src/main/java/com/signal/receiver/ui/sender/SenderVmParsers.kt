@@ -226,6 +226,14 @@ internal fun audioFailureText(reason: String?): String = when (reason) {
         // of silently ignoring the second command.
         "Audio failed — another recording was still running on the receiver " +
             "phone. Wait a moment and try again."
+    "audio_mic_busy_call" ->
+        // v1.25.04 (round-8, the "bar bar eita uthe" round): a call
+        // (WhatsApp / phone) had the receiver phone's microphone — Android
+        // gives the in-call app exclusive use, so nothing could be heard.
+        "Audio failed — a call was active on the receiver phone (WhatsApp " +
+            "or a phone call). Android gives the call exclusive use of the " +
+            "microphone, so nothing could be heard until it ends. Try again " +
+            "after the call."
     "audio_service_killed" ->
         // v1.21.4 (audit B9): the kid's service was killed mid-recording.
         "The receiver's recording was cut short — its phone killed the " +
@@ -279,6 +287,16 @@ internal fun friendlyLiveFailure(reason: String): String = when (reason) {
         // v1.23.72: the kid's all-zero-silence guard (v1.23.52 LV-9) had no
         // owner-side text — the raw reason string leaked into this dialog.
         "The microphone on that phone is picking up pure silence (a mute switch, or a voice-assistant app holding it) — no sound was captured."
+    "live_audio_mic_busy_call" ->
+        // v1.25.04 (round-8, the "bar bar eita uthe" round): a call
+        // (WhatsApp / phone) had the phone's microphone — Android gives the
+        // in-call app exclusive use, so no background capture can be heard;
+        // the stream did not touch the mic at all (the OS contention popup
+        // the kid would see was the bug this round kills).
+        "A call was active on that phone (WhatsApp or a phone call). " +
+            "Android gives the call exclusive use of the microphone, so " +
+            "nothing could be heard until it ends. Nothing was recorded — " +
+            "try again after the call."
     "live_audio_stopped_early" ->
         "The microphone stopped mid-stream on that phone."
     "screen_capture_failed" ->

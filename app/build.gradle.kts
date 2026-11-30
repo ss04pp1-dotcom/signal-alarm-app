@@ -2195,35 +2195,38 @@ android {
         //   Tests: SignalsListenerRtDecisionTest (10 cases).
         // =====================================================================
         // =====================================================================
-        // v1.25.03 (versionCode 223) — ROUND-7, the "1.23.99 obdi shob akdom
-        // khubi smooth silo" round. Owner report: everything up to 1.23.99
-        // was perfectly smooth; the 1.24.00+ rounds traded that smoothness
-        // for honesty in the wrong places. Two regressions fixed:
-        //   (1) REALTIME: the v1.24.00 flat 30 s SCTP-open watchdog killed
-        //   the slow BD-NAT relay sessions 1.23.99 waited 40-60 s out and
-        //   then WON ("realtime is not like before"). Now ADAPTIVE: at the
-        //   30 s deadline a getStats snapshot pair (RtDcOpenDecision, JVM
-        //   tested — 12 cases) checks whether the DTLS handshake is still
-        //   MOVING (dtls "connecting", or bytes still arriving on the
-        //   selected pair); each yes buys a 15 s slice up to a 90 s cap, a
-        //   stalled link still ends honestly at its deadline.
-        //   (2) MIC RETURN: v1.24.02's handover kept a camera session's
-        //   video while LIVE AUDIO borrowed its mic — but when the
-        //   broadcast ended the session stayed muted forever ("chobi ase
-        //   kintu shobdo nai"). The audio stream's finally now flags
-        //   returnMicAfterLiveAudio(); the session's watcher rebuilds its
-        //   engine with the mic back (the relay-retry shape: fresh offer on
-        //   the SAME doc, owner re-answers automatically) — a ~5-15 s video
-        //   gap, then picture AND sound. Race-proofed both directions: a
-        //   successor live-audio claim cancels the return; audioStreamActive
-        //   Now() re-checks before the rebuild.
-        //   Screenshot 10 s callback watchdog deliberately UNCHANGED — it
-        //   sits under DimWakeActivity's 12 s wake cap by design, and its
-        //   failures were a delivery problem (fixed by round-6's backlog
-        //   sweep), not a window problem.
+        // v1.25.04 (versionCode 224) — ROUND-8, the "bar bar eita uthe"
+        // round. Owner report (2026-11-30 07:46, kid mid-WhatsApp-video-call,
+        // IMG-20261130-WA0000): the OS dialog "WhatsApp is currently
+        // recording audio. Google Play service will not be able to record
+        // right now" popped up REPEATEDLY on the kid phone. The app's own
+        // contribution, now measured and fixed:
+        //   - a call owns the mic EXCLUSIVELY (Android 10+ privacy-silences
+        //   every background capture), so every mic open during a call can
+        //   only ever record digital silence, and
+        //   - every mic open/close re-triggers the OS audio arbitration —
+        //   the kicked "Hey Google" hotword re-requests, the call keeps the
+        //   input, the contention dialog pops EACH time.
+        // The LIVE-audio ladder alone opened the mic ~10x (8 rungs + rung-0
+        // races) and the AMR fallback lane re-opened it EVERY 4 s clip.
+        // FIX — the communication-session mic gate (MicCallGate, JVM
+        // tested — 6 cases): while AudioManager reports a call/ring/voip
+        // mode, the mic-touching features do not open the mic AT ALL and
+        // report an honest verdict instead:
+        //   - LIVE audio entry + the AMR lane's every clip + a
+        //   mid-stream zero-streak (3 x 2 s chunks + mode confirmation) ->
+        //   live_audio_mic_busy_call;
+        //   - the one-shot ambient recorder, BEFORE its displacement block
+        //   (a running LIVE stream keeps its surface) -> audio_mic_busy_
+        //   call; both verdicts carry owner-side text ("a call was active
+        //   … try again after the call").
+        // Safe by bytecode proof this round: stream-webrtc-android 1.1.3's
+        // audio classes never call setMode — a busy mode on the kid phone
+        // is ALWAYS another app's call, so the gate can never misfire on
+        // our own realtime + live-audio mic handover (v1.24.02/round-7).
         // =====================================================================
-        versionCode = 223
-        versionName = "1.25.03"
+        versionCode = 224
+        versionName = "1.25.04"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

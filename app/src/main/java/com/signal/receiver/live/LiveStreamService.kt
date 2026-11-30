@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.net.wifi.WifiManager
@@ -40,6 +41,7 @@ import com.signal.receiver.camera.DimWakeActivity
 import com.signal.receiver.screenshot.ScreenshotService
 import com.signal.receiver.util.LiveStream
 import com.signal.receiver.util.ForegroundGate
+import com.signal.receiver.util.MicCallGate
 import com.signal.receiver.util.SignalClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -635,6 +637,19 @@ class LiveStreamService : LifecycleService() {
      */
     @SuppressLint("MissingPermission") // checked in onStartCommand
     private suspend fun streamAudio(streamId: String, myGen: Int, scope: CoroutineScope) {
+        // v1.25.04 (round-8, the "bar bar eita uthe" round): a call on this
+        // phone (WhatsApp / phone call — see MicCallGate) owns the microphone
+        // for its whole duration. Android 10+ privacy-silences every
+        // background capture while the in-call app records, so every ladder
+        // rung below could only ever read digital silence — and each of the
+        // ~10 mic opens re-triggers the OS audio arbitration, the exact
+        // "WhatsApp is currently recording audio. Google Play service will
+        // not be able to record right now" dialog the kid saw popping up
+        // repeatedly mid-call. Zero mic opens, honest verdict instead.
+        if (callBusyNow()) {
+            reportFailure(streamId, "live_audio_mic_busy_call")
+            return
+        }
         // v1.23.97 (the "live audio to kono vabei kaj korse na" round):
         // the (source x RATE) ladder — see LiveAudioLadder's header for the
         // field facts. The v1.23.89 ladder changed the SOURCE but every
@@ -794,6 +809,13 @@ class LiveStreamService : LifecycleService() {
         var seq = 0
         try {
             var silentStartChunks = 0
+            // v1.25.04 (round-8): a call that STARTS mid-stream takes the
+            // mic — the same privacy-silence LV-9 guards at stream start,
+            // arriving AFTER real audio already flowed. 3 consecutive
+            // all-zero 2 s chunks (~6 s) with the communication gate
+            // confirming = end the stream honestly instead of uploading
+            // minutes of silence up to the cap.
+            var midStreamZeroStreak = 0
             // v1.19.9: honest give-up when the first chunk writes all fail.
             val uploadGuard = UploadGuard()
             // v1.23.97: the ladder's validated first chunk rides as chunk
@@ -875,6 +897,20 @@ class LiveStreamService : LifecycleService() {
                             silentStartChunks = 0
                         } else if (++silentStartChunks >= 4) {
                             reportFailure(streamId, "live_audio_mic_muted")
+                            break
+                        }
+                    }
+
+                    // v1.25.04 (round-8): the mid-stream twin — see the
+                    // midStreamZeroStreak declaration above. Only a
+                    // CONFIRMED communication session ends the stream (a
+                    // momentarily muted input without a call keeps the
+                    // pre-round behavior).
+                    if (seq >= 4) {
+                        if (!LiveAudioLadder.isAllZero(chunk, chunk.size)) {
+                            midStreamZeroStreak = 0
+                        } else if (++midStreamZeroStreak >= 3 && callBusyNow()) {
+                            reportFailure(streamId, "live_audio_mic_busy_call")
                             break
                         }
                     }
@@ -984,6 +1020,20 @@ class LiveStreamService : LifecycleService() {
             val inFlight = Semaphore(3)
             while (scope.isActive && seq < maxClips) {
                 if (generation.get() != myGen) break
+                // v1.25.04 (round-8, the "bar bar eita uthe" round): this
+                // lane re-opens the mic EVERY 4 s clip — during a call each
+                // open re-triggers the OS mic arbitration (the kid-visible
+                // contention popup) while the input is privacy-silenced
+                // anyway. A call that started mid-lane (or in the ladder's
+                // run window before the entry gate) ends the lane honestly
+                // instead of hammering the mic.
+                if (callBusyNow()) {
+                    if (scope.isActive) {
+                        reportFailure(streamId, "live_audio_mic_busy_call")
+                    }
+                    this@coroutineScope.coroutineContext[Job]?.cancelChildren()
+                    break
+                }
                 if (uploadGuard.dead) {
                     reportFailure(streamId, "live_audio_upload_failed")
                     this@coroutineScope.coroutineContext[Job]?.cancelChildren()
@@ -1077,6 +1127,29 @@ class LiveStreamService : LifecycleService() {
         // deletes on every normal path; this covers a mid-clip cancel).
         runCatching { clipDir.listFiles()?.forEach { it.delete() } }
         Log.i(TAG, "Live audio (recorder lane) finished after $seq clips")
+    }
+
+    /**
+     * v1.25.04 (round-8, the "bar bar eita uthe" round): true while a
+     * communication session — a phone call, a WhatsApp / IMO / VoIP call, an
+     * incoming ring — owns this phone's audio path (see [MicCallGate] for the
+     * full field facts: a background capture opened now is privacy-silenced
+     * by Android, and every open pops the OS mic-contention dialog the kid
+     * sees). Read-only, never throws; a missing AudioManager just means
+     * "not busy".
+     */
+    private fun callBusyNow(): Boolean {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        val mode = am.mode
+        if (MicCallGate.busy(mode)) {
+            Log.i(
+                TAG,
+                "mic is owned by a communication session " +
+                    "(${MicCallGate.modeLabel(mode)}) — not touching it"
+            )
+            return true
+        }
+        return false
     }
 
     /**
