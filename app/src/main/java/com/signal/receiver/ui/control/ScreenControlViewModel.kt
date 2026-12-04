@@ -99,6 +99,11 @@ data class ControlUiState(
      *  LONG-PRESS also works the native way — hold a finger on the feed.
      */
     val armed: String = "",
+    /** v1.25.06 (round-10, the "control er fps / manage device" round):
+     *  wall clock of the last DECODED frame — the LIVE freshness line
+     *  over the feed (the kid's display is near-black by design, so a
+     *  live feed and a dead one look identical without it). 0 = none. */
+    val frameAtMs: Long = 0L,
 )
 
 class ScreenControlViewModel(
@@ -341,7 +346,7 @@ class ScreenControlViewModel(
             it.copy(
                 active = true, phase = "connecting", error = false,
                 statusText = "Waking the other phone (push 1/${FileTransfer.WAKE_RETRY_MAX_PUSHES}) and connecting directly…",
-                frame = null, lastAction = "", pullStatus = "", guideDigits = emptyMap(),
+                frame = null, frameAtMs = 0L, lastAction = "", pullStatus = "", guideDigits = emptyMap(),
                 // v1.23.56: every NEW session starts audible — the previous
                 // session's mute must not leak into the next one.
                 muted = false,
@@ -446,7 +451,13 @@ class ScreenControlViewModel(
                                 val bmp = runCatching {
                                     BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
                                 }.getOrNull()
-                                if (bmp != null) _ui.update { it.copy(frame = bmp) }
+                                // v1.25.06: stamp the frame's arrival clock
+                                // with the bitmap — the freshness line over
+                                // the feed reads this (a near-black stealth
+                                // feed must be answerable at a glance).
+                                if (bmp != null) _ui.update {
+                                    it.copy(frame = bmp, frameAtMs = System.currentTimeMillis())
+                                }
                             }
                         }
                     }

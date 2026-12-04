@@ -2252,8 +2252,51 @@ android {
         // ramp; a dip is reported as honestly as the climb (the netinfo
         // line beside it names the side).
         // =====================================================================
-        versionCode = 225
-        versionName = "1.25.05"
+        // v1.25.06 (versionCode 226) — ROUND-10, the "Control section, manage
+        // device eigula govir vabe dekho" round. Field reports 2026-12-04
+        // (Screenshots 072303 + 072452), code pulled to HEAD first (v1.25.05,
+        // nothing newer remote). Three findings, three fixes:
+        //   (1) MANAGE DEVICES red permission warning ON THE OWNER'S OWN
+        //   PHONE — the "This phone — the one in your hand" row carried a
+        //   ~13-key red "⚠ Needs on that phone:" list of KID-role capture
+        //   permissions (camera, mic, location, accessibility, usage,
+        //   storage, phone state, DND, system settings, local network…) that
+        //   are OFF BY DESIGN on the controller phone in the owner's hand.
+        //   FIX — PermHealthLine (pure JVM, tested — 7 cases): the
+        //   what-is-off decision is now ROLE-AWARE. appType "kid" keeps the
+        //   full capture-lane list (a flipped grant on a PROTECTED phone is
+        //   exactly what the owner must see in red); "full" phones flag ONLY
+        //   the owner-role keys (Notifications + Exact alarms — the
+        //   permission-flip alerts and the ~15-min presence heartbeat alarm
+        //   this flavor arms on itself); blank appType stays conservative
+        //   (kid rules). The wire `perm` map is UNCHANGED — a full phone
+        //   used as a protected target still reports everything.
+        //   (2) MANAGE DEVICES Remove button ON THE OWN PHONE — its
+        //   heartbeat re-creates the doc within ~15 min by design (the
+        //   dialog's own intro text says so), so the button could only ever
+        //   delete a row that quietly returns, teaching the owner the list
+        //   does not listen. Hidden for the in-hand row; honest removal
+        //   stays (uninstall, or Remove from ANOTHER owner phone).
+        //   (3) CONTROL TAB black-feed answerability — the kid's display is
+        //   NEAR-BLACK by design (stealth dim), so a LIVE feed and a dead
+        //   one look IDENTICAL (the field screenshot: DRAW + GUIDE over a
+        //   black feed, with a coincident "Google Play service isn't
+        //   responding" OS dialog). FIX — FrameFreshness: one quiet line
+        //   over the feed names the last frame's age (green "● LIVE — last
+        //   frame 0.8 s ago", amber "running behind" past 3 s, amber "no
+        //   fresh frame for N s" past 15 s — the session died, end it and
+        //   restart instead of drawing blind), Locale-free integer math
+        //   (Bengali-digit-proof), isolated so ONLY the line recomposes on
+        //   the 100 ms tick.
+        // The "Google Play service isn't responding" dialog itself: code-
+        // audited — the CONTROL section never calls GMS (worker HTTPS +
+        // Firestore + WebRTC on IO dispatchers; the frame decode rides
+        // Default with a FIFO mutex). It is the GMS package's own ANR on
+        // that budget phone (memory pressure), not an app crash path —
+        // documented in the release notes for the owner.
+        // =====================================================================
+        versionCode = 226
+        versionName = "1.25.06"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

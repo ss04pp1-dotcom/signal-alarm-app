@@ -28,6 +28,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -36,6 +37,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -49,6 +51,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.signal.receiver.ui.theme.Amber
+import com.signal.receiver.ui.theme.Success
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlin.math.hypot
@@ -582,6 +586,12 @@ private fun ControlFeed(vm: ScreenControlViewModel, ui: ControlUiState) {
     // the (at most ~2 fps) feed catches up.
     val trace = remember { mutableStateOf(listOf<Offset>()) }
 
+    // v1.25.06 (round-10): the clock tick the freshness line reads — the
+    // same 100 ms loop that sweeps the tap pings keeps it current; only
+    // [FrameFreshness] recomposes on it (the feed's Canvases are
+    // untouched by the tick).
+    val nowTick = remember { mutableStateOf(System.currentTimeMillis()) }
+
     // v1.22.1: instant tap-feedback rings. At ~2 fps the live frame that
     // CONFIRMS a tap takes up to ~1 s to arrive — without a local marker
     // every tap feels dead ("did it even land?"). Each tap pops a ring at
@@ -590,6 +600,7 @@ private fun ControlFeed(vm: ScreenControlViewModel, ui: ControlUiState) {
     LaunchedEffect(Unit) {
         while (isActive) {
             delay(100)
+            nowTick.value = System.currentTimeMillis()
             if (tapPings.isNotEmpty()) {
                 val now = System.currentTimeMillis()
                 tapPings.removeAll { now - it.atMs > TAP_PING_MS }
@@ -705,6 +716,21 @@ private fun ControlFeed(vm: ScreenControlViewModel, ui: ControlUiState) {
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Fit,
         )
+        // v1.25.06 (round-10, the "control er fps / manage device" round):
+        // LIVE freshness line over the feed. The kid's display is NEAR-BLACK
+        // by design (stealth dim — "its display stays near-black the whole
+        // time"), so a LIVE feed and a dead one look IDENTICAL: the field
+        // screenshot (2026-12-04 07:23, DRAW + GUIDE over a black feed) is
+        // exactly that state. One quiet line names the last frame's age so
+        // "drawing blind on a live session" and "the session silently
+        // died" are one glance apart.
+        FrameFreshness(
+            ui.frameAtMs,
+            nowTick,
+            Modifier
+                .align(Alignment.TopStart)
+                .padding(6.dp),
+        )
         // v1.22.1: instant tap rings — the local "it registered" marker
         // while the ~2 fps live feed catches up.
         if (tapPings.isNotEmpty()) {
@@ -792,4 +818,50 @@ private fun ControlFeed(vm: ScreenControlViewModel, ui: ControlUiState) {
             }
         }
     }
+}
+
+/**
+ * v1.25.06 (round-10): the LIVE freshness line over the control feed.
+ * Reads the ticking clock [nowTick] itself so ONLY this line recomposes
+ * on the 100 ms tick — the feed's pointer/Canvas blocks are untouched.
+ *
+ * The text is deliberately Locale-free integer math (the RtVideoLine
+ * rule: a "%.1f".format would print Bengali digits on a Bengali phone —
+ * "${tenths / 10}.${tenths % 10} s" keeps Western digits everywhere).
+ *
+ * Verdicts (the honest ladder the field screenshot was missing):
+ *  - green  "● LIVE — last frame 0.8 s ago" — the session is alive, the
+ *    near-black feed is the kid phone's own stealth dim, not a dead feed;
+ *  - amber  "… (running behind)" after 3 s — frames are arriving but the
+ *    link / the other phone is slow;
+ *  - amber  "● no fresh frame for N s …" after 15 s — the feed is stuck
+ *    (the other phone's app was frozen or the link dropped) — end the
+ *    session and restart it instead of drawing blind on a corpse.
+ */
+@Composable
+private fun FrameFreshness(
+    frameAtMs: Long,
+    nowTick: State<Long>,
+    modifier: Modifier = Modifier,
+) {
+    val ageMs = (nowTick.value - frameAtMs).coerceAtLeast(0L)
+    val (text, color) = when {
+        frameAtMs <= 0L -> "● LIVE" to Success
+        ageMs <= 3_000L -> {
+            val tenths = ageMs / 100
+            "● LIVE — last frame ${tenths / 10}.${tenths % 10} s ago" to Success
+        }
+        ageMs <= 15_000L -> {
+            val tenths = ageMs / 100
+            "● LIVE — last frame ${tenths / 10}.${tenths % 10} s ago (running behind)" to Amber
+        }
+        else -> "● no fresh frame for ${ageMs / 1000} s — the other phone froze or the link dropped" to Amber
+    }
+    Text(
+        text,
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.Bold,
+        color = color,
+        modifier = modifier,
+    )
 }

@@ -149,67 +149,18 @@ internal fun semverLess(a: Triple<Int, Int, Int>, b: Triple<Int, Int, Int>): Boo
  * (a fully-healthy phone gets a single quiet ✓). Null = the phone runs an
  * older app version that does not report yet — show nothing instead of a
  * scary warning the user cannot act on.
+ *
+ * v1.25.06 (round-10): the WHAT-IS-OFF decision moved to [PermHealthLine]
+ * (pure JVM, tested) and became ROLE-AWARE — the field report
+ * (2026-12-04, Manage Devices screenshot) showed the owner's OWN
+ * controller phone plastered with a ~13-key red "Needs on that phone"
+ * list of kid-role capture permissions that are OFF BY DESIGN there.
+ * appType "kid" keeps the full capture-lane list; "full" phones now flag
+ * only the owner-role keys (notifications, exact alarms).
  */
 internal fun permHealthLabel(device: DeviceInfo): String? {
     val p = device.perm ?: return null
-    val missing = buildList {
-        // v1.22.6: an ABSENT key means "not applicable" — kid builds no
-        // longer publish "notifications" (they deliberately never hold it).
-        // Only a PRESENT false is a genuine revoked-permission signal.
-        if (p["notifications"] == false) add("Notifications")
-        // v1.23.33 (audit M-17): present-false for EVERY key. The old
-        // `!= true` tests made a heartbeat from an older app build (whose
-        // map simply LACKS these fields) read as "revoked" — a scary,
-        // unactionable lie. Absent now means "not reported", exactly like
-        // the notifications/dataSaver keys.
-        if (p["overlay"] == false) add("Display-over-apps")
-        if (p["battery"] == false) add("Battery exemption")
-        if (p["accessibility"] == false) add("Accessibility")
-        if (p["usage"] == false) add("Usage access")
-        if (p["exactAlarms"] == false) add("Exact alarms")
-        // v1.23.93 PERMISSION WATCHDOG keys — the capture-lane grants that
-        // joined the report (names from PermissionWatchdog.HUMAN_NAMES so
-        // the label and the alert notification speak identically).
-        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_CAMERA] == false)
-            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
-                com.signal.receiver.permission.PermissionWatchdog.KEY_CAMERA))
-        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_MICROPHONE] == false)
-            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
-                com.signal.receiver.permission.PermissionWatchdog.KEY_MICROPHONE))
-        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_LOCATION] == false)
-            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
-                com.signal.receiver.permission.PermissionWatchdog.KEY_LOCATION))
-        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_STORAGE] == false)
-            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
-                com.signal.receiver.permission.PermissionWatchdog.KEY_STORAGE))
-        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_PHONE_STATE] == false)
-            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
-                com.signal.receiver.permission.PermissionWatchdog.KEY_PHONE_STATE))
-        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_DND] == false)
-            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
-                com.signal.receiver.permission.PermissionWatchdog.KEY_DND))
-        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_WRITE_SETTINGS] == false)
-            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
-                com.signal.receiver.permission.PermissionWatchdog.KEY_WRITE_SETTINGS))
-        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_LOCAL_NETWORK] == false)
-            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
-                com.signal.receiver.permission.PermissionWatchdog.KEY_LOCAL_NETWORK))
-        if (p[com.signal.receiver.permission.PermissionWatchdog.KEY_FULLSCREEN] == false)
-            add(com.signal.receiver.permission.PermissionWatchdog.humanName(
-                com.signal.receiver.permission.PermissionWatchdog.KEY_FULLSCREEN))
-        // v1.23.20: absent key (old build) = not applicable, same pattern
-        // as "notifications" — only a PRESENT false is a genuine flag.
-        if (p["dataSaver"] == false) add("Data saver on")
-        // v1.23.33 (audit M-17): same present-false pattern (absent = an
-        // old build that does not report the key yet).
-        if (p["deviceAdmin"] == false && device.appType == "kid") add("Device admin")
-        // v1.9.0 monitoring grants — only meaningful on the protected phone,
-        // and only flagged when that phone REPORTS them as off. A v1.8.0 phone
-        // does not report these keys at all (null) — that must NOT read as
-        // "revoked", it just does not have the feature yet.
-        if (p["notifListener"] == false && device.appType == "kid") add("Notification access")
-        if (p["callsSms"] == false && device.appType == "kid") add("Calls & SMS")
-    }
+    val missing = PermHealthLine.missingKeys(p, device.appType)
     return when {
         missing.isEmpty() -> "✓ All permissions ON"
         else -> "⚠ Needs on that phone: ${missing.joinToString(", ")}"

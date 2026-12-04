@@ -212,8 +212,20 @@ internal fun ManageDevicesDialog(
                                 Text("Link", color = MaterialTheme.colorScheme.primary)
                             }
                         }
-                        TextButton(onClick = { onRemoveRequest(device) }) {
-                            Text("Remove", color = Error)
+                        // v1.25.06 (round-10, the "manage device" round): no
+                        // Remove on the phone IN YOUR HAND — its heartbeat
+                        // re-creates the doc within ~15 min by design (the
+                        // dialog's own intro text says so), so the button
+                        // could only ever produce a row that quietly comes
+                        // back, teaching the owner the list does not listen.
+                        // An uninstall (or "Remove" from ANOTHER owner
+                        // phone) is the honest removal path.
+                        val isOwnPhone = state.ownDeviceId.isNotBlank() &&
+                            device.deviceId == state.ownDeviceId
+                        if (!isOwnPhone) {
+                            TextButton(onClick = { onRemoveRequest(device) }) {
+                                Text("Remove", color = Error)
+                            }
                         }
                     }
                 }
