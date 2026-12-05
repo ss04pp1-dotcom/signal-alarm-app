@@ -95,11 +95,24 @@ internal fun ManageDevicesDialog(
         text = {
             // v1.23.33 (audit L-22): scrollable + bounded — on small screens
             // the lower rows (and the DELETE buttons) were simply cut off.
+            // v1.25.07 (round-11, the "scroll kore shob device dekha jay
+            // na" round): MODIFIER ORDER FIX. The v1.23.33 fix put the cap
+            // INSIDE the scroll (`.verticalScroll().heightIn()`): that
+            // re-bounds the Column's CONTENT to 400 dp, the Column then
+            // hands every row past that mark ~0 remaining height (those
+            // device rows were never laid out at all — not hidden below
+            // the fold, ABSENT), and the scroll range collapses to 0 —
+            // scrolling moved nothing, exactly the owner's report. With
+            // the pre-v1.25.06 giant red perm-warning line doubling each
+            // row's height, even the SECOND device fell past the cap. The
+            // cap belongs BEFORE the scroll so it sizes the scroll WINDOW
+            // while the content inside measures unbounded and scrolls
+            // for real — every device (and its buttons) is reachable now.
             Column(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
-                    .verticalScroll(rememberScrollState())
-                    .heightIn(max = 400.dp),
+                    .heightIn(max = 400.dp)
+                    .verticalScroll(rememberScrollState()),
             ) {
                 Text(
                     "Phones with the app installed stay listed automatically. " +
@@ -326,12 +339,16 @@ internal fun DeviceInfoDialog(
         title = { Text(deviceDisplayName(device, state.deviceLabels)) },
         text = {
             // v1.23.33 (audit L-22): scrollable + bounded (see Manage
-            // Devices).
+            // Devices). v1.25.07 (round-11): cap BEFORE the scroll — same
+            // order fix as Manage Devices: the old order made heightIn
+            // bound the CONTENT inside the scroll, so the ~15 InfoLines +
+            // the copyable id + the buttons past the 400 dp mark were never
+            // laid out and the dialog could not scroll to them.
             Column(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
-                    .verticalScroll(rememberScrollState())
-                    .heightIn(max = 400.dp),
+                    .heightIn(max = 400.dp)
+                    .verticalScroll(rememberScrollState()),
             ) {
                 // v1.19.12: the direct answer to "which phone is this
                 // entry?" — either the phone in your hand, or another

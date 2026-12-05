@@ -2295,8 +2295,35 @@ android {
         // that budget phone (memory pressure), not an app crash path —
         // documented in the release notes for the owner.
         // =====================================================================
-        versionCode = 226
-        versionName = "1.25.06"
+        // v1.25.07 (versionCode 227) — ROUND-11, the "manage device er scrol
+        // kore shob device dekha jay na" round. The owner's follow-up
+        // report made the real MANAGE DEVICES complaint concrete at last:
+        // scrolling the list never reaches the lower devices. ROOT CAUSE —
+        // the v1.23.33 (audit L-22) "scrollable + bounded" fix itself was
+        // written in the WRONG MODIFIER ORDER on BOTH affected dialogs
+        // (Manage Devices + Device Info): `.verticalScroll(state)
+        // .heightIn(max = 400.dp)`. Modifier chains apply outside-in, so
+        // the heightIn landed INSIDE the scroll and re-bounded the CONTENT
+        // to 400 dp — the Column then hands every child past that mark ~0
+        // remaining height, so lower device rows (and their REMOVE /
+        // DELETE buttons) were never laid out at all (not "below the fold"
+        // — ABSENT from the layout), and the scrollable's own range
+        // collapsed to content(400) - viewport(<=400) = 0: scrolling moved
+        // nothing, forever. The pre-v1.25.06 giant red perm-warning line
+        // doubling each row's height meant even the SECOND device fell
+        // past the cap — "shob device dekha jay na" in one glance. FIX —
+        // the cap moves BEFORE the scroll on both dialogs (Manage Devices'
+        // 400 dp window + Device Info's, whose ~15 InfoLines + copyable id
+        // + buttons overflow 400 dp the same way): now heightIn sizes the
+        // scroll WINDOW while the content inside measures unbounded and
+        // REALLY scrolls — every device, every row, every button
+        // reachable. Verified these were the ONLY two verticalScroll-then-
+        // heightIn sites in the app (multiline sweep of the whole main
+        // source set); every other scroll (screens, pickers) caps before
+        // its scroll or fills the screen, unaffected.
+        // =====================================================================
+        versionCode = 227
+        versionName = "1.25.07"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
